@@ -34,7 +34,8 @@ use self::wire::{BuildResult, Encoder, op};
 use crate::jobs::{Graph, join_all};
 use crate::nar::{Lazy, Verified};
 use crate::{
-    BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, TransportError, Trust,
+    BuildTarget, GcRoot, Hold, NarReader, PathInfo, SourceNar, StoreTransport, TransportError,
+    Trust,
 };
 
 pub use self::connection::Endpoint;
@@ -297,6 +298,48 @@ impl StoreTransport for WorkerStore {
         } else {
             Err(self.failed("build", failures))
         }
+    }
+
+    /// a temporary root per path on a connection of the hold's own, then a validity query on the
+    /// same connection. the daemon drops a connection's temporary roots when it closes, which is
+    /// when the hold is dropped. a daemon that's collecting takes a new temporary root into the
+    /// collection's live set before answering (`addTempRoot` in CppNix 2.35.3
+    /// `src/libstore/gc.cc`), so the validity answered after it is one the collection respects.
+    async fn hold(
+        &self,
+        paths: &[StorePath],
+    ) -> Result<(Hold, BTreeSet<StorePath>), TransportError> {
+        if paths.is_empty() {
+            return Ok((Hold::none(), BTreeSet::new()));
+        }
+        let dir = self.dir();
+        let mut connection = self.operations.open_unpooled().await?;
+        let Connection { reader, writer, .. } = &mut connection;
+        let write = async {
+            for path in paths {
+                writer
+                    .message
+                    .u64(op::ADD_TEMP_ROOT)
+                    .string(&dir.display(path));
+                writer.send().await?;
+            }
+            writer
+                .message
+                .u64(op::QUERY_VALID_PATHS)
+                .paths(dir, paths.iter())
+                .u64(0);
+            writer.flush().await
+        };
+        let read = async {
+            for _ in paths {
+                reader.finish_work("add a temporary root").await?;
+                reader.decoder.u64().await?;
+            }
+            reader.finish_work("query validity").await?;
+            reader.decoder.paths::<BTreeSet<StorePath>>(dir).await
+        };
+        let valid = exchange(write, read).await?;
+        Ok((Hold::new(connection), valid))
     }
 
     async fn query_valid(

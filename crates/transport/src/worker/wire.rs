@@ -43,6 +43,7 @@ pub(crate) const RESULT_BUILD_LOG_LINE: u64 = 101;
 
 /// the operations this client sends, numbered as in `WorkerProto::Op`.
 pub(crate) mod op {
+    pub(crate) const ADD_TEMP_ROOT: u64 = 11;
     pub(crate) const ADD_INDIRECT_ROOT: u64 = 12;
     pub(crate) const QUERY_ALL_VALID_PATHS: u64 = 23;
     pub(crate) const QUERY_PATH_INFO: u64 = 26;

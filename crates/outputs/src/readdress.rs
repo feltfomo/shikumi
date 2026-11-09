@@ -20,7 +20,7 @@ use std::task::{Context, Poll, ready};
 
 use shikumi_derivation::{References, SelfReference, SourceAddress, StoreDir, StorePath};
 use shikumi_state::{Database, StateError};
-use shikumi_transport::{NarReader, PathInfo, SourceNar, StoreTransport, TransportError};
+use shikumi_transport::{Hold, NarReader, PathInfo, SourceNar, StoreTransport, TransportError};
 use tokio::io::{AsyncRead, ReadBuf};
 
 /// one output, re-addressed.
@@ -91,10 +91,12 @@ pub fn output_address(dir: &StoreDir, info: &PathInfo) -> Result<SourceAddress, 
     )
 }
 
-/// re-addresses each output, in input order. an address found valid isn't sent again. the outputs
-/// must be valid and have a provenance record in `database`. an output whose references include
-/// itself, or that has no record, fails the whole batch before anything is added, naming every
-/// such output.
+/// re-addresses each output, in input order, with a hold on every address that the caller keeps
+/// while it builds on them: an address found valid isn't sent again, and without the hold an
+/// unrooted one could be collected between that check and the build that names it. the outputs
+/// must be valid, held by the caller, and have a provenance record in `database`. an output whose
+/// references include itself, or that has no record, fails the whole batch before anything is
+/// added, naming every such output.
 ///
 /// cost is linear in the batch: one path-info query, one write transaction carrying the records
 /// and one validity query over all of it, then one add carrying only the NARs of addresses that
@@ -104,7 +106,7 @@ pub async fn readdress<T: StoreTransport>(
     dir: &StoreDir,
     database: &Database,
     outputs: &[StorePath],
-) -> Result<Vec<Readdressed>, ReaddressError> {
+) -> Result<(Vec<Readdressed>, Hold), ReaddressError> {
     let infos = store.query_path_info(outputs).await?;
     let mut addresses = Vec::with_capacity(infos.len());
     let mut refusing = Vec::new();
@@ -131,7 +133,7 @@ pub async fn readdress<T: StoreTransport>(
         .iter()
         .map(|address| address.path().clone())
         .collect();
-    let valid = store.query_valid(&paths).await?;
+    let (hold, valid) = store.hold(&paths).await?;
     let counters: Vec<Arc<AtomicU64>> = infos.iter().map(|_| Arc::default()).collect();
     // two outputs with the same bytes and name share an address; its bytes go once.
     let mut sending = HashSet::new();
@@ -162,7 +164,7 @@ pub async fn readdress<T: StoreTransport>(
             sent: counter.load(Ordering::Relaxed),
         })
         .collect();
-    Ok(readdressed)
+    Ok((readdressed, hold))
 }
 
 /// counts what a reader yields, so what a re-add sent is measured where it's read rather than
@@ -264,6 +266,14 @@ mod tests {
         }
 
         fn readdress(&self, outputs: &[StorePath]) -> Result<Vec<Readdressed>, ReaddressError> {
+            self.readdress_held(outputs)
+                .map(|(readdressed, _)| readdressed)
+        }
+
+        fn readdress_held(
+            &self,
+            outputs: &[StorePath],
+        ) -> Result<(Vec<Readdressed>, Hold), ReaddressError> {
             block_on(readdress(&self.store, &self.dir, &self.database, outputs))
         }
 
@@ -406,5 +416,33 @@ mod tests {
             other => panic!("expected the unrecorded output to be refused, got {other:?}"),
         }
         assert_eq!(world.store.len(), held);
+    }
+
+    // early cutoff's reuse: an address found valid isn't sent again, and the caller builds on it.
+    // an unrooted one, from an older generation, collected by another user's collection right
+    // after the check, would leave the caller naming a path the daemon no longer holds.
+    #[test]
+    fn a_reused_address_survives_a_collection_right_after_its_check() {
+        let world = World::new();
+        let (first, second) = (output("a"), output("a-rebuilt"));
+        world.built(&first, BTreeSet::new(), nar(b"same"));
+        let earlier = world.readdress(&[first]).unwrap();
+        let rebuilt =
+            StorePath::from_base_name(&format!("{}-a", &second.base_name()[..32])).unwrap();
+        world.built(&rebuilt, BTreeSet::new(), nar(b"same"));
+        // the rebuilt output is the caller's, rooted by it; the earlier address isn't rooted.
+        let links = tempfile::tempdir().unwrap();
+        block_on(world.store.add_roots(&[shikumi_transport::GcRoot {
+            link: links.path().join("rebuilt"),
+            path: rebuilt.clone(),
+        }]))
+        .unwrap();
+        world.store.collect_after_next_query();
+        let (later, _hold) = world.readdress_held(&[rebuilt]).unwrap();
+        assert_eq!(later[0].address, earlier[0].address);
+        assert!(
+            world.store.holds(later[0].address.path()),
+            "re-addressing returned an address the collection took"
+        );
     }
 }

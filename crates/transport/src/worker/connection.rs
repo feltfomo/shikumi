@@ -428,6 +428,14 @@ impl Pool {
         })
     }
 
+    /// opens a connection that's never pooled and takes no slot, for a hold, which keeps it for as
+    /// long as the caller keeps the hold: a slot held that long could starve every operation.
+    pub(crate) async fn open_unpooled(&self) -> Result<Connection, TransportError> {
+        Ok(Connection::open(&self.endpoint, self.label.clone())
+            .await?
+            .0)
+    }
+
     /// opens a connection outside any slot, for the handshake that tells a new store who it's
     /// talking to, and keeps it idle for the first operation.
     pub(crate) async fn greet(&self) -> Result<Hello, TransportError> {

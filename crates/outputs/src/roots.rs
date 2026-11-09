@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use shikumi_derivation::{NarNode, References, SourceAddress, StoreDir, StoreName, StorePath};
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_transport::{
-    GcRoot, SourceNar, StoreTransport, TransportError, is_temporary, make_links,
+    GcRoot, Hold, SourceNar, StoreTransport, TransportError, is_temporary, make_links,
 };
 
 /// the most paths one manifest names. a manifest's references are a row each in the daemon's
@@ -50,36 +50,40 @@ pub async fn root_manifest<T: StoreTransport>(
     live: BTreeSet<StorePath>,
     link: &Path,
 ) -> Result<SourceAddress, TransportError> {
-    let address = add_manifest(store, dir, live).await?;
+    let (address, hold) = add_manifest(store, dir, live).await?;
     store
         .add_roots(&[GcRoot {
             link: link.to_owned(),
             path: address.path().clone(),
         }])
         .await?;
+    drop(hold);
     Ok(address)
 }
 
-/// adds a manifest tree naming `live` without rooting it, and returns its top. each manifest lists
-/// the paths it names one per line, so the same set gives the same tree wherever it's made. only
-/// the manifests that aren't valid yet are sent, after one validity query over the whole tree.
+/// adds a manifest tree naming `live` without rooting it, and returns its top with a hold on the
+/// whole tree, which the caller keeps until it has rooted the top. each manifest lists the paths
+/// it names one per line, so the same set gives the same tree wherever it's made. only the
+/// manifests that aren't valid yet are sent, after one hold that checks the tree's validity, so a
+/// manifest found valid and skipped is still there when its parent names it, whoever collects.
 ///
 /// hashing the tree and rendering what's missing run on the data-parallel pool, a leaf manifest
 /// per task, and the tree comes out in the same order whichever leaf finishes first. the set is
 /// taken by value since that work outlives the call's borrows.
 ///
-/// `live` must be valid.
+/// `live` must be valid, and held by the caller, as a build's outputs are by whatever rooted or
+/// held them.
 pub async fn add_manifest<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
     live: BTreeSet<StorePath>,
-) -> Result<SourceAddress, TransportError> {
+) -> Result<(SourceAddress, Hold), TransportError> {
     let tree = {
         let dir = dir.clone();
         shikumi_parallel::run(move || Tree::address(&dir, live)).await
     };
     let paths: Vec<StorePath> = tree.nodes.iter().map(|node| node.path.clone()).collect();
-    let valid = store.query_valid(&paths).await?;
+    let (hold, valid) = store.hold(&paths).await?;
     let missing: Vec<usize> = (0..tree.nodes.len())
         .filter(|&i| !valid.contains(&tree.nodes[i].path))
         .collect();
@@ -103,7 +107,7 @@ pub async fn add_manifest<T: StoreTransport>(
         })
         .collect();
     store.add_sources(sources).await?;
-    Ok(top)
+    Ok((top, hold))
 }
 
 /// a manifest tree by the paths its manifests' contents give and what each names, without the
@@ -302,8 +306,8 @@ impl Generations {
         on_wait: impl FnOnce() + Send + 'static,
     ) -> Result<Generation, TransportError> {
         // the manifest is added before the lock is taken, since nothing about it depends on the
-        // directory.
-        let top = add_manifest(store, dir, live).await?;
+        // directory. its hold keeps it until it's rooted here.
+        let (top, _top_hold) = add_manifest(store, dir, live).await?;
         let held = self.lock(dir, on_wait).await?;
         let number = held
             .generations
@@ -313,19 +317,20 @@ impl Generations {
         let older = held.generations.len().min(self.keep.get() - 1);
         let (dropped, kept) = held.generations.split_at(held.generations.len() - older);
         // a kept generation's manifest is held by the root being replaced, unless it's from a
-        // writer that died before rooting it. one that isn't valid roots nothing and goes with
-        // the next older ones.
+        // writer that died before rooting it. the hold covers that one: if it's valid it stays so
+        // until the new root names it, and if it isn't it roots nothing and goes with the next
+        // older ones.
         let kept_tops: Vec<StorePath> = kept
             .iter()
             .filter_map(|linked| linked.top.clone())
             .collect();
-        let valid = store.query_valid(&kept_tops).await?;
+        let (_kept_hold, valid) = store.hold(&kept_tops).await?;
         let mut tops: BTreeSet<StorePath> = kept_tops
             .into_iter()
             .filter(|top| valid.contains(top))
             .collect();
         tops.insert(top.path().clone());
-        let root = add_manifest(store, dir, tops).await?;
+        let (root, _root_hold) = add_manifest(store, dir, tops).await?;
         make_links(vec![(link.clone(), dir.display(top.path()))]).await?;
         store
             .add_roots(&[GcRoot {
@@ -500,7 +505,8 @@ mod tests {
         let live = outputs(&store, "unit", 3);
         let top = runtime()
             .block_on(add_manifest(&store, &StoreDir::default(), live.clone()))
-            .unwrap();
+            .unwrap()
+            .0;
         assert_eq!(top.references(), &live);
         assert_eq!(store.len(), 4);
     }
@@ -515,7 +521,8 @@ mod tests {
         let runtime = runtime();
         let first = runtime
             .block_on(add_manifest(&store, &dir, live.clone()))
-            .unwrap();
+            .unwrap()
+            .0;
         let tree_bytes = store.received();
         assert!(first.references().len() <= FANOUT);
         assert!(first.references().len() > 1, "a set over FANOUT is split");
@@ -525,7 +532,8 @@ mod tests {
         let before = store.received();
         let second = runtime
             .block_on(add_manifest(&store, &dir, live.clone()))
-            .unwrap();
+            .unwrap()
+            .0;
         assert_ne!(first, second);
         let sent = store.received() - before;
         assert!(
@@ -571,7 +579,8 @@ mod tests {
         let expected = serial(&dir, &live.iter().collect::<Vec<_>>(), 0);
         let top = runtime()
             .block_on(add_manifest(&store, &dir, live))
-            .unwrap();
+            .unwrap()
+            .0;
         assert_eq!(top.path(), &expected);
     }
 
@@ -679,6 +688,13 @@ mod tests {
             self.store.build(targets).await
         }
 
+        async fn hold(
+            &self,
+            paths: &[StorePath],
+        ) -> Result<(Hold, BTreeSet<StorePath>), TransportError> {
+            self.store.hold(paths).await
+        }
+
         async fn query_valid(
             &self,
             paths: &[StorePath],
@@ -779,5 +795,53 @@ mod tests {
             .map(|generation| target(&dir, &generation.link).unwrap().unwrap())
             .collect();
         assert_eq!(root_info.references, tops);
+    }
+
+    /// roots each path on its own, as a caller that holds its outputs some other way does.
+    fn root_each(store: &MemoryStore, paths: &BTreeSet<StorePath>, links: &Path) {
+        let roots: Vec<GcRoot> = paths
+            .iter()
+            .map(|path| GcRoot {
+                link: links.join(path.base_name()),
+                path: path.clone(),
+            })
+            .collect();
+        runtime().block_on(store.add_roots(&roots)).unwrap();
+    }
+
+    // an unchanged manifest found valid is skipped, and another user's collection takes it before
+    // its parent is added: it was unrooted, such as a dropped generation's. the add has to keep
+    // what it found, not fail on it.
+    #[test]
+    fn a_collection_between_the_validity_check_and_the_parent_s_add_takes_nothing_it_found() {
+        let store = MemoryStore::default();
+        let dir = StoreDir::default();
+        let links = tempfile::tempdir().unwrap();
+        let mut live = outputs(&store, "unit", (FANOUT * 3) as u64);
+        let changed = output(&store, "changed", 0);
+        root_each(&store, &live, links.path());
+        root_each(&store, &BTreeSet::from([changed.clone()]), links.path());
+        let runtime = runtime();
+        runtime
+            .block_on(add_manifest(&store, &dir, live.clone()))
+            .unwrap();
+
+        live.pop_first();
+        live.insert(changed);
+        store.collect_after_next_query();
+        let top = runtime.block_on(add_manifest(&store, &dir, live.clone()));
+        let (top, _hold) = top.expect("the add failed on a manifest it had found valid");
+        let info = &runtime
+            .block_on(store.query_path_info(std::slice::from_ref(top.path())))
+            .unwrap()[0];
+        let missing: Vec<&StorePath> = info
+            .references
+            .iter()
+            .filter(|path| !store.holds(path))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "the top names collected manifests: {missing:?}"
+        );
     }
 }

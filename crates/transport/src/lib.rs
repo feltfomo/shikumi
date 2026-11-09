@@ -87,6 +87,33 @@ impl fmt::Debug for SourceNar {
     }
 }
 
+/// paths kept from garbage collection for as long as this lives, whoever collects meanwhile: a
+/// daemon's temporary roots on a connection kept open for them, or a transport's own roots. a
+/// path a hold found valid stays valid until it's dropped, so whatever a caller decided from that
+/// answer, reusing the path or naming it in something it adds or roots, still holds when it acts.
+pub struct Hold {
+    _held: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl Hold {
+    pub(crate) fn new(held: impl std::any::Any + Send) -> Self {
+        Self {
+            _held: Some(Box::new(held)),
+        }
+    }
+
+    /// a hold on nothing, for a caller that has no paths to hold.
+    pub fn none() -> Self {
+        Self { _held: None }
+    }
+}
+
+impl fmt::Debug for Hold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hold").finish_non_exhaustive()
+    }
+}
+
 /// a garbage collector root: `link` is made a symlink to `path` and registered with the daemon as
 /// an indirect root, so `path` and its closure stay alive while the link does. removing the link
 /// lets the next collection take them.
@@ -122,7 +149,18 @@ pub trait StoreTransport {
         targets: &[BuildTarget],
     ) -> impl Future<Output = Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError>> + Send;
 
-    /// the subset of `paths` that's valid.
+    /// holds `paths` from garbage collection, then says which of them are valid. the order is
+    /// what makes the answer safe to act on: a collection already running sees the hold before
+    /// the check, so a path found valid stays valid until the hold is dropped. a path that isn't
+    /// valid yet is held once it's added. use this, not [`StoreTransport::query_valid`], wherever
+    /// the answer decides what's reused, named or rooted.
+    fn hold(
+        &self,
+        paths: &[StorePath],
+    ) -> impl Future<Output = Result<(Hold, BTreeSet<StorePath>), TransportError>> + Send;
+
+    /// the subset of `paths` that's valid. nothing keeps them valid after the answer; see
+    /// [`StoreTransport::hold`].
     fn query_valid(
         &self,
         paths: &[StorePath],

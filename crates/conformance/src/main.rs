@@ -216,6 +216,7 @@ async fn common<T: StoreTransport>(
     cutoff::run(store, dir, &system, salt, &database, readdressing, report).await?;
     cutoff::self_reference(store, dir, &system, salt, &database, report).await?;
     probes::cancel(store, dir, &system, salt, report).await?;
+    probes::hold(store, dir, salt, &args.work_dir, report).await?;
     push::run(store, dir, &system, salt, &args.work_dir, report).await?;
     Ok(())
 }

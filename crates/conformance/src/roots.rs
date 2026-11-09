@@ -137,7 +137,7 @@ pub(crate) async fn prepare<T: StoreTransport>(
     let manifest = if rooting {
         root_manifest(store, dir, live.clone(), &link).await?
     } else {
-        add_manifest(store, dir, live.clone()).await?
+        add_manifest(store, dir, live.clone()).await?.0
     };
     const ROOT: &str = "indirect-root";
     rooted.expect(ROOT, "manifest", manifest.path(), true);

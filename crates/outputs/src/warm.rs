@@ -114,7 +114,9 @@ impl WarmManifest {
             .database
             .read_blocking(|read| read.warm_paths())
             .await?;
-        let valid = store.query_valid(&warm).await?;
+        // held, not just checked: a warm output no worktree roots could otherwise be collected
+        // between this answer and the root naming it below.
+        let (_hold, valid) = store.hold(&warm).await?;
         let gone: Vec<StorePath> = warm
             .into_iter()
             .filter(|path| !valid.contains(path))
@@ -208,5 +210,31 @@ mod tests {
             let third = warm.refresh(&store, &dir, 21 * MINUTE).await.unwrap();
             assert_eq!((third.kept, third.expired, third.gone), (1, 0, 1));
         });
+    }
+
+    // a recently hit output no worktree roots, found valid by a refresh and collected by another
+    // user's collection before the refresh roots it. the refresh has to keep what it found, or
+    // fail without rooting a manifest that names a missing path.
+    #[test]
+    fn a_collection_between_a_refresh_s_check_and_its_root_takes_nothing_it_found() {
+        let state = tempfile::tempdir().unwrap();
+        let state = StateDir::new(state.path());
+        let database = Database::open(&state.database()).unwrap();
+        let warm = WarmManifest::new(database, &state, Duration::from_secs(10 * 60));
+        let store = MemoryStore::default();
+        let dir = StoreDir::default();
+        let hit = output(&store, "hit");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(warm.hit(vec![hit.clone()], 0)).unwrap();
+        store.collect_after_next_query();
+        let refreshed = runtime.block_on(warm.refresh(&store, &dir, MINUTE));
+        assert!(
+            store.holds(&hit),
+            "the collection took an output the refresh had found valid: {refreshed:?}"
+        );
+        assert_eq!(refreshed.unwrap().kept, 1);
     }
 }

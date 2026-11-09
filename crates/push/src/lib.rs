@@ -17,7 +17,10 @@
 //!
 //! the upload is to a local file binary cache. the walk costs one path-info query per level of
 //! the closure, plus one for the derivations that built it, and one indexed lookup per path in
-//! the state database; the upload sends only the paths the cache doesn't list.
+//! the state database; the upload sends only the paths the cache doesn't list. the closure is
+//! held from the walk's end until the upload's, so a collection meanwhile can't take a NAR the
+//! push is about to read; one that took a path before the hold fails the push before anything is
+//! uploaded.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -50,6 +53,9 @@ pub enum Refusal {
 #[derive(Debug)]
 pub enum PushError {
     Refused(Vec<Refusal>),
+    /// paths of the closure that were collected after the walk found them and before the push
+    /// could hold them. nothing is uploaded.
+    Gone(Vec<StorePath>),
     State(StateError),
     Transport(TransportError),
 }
@@ -82,6 +88,13 @@ impl fmt::Display for PushError {
                 }
                 Ok(())
             }
+            Self::Gone(paths) => {
+                f.write_str("the store collected paths of the closure before the push could hold them, so nothing was uploaded:")?;
+                for path in paths {
+                    write!(f, "\n  '{}'", path.base_name())?;
+                }
+                Ok(())
+            }
             Self::State(error) => error.fmt(f),
             Self::Transport(error) => error.fmt(f),
         }
@@ -91,7 +104,7 @@ impl fmt::Display for PushError {
 impl std::error::Error for PushError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Refused(_) => None,
+            Self::Refused(_) | Self::Gone(_) => None,
             Self::State(error) => Some(error),
             Self::Transport(error) => Some(error),
         }
@@ -131,11 +144,21 @@ pub async fn push<T: StoreTransport>(
     limit: usize,
 ) -> Result<Pushed, PushError> {
     let closure = Closure::walk(store, paths).await?;
+    // held for the whole push, so every NAR the walk found is still there when it's read.
     let walked: Vec<StorePath> = closure
         .entries
         .iter()
         .map(|(info, _)| info.path.clone())
         .collect();
+    let (_hold, valid) = store.hold(&walked).await?;
+    if valid.len() < walked.len() {
+        return Err(PushError::Gone(
+            walked
+                .into_iter()
+                .filter(|path| !valid.contains(path))
+                .collect(),
+        ));
+    }
     let inputs = derivation_inputs(store, &closure).await?;
     // the walk's results move into the read and back out, rather than being copied for it.
     let (closure, inputs, records) = database
@@ -465,6 +488,7 @@ mod tests {
                 std::slice::from_ref(&asserted),
             ))
             .unwrap()
+            .0
             .remove(0)
             .address
             .path()
@@ -528,5 +552,22 @@ mod tests {
             world.push(Audience::Private, &[&built]).unwrap().uploaded,
             2
         );
+    }
+
+    // another user's collection landing while the push works. the pushed path is unrooted, as
+    // a fresh build's output is until its generation roots it, and the collection runs right
+    // after the push's first validity check.
+    #[test]
+    fn a_collection_during_a_push_takes_nothing_it_uploads() {
+        let world = World::new();
+        let toolchain = world.path("toolchain", &[], None, None);
+        let built = world.path("built", &[&toolchain], None, Some(Provenance::Built));
+        world.store.collect_after_next_query();
+        let pushed = world.push(Audience::Private, &[&built]);
+        assert!(
+            matches!(pushed, Ok(Pushed { uploaded: 2, .. })),
+            "the push lost paths to the collection: {pushed:?}"
+        );
+        assert_eq!(world.listed().len(), 2);
     }
 }

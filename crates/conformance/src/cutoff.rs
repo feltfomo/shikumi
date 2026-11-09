@@ -14,7 +14,7 @@ use shikumi_derivation::{
 };
 use shikumi_outputs::{ReaddressError, output_address, readdress};
 use shikumi_state::{Database, OutputRecord, Provenance, Redistribution};
-use shikumi_transport::{BuildTarget, PathInfo, StoreTransport};
+use shikumi_transport::{BuildTarget, Hold, PathInfo, StoreTransport};
 use tokio::io::AsyncReadExt;
 
 use crate::report::Report;
@@ -91,6 +91,8 @@ struct Feed<'a, T> {
     dir: &'a StoreDir,
     database: &'a Database,
     readdressing: bool,
+    /// the holds on every address fed, kept until the cases that build on them are done.
+    holds: std::sync::Mutex<Vec<Hold>>,
 }
 
 impl<T: StoreTransport> Feed<'_, T> {
@@ -120,8 +122,13 @@ impl<T: StoreTransport> Feed<'_, T> {
             std::slice::from_ref(output),
         )
         .await
-        .map_err(HarnessError::Readdress)?
-        .remove(0);
+        .map_err(HarnessError::Readdress)?;
+        let (mut readdressed, hold) = readdressed;
+        self.holds
+            .lock()
+            .expect("no panic holds the feed's lock")
+            .push(hold);
+        let readdressed = readdressed.remove(0);
         report.push(
             case,
             check,
@@ -219,6 +226,7 @@ pub(crate) async fn run<T: StoreTransport>(
         dir,
         database,
         readdressing,
+        holds: std::sync::Mutex::default(),
     };
 
     let a1 = a("1", "echo cutoff > $out")?;
@@ -412,7 +420,7 @@ pub(crate) async fn self_reference<T: StoreTransport>(
             format!("refused, naming {}", outputs.join(" "))
         }
         Err(other) => return Err(HarnessError::Readdress(other)),
-        Ok(readdressed) => format!("re-added as {}", readdressed[1].address.path()),
+        Ok((readdressed, _)) => format!("re-added as {}", readdressed[1].address.path()),
     };
     report.push(
         CASE,

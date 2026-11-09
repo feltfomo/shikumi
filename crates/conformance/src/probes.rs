@@ -1,6 +1,6 @@
 //! what a daemon does with operations Shikumi doesn't rely on, recorded as notes, and what it does
 //! when a client walks away from a build, checked. the whole-store listing the store measurements
-//! count with is checked here too, against the CLI's own list.
+//! count with is checked here too, against the CLI's own list, and so is a hold against a delete.
 
 use std::path::Path;
 use std::time::Duration;
@@ -17,6 +17,93 @@ const START: Duration = Duration::from_secs(120);
 /// how long a builder gets to stop once its client has hung up.
 const STOP: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
+
+/// what a hold promises, against this implementation's daemon: a delete of a path that's held
+/// leaves it valid, and once the hold is dropped the same delete takes it. the path is added by a
+/// separate `nix-store --add`, so no connection of this run has a temporary root on it but the
+/// hold's. the hold's connection closes when it's dropped and its daemon worker exits a moment
+/// later, so the second delete is retried for up to [`STOP`].
+pub(crate) async fn hold<T: StoreTransport>(
+    store: &T,
+    dir: &StoreDir,
+    salt: &Salt,
+    work_dir: &Path,
+    report: &mut Report,
+) -> Result<(), HarnessError> {
+    const CASE: &str = "hold";
+    let file = work_dir.join(format!("held-{}", salt.as_str()));
+    tokio::fs::write(&file, format!("held by {}\n", salt.as_str()))
+        .await
+        .map_err(|source| HarnessError::Usage(format!("writing {}: {source}", file.display())))?;
+    let added = nix_store(&["--add".to_owned(), file.to_string_lossy().into_owned()]).await?;
+    let path = dir.parse(added.trim())?;
+    let (hold, valid) = store.hold(std::slice::from_ref(&path)).await?;
+    report.push(
+        CASE,
+        "a path added elsewhere, held",
+        "valid",
+        validity(valid.contains(&path)),
+    );
+    // the delete is refused for a live path, in each implementation's own words; what's checked
+    // is what it left.
+    let _ = nix_store(&["--delete".to_owned(), dir.display(&path)]).await;
+    report.push(
+        CASE,
+        "the held path after a delete",
+        "valid",
+        validity(is_valid(store, &path).await?),
+    );
+    drop(hold);
+    let started = std::time::Instant::now();
+    let released = loop {
+        let _ = nix_store(&["--delete".to_owned(), dir.display(&path)]).await;
+        if !is_valid(store, &path).await? {
+            break true;
+        }
+        if started.elapsed() > STOP {
+            break false;
+        }
+        tokio::time::sleep(POLL).await;
+    };
+    report.push(
+        CASE,
+        "the path after the hold is dropped and a delete runs",
+        "deleted",
+        if released { "deleted" } else { "still valid" },
+    );
+    Ok(())
+}
+
+fn validity(valid: bool) -> &'static str {
+    if valid { "valid" } else { "not valid" }
+}
+
+async fn is_valid<T: StoreTransport>(
+    store: &T,
+    path: &shikumi_derivation::StorePath,
+) -> Result<bool, HarnessError> {
+    Ok(store
+        .query_valid(std::slice::from_ref(path))
+        .await?
+        .contains(path))
+}
+
+async fn nix_store(args: &[String]) -> Result<String, HarnessError> {
+    let output = tokio::process::Command::new("nix-store")
+        .args(args)
+        .output()
+        .await
+        .map_err(|source| HarnessError::Usage(format!("can't run nix-store: {source}")))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(HarnessError::Usage(format!(
+            "nix-store {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        )))
+    }
+}
 
 /// the daemon's answers to `BuildDerivation` of an input-addressed derivation, sent whole rather
 /// than added, both before and after the `.drv` is in the store, and to `AddPermRoot`.

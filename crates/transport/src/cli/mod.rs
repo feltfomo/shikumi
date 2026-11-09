@@ -14,6 +14,7 @@
 //!   `src/libstore/indirect-root-store.cc`, and in Lix 2.95.4 and 2.96.0 `lix/libstore/gc.cc`).
 
 mod derivation_json;
+mod hold;
 mod implementation;
 mod process;
 
@@ -23,13 +24,15 @@ use std::path::{Path, PathBuf};
 
 use shikumi_derivation::{OutputName, Sha256, StoreDerivation, StoreDir, StorePath};
 
+use self::hold::HoldDir;
 use self::implementation::Dialect;
 use self::process::{batches, describe, run, stream};
 use crate::binary_cache::{CacheEntry, Durability, FileCache};
 use crate::jobs::{run_all, run_graph};
 use crate::nar::{Lazy, Verified};
 use crate::{
-    BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, TransportError, Trust,
+    BuildTarget, GcRoot, Hold, NarReader, PathInfo, SourceNar, StoreTransport, TransportError,
+    Trust,
 };
 
 pub use self::implementation::{Family, Implementation};
@@ -67,6 +70,8 @@ impl CliStore {
             ))
         })?;
         let work_dir = std::path::absolute(work_dir).map_err(TransportError::io(work_dir))?;
+        // a run killed while it held paths left its roots behind; they go before this run holds any.
+        hold::sweep(&work_dir)?;
         Ok(Self {
             store_dir,
             implementation,
@@ -271,6 +276,38 @@ impl StoreTransport for CliStore {
         Ok(built)
     }
 
+    /// holds with the indirect roots of a [`HoldDir`]: each path found valid is rooted, one
+    /// `nix-store --realise --add-root` per argument batch, which numbers the batch's links itself,
+    /// and a second check drops any that went before its root was made. a path that isn't valid
+    /// yet isn't held once it's added; the CLI is the conformance oracle, and the worker transport
+    /// holds those too. realising a derivation would build it, so a derivation isn't held here.
+    async fn hold(
+        &self,
+        paths: &[StorePath],
+    ) -> Result<(Hold, BTreeSet<StorePath>), TransportError> {
+        if paths.is_empty() {
+            return Ok((Hold::none(), BTreeSet::new()));
+        }
+        if let Some(derivation) = paths.iter().find(|path| path.name().ends_with(".drv")) {
+            return Err(TransportError::Unsupported(format!(
+                "the CLI holds a path by realising it, which would build '{}'; hold derivations through the worker transport",
+                self.store_dir.display(derivation)
+            )));
+        }
+        let hold = HoldDir::create(&self.work_dir)?;
+        let found: Vec<StorePath> = self.query_valid(paths).await?.into_iter().collect();
+        let rooted = hold::root_all(
+            batches(found, |path| self.store_dir.display(path).len()),
+            &Realising {
+                store: self,
+                links: hold.path(),
+            },
+        )
+        .await?;
+        let valid = self.query_valid(&rooted).await?;
+        Ok((Hold::new(hold), valid))
+    }
+
     async fn query_valid(
         &self,
         paths: &[StorePath],
@@ -329,6 +366,33 @@ impl StoreTransport for CliStore {
             })
             .collect();
         run_all(self.parallelism, jobs).await.map(drop)
+    }
+}
+
+/// roots a hold's paths with `nix-store --realise --add-root`, which roots every path it's given
+/// in one process and numbers the links after the first itself (`rootNr` in `opRealise`, the same
+/// in CppNix 2.35.3, Determinate Nix 3.24.2 and Lix 2.95.4 and 2.96.0).
+struct Realising<'a> {
+    store: &'a CliStore,
+    links: &'a Path,
+}
+
+impl hold::Rooting for Realising<'_> {
+    async fn root(&self, attempt: usize, batch: &[StorePath]) -> Result<(), TransportError> {
+        let mut args = vec!["--realise".to_owned()];
+        args.extend(batch.iter().map(|path| self.store.store_dir.display(path)));
+        args.push("--add-root".to_owned());
+        args.push(
+            self.links
+                .join(attempt.to_string())
+                .to_string_lossy()
+                .into_owned(),
+        );
+        run("nix-store", &args, None).await.map(drop)
+    }
+
+    async fn valid(&self, batch: &[StorePath]) -> Result<BTreeSet<StorePath>, TransportError> {
+        self.store.query_valid(batch).await
     }
 }
 

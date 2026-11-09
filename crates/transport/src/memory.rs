@@ -6,14 +6,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use shikumi_derivation::{OutputName, Sha256, StoreDerivation, StoreDir, StorePath};
 use tokio::io::AsyncReadExt;
 
 use crate::{
-    BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, TransportError, Trust,
+    BuildTarget, GcRoot, Hold, NarReader, PathInfo, SourceNar, StoreTransport, TransportError,
+    Trust,
 };
 
 #[derive(Debug, Default)]
@@ -23,6 +24,26 @@ pub struct MemoryStore {
     /// the links registered as indirect roots, as a daemon keeps them in `gcroots/auto`.
     roots: Mutex<BTreeSet<PathBuf>>,
     received: AtomicU64,
+    /// set by [`MemoryStore::collect_after_next_query`].
+    collect_after_query: AtomicBool,
+    /// what each live hold keeps, as a daemon keeps each connection's temporary roots.
+    holds: Arc<Mutex<BTreeMap<u64, Vec<StorePath>>>>,
+    next_hold: AtomicU64,
+}
+
+/// a memory store's hold: its paths stay roots until it's dropped.
+struct Held {
+    holds: Arc<Mutex<BTreeMap<u64, Vec<StorePath>>>>,
+    id: u64,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.holds
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .remove(&self.id);
+    }
 }
 
 impl MemoryStore {
@@ -57,6 +78,12 @@ impl MemoryStore {
             .lock()
             .expect("the store's lock is never poisoned")
             .remove(path);
+    }
+
+    /// makes the next validity query or hold collect garbage right after it answers, as another user's
+    /// collection landing between a caller's check and its use of what it found valid would..
+    pub fn collect_after_next_query(&self) {
+        self.collect_after_query.store(true, Ordering::Relaxed);
     }
 
     /// NAR bytes received by every add so far.
@@ -118,7 +145,14 @@ impl MemoryStore {
             .lock()
             .expect("the store's lock is never poisoned");
         let mut live = BTreeSet::new();
-        let mut pending = Vec::new();
+        let mut pending: Vec<StorePath> = self
+            .holds
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
         roots.retain(|link| match std::fs::read_link(link) {
             Ok(target) => {
                 if let Some(path) = target.to_str().and_then(|t| self.dir.parse(t).ok()) {
@@ -211,19 +245,42 @@ impl StoreTransport for MemoryStore {
         ))
     }
 
+    async fn hold(
+        &self,
+        paths: &[StorePath],
+    ) -> Result<(Hold, BTreeSet<StorePath>), TransportError> {
+        let id = self.next_hold.fetch_add(1, Ordering::Relaxed);
+        self.holds
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .insert(id, paths.to_vec());
+        let held = Held {
+            holds: self.holds.clone(),
+            id,
+        };
+        let valid = self.query_valid(paths).await?;
+        Ok((Hold::new(held), valid))
+    }
+
     async fn query_valid(
         &self,
         paths: &[StorePath],
     ) -> Result<BTreeSet<StorePath>, TransportError> {
-        let held = self
-            .paths
-            .lock()
-            .expect("the store's lock is never poisoned");
-        Ok(paths
-            .iter()
-            .filter(|path| held.contains_key(path))
-            .cloned()
-            .collect())
+        let valid = {
+            let held = self
+                .paths
+                .lock()
+                .expect("the store's lock is never poisoned");
+            paths
+                .iter()
+                .filter(|path| held.contains_key(path))
+                .cloned()
+                .collect()
+        };
+        if self.collect_after_query.swap(false, Ordering::Relaxed) {
+            self.collect_garbage();
+        }
+        Ok(valid)
     }
 
     async fn query_path_info(&self, paths: &[StorePath]) -> Result<Vec<PathInfo>, TransportError> {

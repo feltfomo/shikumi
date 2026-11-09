@@ -344,6 +344,16 @@ instead of failing silently:
     whole set of generations.
   - The link is on the daemon's machine, so a root goes through the local daemon only, and the
     `ssh-ng` transport refuses it.
+  - Every check whose answer decides what's reused, named or rooted is a hold, not a bare validity
+    query: the transport takes the daemon's temporary roots on the paths, on a connection kept for
+    the hold, and then asks which are valid. A path found valid stays valid until the caller drops
+    the hold, whoever collects meanwhile. Building a manifest tree, writing a generation, refreshing
+    the warm manifest, re-addressing and pushing each hold what they found until they've added,
+    rooted or uploaded it. The CLI transport holds with indirect roots instead, since it keeps no
+    connection between commands: one `nix-store --realise --add-root` per batch of paths, in a
+    directory its holder keeps locked. The next CLI transport opened on the same work directory
+    removes every such directory whose holder is gone, killed or not, so its roots dangle and the
+    next collection takes what only they kept.
 - **Eviction.** Nix GC has no notion of least recently used, so Shikumi keeps a warm manifest of
   recently hit outputs with its own last-used times, shared by every worktree, and leaves the rest to
   the daemon's GC. **Current:** `WarmManifest` in `shikumi-outputs`. A hit writes the last-used time
@@ -447,8 +457,9 @@ Shikumi is designed for repositories of 100k source files, a few thousand crates
 - **Roots:** a generation re-adds the manifests above the outputs that changed, about one per 4096
   live paths changed plus the tree's top, and one small manifest over the kept generations. Finding
   which changed hashes every manifest of the tree once, linear in the live set, across the
-  data-parallel pool and keeping only their addresses in memory. A worktree registers one root, so
-  a collection walks its kept generations' union once.
+  data-parallel pool and keeping only their addresses in memory. A hold is a temporary root per
+  path, so it's linear in what it holds. A worktree registers one root, so a collection walks its kept generations'
+  union once.
 - **State database:** a provenance row per output and a warm row per recently hit output, each looked
   up or written by its indexed path, so a batch costs what it touches. Expiring the warm set costs
   what it removes; refreshing its manifest reads the whole set, so it runs in an eviction pass rather

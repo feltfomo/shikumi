@@ -452,7 +452,7 @@ async fn write_generations<T: StoreTransport>(
         let start = (build * stride).min(all.len() - window);
         let live: BTreeSet<StorePath> = all[start..start + window].iter().cloned().collect();
         if collection.unrooted {
-            let top = add_manifest(store, dir, live.clone())
+            let (top, _hold) = add_manifest(store, dir, live.clone())
                 .await
                 .map_err(|e| format!("writing root generation {build}: {e}"))?;
             tops.insert(top.path().clone());
