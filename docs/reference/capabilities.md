@@ -13,9 +13,9 @@ cut where an output can be cached on its own, so an edit rebuilds only the units
 | [Packages and toolchains](#packages-overrides-and-toolchains) | one catalog, one owner per setting                        | Accepted target |
 | [Lock](#lock)                                                 | one lock for toolchains and third-party artifacts         | Accepted target |
 | [Build graph](#build-graph)                                   | per-stage caching in the store, early cutoff, queries     | Accepted target |
-| [Execution mechanism](#execution-mechanism)                   | how each unit actually runs                               | Open            |
+| [Execution mechanism](#execution-mechanism)                   | how each unit actually runs                               | Accepted target |
 | [Languages](#languages)                                       | C, Rust per crate, Kotlin and Java, Python and Nushell    | Accepted target |
-| [Rust below the crate](#rust-below-the-crate)                 | caching finer than one crate                              | Open            |
+| [Rust below the crate](#rust-below-the-crate)                 | caching finer than one crate                              | Accepted target |
 | [IDE project models](#ide-project-models)                     | the model each IDE needs, from the build                  | Accepted target |
 | [Steps and verbs](#steps-verbs-and-tasks)                     | derived tasks, cached steps and tests                     | Accepted target |
 | [Shells](#shells)                                             | focused and global shells for bash, zsh and fish          | Accepted target |
@@ -172,12 +172,25 @@ Status: accepted target.
 
 ## Execution mechanism
 
-Status: open.
+Status: accepted target.
 
-How each unit runs is still being chosen. The candidates are one derivation per unit, batched
-derivations with per-unit outputs, Shikumi running the compiler itself and adding outputs to the store
-by content, or a mix per stage. Measurements on the benchmark fixtures decide. Whichever wins, the
-build graph's capabilities above hold.
+Two executors run the same actions, and a language backend never knows which one ran a unit.
+
+| Executor | Runs | Its outputs |
+| --- | --- | --- |
+| The owned sandbox | the edit loop on a developer's machine | asserted, local only |
+| One derivation per unit | confirmation, CI, the push path and remote builders | built, shareable |
+
+- **The owned sandbox.** Shikumi runs the compiler itself, with the unit's incremental state seeded,
+  and adds its output to the store by content. A unit sees only its declared inputs: on Linux each
+  runs in its own unprivileged mount, user and network namespace, with those inputs bound read-only.
+- **macOS.** There's no per-unit sandbox on macOS, since no Seatbelt profile provides one, so every
+  unit runs as a derivation there.
+- **One derivation per unit.** The daemon builds each unit in its own sandbox. Batched derivations
+  aren't provided.
+- **Transport.** Both use the worker protocol over the local daemon's socket by default.
+
+The build graph's capabilities above hold whichever executor ran a unit.
 
 ## Languages
 
@@ -198,11 +211,25 @@ Status: accepted target, for every language below. The cut points are the ones k
 
 ## Rust below the crate
 
-Status: open.
+| Capability                                                  | Status                             |
+| ----------------------------------------------------------- | ---------------------------------- |
+| Store-seeded incremental state for dev builds, on Linux     | Accepted target                    |
+| Store-seeded incremental state on macOS                     | Limited, waits on a macOS mechanism |
+| Cross-crate reuse on an interface hash                      | Limited, waits on upstream rustc   |
 
-Two candidates both work on an unmodified toolchain: store-seeded incremental state, for frontend and
-codegen reuse, and a codegen driver that caches each codegen unit's object by its bitcode hash.
-Cross-crate cutoff on an interface hash waits on upstream rustc recording one.
+- **Store-seeded incremental state.** A dev build of a crate starts from a snapshot of an earlier
+  rustc session, so an edit reuses rustc's work inside the crate. It runs on plain stable rustc, with
+  Cargo's codegen-unit count and the wild linker. There's no custom codegen driver.
+- **Snapshots are trusted input.** rustc doesn't verify its incremental cache, so only Shikumi
+  produces snapshots, and only one a sandboxed build produced from an empty start is shared. A
+  snapshot is used only for the same crate, toolchain, target, flags, features, cfgs and the
+  environment variables the crate read; anything else is a miss.
+- **Warm-built outputs are asserted** and confirmed by a cold sandboxed build with the same flags,
+  incremental mode included. Builds with different flags never confirm each other.
+- **macOS** builds Rust per crate and reports seeding as not supported, because seeding needs fixed
+  paths that only the Linux sandbox gives.
+- **Across crates** nothing is reused: rustc records each dependency's crate hash in a dependent, so
+  reuse waits on rustc recording the public-API hash there instead, so a dependent rebuilds.
 
 ## IDE project models
 

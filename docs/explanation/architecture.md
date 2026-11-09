@@ -100,30 +100,37 @@ version. Each backend owns:
 
 The cut points each backend uses are on [the capability page](../reference/capabilities.md#languages).
 
-### Rust below the crate: open
+### Rust below the crate
 
-Two candidates both work on an unmodified toolchain: store-seeded incremental state, and a codegen
-driver that caches each codegen unit's object by its bitcode hash. Whichever wins, they introduce
-concepts the core owns regardless.
+Dev builds reuse work inside a crate through store-seeded incremental state, on plain stable rustc,
+Linux first. Each crate builds with Cargo's codegen-unit count and links with wild. There's no codegen
+driver.
 
-- **Warm state.** A store-seeded incremental snapshot is an input that may change how fast a unit
-  builds but never what it produces. It isn't part of the unit's cache key. Before it's used, fixtures
-  have to show that output with and without it is byte-identical after normalization. That proves the
-  mechanism, not each build, so warm-built outputs are asserted under [the provenance rule](#provenance).
-  Warm state never crosses into a unit's declared inputs.
-- **Cutoff by fingerprint.** Byte-identical outputs aren't the only cutoff signal. The codegen driver
-  keys a codegen unit's object on a hash of its unoptimized bitcode, the JVM backend can key
-  downstream compiles on an ABI jar's hash, and upstream rustc's planned public-API hash keys
+- **Warm state is trusted input.** A unit starts from a snapshot of an earlier session, which changes
+  how fast it builds. rustc doesn't verify its incremental cache, so a wrong snapshot can change what
+  it produces. Only Shikumi produces snapshots, and one is shareable only when a sandboxed build
+  produced it from an empty start. Warm state never crosses into a unit's declared inputs.
+- **Output families.** Warm-built outputs are asserted under [the provenance rule](#provenance), and
+  confirmed only within their output family: the same flags, incremental mode included. Above
+  opt-level 0, warm and cold builds legitimately differ, because of rustc's incremental ThinLTO, so
+  families never confirm each other.
+- **Finding a snapshot.** A snapshot is keyed by the crate's identity plus the toolchain's store path,
+  the target, the output family's flags, the resolved features and cfgs, and the environment
+  variables the crate's dep-info says it read. A different value for any of them is a miss.
+- **Publishing a snapshot.** Snapshots are content-addressed store paths. One is published only once
+  its build finished, and recorded in [the state database](#caches-and-roots) in a transaction.
+- **macOS.** Seeding needs the session at a fixed path, which only the Linux sandbox gives. macOS has
+  no mechanism for one, so it builds Rust per crate and reports seeding as not supported.
+- **Cutoff by fingerprint.** Byte-identical outputs aren't the only cutoff signal. The JVM backend can
+  key downstream compiles on an ABI jar's hash, and upstream rustc's planned public-API hash keys
   dependents on the interface. The core keeps one memo table for these. Its entries are owned by the
   backend that defines the fingerprint, and each carries the backend's **load-compatibility
   condition**: when a reused output is still accepted by whatever consumes it. Reused outputs are
   asserted under the provenance rule.
-  - Within a crate, codegen unit objects keyed by bitcode hash are joined by the linker, not loaded by
-    rustc, so reuse is sound.
   - Across crates, Rust reuse is off. rustc records each dependency's crate hash (SVH) in a
     dependent's metadata and refuses a dependent built against a different one. Reuse turns on only
-    once rustc records the public-API hash there instead, and the upstream plan says whether it will.
-    The failing case is run to confirm the check before anything relies on it.
+    once rustc records the public-API hash there instead. The failing case is run to confirm the
+    check before anything relies on it.
   - [Early cutoff](#early-cutoff)'s re-addressing is the case where the fingerprint is the output's
     own bytes.
 
@@ -210,23 +217,31 @@ downstream input that gets pushed, until a sandboxed build confirms its bytes. T
 that. CI and the push path build cold under the sandbox, so shared caches hold only built outputs. On
 a developer machine, asserted outputs are bounded by a periodic cold rebuild of the units they cover.
 
-### Execution: open
+### Execution
 
-The candidates are measured on the same fixture, and the numbers decide:
+Two executors run the same action records: the action, its inputs and its output path. A backend
+never knows which executor ran an action.
 
-| Candidate | Sandbox per unit | Strength | Cost |
-| --- | --- | --- | --- |
-| One derivation per unit | Yes | Simplest, hermetic, remote builders work unchanged | A fixed overhead per unit, which the overhead fixture measures |
-| Batched derivations with per-unit outputs | One per batch | Fewer sandbox setups, still cached per unit | Batch boundaries decide what rebuilds |
-| Shikumi runs the compiler and adds outputs by content | Shikumi's own | Fastest edit loop, allows warm compiler processes | Shikumi guarantees hermeticity, and remote builds need their own path |
-| A mix per stage | Varies | Each stage gets the cheapest fitting mechanism | More than one execution path to keep correct |
+| Executor | Runs | Its outputs |
+| --- | --- | --- |
+| The owned sandbox | the developer's edit loop | asserted |
+| One derivation per unit, over the daemon socket | confirmation of asserted outputs, CI, the push path, remote builders | built |
 
-Whichever wins, the action, its inputs and its output path are the same records, so the choice is
-internal to the execution component and changing it later doesn't touch backends.
+- **The owned sandbox.** Shikumi runs the compiler itself in an unprivileged namespace sandbox, with
+  the unit's incremental session seeded, and adds the output to the store by content.
+- **Its invariant:** a unit sees only its declared inputs. On Linux each unit gets an unprivileged
+  mount, user and network namespace, with its declared inputs bound read-only at fixed paths. macOS
+  has no per-unit sandbox, since no Seatbelt profile provides one, so there every unit runs as a
+  derivation.
+- **One derivation per unit** is the sandboxed build that makes an output built, and the only kind a
+  shared cache or a remote builder sees. Batched derivations aren't built.
+- **Transport.** Both go through the worker protocol over the local daemon's socket by default. The
+  CLI is the conformance oracle.
 
-The third candidate is admissible only with a sandbox Shikumi owns that enforces "only declared inputs
-visible", and its outputs are asserted until a derivation build confirms them. There's no namespace
-sandbox on macOS, so its cost is measured per platform, not on Linux alone.
+The choice rests on the overhead fixture's numbers. The owned sandbox adds 0.64 to 0.90 ms per unit and
+1.2 to 1.8 ms per graph level, against 33 to 75 ms per level for one derivation per unit. What's left
+of the gap on an edit to a crate many others depend on is pipelining, which splitting each crate into
+metadata and codegen stages addresses.
 
 ### Store transport
 
@@ -400,7 +415,7 @@ accepted targets like the rest of the page, except those marked current.
 | A computed `.drv` path matches each implementation's, bit for bit | [derivation synthesis](#derivation-synthesis) | the `conformance-*` gate checks against CppNix, Determinate Nix and Lix; current |
 | Cached outputs are reproducible | [each backend](#early-cutoff) | its determinism check: two sandboxed builds, compared |
 | A re-addressed output has no reference to its own store path | [early cutoff](#early-cutoff) | `readdress` refusing it, checked on every implementation; current. Before that, the determinism check's scan for the output's own path |
-| A cached output was produced with only its declared inputs visible | the Nix sandbox, or [Shikumi's own](#execution-open) | the sandboxed build re-checking [discovered inputs](#language-backends) |
+| A cached output was produced with only its declared inputs visible | the Nix sandbox, or [Shikumi's own](#execution) | the sandboxed build re-checking [discovered inputs](#language-backends) |
 | An asserted output is never shared until a sandboxed build confirms it | [provenance](#provenance) | the push path's refusal |
 | Daemon operations work as an untrusted user | [store transport](#store-transport) | a run as an untrusted test user on every implementation, through each transport; current for adding `.drv` files and sources, building, reading NARs, indirect roots and collecting garbage |
 | A worktree never has two supervisors or a lost service | [service supervisor](#service-supervisor) | the four lifetime tests |
