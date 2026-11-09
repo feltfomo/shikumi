@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
 #[derive(Debug)]
@@ -52,6 +52,14 @@ pub enum TransportError {
 }
 
 impl TransportError {
+    /// the error for a failed filesystem call on `path`, for `map_err`.
+    pub fn io(path: &Path) -> impl FnOnce(io::Error) -> Self + '_ {
+        move |source| Self::Io {
+            path: path.to_owned(),
+            source,
+        }
+    }
+
     pub(crate) fn output(command: &str, detail: impl fmt::Display) -> Self {
         Self::Output {
             command: command.to_owned(),

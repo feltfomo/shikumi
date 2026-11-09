@@ -8,8 +8,9 @@ agents.
 Most of Shikumi isn't built yet. What exists is the repository's own tooling (a dev shell, the gate,
 the benchmark harness in `bench/` and the gate's checks in `tools/repo-check/`) and the first crates
 of the core in `crates/`: derivation synthesis, the store transport over the worker protocol and the
-CLI, re-addressing and roots for built outputs, and the conformance harness that checks them against
-every supported Nix.
+CLI, re-addressing, root generations and the warm manifest for built outputs, the per-user state
+database with its provenance records, the push path, the data-parallel pool their CPU-bound batches
+share, and the conformance harness that checks them against every supported Nix.
 
 ## The shell
 
@@ -47,6 +48,18 @@ cargo run -q -p shikumi-bench -- validate .runtime/bench/records.jsonl
 
 Generating prints the fixture's digest. The baseline appends one JSON line per build to its `--out`
 file. `--help` on any subcommand lists its options.
+
+`shikumi-bench store populate`, `store gc` and `store delete` measure the store's own operations:
+they fill a store and free space in it, so they refuse to run unless `/etc/shikumi/disposable-store`
+declares the store disposable. Only the flake's Linux-only `measure-gc-*` packages have one. Each
+is a NixOS test driver whose VM runs `plan.sh` from the directory the driver's `XDG_RUNTIME_DIR`
+names, under `shared-xchg/`, as an untrusted user, and copies that user's `out/` back beside it.
+Inside, a collection is measured like this:
+
+```bash
+shikumi-bench store gc --work-dir "$HOME/small" --units 2000 --builds 4 --keep 2 \
+  --iterations 2 --out "$HOME/out/small.jsonl" --machine measure-control
+```
 
 When you change a type in one of the harness's contracts, regenerate its tracked schema in the same
 change; a test fails until you do. [The Rust style guide](reference/rust-style.md#contracts) says how

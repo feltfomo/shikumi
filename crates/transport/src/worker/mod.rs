@@ -22,10 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
 use shikumi_derivation::{NarNode, OutputName, StoreDerivation, StoreDir, StorePath};
@@ -98,6 +96,26 @@ impl WorkerStore {
     pub async fn close(self) -> Result<(), TransportError> {
         self.operations.close_idle().await?;
         self.nars.close_idle().await
+    }
+
+    /// every valid path in the store, from one request the daemon answers with one database
+    /// query. `nix path-info --all` follows the same query with a path-info round trip per path to
+    /// sort its output, which at a few hundred thousand paths takes tens of seconds. it isn't on
+    /// [`StoreTransport`] because nothing the core does needs the whole store; measurements do.
+    /// the list comes in the daemon's order, unsorted, since at millions of paths a caller that
+    /// only counts them shouldn't pay for a set.
+    pub async fn query_all_valid(&self) -> Result<Vec<StorePath>, TransportError> {
+        let dir = self.dir();
+        let mut connection = self.operations.acquire().await?;
+        connection.writer.message.u64(op::QUERY_ALL_VALID_PATHS);
+        connection.writer.flush().await?;
+        connection
+            .reader
+            .finish_work("query all valid paths")
+            .await?;
+        let valid = connection.reader.decoder.paths(dir).await?;
+        connection.release();
+        Ok(valid)
     }
 
     /// sends one `AddMultipleToStore`: a count, then each path's info and exactly its NAR's bytes,
@@ -298,7 +316,7 @@ impl StoreTransport for WorkerStore {
                     .u64(0);
                 connection.writer.flush().await?;
                 connection.reader.finish_work("query validity").await?;
-                let valid = connection.reader.decoder.paths(dir).await?;
+                let valid: BTreeSet<StorePath> = connection.reader.decoder.paths(dir).await?;
                 connection.release();
                 Ok(valid)
             })
@@ -380,7 +398,7 @@ impl StoreTransport for WorkerStore {
                 "an indirect root is a link on the daemon's machine, and the daemon at ssh-ng://{destination} is reached through ssh; root paths there from that machine"
             )));
         }
-        let links = make_links(
+        let links = crate::links::make_links(
             roots
                 .iter()
                 .map(|root| (root.link.clone(), self.dir().display(&root.path)))
@@ -616,63 +634,6 @@ fn result_line(key: &str, result: &BuildResult) -> String {
     line
 }
 
-fn absolute(path: &Path) -> Result<PathBuf, TransportError> {
-    std::path::absolute(path).map_err(|source| TransportError::Io {
-        path: path.to_owned(),
-        source,
-    })
-}
-
-/// points each link at its target, replacing an older link but never a file or directory, which
-/// would be someone's data. every link appears in one rename, so a collector running meanwhile sees
-/// the old root or the new one, never neither. the whole batch is one blocking task, since each
-/// link takes several filesystem calls.
-async fn make_links(links: Vec<(PathBuf, String)>) -> Result<Vec<PathBuf>, TransportError> {
-    tokio::task::spawn_blocking(move || {
-        links
-            .into_iter()
-            .map(|(link, target)| make_link(&link, &target))
-            .collect()
-    })
-    .await
-    .expect("making links doesn't panic")
-}
-
-fn make_link(link: &Path, target: &str) -> Result<PathBuf, TransportError> {
-    let link = absolute(link)?;
-    let io = |path: &Path| {
-        let path = path.to_owned();
-        move |source| TransportError::Io { path, source }
-    };
-    if let Ok(existing) = std::fs::symlink_metadata(&link)
-        && !existing.file_type().is_symlink()
-    {
-        return Err(TransportError::Io {
-            path: link,
-            source: io::Error::new(io::ErrorKind::AlreadyExists, "exists and isn't a symlink"),
-        });
-    }
-    let parent = link.parent().unwrap_or(Path::new("/"));
-    std::fs::create_dir_all(parent).map_err(io(parent))?;
-    let temporary = temporary(&link);
-    std::os::unix::fs::symlink(target, &temporary).map_err(io(&temporary))?;
-    std::fs::rename(&temporary, &link).map_err(io(&link))?;
-    Ok(link)
-}
-
-/// a name beside `link` that no other call uses, in this process or another: the process id
-/// separates processes, and a counter separates the calls of one.
-fn temporary(link: &Path) -> PathBuf {
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    let mut temporary = link.to_owned().into_os_string();
-    temporary.push(format!(
-        ".tmp-{}-{}",
-        std::process::id(),
-        CALLS.fetch_add(1, Ordering::Relaxed)
-    ));
-    PathBuf::from(temporary)
-}
-
 /// the NAR `NarFromPath` sends after its reply, read straight off the connection. the connection
 /// goes back to the pool once the last byte is read; dropped before then, it's closed, since the
 /// rest of the NAR would still be on it.
@@ -773,45 +734,6 @@ mod tests {
                 .unwrap(),
             outputs: BTreeSet::from([OutputName::new("out").unwrap()]),
         }
-    }
-
-    // two roots of one link made at once, as two commands writing the same root would, each need
-    // a temporary of their own: with a shared one, one call's cleanup or rename takes the other's
-    // link, and that call fails or roots the wrong path.
-    #[test]
-    fn two_links_made_at_once_never_share_a_temporary() {
-        let link = Path::new("/work/roots/current");
-        assert_ne!(temporary(link), temporary(link));
-    }
-
-    #[test]
-    fn a_link_replaces_an_older_link_but_never_a_file() {
-        let directory = tempfile::tempdir().unwrap();
-        let link = directory.path().join("roots").join("current");
-        let file = directory.path().join("data");
-        std::fs::write(&file, b"someone's").unwrap();
-        let made = runtime()
-            .block_on(make_links(vec![
-                (link.clone(), "/nix/store/old".to_owned()),
-                (link.clone(), "/nix/store/new".to_owned()),
-            ]))
-            .unwrap();
-        assert_eq!(made, vec![link.clone(), link.clone()]);
-        assert_eq!(
-            std::fs::read_link(&link).unwrap(),
-            Path::new("/nix/store/new")
-        );
-        assert!(
-            runtime()
-                .block_on(make_links(vec![(
-                    file.clone(),
-                    "/nix/store/new".to_owned()
-                )]))
-                .is_err()
-        );
-        assert_eq!(std::fs::read(&file).unwrap(), b"someone's");
-        let left: Vec<_> = std::fs::read_dir(link.parent().unwrap()).unwrap().collect();
-        assert_eq!(left.len(), 1, "no temporary is left behind");
     }
 
     /// reads an `AddMultipleToStore` request to its end and answers it, returning how many NAR

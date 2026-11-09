@@ -13,7 +13,6 @@
 //!   every implementation (`IndirectRootStore::addPermRoot` in CppNix 2.35.3
 //!   `src/libstore/indirect-root-store.cc`, and in Lix 2.95.4 and 2.96.0 `lix/libstore/gc.cc`).
 
-mod cache;
 mod derivation_json;
 mod implementation;
 mod process;
@@ -26,6 +25,7 @@ use shikumi_derivation::{OutputName, Sha256, StoreDerivation, StoreDir, StorePat
 
 use self::implementation::Dialect;
 use self::process::{batches, describe, run, stream};
+use crate::binary_cache::{CacheEntry, Durability, FileCache};
 use crate::jobs::{run_all, run_graph};
 use crate::nar::{Lazy, Verified};
 use crate::{
@@ -66,10 +66,7 @@ impl CliStore {
                 implementation.family, implementation.version
             ))
         })?;
-        let work_dir = std::path::absolute(work_dir).map_err(|source| TransportError::Io {
-            path: work_dir.to_owned(),
-            source,
-        })?;
+        let work_dir = std::path::absolute(work_dir).map_err(TransportError::io(work_dir))?;
         Ok(Self {
             store_dir,
             implementation,
@@ -192,12 +189,29 @@ impl StoreTransport for CliStore {
         let root = tempfile::Builder::new()
             .prefix("shikumi-cache-")
             .tempdir_in(&self.work_dir)
-            .map_err(|source| TransportError::Io {
-                path: self.work_dir.clone(),
-                source,
-            })?;
-        let paths = cache::write(root.path(), &self.store_dir, sources, self.parallelism).await?;
-        let from = format!("file://{}", root.path().display());
+            .map_err(TransportError::io(&self.work_dir))?;
+        let paths: Vec<String> = sources
+            .iter()
+            .map(|source| self.store_dir.display(source.address.path()))
+            .collect();
+        let entries = sources
+            .into_iter()
+            .map(|source| CacheEntry {
+                info: PathInfo {
+                    path: source.address.path().clone(),
+                    nar_hash: *source.address.nar_hash(),
+                    nar_size: source.nar_size,
+                    references: source.address.references().clone(),
+                    deriver: None,
+                },
+                content_address: Some(source.address.content_address()),
+                nar: source.nar,
+            })
+            .collect();
+        // the cache lives only until `nix copy` has read it, below.
+        let cache = FileCache::open(root.path(), &self.store_dir, Durability::Flushed).await?;
+        cache.put(entries, self.parallelism).await?;
+        let from = cache.url();
         // sources that refer to each other have to arrive in order, so the batches run one after
         // another; `nix copy` orders the paths inside one batch by their references itself.
         for batch in batches(paths, String::len) {
@@ -209,7 +223,7 @@ impl StoreTransport for CliStore {
         tokio::task::spawn_blocking(move || root.close())
             .await
             .expect("removing a directory doesn't panic")
-            .map_err(|source| TransportError::Io { path, source })
+            .map_err(TransportError::io(&path))
     }
 
     async fn build(

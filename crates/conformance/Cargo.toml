@@ -12,6 +12,8 @@ repository.workspace = true
 clap.workspace = true
 shikumi-derivation.workspace = true
 shikumi-outputs.workspace = true
+shikumi-push.workspace = true
+shikumi-state.workspace = true
 shikumi-transport = { workspace = true, features = ["trust-probes"] }
 tokio = { workspace = true, features = ["time"] }
 

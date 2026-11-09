@@ -228,6 +228,8 @@ impl<const N: u32> JsonSchema for Version<N> {
 /// marks every property of an object schema required. schemars leaves `Option` fields out of
 /// `required`, but the contracts write a field that doesn't apply as an explicit `null`, and serde
 /// rejects its absence through `deserialize_with = "Option::deserialize"`; the schema has to agree.
+/// the exception is a property with a `default`: one added to a contract without a version bump,
+/// which records written before it don't carry.
 pub(crate) fn require_all_properties(schema: &mut Schema) {
     let Some(object) = schema.as_object_mut() else {
         return;
@@ -236,9 +238,9 @@ pub(crate) fn require_all_properties(schema: &mut Schema) {
         return;
     };
     let required = properties
-        .keys()
-        .cloned()
-        .map(serde_json::Value::String)
+        .iter()
+        .filter(|(_, property)| property.get("default").is_none())
+        .map(|(name, _)| serde_json::Value::String(name.clone()))
         .collect();
     object.insert("required".to_owned(), serde_json::Value::Array(required));
 }

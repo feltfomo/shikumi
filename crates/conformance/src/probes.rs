@@ -1,5 +1,6 @@
 //! what a daemon does with operations Shikumi doesn't rely on, recorded as notes, and what it does
-//! when a client walks away from a build, checked.
+//! when a client walks away from a build, checked. the whole-store listing the store measurements
+//! count with is checked here too, against the CLI's own list.
 
 use std::path::Path;
 use std::time::Duration;
@@ -202,4 +203,47 @@ async fn scan(marker: &str) -> Result<Vec<u32>, HarnessError> {
     })
     .await
     .expect("scanning /proc doesn't panic")
+}
+
+/// the daemon's whole-store list, `QueryAllValidPaths`, against `nix path-info --all`, which the
+/// CLI builds from the same query. nothing else runs in the VM, so the store doesn't change between
+/// the two.
+pub(crate) async fn all_valid(
+    store: &WorkerStore,
+    dir: &StoreDir,
+    report: &mut Report,
+) -> Result<(), HarnessError> {
+    let listed: std::collections::BTreeSet<_> =
+        store.query_all_valid().await?.into_iter().collect();
+    let output = tokio::process::Command::new("nix")
+        .args([
+            "--extra-experimental-features",
+            "nix-command",
+            "path-info",
+            "--all",
+        ])
+        .output()
+        .await
+        .map_err(|source| {
+            HarnessError::Usage(format!("can't run 'nix path-info --all': {source}"))
+        })?;
+    if !output.status.success() {
+        return Err(HarnessError::Usage(format!(
+            "nix path-info --all failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        )));
+    }
+    let cli = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| dir.parse(line.trim()))
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+    let differ = listed.symmetric_difference(&cli).count();
+    report.push(
+        "all-valid",
+        "paths the daemon lists that the CLI doesn't, or the other way",
+        "0",
+        differ.to_string(),
+    );
+    report.note("all-valid", "valid paths", listed.len().to_string());
+    Ok(())
 }

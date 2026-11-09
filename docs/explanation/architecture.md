@@ -8,8 +8,9 @@ and the sections marked **open** are mechanisms still being chosen, each with wh
 exists today is the repository's foundation (the gate, its checks in `tools/repo-check/`, and
 [the benchmark harness](#the-benchmark-harness)) and the base the core builds on: the path computation
 of [derivation synthesis](#derivation-synthesis), both implementations of
-[the store transport](#store-transport), and the re-addressing and rooting that
-[early cutoff](#early-cutoff) and [roots](#caches-and-roots) rest on. Those are current.
+[the store transport](#store-transport), the re-addressing and rooting that
+[early cutoff](#early-cutoff) and [roots](#caches-and-roots) rest on, the per-user state database, and
+the records and push path of [provenance](#provenance). Those are current.
 
 ## Shape
 
@@ -217,6 +218,24 @@ downstream input that gets pushed, until a sandboxed build confirms its bytes. T
 that. CI and the push path build cold under the sandbox, so shared caches hold only built outputs. On
 a developer machine, asserted outputs are bounded by a periodic cold rebuild of the units they cover.
 
+An output a sandbox built from an asserted input rests on unconfirmed bytes, so it's recorded asserted
+too. Whoever produces an output records it before registering it in the store, since a valid output
+without a record is one the push path can't vouch for.
+
+**Current:** the records and the refusal.
+
+- **Records.** Each output's provenance, the NAR hash it had and its non-redistributable mark are a
+  row in [the state database](#caches-and-roots), owned by `shikumi-state` in `crates/state/`. A
+  record only moves towards built and towards marked. Confirmation turns asserted into built when a
+  sandboxed build gives the recorded NAR hash, and leaves it asserted on a mismatch. Re-addressing
+  carries an output's record to its content-addressed path. The derivation that confirms is a target.
+- **The push path**, `shikumi-push` in `crates/push/`, is the one way to a shared cache. It walks the
+  runtime closure of what it pushes and the direct inputs of the derivations that built it, and
+  refuses, uploading nothing, when a pushed path has no record, when anything it reached is asserted,
+  or when the cache is public and anything is marked. A path without a record that it only reached,
+  such as a toolchain, passes. It uploads to a local file binary cache, through the same writer the
+  CLI transport adds sources with; substitution and signing are targets.
+
 ### Execution
 
 Two executors run the same action records: the action, its inputs and its output path. A backend
@@ -307,23 +326,47 @@ instead of failing silently:
 - **Action index.** A Shikumi-level index of which unit outputs are known to exist locally and in each
   binary cache, so the core asks a cache only for paths it expects to find. A cache can publish one
   manifest per commit, so a fresh worktree fetches one manifest and then targeted NARs.
-- **GC roots.** Each build writes one manifest store path whose references are every live unit output
-  and `.drv`. The worktree roots that manifest at `.shikumi/roots/`, plus a bounded number of previous
-  generations. A deleted worktree leaves a dangling root, which the next GC collects. **Current:** one
-  manifest and its root, `root_manifest` in `shikumi-outputs`: a content-addressed path listing the
-  live paths and referring to them, made a link and registered as an indirect root through the
-  transport. The link is on the daemon's machine, so the root goes through the local daemon only, and
-  the `ssh-ng` transport refuses it. Generations and the `.shikumi/roots/` layout are targets.
-- **Eviction.** Nix GC has no notion of least recently used, so Shikumi keeps a shared warm manifest of
-  recently hit units with its own last-used times, and leaves the rest to the daemon's GC.
+- **GC roots.** Each build writes one manifest whose references are every live unit output and
+  `.drv`. The worktree roots it at `.shikumi/roots/`, beside a bounded number of previous generations.
+  A deleted worktree leaves a dangling root, which the next GC drops along with whatever only it held.
+  **Current**, in `shikumi-outputs`:
+  - A manifest is a content-addressed path listing the paths it names and referring to them. A set
+    larger than 4096 paths is a tree of manifests split by the paths' hash characters. A path's place
+    depends only on its own hash, so a build that changes a few outputs re-adds the few manifests above
+    them and finds the rest valid.
+  - `Generations` keeps a directory's newest generations, numbered, each a plain link to its
+    manifest. The directory registers one indirect root, `root`, on a manifest naming the kept
+    generations' manifests. The daemon's collector walks each root's closure on its own, so one root
+    per generation would walk every output they share once per generation; one root walks the union
+    once.
+  - Writers take the directory's lock file. Every link appears by a rename, and the new `root`
+    replaces the old one before an older generation's link goes, so the directory always roots a
+    whole set of generations.
+  - The link is on the daemon's machine, so a root goes through the local daemon only, and the
+    `ssh-ng` transport refuses it.
+- **Eviction.** Nix GC has no notion of least recently used, so Shikumi keeps a warm manifest of
+  recently hit outputs with its own last-used times, shared by every worktree, and leaves the rest to
+  the daemon's GC. **Current:** `WarmManifest` in `shikumi-outputs`. A hit writes the last-used time
+  to the state database. A refresh drops what expired and what the store doesn't hold, and roots
+  the rest as one generation in the user's state directory, so what expired is collectable as soon as
+  it's written. The scheduler that hits and refreshes it isn't built.
 - **Non-redistributable marks** travel with an output, and the push path refuses to upload a marked
-  path to a public cache.
+  path to a public cache. They're current, in the same record as provenance.
 - **One owner for shared state.** Commands run concurrently: two builds in two worktrees, or a build
   beside a format. The action index, provenance records, the warm manifest with its last-used times,
   the memo table and the format cache live in one per-user state database that every command writes
   through transactions, so the database is their single owner. Each worktree's root generations are
   written by atomic rename under a per-worktree lock. The database's schema is versioned, with
-  migrations, as [Contracts](#contracts) explains.
+  migrations, as [Contracts](#contracts) explains. **Current:** `shikumi-state` owns the file,
+  `state.sqlite` under `$XDG_STATE_HOME/shikumi`, and is the only code that opens it. It holds
+  provenance records and the warm manifest's times.
+  - It's SQLite in WAL mode, so reads run beside a write. Every write starts with `BEGIN IMMEDIATE`,
+    taking the write lock before it reads, so two commands can't both read a value and lose one's
+    update. A write that finds the lock taken waits for it.
+  - Commits are synchronous to the disk, since a lost provenance record would leave an asserted output
+    unrecorded.
+  - Async code runs transactions on Tokio's blocking pool, never on the runtime's workers.
+  - A migration runs under the write lock, and a database from a newer Shikumi is refused.
 
 ### Environment features
 
@@ -401,6 +444,15 @@ Shikumi is designed for repositories of 100k source files, a few thousand crates
   or less.
 - **Store:** one path per unit stage, so millions of small paths over time. GC and SQLite
   registration at that scale are measured before anything depends on them.
+- **Roots:** a generation re-adds the manifests above the outputs that changed, about one per 4096
+  live paths changed plus the tree's top, and one small manifest over the kept generations. Finding
+  which changed hashes every manifest of the tree once, linear in the live set, across the
+  data-parallel pool and keeping only their addresses in memory. A worktree registers one root, so
+  a collection walks its kept generations' union once.
+- **State database:** a provenance row per output and a warm row per recently hit output, each looked
+  up or written by its indexed path, so a batch costs what it touches. Expiring the warm set costs
+  what it removes; refreshing its manifest reads the whole set, so it runs in an eviction pass rather
+  than on every build.
 - **Lock:** linear in the number of artifacts, sharded so concurrent changes rarely conflict.
 
 ## Invariants
@@ -416,7 +468,7 @@ accepted targets like the rest of the page, except those marked current.
 | Cached outputs are reproducible | [each backend](#early-cutoff) | its determinism check: two sandboxed builds, compared |
 | A re-addressed output has no reference to its own store path | [early cutoff](#early-cutoff) | `readdress` refusing it, checked on every implementation; current. Before that, the determinism check's scan for the output's own path |
 | A cached output was produced with only its declared inputs visible | the Nix sandbox, or [Shikumi's own](#execution) | the sandboxed build re-checking [discovered inputs](#language-backends) |
-| An asserted output is never shared until a sandboxed build confirms it | [provenance](#provenance) | the push path's refusal |
+| An asserted output is never shared until a sandboxed build confirms it | [provenance](#provenance) | the push path's refusal, checked against every implementation; current |
 | Daemon operations work as an untrusted user | [store transport](#store-transport) | a run as an untrusted test user on every implementation, through each transport; current for adding `.drv` files and sources, building, reading NARs, indirect roots and collecting garbage |
 | A worktree never has two supervisors or a lost service | [service supervisor](#service-supervisor) | the four lifetime tests |
 | No builds during evaluation, no import-from-derivation | [declaration layer](#the-declaration-layer) | no check named yet |

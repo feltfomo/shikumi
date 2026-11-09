@@ -561,6 +561,10 @@ pub enum Scenario {
     /// collecting garbage in a store where rooted manifests keep some unit paths and the rest
     /// are unrooted.
     GarbageCollection,
+    /// the same store as garbage collection, freed by one candidate-scoped delete instead: the
+    /// daemon is named the unrooted unit paths, the dropped generations' manifests and some unit
+    /// paths that are still rooted, and deletes only what it's named and nothing roots.
+    CandidateDeletion,
     /// adding a batch of new content-addressed paths to the store.
     PathRegistration,
 }
@@ -590,7 +594,7 @@ impl Scenario {
             Self::UnitOverhead => Kind::DoNothing(Shape::Wide),
             Self::LatencyFloor => Kind::DoNothing(Shape::Chain),
             Self::Substitution => Kind::Substitution,
-            Self::GarbageCollection => Kind::Collection,
+            Self::GarbageCollection | Self::CandidateDeletion => Kind::Collection,
             Self::PathRegistration => Kind::Registration,
         }
     }
@@ -694,6 +698,14 @@ pub enum Outcome {
         /// unrooted unit paths no longer valid after the collection.
         deleted: u32,
         expected_deleted: u32,
+        /// for a candidate deletion, the rooted paths it was named as candidates that are still
+        /// valid after it, which is every one of them: a still-rooted candidate is skipped, not
+        /// an error. its `deleted` and `expected_deleted` count the unrooted unit paths it was
+        /// named. a full collection names nothing, so it leaves this out; records written before
+        /// the field existed don't have it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("default" = null))]
+        kept_named: Option<u32>,
     },
     Registration {
         /// paths valid after the add, out of those sent.
@@ -827,14 +839,28 @@ impl Outcome {
                 expected_kept,
                 deleted,
                 expected_deleted,
-            } if scenario == Scenario::GarbageCollection => {
-                if kept == expected_kept && deleted == expected_deleted {
-                    Ok(())
-                } else {
-                    fail(format!(
+                kept_named,
+            } if scenario.kind() == Kind::Collection => {
+                if kept != expected_kept || deleted != expected_deleted {
+                    return fail(format!(
                         "{kept} of {expected_kept} rooted paths kept and {deleted} of \
                          {expected_deleted} unrooted ones deleted"
-                    ))
+                    ));
+                }
+                match (scenario, kept_named) {
+                    (Scenario::GarbageCollection, None) => Ok(()),
+                    (Scenario::GarbageCollection, Some(_)) => {
+                        fail("a full collection names no candidates, so it keeps none".to_owned())
+                    }
+                    (_, None) => fail(
+                        "it claims a candidate deletion without kept_named, so nothing shows a \
+                         still-rooted candidate was named and skipped"
+                            .to_owned(),
+                    ),
+                    (_, Some(named)) if named > kept => fail(format!(
+                        "{named} named candidates kept, more than the {kept} rooted paths kept"
+                    )),
+                    (_, Some(_)) => Ok(()),
                 }
             }
             Self::Registration {
@@ -1223,6 +1249,91 @@ mod tests {
 
     fn rejects(mutate: impl FnOnce(&mut Value), expected: &str) {
         rejects_from(valid(), mutate, expected);
+    }
+
+    /// a full collection's record as the GC campaign wrote them, before `kept_named` existed.
+    fn collection() -> Value {
+        let mut value = with_nix();
+        value["candidate"] = json!({
+            "name": "nix-store-gc",
+            "version": "shikumi-bench 0.1.0 builds=4 keep=2",
+            "mechanism": "store"
+        });
+        value["fixture"] = json!({
+            "kind": "overhead",
+            "shape": "wide",
+            "units": 20000,
+            "digest": "0".repeat(64)
+        });
+        value["scenario"] = json!("garbage-collection");
+        value["unit_count"] = json!(20000);
+        value["graph_depth"] = json!(0);
+        value["buckets"] = json!([bucket("garbage-collection")]);
+        value["covered_ns"] = json!(30);
+        value["outcome"] = json!({
+            "kind": "collection",
+            "kept": 12500,
+            "expected_kept": 12500,
+            "deleted": 7500,
+            "expected_deleted": 7500
+        });
+        value["store_valid_paths"] = json!(20711);
+        value
+    }
+
+    fn candidate_deletion() -> Value {
+        let mut value = collection();
+        value["candidate"]["name"] = json!("nix-store-delete");
+        value["scenario"] = json!("candidate-deletion");
+        value["outcome"]["kept_named"] = json!(100);
+        value
+    }
+
+    // the field is additive: every record the GC campaign wrote, which has no kept_named, still
+    // validates and round-trips without gaining one.
+    #[test]
+    fn a_collection_record_from_before_kept_named_still_validates() {
+        let value = collection();
+        let record = parse(&value).unwrap();
+        let line = record.to_json_line();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), value);
+        rejects_from(
+            collection(),
+            |v| v["outcome"]["kept_named"] = json!(3),
+            "a full collection names no candidates",
+        );
+    }
+
+    #[test]
+    fn a_candidate_deletion_has_to_say_what_it_kept_of_what_it_named() {
+        let record = parse(&candidate_deletion()).unwrap();
+        assert_eq!(
+            Record::from_json_line(&record.to_json_line()).unwrap(),
+            record
+        );
+        let mut one_path = candidate_deletion();
+        one_path["outcome"]["kept_named"] = json!(0);
+        one_path["outcome"]["deleted"] = json!(1);
+        one_path["outcome"]["expected_deleted"] = json!(1);
+        parse(&one_path).unwrap();
+
+        rejects_from(
+            candidate_deletion(),
+            |v| {
+                v["outcome"].as_object_mut().unwrap().remove("kept_named");
+            },
+            "without kept_named",
+        );
+        rejects_from(
+            candidate_deletion(),
+            |v| v["outcome"]["kept_named"] = json!(12501),
+            "more than the 12500 rooted paths kept",
+        );
+        rejects_from(
+            candidate_deletion(),
+            |v| v["outcome"]["deleted"] = json!(7499),
+            "7499 of 7500 unrooted ones deleted",
+        );
     }
 
     #[test]

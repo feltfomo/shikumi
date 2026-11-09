@@ -6,6 +6,9 @@
 //! output, with the same code that computes every other path. bytes move only for an address
 //! that isn't valid yet, which is exactly when the output changed and its dependents rebuild
 //! anyway; an unchanged output costs one path-info and one validity query for the whole batch.
+//!
+//! re-addressing owns its addresses' provenance: each is recorded with its output's record before
+//! the daemon holds it, so an asserted output's bytes stay asserted under their new path.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -16,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
 use shikumi_derivation::{References, SelfReference, SourceAddress, StoreDir, StorePath};
+use shikumi_state::{Database, StateError};
 use shikumi_transport::{NarReader, PathInfo, SourceNar, StoreTransport, TransportError};
 use tokio::io::{AsyncRead, ReadBuf};
 
@@ -32,6 +36,7 @@ pub struct Readdressed {
 #[derive(Debug)]
 pub enum ReaddressError {
     Transport(TransportError),
+    State(StateError),
     /// outputs that refer to their own store path, as absolute paths. none of the batch is added.
     SelfReference(Vec<String>),
 }
@@ -40,6 +45,7 @@ impl fmt::Display for ReaddressError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Transport(error) => error.fmt(f),
+            Self::State(error) => error.fmt(f),
             Self::SelfReference(outputs) => write!(
                 f,
                 "can't re-address {}: a content-addressed path can't refer to itself, so a unit whose output does has to be a leaf that isn't re-addressed",
@@ -57,6 +63,7 @@ impl std::error::Error for ReaddressError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Transport(error) => Some(error),
+            Self::State(error) => Some(error),
             Self::SelfReference(_) => None,
         }
     }
@@ -65,6 +72,12 @@ impl std::error::Error for ReaddressError {
 impl From<TransportError> for ReaddressError {
     fn from(error: TransportError) -> Self {
         Self::Transport(error)
+    }
+}
+
+impl From<StateError> for ReaddressError {
+    fn from(error: StateError) -> Self {
+        Self::State(error)
     }
 }
 
@@ -78,16 +91,18 @@ pub fn output_address(dir: &StoreDir, info: &PathInfo) -> Result<SourceAddress, 
     )
 }
 
-/// re-addresses each output, in input order. the outputs must be valid. an output whose
-/// references include itself fails the whole batch before anything is added, naming every such
-/// output.
+/// re-addresses each output, in input order. an address found valid isn't sent again. the outputs
+/// must be valid and have a provenance record in `database`. an output whose references include
+/// itself, or that has no record, fails the whole batch before anything is added, naming every
+/// such output.
 ///
-/// cost is linear in the batch: one path-info query and one validity query over all of it, then
-/// one add carrying only the NARs of addresses that weren't valid, each streamed from the daemon
-/// back to it as it's read.
+/// cost is linear in the batch: one path-info query, one write transaction carrying the records
+/// and one validity query over all of it, then one add carrying only the NARs of addresses that
+/// weren't valid, each streamed from the daemon back to it as it's read.
 pub async fn readdress<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
+    database: &Database,
     outputs: &[StorePath],
 ) -> Result<Vec<Readdressed>, ReaddressError> {
     let infos = store.query_path_info(outputs).await?;
@@ -102,6 +117,16 @@ pub async fn readdress<T: StoreTransport>(
     if !refusing.is_empty() {
         return Err(ReaddressError::SelfReference(refusing));
     }
+    // each address is recorded before the daemon holds it, as the output it was made from is:
+    // a valid content-addressed path without a record is one the push path lets through.
+    let carried: Vec<(StorePath, StorePath)> = outputs
+        .iter()
+        .zip(&addresses)
+        .map(|(output, address)| (output.clone(), address.path().clone()))
+        .collect();
+    database
+        .write_blocking(move |write| write.carry(&carried))
+        .await?;
     let paths: Vec<StorePath> = addresses
         .iter()
         .map(|address| address.path().clone())
@@ -127,7 +152,7 @@ pub async fn readdress<T: StoreTransport>(
         })
         .collect();
     store.add_sources(sources).await?;
-    Ok(outputs
+    let readdressed = outputs
         .iter()
         .zip(addresses)
         .zip(counters)
@@ -136,7 +161,8 @@ pub async fn readdress<T: StoreTransport>(
             address,
             sent: counter.load(Ordering::Relaxed),
         })
-        .collect())
+        .collect();
+    Ok(readdressed)
 }
 
 /// counts what a reader yields, so what a re-add sent is measured where it's read rather than
@@ -164,8 +190,9 @@ impl AsyncRead for Counted {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::Memory;
     use shikumi_derivation::{NarNode, Sha256, StoreName};
+    use shikumi_state::{OutputRecord, Provenance, Redistribution};
+    use shikumi_transport::MemoryStore;
     use std::collections::BTreeSet;
 
     fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -187,15 +214,76 @@ mod tests {
             .bytes
     }
 
+    struct World {
+        _directory: tempfile::TempDir,
+        dir: StoreDir,
+        store: MemoryStore,
+        database: Database,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            Self {
+                database: Database::open(&directory.path().join("state.sqlite")).unwrap(),
+                _directory: directory,
+                dir: StoreDir::default(),
+                store: MemoryStore::default(),
+            }
+        }
+
+        /// a valid output, recorded first as whoever produced it records it.
+        fn produce(
+            &self,
+            path: &StorePath,
+            references: BTreeSet<StorePath>,
+            nar: Vec<u8>,
+            provenance: Provenance,
+            redistribution: Redistribution,
+        ) {
+            let record = OutputRecord {
+                path: path.clone(),
+                provenance,
+                nar_hash: Sha256::digest(&nar),
+                redistribution,
+            };
+            self.database
+                .write(|write| write.record_outputs(std::slice::from_ref(&record)))
+                .unwrap();
+            self.store.insert(path.clone(), references, nar);
+        }
+
+        fn built(&self, path: &StorePath, references: BTreeSet<StorePath>, nar: Vec<u8>) {
+            self.produce(
+                path,
+                references,
+                nar,
+                Provenance::Built,
+                Redistribution::Allowed,
+            );
+        }
+
+        fn readdress(&self, outputs: &[StorePath]) -> Result<Vec<Readdressed>, ReaddressError> {
+            block_on(readdress(&self.store, &self.dir, &self.database, outputs))
+        }
+
+        fn record(&self, path: &StorePath) -> Option<OutputRecord> {
+            self.database
+                .read(|read| read.outputs(std::slice::from_ref(path)))
+                .unwrap()
+                .remove(path)
+        }
+    }
+
     #[test]
     fn a_new_output_is_added_at_the_address_its_bytes_give() {
-        let dir = StoreDir::default();
-        let store = Memory::default();
+        let world = World::new();
         let built = output("a");
         let bytes = nar(b"a");
-        store.insert(built.clone(), BTreeSet::new(), bytes.clone());
-        let readdressed = block_on(readdress(&store, &dir, std::slice::from_ref(&built))).unwrap();
-        let expected = dir
+        world.built(&built, BTreeSet::new(), bytes.clone());
+        let readdressed = world.readdress(std::slice::from_ref(&built)).unwrap();
+        let expected = world
+            .dir
             .source_address(
                 &StoreName::new("a").unwrap(),
                 Sha256::digest(&bytes),
@@ -204,42 +292,36 @@ mod tests {
             .unwrap();
         assert_eq!(readdressed[0].address, expected);
         assert_eq!(readdressed[0].sent, bytes.len() as u64);
-        assert!(store.paths.lock().unwrap().contains_key(expected.path()));
+        assert!(world.store.holds(expected.path()));
     }
 
     // the cutoff itself: a rebuilt output with the same bytes under another input-addressed path
     // lands on the address already there, and nothing is sent for it.
     #[test]
     fn an_output_whose_bytes_are_already_addressed_sends_nothing() {
-        let dir = StoreDir::default();
-        let store = Memory::default();
+        let world = World::new();
         let (first, second) = (output("a"), output("a-rebuilt"));
-        store.insert(first.clone(), BTreeSet::new(), nar(b"same"));
-        let earlier = block_on(readdress(&store, &dir, &[first])).unwrap();
+        world.built(&first, BTreeSet::new(), nar(b"same"));
+        let earlier = world.readdress(&[first]).unwrap();
         // a rebuild's path differs, but its name is the unit's, so give it the same name.
         let rebuilt =
             StorePath::from_base_name(&format!("{}-a", &second.base_name()[..32])).unwrap();
-        store.insert(rebuilt.clone(), BTreeSet::new(), nar(b"same"));
-        let received = *store.received.lock().unwrap();
-        let later = block_on(readdress(&store, &dir, &[rebuilt])).unwrap();
+        world.built(&rebuilt, BTreeSet::new(), nar(b"same"));
+        let received = world.store.received();
+        let later = world.readdress(&[rebuilt]).unwrap();
         assert_eq!(later[0].address, earlier[0].address);
         assert_eq!(later[0].sent, 0);
-        assert_eq!(*store.received.lock().unwrap(), received);
+        assert_eq!(world.store.received(), received);
     }
 
     #[test]
     fn references_to_other_paths_carry_over_into_the_address() {
-        let dir = StoreDir::default();
-        let store = Memory::default();
+        let world = World::new();
         let dependency = output("dep");
-        store.insert(dependency.clone(), BTreeSet::new(), nar(b"dep"));
+        world.built(&dependency, BTreeSet::new(), nar(b"dep"));
         let built = output("user");
-        store.insert(
-            built.clone(),
-            BTreeSet::from([dependency.clone()]),
-            nar(b"user"),
-        );
-        let readdressed = block_on(readdress(&store, &dir, &[built])).unwrap();
+        world.built(&built, BTreeSet::from([dependency.clone()]), nar(b"user"));
+        let readdressed = world.readdress(&[built]).unwrap();
         assert_eq!(
             readdressed[0].address.references(),
             &BTreeSet::from([dependency])
@@ -248,39 +330,81 @@ mod tests {
 
     #[test]
     fn an_output_that_refers_to_itself_fails_the_batch_naming_it_and_adds_nothing() {
-        let dir = StoreDir::default();
-        let store = Memory::default();
+        let world = World::new();
         let (plain, selfish) = (output("plain"), output("selfish"));
-        store.insert(plain.clone(), BTreeSet::new(), nar(b"plain"));
-        store.insert(
-            selfish.clone(),
-            BTreeSet::from([selfish.clone()]),
-            nar(b"selfish"),
-        );
-        let held = store.paths.lock().unwrap().len();
-        match block_on(readdress(&store, &dir, &[plain, selfish.clone()])) {
+        world.built(&plain, BTreeSet::new(), nar(b"plain"));
+        world.built(&selfish, BTreeSet::from([selfish.clone()]), nar(b"selfish"));
+        let held = world.store.len();
+        match world.readdress(&[plain, selfish.clone()]) {
             Err(ReaddressError::SelfReference(outputs)) => {
-                assert_eq!(outputs, vec![dir.display(&selfish)]);
+                assert_eq!(outputs, vec![world.dir.display(&selfish)]);
                 let message = ReaddressError::SelfReference(outputs).to_string();
-                assert!(message.contains(&dir.display(&selfish)), "{message}");
+                assert!(message.contains(&world.dir.display(&selfish)), "{message}");
             }
             other => panic!("expected the self-reference to be refused, got {other:?}"),
         }
-        assert_eq!(store.paths.lock().unwrap().len(), held);
+        assert_eq!(world.store.len(), held);
     }
 
     #[test]
     fn two_outputs_with_one_address_send_their_bytes_once() {
-        let dir = StoreDir::default();
-        let store = Memory::default();
+        let world = World::new();
         let first = output("twin");
         let second =
             StorePath::from_base_name(&format!("{}-twin", &output("other").base_name()[..32]))
                 .unwrap();
-        store.insert(first.clone(), BTreeSet::new(), nar(b"twin"));
-        store.insert(second.clone(), BTreeSet::new(), nar(b"twin"));
-        let readdressed = block_on(readdress(&store, &dir, &[first, second])).unwrap();
+        world.built(&first, BTreeSet::new(), nar(b"twin"));
+        world.built(&second, BTreeSet::new(), nar(b"twin"));
+        let readdressed = world.readdress(&[first, second]).unwrap();
         assert_eq!(readdressed[0].address, readdressed[1].address);
-        assert_eq!(*store.received.lock().unwrap(), nar(b"twin").len() as u64);
+        assert_eq!(world.store.received(), nar(b"twin").len() as u64);
+    }
+
+    // the content-addressed path is as asserted as the bytes it was made from, and is recorded so
+    // before the daemon holds it: the push path reads that record, and a valid path without one
+    // passes it as something Shikumi didn't produce.
+    #[test]
+    fn an_asserted_output_s_address_is_recorded_asserted_before_it_s_registered() {
+        let world = World::new();
+        let asserted = output("unit-out");
+        world.produce(
+            &asserted,
+            BTreeSet::new(),
+            nar(b"unit"),
+            Provenance::Asserted,
+            Redistribution::Forbidden,
+        );
+        let readdressed = world.readdress(std::slice::from_ref(&asserted)).unwrap();
+        let address = readdressed[0].address.path();
+        assert!(world.store.holds(address));
+        assert_eq!(
+            world.record(address),
+            Some(OutputRecord {
+                path: address.clone(),
+                ..world.record(&asserted).unwrap()
+            }),
+            "the re-addressed path has no record of its own"
+        );
+    }
+
+    // an output nobody recorded has nothing to carry, so its address would be valid and
+    // unrecorded. the batch is refused before anything is added.
+    #[test]
+    fn an_unrecorded_output_is_refused_and_nothing_is_added() {
+        let world = World::new();
+        let recorded = output("recorded");
+        world.built(&recorded, BTreeSet::new(), nar(b"recorded"));
+        let unrecorded = output("unrecorded");
+        world
+            .store
+            .insert(unrecorded.clone(), BTreeSet::new(), nar(b"unrecorded"));
+        let held = world.store.len();
+        match world.readdress(&[recorded, unrecorded]) {
+            Err(ReaddressError::State(StateError::Conflict { detail, .. })) => {
+                assert!(detail.contains("unrecorded"), "{detail}");
+            }
+            other => panic!("expected the unrecorded output to be refused, got {other:?}"),
+        }
+        assert_eq!(world.store.len(), held);
     }
 }

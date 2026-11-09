@@ -6,7 +6,7 @@
 //! (`lix/libstore/worker-protocol.cc`). the tests decode and encode the byte files CppNix 2.35.3
 //! keeps in `src/libstore-tests/data/worker-protocol/`, so a drift shows without a daemon.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -44,6 +44,7 @@ pub(crate) const RESULT_BUILD_LOG_LINE: u64 = 101;
 /// the operations this client sends, numbered as in `WorkerProto::Op`.
 pub(crate) mod op {
     pub(crate) const ADD_INDIRECT_ROOT: u64 = 12;
+    pub(crate) const QUERY_ALL_VALID_PATHS: u64 = 23;
     pub(crate) const QUERY_PATH_INFO: u64 = 26;
     pub(crate) const QUERY_VALID_PATHS: u64 = 31;
     pub(crate) const NAR_FROM_PATH: u64 = 38;
@@ -346,14 +347,16 @@ impl<R: AsyncRead + Unpin> Decoder<R> {
             .map_err(|error| self.protocol(error.to_string()))
     }
 
-    pub(crate) async fn paths(
+    /// a list of paths, into whichever collection the caller wants: a set where order and
+    /// duplicates don't matter, the daemon's order where they do or where a set costs too much.
+    pub(crate) async fn paths<C: Default + Extend<StorePath>>(
         &mut self,
         dir: &StoreDir,
-    ) -> Result<BTreeSet<StorePath>, TransportError> {
+    ) -> Result<C, TransportError> {
         let count = self.count().await?;
-        let mut out = BTreeSet::new();
+        let mut out = C::default();
         for _ in 0..count {
-            out.insert(self.path(dir).await?);
+            out.extend([self.path(dir).await?]);
         }
         Ok(out)
     }
@@ -499,6 +502,8 @@ fn plain(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     fn unhex(text: &str) -> Vec<u8> {

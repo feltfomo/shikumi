@@ -91,6 +91,8 @@
               "repo-check"
               "--package"
               "shikumi-conformance"
+              "--package"
+              "shikumi-bench"
             ];
             # nextest owns the workspace tests; building them again here would only add time.
             doCheck = false;
@@ -108,6 +110,7 @@
             };
           repoCheck = named "repo-check";
           conformance = named "shikumi-conformance";
+          bench = named "shikumi-bench";
 
           # the tracked file set is exactly the flake source, so the checks list it from there.
           repoCheckRun =
@@ -119,10 +122,15 @@
             '';
         in
         {
+          # the GC measurement VMs are packages, never checks: each fills a store to millions of
+          # paths. like the conformance VMs they need a Linux host with KVM.
           packages = {
             repo-check = repoCheck;
             inherit conformance;
-          };
+          }
+          // lib.optionalAttrs (lib.hasSuffix "-linux" system) (
+            import ./nix/measure.nix { inherit pkgs bench; }
+          );
 
           devShells.default = pkgs.mkShell {
             packages = with pkgs; [

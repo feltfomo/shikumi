@@ -649,6 +649,16 @@
               "format": "uint32",
               "minimum": 0
             },
+            "kept_named": {
+              "description": "for a candidate deletion, the rooted paths it was named as candidates that are still\nvalid after it, which is every one of them: a still-rooted candidate is skipped, not\nan error. its `deleted` and `expected_deleted` count the unrooted unit paths it was\nnamed. a full collection names nothing, so it leaves this out; records written before\nthe field existed don't have it.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "default": null,
+              "minimum": 0
+            },
             "kind": {
               "type": "string",
               "const": "collection"
@@ -809,6 +819,11 @@
           "description": "collecting garbage in a store where rooted manifests keep some unit paths and the rest\nare unrooted.",
           "type": "string",
           "const": "garbage-collection"
+        },
+        {
+          "description": "the same store as garbage collection, freed by one candidate-scoped delete instead: the\ndaemon is named the unrooted unit paths, the dropped generations' manifests and some unit\npaths that are still rooted, and deletes only what it's named and nothing roots.",
+          "type": "string",
+          "const": "candidate-deletion"
         },
         {
           "description": "adding a batch of new content-addressed paths to the store.",

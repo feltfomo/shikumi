@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufWriter, Write};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -12,8 +12,8 @@ use shikumi_bench::fixture::overhead::{Shape, UnitGraph};
 use shikumi_bench::fixture::rust_workspace::{
     LargeCrateParams, Percent, RustWorkspace, RustWorkspaceParams,
 };
-use shikumi_bench::measure;
 use shikumi_bench::record::{Record, Validator};
+use shikumi_bench::{measure, store};
 
 #[derive(Debug, Parser)]
 #[command(name = "shikumi-bench", version, about = "Shikumi's benchmark harness")]
@@ -37,6 +37,11 @@ enum Command {
         #[arg(help = "A JSON lines file of records")]
         records: PathBuf,
     },
+    #[command(
+        about = "Measure the store's own operations; these fill or collect the store, so they run only where it's declared disposable",
+        subcommand
+    )]
+    Store(StoreCommand),
     #[command(about = "Print the published JSON schemas, or write them into a directory")]
     Schema {
         #[arg(long)]
@@ -62,6 +67,106 @@ enum Generate {
         #[arg(help = "File to write the unit graph to", long)]
         out: PathBuf,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum StoreCommand {
+    #[command(
+        about = "Fill the store with small rooted paths until it holds at least --paths, unmeasured"
+    )]
+    Populate {
+        #[command(flatten)]
+        session: SessionArgs,
+        #[arg(long)]
+        paths: u64,
+        #[arg(
+            help = "Paths added and rooted per manifest",
+            long,
+            default_value = "10000"
+        )]
+        batch: NonZeroU32,
+    },
+    #[command(
+        about = "Collect garbage over the whole store while a worktree's root generations keep part of a fresh unit set, and append one record per collection"
+    )]
+    Gc {
+        #[command(flatten)]
+        cell: CellArgs,
+        #[arg(
+            help = "A control: add the generations' manifests without rooting them, so the record refuses the collection",
+            long
+        )]
+        unrooted: bool,
+    },
+    #[command(
+        about = "Free the same store as gc by one candidate-scoped `nix store delete --skip-live`, naming what the worktree stopped rooting, and append one record per delete"
+    )]
+    Delete {
+        #[command(flatten)]
+        cell: CellArgs,
+        #[arg(
+            help = "Units the kept generations still root, named among the candidates",
+            long,
+            default_value = "100"
+        )]
+        rooted_candidates: u32,
+        #[arg(
+            help = "Name one unrooted unit and nothing else, for the call's fixed cost",
+            long,
+            conflicts_with = "rooted_candidates"
+        )]
+        one_path: bool,
+    },
+}
+
+/// what a measured cell needs, whichever way it frees the store.
+#[derive(Debug, Args)]
+struct CellArgs {
+    #[command(flatten)]
+    session: SessionArgs,
+    #[arg(
+        help = "Unit paths added fresh for each collection",
+        long,
+        default_value = "20000"
+    )]
+    units: NonZeroU32,
+    #[arg(
+        help = "Root generations written over the units, as successive builds",
+        long,
+        default_value = "4"
+    )]
+    builds: NonZeroU32,
+    #[arg(help = "Generations the worktree keeps", long, default_value = "2")]
+    keep: NonZeroUsize,
+    #[arg(long, default_value_t = 1)]
+    iterations: u32,
+    #[arg(help = "Records file to append to", long)]
+    out: PathBuf,
+    #[arg(help = "Machine name to record instead of the host name", long)]
+    machine: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct SessionArgs {
+    #[arg(long, default_value = "/nix/var/nix/daemon-socket/socket")]
+    socket: PathBuf,
+    #[arg(
+        help = "Directory for root links; it has to outlive the run for populated paths to stay",
+        long
+    )]
+    work_dir: PathBuf,
+    #[arg(long, default_value = "4")]
+    connections: NonZeroUsize,
+}
+
+impl SessionArgs {
+    fn session(self) -> store::Session {
+        store::Session {
+            socket: self.socket,
+            work_dir: self.work_dir,
+            connections: self.connections,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -166,8 +271,87 @@ fn run(command: Command) -> Result<(), String> {
         }
         Command::CargoBaseline(args) => cargo_baseline(args),
         Command::Validate { records } => validate(&records),
+        Command::Store(command) => store_command(command),
         Command::Schema { write } => schema(write),
     }
+}
+
+fn store_command(command: StoreCommand) -> Result<(), String> {
+    // one current-thread runtime, as the store transport is driven everywhere else.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("starting the runtime: {e}"))?;
+    match command {
+        StoreCommand::Populate {
+            session,
+            paths,
+            batch,
+        } => {
+            let started = std::time::Instant::now();
+            let held = runtime.block_on(store::populate(&session.session(), paths, batch))?;
+            eprintln!(
+                "the store holds {held} valid paths after {:.1} s",
+                started.elapsed().as_secs_f64()
+            );
+            Ok(())
+        }
+        StoreCommand::Gc { cell, unrooted } => {
+            measure_cell(&runtime, cell, unrooted, store::Freeing::Collect)
+        }
+        StoreCommand::Delete {
+            cell,
+            rooted_candidates,
+            one_path,
+        } => {
+            let freeing = if one_path {
+                store::Freeing::DeleteOne
+            } else {
+                store::Freeing::Delete {
+                    rooted: rooted_candidates,
+                }
+            };
+            measure_cell(&runtime, cell, false, freeing)
+        }
+    }
+}
+
+/// runs one measured cell and appends each of its records to `--out` as it's made.
+fn measure_cell(
+    runtime: &tokio::runtime::Runtime,
+    cell: CellArgs,
+    unrooted: bool,
+    freeing: store::Freeing,
+) -> Result<(), String> {
+    let name = cell
+        .machine
+        .map(Text::new)
+        .transpose()
+        .map_err(|e| format!("--machine: {e}"))?;
+    let collection = store::Collection {
+        units: cell.units,
+        builds: cell.builds,
+        keep: cell.keep,
+        iterations: cell.iterations,
+        machine: measure::machine(name).map_err(|e| format!("describing this machine: {e}"))?,
+        unrooted,
+        freeing,
+    };
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&cell.out)
+        .map_err(|e| format!("opening {}: {e}", cell.out.display()))?;
+    let mut out = BufWriter::new(file);
+    runtime.block_on(store::collect(
+        &cell.session.session(),
+        &collection,
+        &mut |record| {
+            out.write_all(record.to_json_line().as_bytes())
+                .and_then(|()| out.flush())
+                .map_err(|e| format!("writing a record: {e}"))
+        },
+    ))
 }
 
 fn cargo_baseline(args: BaselineArgs) -> Result<(), String> {

@@ -9,10 +9,17 @@
 //! async so one Tokio runtime per process can drive builds, queries and adds side by side. the
 //! transport never computes a store path: paths come from `shikumi-derivation`, and what the
 //! daemon reports comes back unchanged for the caller to compare.
+//!
+//! [`binary_cache`] writes local file binary caches, the format both the CLI transport's adds and
+//! the push path's uploads use.
 
+pub mod binary_cache;
 mod cli;
 mod error;
 mod jobs;
+mod links;
+#[cfg(feature = "memory")]
+mod memory;
 mod nar;
 mod worker;
 
@@ -26,6 +33,9 @@ use tokio::io::AsyncRead;
 
 pub use cli::{CliStore, Family, Implementation};
 pub use error::TransportError;
+pub use links::{is_temporary, make_links};
+#[cfg(feature = "memory")]
+pub use memory::MemoryStore;
 pub use worker::{Endpoint, WorkerStore};
 
 /// whether the daemon treats this client as trusted. Shikumi is built to work untrusted, and the

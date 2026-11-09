@@ -125,13 +125,15 @@ Status: accepted target.
 | Evaluation outside the per-edit loop                       | Accepted target |
 | Third-party dependencies from the lock                     | Accepted target |
 | Escape hatches for generated code and build-time plugins   | Accepted target |
-| Non-redistributable outputs                                | Accepted target |
+| Non-redistributable marks, refused by the push path       | Current         |
 | Affected query, dependency queries, "why did this rebuild" | Accepted target |
 | Build traces                                               | Accepted target |
-| One rooted manifest of live outputs                        | Current         |
-| Root generations per worktree, and eviction                | Accepted target |
+| Root generations per worktree                              | Current         |
+| Eviction through a shared warm manifest                    | Current         |
+| Pushing to a local binary cache                            | Current         |
 | Remote cache and builders                                  | Accepted target |
-| Provenance                                                 | Accepted target |
+| Provenance records and the push path's refusal             | Current         |
+| Confirmation of asserted outputs by a sandboxed build      | Accepted target |
 
 - **Cut points per stage.** Each language backend declares the stages of its pipeline where an output
   can be cached on its own, the unit of work at each stage, its declared inputs, and the
@@ -151,16 +153,24 @@ Status: accepted target.
   compiler plugins are declared steps with declared inputs and outputs. A step that can't declare its
   inputs is marked impure, runs outside the cache, and is reported as such.
 - **Non-redistributable outputs.** An output can be marked so it's never pushed to a public binary
-  cache, such as a third-party jar whose licence forbids redistribution.
+  cache, such as a third-party jar whose licence forbids redistribution. The mark is current, recorded
+  beside the output's provenance; the declarations that set it are targets.
 - **Affected query.** Given a change, Shikumi reports every unit, test and verb it affects, and scopes
   a gate to them.
 - **Queries.** Dependencies, reverse dependencies, and why a unit rebuilt.
 - **Traces.** Every build can record where its time went: evaluation, `.drv` writing, store round
   trips, sandbox setup, compiling and linking. Traces are maintained product, not a debugging aid.
-- **GC roots.** Each worktree's live outputs stay rooted through one manifest per build. Shikumi owns
-  eviction, since Nix GC has no notion of least recently used. One manifest and its indirect root are
-  current, through the local daemon only: a root is a link on the daemon's machine, so over `ssh-ng`
-  it's refused. Generations, the `.shikumi/roots/` layout and eviction are targets.
+- **GC roots.** Each worktree's live outputs stay rooted through one manifest per build, kept as a
+  bounded number of generations under the worktree's `.shikumi/roots/`. Concurrent writers in one
+  worktree never lose or tear a generation. Deleting a worktree releases what only it rooted to the
+  daemon's next collection. A large set is a tree of manifests, so a build that changes a few outputs
+  re-adds little. Roots go through the local daemon only: a root is a link on the daemon's machine,
+  so over `ssh-ng` it's refused. All of this is current; the scheduler that writes a generation per
+  build isn't built.
+- **Eviction.** Nix GC has no notion of least recently used, so Shikumi keeps a warm manifest of the
+  outputs any worktree used recently, with its own last-used times in the per-user state database. An
+  output stays rooted until it goes unused for the expiry, then the daemon's next collection can take
+  it. The mechanism is current; the scheduler that records hits isn't built.
 - **Remote cache and builders.** Shikumi pushes to and substitutes from binary caches, and sends
   builds to remote daemons over `ssh-ng`, as an untrusted daemon user. Two things need the machine's
   admin, and Shikumi detects and reports each when it's missing: a Shikumi cache in
@@ -168,7 +178,14 @@ Status: accepted target.
   signing key trusted by the remote.
 - **Provenance.** Every output is either built by a sandboxed derivation or asserted by Shikumi: warm
   state, fingerprint reuse, or Shikumi running the compiler itself. Asserted outputs are never pushed
-  to a shared cache until a sandboxed build confirms them.
+  to a shared cache until a sandboxed build confirms them. The records and the push path's refusal are
+  current: a push is refused, and nothing uploaded, when a pushed output has no record, when anything
+  in its closure or among the inputs of the derivations that built it is asserted, or when the cache
+  is public and anything is marked. Pushing goes to a local file binary cache; confirmation by a
+  sandboxed build, substitution and signing are targets.
+- **State.** Provenance records and last-used times live in one per-user state database, which
+  concurrent commands in any worktree write without losing each other's writes. A newer Shikumi opens
+  an older database by migrating it, and an older one refuses a newer database.
 
 ## Execution mechanism
 
@@ -372,7 +389,12 @@ and records its value beside the daemon's for every check:
   An output that refers to itself is refused, naming it, and nothing is registered for it.
 - **Cancellation**: a build whose future is dropped stops its builder, and its output never appears.
 - **Roots**: a manifest rooted through an indirect root keeps itself and everything it names through
-  a collection that takes an unrooted control added the same way. Over `ssh-ng` the root is refused.
+  a collection that takes an unrooted control added the same way. Of three root generations in a
+  worktree that keeps two, the oldest's own paths are collected. A deleted worktree's dangling root
+  goes, taking only what nothing else roots. In the warm manifest, an output hit again stays and an
+  expired one is collected. Over `ssh-ng` the root is refused.
+- **Push**: an asserted output is refused and stays out of the cache; a built one is uploaded to a
+  local binary cache, and the implementation's own `nix store verify` reads it back.
 - **Trust**: the daemon reports the user as untrusted, on the socket and on the far side of `ssh-ng`.
 
 What each daemon answers a user it doesn't trust, from the runs on the socket and over `ssh-ng`:
@@ -420,6 +442,15 @@ Every candidate's and every backend's speed claims are measured with the same fi
   against a reference, and, for incremental units, how many started from a session and how much of
   it rustc reused. Scenarios cover the Rust fixture, the overhead fixture's per-unit overhead and
   latency floor, substitution, garbage collection and path registration.
+- **The store's own operations.** `shikumi-bench store populate` fills a store to a size, and
+  `store gc` measures the daemon's collection while a worktree's root generations keep part of a
+  fresh unit set, one record per collection. `store delete` frees the same store by one
+  `nix store delete --skip-live` naming what the worktree stopped rooting, still-rooted units among
+  them, and checks that the delete took nothing else; `--one-path` times one call naming a single
+  path nothing refers to. All three change the store for good, so they refuse to run on a machine
+  whose store isn't declared disposable. The flake's `measure-gc-*` packages are NixOS VMs, one per
+  implementation and store layout (the image with an overlay, the same with auto-optimise-store,
+  and a plain ext4 store), that declare theirs; they're never part of the gate.
 - **Self-checking records.** A record doesn't parse unless its buckets cover every step its
   mechanism pays in its scenario, inside its timer, and its outcome matches the fixture's model.
   `validate` also regenerates each fixture from its seed and parameters and refuses a digest that

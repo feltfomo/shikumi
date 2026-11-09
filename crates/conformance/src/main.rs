@@ -10,6 +10,7 @@
 mod cases;
 mod cutoff;
 mod probes;
+mod push;
 mod report;
 mod roots;
 
@@ -22,7 +23,9 @@ use clap::{Parser, ValueEnum};
 use shikumi_derivation::{
     DerivationError, NarError, PathError, SelfReference, StoreDir, StoreName,
 };
-use shikumi_outputs::ReaddressError;
+use shikumi_outputs::{EvictionError, ReaddressError};
+use shikumi_push::PushError;
+use shikumi_state::{Database, StateError};
 use shikumi_transport::{CliStore, Endpoint, StoreTransport, TransportError, WorkerStore};
 
 use crate::report::Report;
@@ -111,6 +114,9 @@ pub(crate) enum HarnessError {
     Path(PathError),
     Nar(NarError),
     SelfReference(SelfReference),
+    State(StateError),
+    Eviction(EvictionError),
+    Push(PushError),
 }
 
 impl fmt::Display for HarnessError {
@@ -123,6 +129,9 @@ impl fmt::Display for HarnessError {
             Self::Path(error) => write!(f, "naming a case: {error}"),
             Self::Nar(error) => write!(f, "building a case's tree: {error}"),
             Self::SelfReference(error) => write!(f, "addressing a case: {error}"),
+            Self::State(error) => write!(f, "state database: {error}"),
+            Self::Eviction(error) => write!(f, "eviction: {error}"),
+            Self::Push(error) => write!(f, "pushing: {error}"),
         }
     }
 }
@@ -157,6 +166,24 @@ impl From<SelfReference> for HarnessError {
     }
 }
 
+impl From<StateError> for HarnessError {
+    fn from(error: StateError) -> Self {
+        Self::State(error)
+    }
+}
+
+impl From<EvictionError> for HarnessError {
+    fn from(error: EvictionError) -> Self {
+        Self::Eviction(error)
+    }
+}
+
+impl From<PushError> for HarnessError {
+    fn from(error: PushError) -> Self {
+        Self::Push(error)
+    }
+}
+
 /// the system string Nix uses for this build's platform, so the cases build where they run.
 fn system() -> String {
     let os = match std::env::consts::OS {
@@ -175,12 +202,21 @@ async fn common<T: StoreTransport>(
     report: &mut Report,
 ) -> Result<(), HarnessError> {
     let system = system();
+    // re-addressing carries each output's provenance record to its address, so the cutoff cases
+    // record what they build in a state database of their own.
+    let database = Database::open(
+        &args
+            .work_dir
+            .join(format!("cutoff-{}", salt.as_str()))
+            .join("state.sqlite"),
+    )?;
     cases::run(store, dir, &system, salt, report).await?;
     cutoff::shared(store, dir, &system, report).await?;
     let readdressing = args.remove != Some(Step::Readdressing);
-    cutoff::run(store, dir, &system, salt, readdressing, report).await?;
-    cutoff::self_reference(store, dir, &system, salt, report).await?;
+    cutoff::run(store, dir, &system, salt, &database, readdressing, report).await?;
+    cutoff::self_reference(store, dir, &system, salt, &database, report).await?;
     probes::cancel(store, dir, &system, salt, report).await?;
+    push::run(store, dir, &system, salt, &args.work_dir, report).await?;
     Ok(())
 }
 
@@ -198,7 +234,6 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
         );
     }
     let salt = Salt(args.transport.name().to_owned());
-    let link = args.work_dir.join("roots").join(salt.as_str());
     let rooting = args.remove != Some(Step::Root);
     let system = system();
     // more than one, so every pool in the transport holds several connections even in a VM with
@@ -207,7 +242,8 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
     match args.transport {
         Transport::Cli => {
             common(&cli, &dir, &salt, &args, report).await?;
-            let rooted = roots::prepare(&cli, &dir, &system, &salt, &link, rooting).await?;
+            let rooted =
+                roots::prepare(&cli, &dir, &system, &salt, &args.work_dir, rooting).await?;
             // the CLI holds no connection between invocations, so nothing of this run's is open.
             if args.collect_garbage {
                 roots::collect(report).await?;
@@ -234,11 +270,21 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             report.note("transport", "protocol", store.protocol());
             common(&store, &dir, &salt, &args, report).await?;
             probes::trust(&store, &dir, &system, &salt, &args.work_dir, report).await?;
+            probes::all_valid(&store, &dir, report).await?;
             if args.transport == Transport::Ssh {
                 // a root is a link on the daemon's machine, which a client reached through ssh
                 // doesn't make, so the transport has to refuse rather than leave it dangling. the
                 // root is always tried here, `--remove root` or not: what's checked is the refusal.
-                let answer = match roots::prepare(&store, &dir, &system, &salt, &link, true).await {
+                let answer = match roots::prepare(
+                    &store,
+                    &dir,
+                    &system,
+                    &salt,
+                    &args.work_dir,
+                    true,
+                )
+                .await
+                {
                     Err(HarnessError::Transport(TransportError::Unsupported(message))) => {
                         eprintln!("indirect-root: refused as it should be: {message}");
                         "refused".to_owned()
@@ -250,7 +296,8 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 store.close().await?;
                 return finish(&args, &dir, report);
             }
-            let rooted = roots::prepare(&store, &dir, &system, &salt, &link, rooting).await?;
+            let rooted =
+                roots::prepare(&store, &dir, &system, &salt, &args.work_dir, rooting).await?;
             // every daemon worker of this run has to be gone before the collection, or its
             // temporary roots would keep what it added and the root would prove nothing.
             store.close().await?;

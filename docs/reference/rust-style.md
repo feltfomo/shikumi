@@ -29,12 +29,12 @@ fixed, not silenced: nothing in the tree carries an `#[allow]` or `#[expect]`.
 
 ## Workspace and manifests
 
-- One Cargo workspace at the root, with resolver 3, edition 2024 and `rust-version = "1.88"`. A
+- One Cargo workspace at the root, with resolver 3, edition 2024 and `rust-version = "1.89"`. A
   crate takes its edition, `rust-version`, licence and repository from `[workspace.package]`.
 - Dependencies follow [contributing's rules](../contributing.md#dependencies). A crate never names
   its own version of a shared dependency.
 - A crate that isn't for publishing says `publish = false` and has a one-line `description`.
-- The gate builds with the toolchain nixpkgs pins, not with 1.88, so the declared minimum isn't
+- The gate builds with the toolchain nixpkgs pins, not with 1.89, so the declared minimum isn't
   checked. Don't rely on it as tested.
 
 ## Errors

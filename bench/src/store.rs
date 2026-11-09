@@ -1,0 +1,684 @@
+//! the store's own operations, measured apart from any executor: filling a store to a size, and
+//! collecting garbage in it while a worktree's root generations keep part of a unit set alive.
+//! both delete or grow a store for good, so they run only where the store is declared disposable,
+//! by [`DISPOSABLE`], which the measurement VM's configuration creates and no other machine has.
+//!
+//! a collection is measured through the daemon a user who isn't trusted reaches, by
+//! `nix-store --gc`, the same command a user runs, so the number is the daemon's: it walks every
+//! root, marks the live closure and deletes the rest of the store. the same cell can instead free
+//! the store by one candidate-scoped delete, `nix store delete --skip-live --stdin`, naming what
+//! the worktree stopped rooting: the daemon keeps its authority over liveness, under the same lock
+//! and root scan, but deletes only what it's named.
+
+use std::collections::BTreeSet;
+use std::io::Cursor;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use shikumi_derivation::{NarNode, References, SourceAddress, StoreDir, StorePath};
+use shikumi_outputs::{Generations, add_manifest, root_manifest};
+use shikumi_transport::{CliStore, Endpoint, SourceNar, StoreTransport, Trust, WorkerStore};
+
+use crate::contract::{Identifier, Sha256, Text};
+use crate::fixture::overhead::{Shape, UnitGraph};
+use crate::measure::{machine_cpu, monotonic_ns, unix_ms};
+use crate::record::{
+    Candidate, Cpu, CpuScope, Fixture, Machine, Mechanism, NixEnvironment, NixImplementation,
+    Outcome, Record, RecordParts, Scenario, Transport,
+};
+use crate::steps::{Step, Timeline};
+
+/// the file that declares this machine's store disposable. only the measurement VM has it.
+pub const DISPOSABLE: &str = "/etc/shikumi/disposable-store";
+
+/// what every store command needs: the daemon to reach, where to keep root links, and how many
+/// connections to open.
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub socket: PathBuf,
+    pub work_dir: PathBuf,
+    pub connections: NonZeroUsize,
+}
+
+/// a collection measurement: `units` paths added fresh each iteration, `builds` root generations
+/// written over them in sliding windows of half the set, of which the worktree keeps `keep`.
+#[derive(Debug, Clone)]
+pub struct Collection {
+    pub units: NonZeroU32,
+    pub builds: NonZeroU32,
+    pub keep: NonZeroUsize,
+    pub iterations: u32,
+    pub machine: Machine,
+    /// a control: the generations' manifests are added but not rooted, so the collection takes
+    /// the units the record expects kept, and the record has to refuse it.
+    pub unrooted: bool,
+    pub freeing: Freeing,
+}
+
+/// how a measured cell frees the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freeing {
+    /// `nix-store --gc` over the whole store.
+    Collect,
+    /// one candidate-scoped delete naming every unrooted unit, every manifest the dropped
+    /// generations and replaced roots left, and `rooted` units the kept generations still root.
+    Delete { rooted: u32 },
+    /// the same delete naming one unrooted unit, for the call's fixed cost.
+    DeleteOne,
+}
+
+/// refuses unless the store is declared disposable.
+pub fn check_disposable() -> Result<(), String> {
+    if Path::new(DISPOSABLE).exists() {
+        Ok(())
+    } else {
+        Err(format!(
+            "this collects garbage or fills the store for good, so it runs only on a machine whose store is disposable, which {DISPOSABLE} declares; this machine has none"
+        ))
+    }
+}
+
+async fn connect(session: &Session) -> Result<WorkerStore, String> {
+    WorkerStore::connect(
+        Endpoint::Socket(session.socket.clone()),
+        StoreDir::default(),
+        session.connections,
+    )
+    .await
+    .map_err(|e| format!("connecting to {}: {e}", session.socket.display()))
+}
+
+/// a small distinct path: one file naming its salt and index, with no references.
+fn small_path(dir: &StoreDir, salt: &str, index: u64) -> Result<(SourceAddress, Vec<u8>), String> {
+    let nar = NarNode::regular(false, format!("{salt} {index}\n").into_bytes())
+        .to_nar()
+        .map_err(|e| e.to_string())?;
+    let name = shikumi_derivation::StoreName::new(format!("{salt}-u{index:07}"))
+        .map_err(|e| e.to_string())?;
+    let address = dir
+        .source_address(&name, nar.hash, References::default())
+        .map_err(|e| e.to_string())?;
+    Ok((address, nar.bytes))
+}
+
+fn sources(paths: Vec<(SourceAddress, Vec<u8>)>) -> Vec<SourceNar> {
+    paths
+        .into_iter()
+        .map(|(address, nar)| SourceNar {
+            address,
+            nar_size: nar.len() as u64,
+            nar: Box::new(Cursor::new(nar)),
+        })
+        .collect()
+}
+
+/// one `nix store delete --skip-live` naming `paths` on its standard input. a named path that's
+/// still live is skipped, not an error, so a failure is the call's own.
+fn nix_store_delete(dir: &StoreDir, paths: &[StorePath]) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut child = Command::new("nix")
+        .args([
+            "--extra-experimental-features",
+            "nix-command",
+            "store",
+            "delete",
+            "--skip-live",
+            "--stdin",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("running nix store delete: {e}"))?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let names: String = paths
+        .iter()
+        .map(|path| format!("{}\n", dir.display(path)))
+        .collect();
+    let written = stdin.write_all(names.as_bytes());
+    drop(stdin);
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("waiting for nix store delete: {e}"))?;
+    written.map_err(|e| format!("naming the candidates to nix store delete: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "nix store delete --skip-live failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        ))
+    }
+}
+
+fn nix_store_gc() -> Result<(), String> {
+    let output = Command::new("nix-store")
+        .arg("--gc")
+        .output()
+        .map_err(|e| format!("running nix-store --gc: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "nix-store --gc failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        ))
+    }
+}
+
+/// the number of valid paths in the store, from the daemon's own list of them.
+pub async fn valid_paths(store: &WorkerStore) -> Result<u64, String> {
+    store
+        .query_all_valid()
+        .await
+        .map(|paths| paths.len() as u64)
+        .map_err(|e| format!("listing the store's valid paths: {e}"))
+}
+
+/// where a daemon keeps each worker's temporary roots, one file named by the worker's pid.
+const TEMPROOTS: &str = "/nix/var/nix/temproots";
+/// how long a closed connection's worker gets to exit.
+const SETTLE: Duration = Duration::from_secs(30);
+
+/// waits until no live daemon worker has a temporary roots file. a worker's temporary roots keep
+/// what its client added through a collection, and a client sees its connection close before the
+/// worker has exited, so a collection started at once could keep units the record expects
+/// deleted. the files are the daemon's and unreadable to this user, but their names are pids,
+/// which `/proc` says are alive or not. what it waited for is logged, so a cell that still keeps
+/// too much has its evidence.
+fn settle() -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        let entries = match std::fs::read_dir(TEMPROOTS) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("listing {TEMPROOTS}: {error}")),
+        };
+        let live: Vec<String> = entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|pid| pid.bytes().all(|b| b.is_ascii_digit()))
+            .filter(|pid| Path::new("/proc").join(pid).exists())
+            .collect();
+        if live.is_empty() {
+            if started.elapsed() > Duration::from_millis(1) {
+                eprintln!(
+                    "waited {} ms for daemon workers to exit",
+                    started.elapsed().as_millis()
+                );
+            }
+            return Ok(());
+        }
+        if started.elapsed() >= SETTLE {
+            return Err(format!(
+                "daemon workers {} still hold temporary roots after {} s, so a collection now would keep what they hold",
+                live.join(", "),
+                SETTLE.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// fills the store with small paths, each batch rooted through its own manifest, until it holds
+/// at least `target` valid paths. it's setup for the collection cells, not measured.
+pub async fn populate(session: &Session, target: u64, batch: NonZeroU32) -> Result<u64, String> {
+    check_disposable()?;
+    let dir = StoreDir::default();
+    let store = connect(session).await?;
+    let have = valid_paths(&store).await?;
+    let missing = target.saturating_sub(have);
+    let links = session.work_dir.join("population");
+    // a batch number from the links already there, so a second populate adds to the first.
+    let mut next = std::fs::read_dir(&links)
+        .map(|entries| entries.count() as u64)
+        .unwrap_or(0);
+    let mut added = 0u64;
+    while added < missing {
+        let count = u64::from(batch.get()).min(missing - added);
+        let salt = format!("population{next:05}");
+        let paths: Vec<(SourceAddress, Vec<u8>)> = (0..count)
+            .map(|i| small_path(&dir, &salt, i))
+            .collect::<Result<_, _>>()?;
+        let live: BTreeSet<StorePath> = paths.iter().map(|(a, _)| a.path().clone()).collect();
+        store
+            .add_sources(sources(paths))
+            .await
+            .map_err(|e| format!("adding population batch {next}: {e}"))?;
+        root_manifest(&store, &dir, live, &links.join(format!("root-{next:05}")))
+            .await
+            .map_err(|e| format!("rooting population batch {next}: {e}"))?;
+        added += count;
+        next += 1;
+    }
+    let held = valid_paths(&store).await?;
+    store.close().await.map_err(|e| e.to_string())?;
+    Ok(held)
+}
+
+/// the fixture whose unit count names the paths a collection adds and decides.
+fn fixture(units: NonZeroU32) -> Result<Fixture, String> {
+    Ok(Fixture::Overhead {
+        shape: Shape::Wide,
+        units,
+        digest: Sha256::try_from(UnitGraph::generate(Shape::Wide, units).digest().to_string())
+            .map_err(|e| e.to_string())?,
+    })
+}
+
+/// measures `iterations` collections and hands each record to `write` as it's made.
+pub async fn collect(
+    session: &Session,
+    collection: &Collection,
+    write: &mut dyn FnMut(&Record) -> Result<(), String>,
+) -> Result<(), String> {
+    check_disposable()?;
+    let dir = StoreDir::default();
+    let cli = CliStore::connect(dir.clone(), &session.work_dir)
+        .await
+        .map_err(|e| format!("finding the Nix on the PATH: {e}"))?;
+    let settings = crate::nix::settings()?;
+    let fixture = fixture(collection.units)?;
+    let count = u64::from(collection.units.get());
+    for iteration in 0..collection.iterations {
+        // whatever earlier iterations or runs left unrooted goes first, unmeasured, so the
+        // measured collection deletes exactly this iteration's unrooted units.
+        nix_store_gc()?;
+        let salt = format!("gc{iteration:03}");
+        let worktree = session.work_dir.join(format!("worktree-{salt}"));
+        if worktree.exists() {
+            return Err(format!(
+                "{} is left from an earlier run; its roots would keep this iteration's paths",
+                worktree.display()
+            ));
+        }
+        let store = connect(session).await?;
+        let trust = store.trust().await.map_err(|e| e.to_string())?;
+        let Prepared {
+            all,
+            rooted,
+            named,
+            dead_manifests,
+            sentinel: sentinel_path,
+        } = prepare(&store, &dir, &worktree, collection, &salt, count).await?;
+        // the connections that added the units hold the daemon's temporary roots on them until
+        // they close, and a temporary root would keep what the measurement must delete.
+        store.close().await.map_err(|e| e.to_string())?;
+
+        settle()?;
+        // a connection that adds nothing holds no temporary roots, so counting doesn't change
+        // what the collection takes.
+        let counter = connect(session).await?;
+        let store_valid_paths = valid_paths(&counter).await?;
+        counter.close().await.map_err(|e| e.to_string())?;
+        let started_at_unix_ms = unix_ms();
+        let (user_before, system_before) = machine_cpu().map_err(|e| e.to_string())?;
+        let start_ns = monotonic_ns();
+        let timeline = Timeline::starting_at(start_ns);
+        timeline.time(Step::GarbageCollection, || match collection.freeing {
+            Freeing::Collect => nix_store_gc(),
+            Freeing::Delete { .. } | Freeing::DeleteOne => nix_store_delete(&dir, &named),
+        })?;
+        let wall_time_ns = monotonic_ns() - start_ns;
+        let (user_after, system_after) = machine_cpu().map_err(|e| e.to_string())?;
+        let steps = timeline.finish().map_err(|e| e.to_string())?;
+
+        let store = connect(session).await?;
+        let checked: Vec<StorePath> = all
+            .iter()
+            .chain(&dead_manifests)
+            .chain(&named)
+            .chain([&sentinel_path])
+            .cloned()
+            .collect();
+        let valid = store
+            .query_valid(&checked)
+            .await
+            .map_err(|e| format!("validity after the collection: {e}"))?;
+        store.close().await.map_err(|e| e.to_string())?;
+        let kept = rooted.iter().filter(|p| valid.contains(*p)).count();
+        let (deleted, expected_deleted, kept_named, scenario) = match collection.freeing {
+            Freeing::Collect => {
+                let deleted = all
+                    .iter()
+                    .filter(|p| !rooted.contains(*p) && !valid.contains(*p))
+                    .count();
+                (
+                    deleted,
+                    all.len() - rooted.len(),
+                    None,
+                    Scenario::GarbageCollection,
+                )
+            }
+            Freeing::Delete { .. } | Freeing::DeleteOne => {
+                if !valid.contains(&sentinel_path) {
+                    return Err(format!(
+                        "the delete took {}, which it wasn't named and nothing rooted: it collected the store instead of the candidates",
+                        dir.display(&sentinel_path)
+                    ));
+                }
+                let left: Vec<String> = dead_manifests
+                    .iter()
+                    .filter(|p| valid.contains(*p))
+                    .map(|p| dir.display(p))
+                    .collect();
+                if !left.is_empty() {
+                    return Err(format!(
+                        "the delete left named manifests nothing roots: {}",
+                        left.join(", ")
+                    ));
+                }
+                // the named paths nothing roots that aren't manifests: the dead units, or a
+                // one-path delete's own path.
+                let named_dead: Vec<&StorePath> = named
+                    .iter()
+                    .filter(|p| !rooted.contains(*p) && !dead_manifests.contains(p))
+                    .collect();
+                let deleted = named_dead.iter().filter(|p| !valid.contains(**p)).count();
+                let kept_named = named
+                    .iter()
+                    .filter(|p| rooted.contains(*p) && valid.contains(*p))
+                    .count();
+                (
+                    deleted,
+                    named_dead.len(),
+                    Some(u32::try_from(kept_named).map_err(|e| e.to_string())?),
+                    Scenario::CandidateDeletion,
+                )
+            }
+        };
+        let record = Record::new(RecordParts {
+            started_at_unix_ms,
+            machine: collection.machine.clone(),
+            nix: Some(nix(&cli, settings, trust)?),
+            candidate: candidate(collection)?,
+            transport: Some(Transport::DaemonSocket),
+            fixture: fixture.clone(),
+            scenario,
+            incremental: None,
+            iteration,
+            wall_time_ns,
+            cpu: Cpu {
+                scope: CpuScope::Machine,
+                user_ns: user_after.saturating_sub(user_before),
+                system_ns: system_after.saturating_sub(system_before),
+            },
+            buckets: steps.buckets,
+            covered_ns: steps.covered_ns,
+            outcome: Outcome::Collection {
+                kept: u32::try_from(kept).map_err(|e| e.to_string())?,
+                expected_kept: u32::try_from(rooted.len()).map_err(|e| e.to_string())?,
+                deleted: u32::try_from(deleted).map_err(|e| e.to_string())?,
+                expected_deleted: u32::try_from(expected_deleted).map_err(|e| e.to_string())?,
+                kept_named,
+            },
+            store_valid_paths: Some(store_valid_paths),
+        })
+        .map_err(|e| e.to_string())?;
+        write(&record)?;
+        // the worktree goes, so the next iteration's first collection takes this one's units.
+        std::fs::remove_dir_all(&worktree)
+            .map_err(|e| format!("removing {}: {e}", worktree.display()))?;
+    }
+    Ok(())
+}
+
+/// writes `builds` root generations over `all` as successive builds of one worktree would, each
+/// rooting a window of half the units a step further on, and returns the units the kept
+/// generations root, with the top of every manifest tree it wrote: each generation's and each
+/// replaced root's.
+async fn write_generations<T: StoreTransport>(
+    store: &T,
+    dir: &StoreDir,
+    worktree: &Path,
+    collection: &Collection,
+    all: &[StorePath],
+) -> Result<(BTreeSet<StorePath>, BTreeSet<StorePath>), String> {
+    let generations = Generations::for_worktree(worktree, collection.keep);
+    let mut tops = BTreeSet::new();
+    let target = |link: &Path| -> Result<Option<StorePath>, String> {
+        match std::fs::read_link(link) {
+            Ok(target) => Ok(target.to_str().and_then(|t| dir.parse(t).ok())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("reading {}: {e}", link.display())),
+        }
+    };
+    let builds = collection.builds.get() as usize;
+    let window = (all.len() / 2).max(1);
+    let stride = ((all.len() - window) / builds).max(1);
+    let mut windows = Vec::with_capacity(builds);
+    for build in 0..builds {
+        let start = (build * stride).min(all.len() - window);
+        let live: BTreeSet<StorePath> = all[start..start + window].iter().cloned().collect();
+        if collection.unrooted {
+            let top = add_manifest(store, dir, live.clone())
+                .await
+                .map_err(|e| format!("writing root generation {build}: {e}"))?;
+            tops.insert(top.path().clone());
+        } else {
+            let generation = generations
+                .write(store, dir, live.clone())
+                .await
+                .map_err(|e| format!("writing root generation {build}: {e}"))?;
+            tops.extend(target(&generation.link)?);
+            tops.extend(target(&generations.dir().join("root"))?);
+        }
+        windows.push(live);
+    }
+    let kept = windows.len().saturating_sub(collection.keep.get());
+    Ok((windows.into_iter().skip(kept).flatten().collect(), tops))
+}
+
+/// one iteration's store, ready to be freed.
+struct Prepared {
+    /// the unit paths added.
+    all: Vec<StorePath>,
+    /// the units the kept generations root.
+    rooted: BTreeSet<StorePath>,
+    /// what a delete names; empty for a collection.
+    named: Vec<StorePath>,
+    /// the named manifests, which must all go.
+    dead_manifests: Vec<StorePath>,
+    /// unrooted and never named: a candidate-scoped delete that took it collected the store.
+    sentinel: StorePath,
+}
+
+/// adds `count` fresh units and the sentinel, writes the worktree's root generations over the
+/// units, and works out what a delete names. a one-path delete gets one more path of its own,
+/// unrooted and referred to by nothing, since a unit a dead manifest still refers to is kept by
+/// CppNix and Determinate and taken with its referrer by Lix: different work on each.
+async fn prepare<T: StoreTransport>(
+    store: &T,
+    dir: &StoreDir,
+    worktree: &Path,
+    collection: &Collection,
+    salt: &str,
+    count: u64,
+) -> Result<Prepared, String> {
+    let mut paths: Vec<(SourceAddress, Vec<u8>)> = (0..count)
+        .map(|i| small_path(dir, salt, i))
+        .collect::<Result<_, _>>()?;
+    let all: Vec<StorePath> = paths.iter().map(|(a, _)| a.path().clone()).collect();
+    let sentinel = small_path(dir, &format!("sentinel-{salt}"), 0)?;
+    let sentinel_path = sentinel.0.path().clone();
+    paths.push(sentinel);
+    let lone = if collection.freeing == Freeing::DeleteOne {
+        let lone = small_path(dir, &format!("lone-{salt}"), 0)?;
+        let path = lone.0.path().clone();
+        paths.push(lone);
+        Some(path)
+    } else {
+        None
+    };
+    store
+        .add_sources(sources(paths))
+        .await
+        .map_err(|e| format!("adding the units: {e}"))?;
+    let (rooted, manifests) = write_generations(store, dir, worktree, collection, &all).await?;
+    let (named, dead_manifests) = match lone {
+        Some(lone) => (vec![lone], Vec::new()),
+        None => {
+            candidates(
+                store,
+                worktree,
+                collection.freeing,
+                &all,
+                &rooted,
+                manifests,
+            )
+            .await?
+        }
+    };
+    Ok(Prepared {
+        all,
+        rooted,
+        named,
+        dead_manifests,
+        sentinel: sentinel_path,
+    })
+}
+
+/// what a delete names, and the manifests among them that must go. the dead manifests are every
+/// manifest under the trees written that the worktree's current `root` doesn't reach.
+async fn candidates<T: StoreTransport>(
+    store: &T,
+    worktree: &Path,
+    freeing: Freeing,
+    all: &[StorePath],
+    rooted: &BTreeSet<StorePath>,
+    tops: BTreeSet<StorePath>,
+) -> Result<(Vec<StorePath>, Vec<StorePath>), String> {
+    let dead_units = all.iter().filter(|p| !rooted.contains(*p));
+    match freeing {
+        Freeing::Collect | Freeing::DeleteOne => Ok((Vec::new(), Vec::new())),
+        Freeing::Delete {
+            rooted: named_rooted,
+        } => {
+            let root = std::fs::read_link(worktree.join(".shikumi").join("roots").join("root"))
+                .map_err(|e| format!("reading the worktree's root: {e}"))?;
+            let root = StoreDir::default()
+                .parse(&root.to_string_lossy())
+                .map_err(|e| e.to_string())?;
+            let written = manifests(store, tops).await?;
+            let live = manifests(store, BTreeSet::from([root])).await?;
+            let dead: Vec<StorePath> = written.difference(&live).cloned().collect();
+            let named = dead_units
+                .cloned()
+                .chain(dead.iter().cloned())
+                .chain(rooted.iter().take(named_rooted as usize).cloned())
+                .collect();
+            Ok((named, dead))
+        }
+    }
+}
+
+/// every manifest in the trees under `tops`, read from the store level by level. a manifest's
+/// references are units or manifests, and only manifests are walked.
+async fn manifests<T: StoreTransport>(
+    store: &T,
+    tops: BTreeSet<StorePath>,
+) -> Result<BTreeSet<StorePath>, String> {
+    let mut found = BTreeSet::new();
+    let mut level: Vec<StorePath> = tops.into_iter().collect();
+    while !level.is_empty() {
+        let infos = store
+            .query_path_info(&level)
+            .await
+            .map_err(|e| format!("reading the manifests: {e}"))?;
+        level = Vec::new();
+        for info in infos {
+            if found.insert(info.path) {
+                level.extend(
+                    info.references
+                        .into_iter()
+                        .filter(|r| r.name() == "shikumi-roots" && !found.contains(r)),
+                );
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn nix(
+    cli: &CliStore,
+    settings: crate::record::NixSettings,
+    trust: Trust,
+) -> Result<NixImplementation, String> {
+    // a record from anywhere but the measurement VM can't exist, since the commands refuse to run
+    // elsewhere.
+    crate::nix::implementation(
+        cli.implementation(),
+        NixEnvironment::VirtualMachine,
+        settings,
+        trust,
+    )
+}
+
+fn candidate(collection: &Collection) -> Result<Candidate, String> {
+    let (name, named) = match collection.freeing {
+        Freeing::Collect => ("nix-store-gc", String::new()),
+        Freeing::Delete { rooted } => ("nix-store-delete", format!(" rooted-candidates={rooted}")),
+        Freeing::DeleteOne => ("nix-store-delete", " one-path".to_owned()),
+    };
+    Ok(Candidate {
+        name: Identifier::new(name).map_err(|e| e.to_string())?,
+        version: Text::new(format!(
+            "shikumi-bench {} builds={} keep={}{named}",
+            env!("CARGO_PKG_VERSION"),
+            collection.builds,
+            collection.keep
+        ))
+        .map_err(|e| e.to_string())?,
+        mechanism: Mechanism::Store,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use shikumi_transport::MemoryStore;
+
+    use super::*;
+
+    fn collection(freeing: Freeing) -> Collection {
+        Collection {
+            units: NonZeroU32::new(400).unwrap(),
+            builds: NonZeroU32::new(4).unwrap(),
+            keep: NonZeroUsize::new(2).unwrap(),
+            iterations: 1,
+            machine: crate::measure::machine(None).unwrap(),
+            unrooted: false,
+            freeing,
+        }
+    }
+
+    // a one-path delete measures the call's fixed cost only if its one path is the same work on
+    // every implementation: CppNix and Determinate keep a candidate whose referrer wasn't named,
+    // and Lix deletes the referrer too. so the path it names has no referrer at all.
+    #[test]
+    fn the_one_path_candidate_has_no_referrer() {
+        let store = MemoryStore::default();
+        let worktree = tempfile::tempdir().unwrap();
+        let prepared = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(prepare(
+                &store,
+                &StoreDir::default(),
+                worktree.path(),
+                &collection(Freeing::DeleteOne),
+                "one",
+                400,
+            ))
+            .unwrap();
+        assert_eq!(prepared.named.len(), 1);
+        let named = &prepared.named[0];
+        assert!(store.holds(named) && !prepared.rooted.contains(named));
+        let referrers = store.referrers(named);
+        assert!(
+            referrers.is_empty(),
+            "the one-path candidate is referred to by {referrers:?}, so it isn't the same work everywhere"
+        );
+    }
+}

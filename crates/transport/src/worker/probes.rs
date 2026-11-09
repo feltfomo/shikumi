@@ -6,8 +6,9 @@ use std::path::Path;
 
 use shikumi_derivation::{StoreDerivation, StorePath};
 
-use super::{WorkerStore, absolute, result_line};
+use super::{WorkerStore, result_line};
 use crate::TransportError;
+use crate::links::absolute;
 
 const BUILD_DERIVATION: u64 = 36;
 const ADD_PERM_ROOT: u64 = 47;

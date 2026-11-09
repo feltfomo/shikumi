@@ -1,7 +1,7 @@
 [package]
 name = "shikumi-outputs"
 version = "0.1.0"
-description = "What the core does with built outputs: re-addresses them for early cutoff and roots them against garbage collection"
+description = "What the core does with built outputs: re-addresses them for early cutoff, roots them in generations and evicts the unused"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
@@ -10,8 +10,14 @@ repository.workspace = true
 
 [dependencies]
 shikumi-derivation.workspace = true
+shikumi-parallel.workspace = true
+shikumi-state.workspace = true
 shikumi-transport.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+shikumi-transport = { workspace = true, features = ["memory"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

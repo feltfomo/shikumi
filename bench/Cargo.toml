@@ -15,8 +15,13 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+shikumi-derivation.workspace = true
+shikumi-outputs.workspace = true
+shikumi-transport.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
+shikumi-transport = { workspace = true, features = ["memory"] }
 tempfile.workspace = true
 
 [lints]

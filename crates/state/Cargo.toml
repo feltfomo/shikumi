@@ -1,0 +1,20 @@
+[package]
+name = "shikumi-state"
+version = "0.1.0"
+description = "The per-user state database every Shikumi command reads and writes through"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+shikumi-derivation.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

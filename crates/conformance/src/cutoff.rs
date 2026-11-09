@@ -13,6 +13,7 @@ use shikumi_derivation::{
     StorePath,
 };
 use shikumi_outputs::{ReaddressError, output_address, readdress};
+use shikumi_state::{Database, OutputRecord, Provenance, Redistribution};
 use shikumi_transport::{BuildTarget, PathInfo, StoreTransport};
 use tokio::io::AsyncReadExt;
 
@@ -88,6 +89,7 @@ fn validity(valid: bool) -> &'static str {
 struct Feed<'a, T> {
     store: &'a T,
     dir: &'a StoreDir,
+    database: &'a Database,
     readdressing: bool,
 }
 
@@ -109,10 +111,17 @@ impl<T: StoreTransport> Feed<'_, T> {
             report.push(case, check, expected, "not re-addressed");
             return Ok(output.clone());
         }
-        let readdressed = readdress(self.store, self.dir, std::slice::from_ref(output))
-            .await
-            .map_err(HarnessError::Readdress)?
-            .remove(0);
+        // the daemon built it in its sandbox, so it's recorded built, as its producer would.
+        record_built(self.database, std::slice::from_ref(&info)).await?;
+        let readdressed = readdress(
+            self.store,
+            self.dir,
+            self.database,
+            std::slice::from_ref(output),
+        )
+        .await
+        .map_err(HarnessError::Readdress)?
+        .remove(0);
         report.push(
             case,
             check,
@@ -132,8 +141,41 @@ impl<T: StoreTransport> Feed<'_, T> {
             joined(self.dir, &info.references),
             joined(self.dir, &registered.references),
         );
-        Ok(readdressed.address.path().clone())
+        let address = readdressed.address.path().clone();
+        let carried = {
+            let address = address.clone();
+            self.database
+                .read_blocking(move |read| read.outputs(std::slice::from_ref(&address)))
+                .await?
+        };
+        report.push(
+            case,
+            format!("{check}: provenance recorded for the address"),
+            "built",
+            match carried.get(&address).map(|record| record.provenance) {
+                Some(Provenance::Built) => "built",
+                Some(Provenance::Asserted) => "asserted",
+                None => "unrecorded",
+            },
+        );
+        Ok(address)
     }
+}
+
+/// records outputs the daemon built as built, with the NAR hashes it reports.
+async fn record_built(database: &Database, infos: &[PathInfo]) -> Result<(), HarnessError> {
+    let records: Vec<OutputRecord> = infos
+        .iter()
+        .map(|info| OutputRecord {
+            path: info.path.clone(),
+            provenance: Provenance::Built,
+            nar_hash: info.nar_hash,
+            redistribution: Redistribution::Allowed,
+        })
+        .collect();
+    Ok(database
+        .write_blocking(move |write| write.record_outputs(&records))
+        .await?)
 }
 
 async fn path_info<T: StoreTransport>(
@@ -164,6 +206,7 @@ pub(crate) async fn run<T: StoreTransport>(
     dir: &StoreDir,
     system: &str,
     salt: &Salt,
+    database: &Database,
     readdressing: bool,
     report: &mut Report,
 ) -> Result<(), HarnessError> {
@@ -174,6 +217,7 @@ pub(crate) async fn run<T: StoreTransport>(
     let feed = Feed {
         store,
         dir,
+        database,
         readdressing,
     };
 
@@ -320,6 +364,7 @@ pub(crate) async fn self_reference<T: StoreTransport>(
     dir: &StoreDir,
     system: &str,
     salt: &Salt,
+    database: &Database,
     report: &mut Report,
 ) -> Result<(), HarnessError> {
     const CASE: &str = "readdress-self-reference";
@@ -358,7 +403,9 @@ pub(crate) async fn self_reference<T: StoreTransport>(
     // checking the rest would leave its address registered.
     let plain_info = path_info(store, &plain).await?;
     let plain_address = output_address(dir, &plain_info)?;
-    let observed = match readdress(store, dir, &[plain.clone(), built.clone()]).await {
+    // both are recorded, so the refusal can only be the self-reference.
+    record_built(database, &[plain_info, reported.clone()]).await?;
+    let observed = match readdress(store, dir, database, &[plain.clone(), built.clone()]).await {
         Err(ReaddressError::SelfReference(outputs)) => {
             let error = ReaddressError::SelfReference(outputs.clone());
             eprintln!("{CASE}: refused as it should be: {error}");

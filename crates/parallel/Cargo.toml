@@ -1,0 +1,16 @@
+[package]
+name = "shikumi-parallel"
+version = "0.1.0"
+description = "The process's one data-parallel pool, which Shikumi's CPU-bound batch work runs on"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rayon.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

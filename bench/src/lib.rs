@@ -5,8 +5,10 @@ pub mod baseline;
 pub mod contract;
 pub mod fixture;
 pub mod measure;
+pub mod nix;
 pub mod record;
 pub mod steps;
+pub mod store;
 
 mod rng;
 

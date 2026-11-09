@@ -1,0 +1,190 @@
+//! the database's schema and the migrations between its versions. the version is SQLite's
+//! `user_version`, which lives in the file's header and changes inside a transaction like any
+//! other write.
+//!
+//! a migration, once released, never changes: a database somewhere was made by it. a newer schema
+//! is a new migration appended to [`MIGRATIONS`], and the fixture under `tests/` holds a database
+//! at an older version so the path from it is tested.
+
+use std::path::Path;
+
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::StateError;
+use crate::database::failure;
+
+/// each entry takes the schema from the version before it to its own, which is its index plus one.
+const MIGRATIONS: &[&str] = &[
+    // provenance: one row per output Shikumi produced or reused, with the NAR hash it had then.
+    "CREATE TABLE outputs (
+        path TEXT PRIMARY KEY NOT NULL,
+        provenance INTEGER NOT NULL CHECK (provenance IN (0, 1)),
+        nar_hash BLOB NOT NULL CHECK (length(nar_hash) = 32)
+    ) STRICT, WITHOUT ROWID;",
+    // the non-redistributable mark beside provenance, and the warm manifest's last-used times.
+    // nothing could be marked before, so every older row is redistributable.
+    "ALTER TABLE outputs ADD COLUMN redistributable INTEGER NOT NULL DEFAULT 1
+        CHECK (redistributable IN (0, 1));
+    CREATE TABLE warm (
+        path TEXT PRIMARY KEY NOT NULL,
+        last_used_ms INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX warm_by_last_use ON warm (last_used_ms);",
+];
+
+/// the schema version this build of Shikumi writes.
+pub(crate) const VERSION: i64 = MIGRATIONS.len() as i64;
+
+/// brings the database up to [`VERSION`]. the version is read first without a lock, so opening a
+/// current database costs no write. an older one is migrated under the write lock and its version
+/// read again there, so two commands opening it at once migrate it once.
+pub(crate) fn migrate(connection: &mut Connection, path: &Path) -> Result<(), StateError> {
+    if version(connection, path)? == VERSION {
+        return Ok(());
+    }
+    migrate_to(connection, path, VERSION)
+}
+
+pub(crate) fn migrate_to(
+    connection: &mut Connection,
+    path: &Path,
+    target: i64,
+) -> Result<(), StateError> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(failure(path, "start a migration"))?;
+    let found = version(&transaction, path)?;
+    if found > VERSION {
+        return Err(StateError::Newer {
+            path: path.to_owned(),
+            version: found,
+            known: VERSION,
+        });
+    }
+    if found >= target {
+        return Ok(());
+    }
+    let from = usize::try_from(found).map_err(|_| StateError::Row {
+        path: path.to_owned(),
+        detail: format!("its schema version is {found}"),
+    })?;
+    let to = usize::try_from(target).expect("a target is a known version");
+    for migration in &MIGRATIONS[from..to] {
+        transaction
+            .execute_batch(migration)
+            .map_err(failure(path, "migrate its schema"))?;
+    }
+    transaction
+        .pragma_update(None, "user_version", target)
+        .map_err(failure(path, "record its schema version"))?;
+    transaction
+        .commit()
+        .map_err(failure(path, "commit a migration"))
+}
+
+fn version(connection: &Connection, path: &Path) -> Result<i64, StateError> {
+    connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(failure(path, "read its schema version"))
+}
+
+#[cfg(test)]
+mod tests {
+    use shikumi_derivation::{Sha256, StorePath};
+
+    use super::*;
+    use crate::{Database, OutputRecord, Provenance, Redistribution};
+
+    /// a database at schema version 1, as the first release of the schema wrote it, holding one
+    /// asserted and one built output. it's tracked, never regenerated: a test that rebuilt it
+    /// from today's code couldn't catch a change to the old migration.
+    const V1: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/v1.sqlite");
+
+    fn path(base: &str) -> StorePath {
+        StorePath::from_base_name(base).unwrap()
+    }
+
+    fn schema_of(connection: &Connection) -> Vec<String> {
+        let mut statement = connection
+            .prepare("SELECT sql FROM sqlite_master ORDER BY name")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_version_one_database_opens_migrated_with_its_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let copy = directory.path().join("state.sqlite");
+        std::fs::copy(V1, &copy).unwrap();
+        let database = Database::open(&copy).unwrap();
+
+        let asserted = path("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-asserted");
+        let built = path("1mdqa9w1p6cmli6976v4wi0sw9r4p5pr-built");
+        let found = database
+            .read(|read| read.outputs(&[asserted.clone(), built.clone()]))
+            .unwrap();
+        assert_eq!(
+            found[&asserted],
+            OutputRecord {
+                path: asserted.clone(),
+                provenance: Provenance::Asserted,
+                nar_hash: Sha256::from_bytes([1; 32]),
+                redistribution: Redistribution::Allowed,
+            }
+        );
+        assert_eq!(found[&built].provenance, Provenance::Built);
+        assert_eq!(found[&built].redistribution, Redistribution::Allowed);
+
+        // what version 2 added works on the migrated file: the mark and the warm table.
+        database
+            .write(|write| {
+                write.record_outputs(&[OutputRecord {
+                    redistribution: Redistribution::Forbidden,
+                    ..found[&built].clone()
+                }])?;
+                write.touch_warm(std::slice::from_ref(&built), 10)
+            })
+            .unwrap();
+        let (marked, warm) = database
+            .read(|read| Ok((read.outputs(std::slice::from_ref(&built))?, read.warm()?)))
+            .unwrap();
+        assert_eq!(marked[&built].redistribution, Redistribution::Forbidden);
+        assert_eq!(warm, vec![(built, 10)]);
+        let connection = Connection::open(&copy).unwrap();
+        assert_eq!(version(&connection, &copy).unwrap(), VERSION);
+    }
+
+    // a released migration never changes, because databases made by it exist. the fixture is
+    // what migration 1 made, so this fails when someone edits it instead of appending one.
+    #[test]
+    fn the_first_migration_still_makes_the_fixtures_schema() {
+        let directory = tempfile::tempdir().unwrap();
+        let fresh = directory.path().join("fresh.sqlite");
+        let mut connection = Connection::open(&fresh).unwrap();
+        migrate_to(&mut connection, &fresh, 1).unwrap();
+        let fixture =
+            Connection::open_with_flags(V1, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(schema_of(&connection), schema_of(&fixture));
+        assert_eq!(version(&fixture, Path::new(V1)).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_database_from_a_newer_shikumi_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("state.sqlite");
+        Database::open(&file).unwrap();
+        Connection::open(&file)
+            .unwrap()
+            .pragma_update(None, "user_version", VERSION + 1)
+            .unwrap();
+        let error = Database::open(&file).unwrap_err();
+        assert!(
+            matches!(error, StateError::Newer { version, known, .. } if version == VERSION + 1 && known == VERSION),
+            "{error}"
+        );
+    }
+}
