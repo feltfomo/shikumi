@@ -261,6 +261,7 @@ pub(crate) async fn engine<T: StoreTransport + Send + Sync + 'static>(
             slots: NonZeroUsize::new(4).expect("four isn't zero"),
             choice,
             queued: shikumi_engine::QUEUED,
+            sessions: None,
         },
     )
     .await

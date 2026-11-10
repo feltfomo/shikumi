@@ -11,6 +11,9 @@
   conformance,
   # the static busybox the engine's cases run in both executors.
   testBusybox,
+  # the toolchain `shikumi build` builds with, which the Rust backend's case builds a workspace
+  # with in both executors.
+  rustToolchain,
   # extra harness arguments for every run, such as `[ "--perturb" "no-inputs" ]` or
   # `[ "--remove" "readdressing" ]`, to show the checks fail when a computation drifts or a step
   # is left out.
@@ -42,6 +45,7 @@ let
         exec ${lib.getExe conformance} --work-dir "$HOME" \
           --transport "$transport" --ssh alice@localhost --collect-garbage \
           --busybox ${lib.getExe' testBusybox "busybox"} --rustc ${rustc} \
+          --rust-toolchain ${rustToolchain} \
           --expect ${lib.escapeShellArg "${family} ${package.version}"} \
           ${lib.escapeShellArgs extraArgs} \
           > "$HOME/report-$transport.txt" 2> "$HOME/stderr-$transport.txt"
@@ -76,6 +80,7 @@ let
         # by this.
         system.extraDependencies = [
           testBusybox
+          rustToolchain
           sshSetup
           rustc
           run

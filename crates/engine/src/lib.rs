@@ -18,6 +18,7 @@ mod jobserver;
 mod owned;
 mod plan;
 mod schedule;
+mod warm;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -35,7 +36,7 @@ use shikumi_trace::{Outcome, Trace};
 use shikumi_transport::{StoreTransport, TransportError};
 use tokio::sync::Semaphore;
 
-pub use plan::{Pair, Plan, Unit};
+pub use plan::{Pair, Plan, Unit, Warm};
 pub use shikumi_state::Confirmation;
 
 use crate::closure::Closures;
@@ -65,6 +66,10 @@ pub struct Config {
     /// a unit whose output doesn't fit waits, holding its slot, until the store has taken earlier
     /// ones, so a slow store slows the build instead of filling memory. [`QUEUED`] suits a build.
     pub queued: NonZeroUsize,
+    /// the worktree's directory for its own warm sessions, one per key, which the owned sandbox
+    /// seeds from first and keeps each finished run's in. without one, a run seeds only from a
+    /// store snapshot and keeps nothing locally.
+    pub sessions: Option<PathBuf>,
 }
 
 /// the owned outputs' NAR bytes a build keeps waiting for the store unless its config says
@@ -104,6 +109,11 @@ pub enum EngineError {
         unit: String,
         detail: String,
     },
+    /// a build that failed, with what went wrong with its warm state on the way.
+    Warned {
+        error: Box<EngineError>,
+        warnings: Vec<String>,
+    },
 }
 
 impl fmt::Display for EngineError {
@@ -117,6 +127,13 @@ impl fmt::Display for EngineError {
             Self::Sandbox(error) => error.fmt(f),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Unit { unit, detail } => write!(f, "unit {unit}: {detail}"),
+            Self::Warned { error, warnings } => {
+                write!(f, "{error}")?;
+                for warning in warnings {
+                    write!(f, "\nwarm state: {warning}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -174,18 +191,42 @@ pub struct Produced {
     pub sent: u64,
 }
 
-/// a finished build: each unit's output, in plan order, and the hold, the transport's own, that
-/// keeps every output valid until the caller drops it, once it has rooted them.
+/// a finished build: each unit's output, in plan order, the warm state's store snapshots it
+/// published, and the hold, the transport's own, that keeps all of them valid until the caller
+/// drops it, once it has rooted them.
 #[derive(Debug)]
 pub struct Built<H> {
     pub units: Vec<Produced>,
+    pub snapshots: BTreeSet<StorePath>,
+    /// what the build's runs were seeded from.
+    pub seeds: Seeds,
+    /// how many work products the runs' finished sessions kept from their seeds rather than made
+    /// again, which is what shows a seed was used, not only given.
+    pub reused: usize,
+    /// what went wrong with warm state, which is a cache: it costs speed and never fails a build.
+    pub warnings: Vec<String>,
     pub hold: H,
 }
 
+/// how many of a build's runs started from each kind of seed; the rest started empty.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Seeds {
+    /// the worktree's own latest session for the unit's key.
+    pub own: usize,
+    /// a copy of it, for a run that leaves no session in its place.
+    pub own_copy: usize,
+    /// the store snapshot recorded for the key.
+    pub snapshot: usize,
+}
+
 impl<H> Built<H> {
-    /// every unit's output, for a root generation.
+    /// every unit's output and every snapshot the build published, for a root generation.
     pub fn outputs(&self) -> BTreeSet<StorePath> {
-        self.units.iter().map(|unit| unit.output.clone()).collect()
+        self.units
+            .iter()
+            .map(|unit| unit.output.clone())
+            .chain(self.snapshots.iter().cloned())
+            .collect()
     }
 }
 
@@ -245,7 +286,11 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
                 let sandbox = Sandbox::new(root);
                 match sandbox.probe().await {
                     Availability::Available => (
-                        Some(Owned::new(sandbox, config.work_dir.join("staging"))),
+                        Some(Owned::new(
+                            sandbox,
+                            config.work_dir.join("staging"),
+                            warm::WarmStore::new(config.sessions, config.work_dir.join("warm")),
+                        )),
                         None,
                     ),
                     Availability::Unavailable(cause) => (None, Some(Fallback(cause))),

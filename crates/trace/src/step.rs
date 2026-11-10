@@ -70,8 +70,8 @@ steps! {
     Compile,
     /// running a linker, from exec to exit.
     Link,
-    /// a unit's warm incremental state outside the compile: recording the session it starts
-    /// from, counting what rustc reused, and canonicalizing the rlib an incremental build writes.
+    /// a unit's warm incremental state outside the compile: seeding the session it starts from
+    /// and checking it, then keeping or publishing the one it leaves.
     IncrementalState,
     /// fetching paths from a binary cache into the store.
     Substitution,

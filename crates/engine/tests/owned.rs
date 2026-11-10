@@ -144,6 +144,7 @@ impl World {
                 slots,
                 choice: Choice::Edit,
                 queued,
+                sessions: None,
             },
         )
         .await
@@ -533,6 +534,7 @@ fn engine_and_print() {
                 slots: NonZeroUsize::MIN,
                 choice: Choice::Edit,
                 queued: shikumi_engine::QUEUED,
+                sessions: None,
             },
         )
         .await
@@ -817,5 +819,65 @@ fn dropping_a_build_after_its_metadata_is_released_stops_the_fused_process() {
         .expect("the dropped build's fused process kept its slot")
         .unwrap();
         assert_all_gone(&marker);
+    });
+}
+
+// an index entry naming a built output the store has since collected says nothing about what the
+// unit gives now: the unit runs, and its new output, asserted, takes the entry's place, where
+// otherwise the entry would stay on the lost output and the unit would run on every build.
+#[test]
+fn an_entry_whose_built_output_was_collected_gives_way_to_the_next_run() {
+    let world = World::new();
+    // a unit whose bytes differ on every run, as one that isn't reproducible gives.
+    let plan = Arc::new(Shells::new(&[("unit", &[], "echo $$ $RANDOM > $out")]));
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let first = engine
+            .build(plan.clone(), &Arc::new(Trace::start()))
+            .await
+            .unwrap();
+        let lost = first.units[0].output.clone();
+        drop(first);
+        // a derivation built the same bytes, so the record moved to built; then they're collected.
+        let found = lost.clone();
+        let mut record = world
+            .database
+            .read_blocking(move |read| read.outputs(std::slice::from_ref(&found)))
+            .await
+            .unwrap()
+            .remove(&lost)
+            .unwrap();
+        record.facts.provenance = Provenance::Built;
+        world
+            .database
+            .write_blocking(move |write| write.record_outputs(&[record]))
+            .await
+            .unwrap();
+        world.store.remove(&lost);
+        let second = engine
+            .build(plan.clone(), &Arc::new(Trace::start()))
+            .await
+            .unwrap();
+        let now = second.units[0].output.clone();
+        assert_ne!(now, lost);
+        drop(second);
+        let drv = plan
+            .action(0, &[])
+            .unwrap()
+            .derivation(&StoreDir::default())
+            .unwrap()
+            .path()
+            .clone();
+        let looked_up = drv.clone();
+        let indexed = world
+            .database
+            .read_blocking(move |read| read.actions(std::slice::from_ref(&looked_up)))
+            .await
+            .unwrap();
+        assert_eq!(
+            indexed.get(&drv),
+            Some(&now),
+            "the index stayed on a collected output, so the unit would run on every build"
+        );
     });
 }

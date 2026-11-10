@@ -30,6 +30,7 @@ use shikumi_transport::StoreTransport;
 use tokio::sync::oneshot;
 
 use crate::jobserver::{self, Jobserver};
+use crate::warm::{WarmDir, WarmStore};
 use crate::{Core, EngineError};
 
 /// the device nodes a builder gets.
@@ -44,6 +45,8 @@ pub(crate) struct Owned {
     /// what every run is given whatever its unit: the builder's `/etc` files and the devices.
     files: Vec<(PathBuf, Vec<u8>)>,
     devices: Vec<Bind>,
+    /// where units' warm directories come from and go to.
+    pub(crate) warm: WarmStore,
 }
 
 /// one unit as the owned sandbox runs it.
@@ -53,6 +56,12 @@ pub(crate) struct Running<'a> {
     pub(crate) drv: &'a StoreDerivation,
     /// how many units read its output directly.
     pub(crate) dependents: usize,
+    /// the warm directory the program keeps, bound at its fixed path, if it keeps one.
+    pub(crate) warm: Option<&'a WarmDir>,
+    /// the program's output path, the derivation's own.
+    pub(crate) out: String,
+    /// the program's whole environment.
+    pub(crate) env: std::collections::BTreeMap<String, String>,
 }
 
 /// what a fused pair's codegen unit hands its metadata unit.
@@ -88,10 +97,11 @@ pub(crate) struct Staged {
 }
 
 impl Owned {
-    pub(crate) fn new(sandbox: Sandbox, staging: PathBuf) -> Self {
+    pub(crate) fn new(sandbox: Sandbox, staging: PathBuf, warm: WarmStore) -> Self {
         Self {
             sandbox,
             staging,
+            warm,
             next: AtomicU64::new(0),
             files: builder::files()
                 .into_iter()
@@ -191,6 +201,19 @@ impl Staging {
             }
         }
         lease
+    }
+
+    /// where each of `paths` that's staged is on disk now. a unit's inputs are held by its own
+    /// lease while it runs, so their directories stay while it reads them.
+    pub(crate) fn located(&self, paths: &[StorePath]) -> HashMap<StorePath, PathBuf> {
+        let state = self.lock();
+        paths
+            .iter()
+            .filter_map(|path| {
+                let run = state.runs.get(state.outputs.get(path)?)?;
+                Some((path.clone(), run.output.clone()?))
+            })
+            .collect()
     }
 
     /// leases whichever of `paths` are staged, returning where each is.
@@ -296,17 +319,23 @@ impl Drop for Staging {
     fn drop(&mut self) {
         let state = self.state.get_mut().expect("no panic holds the staging");
         let dirs: Vec<PathBuf> = state.runs.drain().map(|(_, run)| run.dir).collect();
-        if dirs.is_empty() {
-            return;
-        }
-        // only a build that failed or was dropped leaves directories behind. removing them is
-        // blocking I/O, so it goes to the blocking pool, where it runs to its end on its own; with
-        // no runtime left, as at exit, it runs here.
-        let remove = move || remove_dirs(&dirs);
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(remove)),
-            Err(_) => remove(),
-        }
+        // only a build that failed or was dropped leaves directories behind.
+        remove_detached(dirs);
+    }
+}
+
+/// removes scratch directories that something dropped still owned, where nothing is left to await
+/// the removal: it's blocking I/O, so it goes to the blocking pool and runs to its end on its own,
+/// and with no runtime left, as at exit, it runs here. every path that finishes normally removes
+/// its directories with [`retire`] instead, which its caller awaits.
+pub(crate) fn remove_detached(dirs: Vec<PathBuf>) {
+    if dirs.is_empty() {
+        return;
+    }
+    let remove = move || remove_dirs(&dirs);
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(remove)),
+        Err(_) => remove(),
     }
 }
 
@@ -382,13 +411,15 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             action,
             drv,
             dependents,
+            warm,
+            out,
+            env,
         } = running;
         let dir = &self.dir;
         let path = drv
             .output(OUTPUT)
             .expect("an action's derivation has its one output")
             .clone();
-        let out = dir.display(&path);
         let closure = self
             .closures
             .of(self.store.as_ref(), action.inputs(), trace, unit)
@@ -425,17 +456,21 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             target: PathBuf::from(jobserver::IN_SANDBOX),
             writable: true,
         });
+        // the warm directory is the run's own, so the program may write it as it likes; it's
+        // under the working directory, which the sandbox makes before binding into it.
+        if let Some(warm) = warm {
+            binds.push(Bind {
+                source: warm.session(),
+                target: warm.warm.at.clone(),
+                writable: true,
+            });
+        }
         let spec = Spec {
             program: PathBuf::from(action.program().absolute(dir)),
             arg0: OsString::from(action.program().arg0()),
             args: action.args(&out).into_iter().map(OsString::from).collect(),
-            // the jobserver is the one thing a program here is told that a daemon's builder isn't:
-            // which tokens its threads count against. it changes how fast a program runs, never
-            // what it writes.
-            env: action
-                .environment(dir, &out, self.cores)
+            env: env
                 .into_iter()
-                .chain([("CARGO_MAKEFLAGS".to_owned(), Jobserver::makeflags())])
                 .map(|(name, value)| (OsString::from(name), OsString::from(value)))
                 .collect(),
             binds,
@@ -534,6 +569,19 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         }
     }
 
+    /// the environment a program runs with in the owned sandbox. the jobserver is the one thing a
+    /// program here is told that a daemon's builder isn't: which tokens its threads count against.
+    /// it changes how fast a program runs, never what it writes.
+    pub(crate) fn owned_env(
+        &self,
+        action: &Action,
+        out: &str,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut env = action.environment(&self.dir, out, self.cores);
+        env.insert("CARGO_MAKEFLAGS".to_owned(), Jobserver::makeflags());
+        env
+    }
+
     /// takes a released run directory as `running`'s output: the released file, alone in a
     /// directory at the unit's own output path, addressed and staged as if the unit had run.
     pub(crate) async fn adopt(
@@ -549,6 +597,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             action,
             drv,
             dependents,
+            ..
         } = running;
         let path = drv
             .output(OUTPUT)

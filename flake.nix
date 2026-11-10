@@ -109,21 +109,25 @@
             '';
 
           # what `shikumi build` and the Rust backend's tests build with: each tool linked by the
-          # name `TOOLCHAIN_LINKS` in crates/rust gives it, and the references of everything they
-          # reach, which a test's store held in memory has to know to bind a unit's closure into
-          # the owned sandbox.
+          # name `TOOLCHAIN_LINKS` and `WILD_LINK` in crates/rust give it, and the references of
+          # everything they reach, which a test's store held in memory has to know to bind a
+          # unit's closure into the owned sandbox.
           rustToolchain =
             let
-              tools = with pkgs; {
-                rustc = rustc.unwrapped;
-                inherit (stdenv) cc;
-                bintools = stdenv.cc.bintools;
-                builder = rustBuilder;
-                curl = curl.bin;
-                tar = gnutar;
-                rust-src = rustPlatform.rustLibSrc;
-                inherit cacert gzip cargo;
-              };
+              tools =
+                (with pkgs; {
+                  rustc = rustc.unwrapped;
+                  inherit (stdenv) cc;
+                  bintools = stdenv.cc.bintools;
+                  builder = rustBuilder;
+                  curl = curl.bin;
+                  tar = gnutar;
+                  rust-src = rustPlatform.rustLibSrc;
+                  inherit cacert gzip cargo;
+                })
+                # the bintools wrapper's `wild`, which sets the dynamic linker as the wrapped `ld`
+                # does, so a binary it links runs on the store's glibc. wild links for Linux alone.
+                // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit (pkgs) wild; };
             in
             pkgs.runCommand "shikumi-rust-toolchain"
               {
@@ -260,7 +264,14 @@
           # the system string decides, not `pkgs.stdenv`, so listing the checks forces no package set.
           checks =
             lib.optionalAttrs (lib.hasSuffix "-linux" system) (
-              import ./nix/conformance.nix { inherit pkgs conformance testBusybox; }
+              import ./nix/conformance.nix {
+                inherit
+                  pkgs
+                  conformance
+                  testBusybox
+                  rustToolchain
+                  ;
+              }
             )
             // import ./nix/declarations-checks.nix {
               inherit pkgs shikumi nixpkgs;

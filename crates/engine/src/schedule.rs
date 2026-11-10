@@ -6,17 +6,18 @@
 //! its own once its own inputs have outputs, never by graph level: a unit the walk made from the
 //! inputs it now has takes the walk's lookup, and any other looks itself up, since an input it
 //! waited for may have given the bytes it had before. the adder takes the owned sandbox's outputs
-//! to the store beside the run, within the build's room for waiting outputs. what each part costs
+//! to the store beside the run, within the build's room for waiting outputs, and what a finished
+//! run left warm is kept and published beside both, so no unit waits for it. what each part costs
 //! is in docs/explanation/architecture.md, under Scale.
 //! a pair's two units in the owned sandbox are a case of the run, described with the executors in
 //! docs/explanation/architecture.md, under Execution.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use shikumi_action::{Action, Family};
-use shikumi_derivation::{StoreDerivation, StoreDir, StorePath};
+use shikumi_derivation::{StoreDerivation, StoreDir, StoreName, StorePath};
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_state::{Facts, OutputRecord, Provenance, Redistribution};
 use shikumi_trace::{Outcome, Run, Step, Trace, UnitName, monotonic_ns};
@@ -27,7 +28,7 @@ use tokio::task::JoinSet;
 use crate::jobserver::Jobserver;
 use crate::owned::{Handoff, Release, Running, Staged, Staging, retire};
 use crate::plan::Graph;
-use crate::{Built, Core, EngineError, Plan, Produced};
+use crate::{Built, Core, EngineError, Plan, Produced, Seeds};
 
 /// an owned unit's output on its way to the store.
 struct Adding {
@@ -79,6 +80,19 @@ struct Build<T: StoreTransport, P> {
     room: Arc<Semaphore>,
     /// the owned sandbox's pool of tokens for this build, made with it and gone with it.
     jobserver: Option<Jobserver>,
+    /// whether each unit is a pair's metadata unit, whose program run alone stops part way and
+    /// leaves no warm state to keep.
+    metadata: Arc<[bool]>,
+    /// keeping and publishing what finished runs left warm, beside the rest of the build and
+    /// joined before it returns, so no unit waits for it. it holds a task per unit that ran with
+    /// warm state at most, and each waits for the warm store's room to publish.
+    warming: Mutex<JoinSet<Option<StorePath>>>,
+    /// what went wrong with warm state, reported with the build rather than failing it.
+    warnings: Mutex<Vec<String>>,
+    /// warm directories runs couldn't finish where they stood, given back before the build returns.
+    leftovers: Arc<crate::warm::Leftovers>,
+    /// what the build's runs were seeded from, and what they reused.
+    counts: crate::warm::Counts,
 }
 
 /// the most owned outputs waiting for the adder at once, however small.
@@ -164,8 +178,20 @@ where
         })?),
         None => None,
     };
+    let mut metadata = vec![false; units.len()];
+    for pair in plan.pairs() {
+        metadata[pair.metadata] = true;
+    }
     let shared = Arc::new(Build {
         core: core.clone(),
+        metadata: metadata.into(),
+        warming: Mutex::new(JoinSet::new()),
+        warnings: Mutex::new(Vec::new()),
+        leftovers: match &core.owned {
+            Some(owned) => crate::warm::Leftovers::new(&owned.warm),
+            None => crate::warm::Leftovers::none(),
+        },
+        counts: crate::warm::Counts::default(),
         plan,
         names,
         dependents: graph.dependents.iter().map(Vec::len).collect(),
@@ -175,18 +201,73 @@ where
         room: Arc::new(Semaphore::new(core.queued as usize)),
         jobserver,
     });
-    let (mut done, sent) = tokio::try_join!(
+    let built = tokio::try_join!(
         run(&shared, &graph, done, walked, ends, adds),
         add(&shared, pending)
-    )?;
+    );
+    // the build's warm work is joined, and what it left given back, however the units ended: a
+    // failed build's keeps and publishes finish before it returns, and its warnings go with its
+    // error.
+    let mut warming = std::mem::take(
+        &mut *shared
+            .warming
+            .lock()
+            .expect("no panic holds the build's warming"),
+    );
+    let mut snapshots = BTreeSet::new();
+    while let Some(joined) = warming.join_next().await {
+        match joined {
+            Ok(published) => snapshots.extend(published),
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => {
+                unreachable!("warming is aborted only when the build is dropped: {error}")
+            }
+        }
+    }
+    shared.leftovers.give_back(&shared.warnings).await;
+    if let Some(owned) = &core.owned
+        && let Err(error) = owned.warm.tidy().await
+    {
+        shared
+            .warnings
+            .lock()
+            .expect("no panic holds the build's warnings")
+            .push(format!("tidying the worktree's sessions: {error}"));
+    }
+    let Build {
+        hold,
+        warnings,
+        counts,
+        ..
+    } = Arc::into_inner(shared).expect("every task of the build has finished");
+    let warnings = warnings
+        .into_inner()
+        .expect("no panic holds the build's warnings");
+    let (mut done, sent) = match built {
+        Ok(built) => built,
+        Err(error) if warnings.is_empty() => return Err(error),
+        Err(error) => {
+            return Err(EngineError::Warned {
+                error: Box::new(error),
+                warnings,
+            });
+        }
+    };
     for produced in done.iter_mut() {
         if let Some(sent) = sent.get(&produced.output) {
             produced.sent = *sent;
         }
     }
-    let Build { hold, .. } = Arc::into_inner(shared).expect("every task of the build has finished");
     Ok(Built {
         units: done,
+        snapshots,
+        warnings,
+        seeds: Seeds {
+            own: counts.own.into_inner(),
+            own_copy: counts.own_copy.into_inner(),
+            snapshot: counts.snapshot.into_inner(),
+        },
+        reused: counts.reused.into_inner(),
         hold: Arc::into_inner(hold).expect("every task that held paths has finished"),
     })
 }
@@ -351,7 +432,22 @@ where
                 unreachable!("a build's tasks are aborted only when it's dropped: {error}")
             }
         };
-        let produced = result?;
+        let produced = match result {
+            Ok(produced) => produced,
+            Err(error) => {
+                // every other unit is stopped and waited for, so what each held, warm state
+                // included, is back with the build before the failure returns.
+                tasks.abort_all();
+                while let Some(joined) = tasks.join_next().await {
+                    if let Err(error) = joined
+                        && error.is_panic()
+                    {
+                        std::panic::resume_unwind(error.into_panic());
+                    }
+                }
+                return Err(error);
+            }
+        };
         shared.trace.unit(&shared.names[unit], produced.outcome);
         done[unit] = Some(produced);
         for &dependent in &graph.dependents[unit] {
@@ -443,6 +539,13 @@ where
                     sent: 0,
                 });
             }
+            // the entry names an output the store has lost, so it says nothing about what the
+            // unit gives now; forgotten, it leaves room for whatever this run records, which an
+            // output recorded as built would otherwise keep from it.
+            let lost = (drv.path().clone(), output);
+            core.database
+                .write_blocking(move |write| write.forget_actions(&[lost]))
+                .await?;
         }
         let mut release = None;
         match end {
@@ -503,7 +606,9 @@ where
             .acquire()
             .await
             .expect("the build-slot semaphore is never closed");
-        let ran = self.execute(unit, &action, &drv, &adds, release).await;
+        let ran = self
+            .execute(unit, &inputs, &action, &drv, &adds, release)
+            .await;
         if ran.is_err() {
             self.trace.unit(
                 name,
@@ -517,8 +622,9 @@ where
 
     /// runs the unit in the build's executor; with `release`, as a fused pair's codegen unit.
     async fn execute(
-        &self,
+        self: &Arc<Self>,
         unit: usize,
+        inputs: &[StorePath],
         action: &Action,
         drv: &StoreDerivation,
         adds: &mpsc::Sender<Adding>,
@@ -529,18 +635,63 @@ where
         match &core.owned {
             Some(owned) => {
                 let fused = release.is_some();
-                let staged = core
+                let mut running = self.running(unit, action, drv);
+                // the backend may read the unit's inputs to say what its warm state is.
+                let wanted = {
+                    let (plan, inputs, action, env) = (
+                        self.plan.clone(),
+                        inputs.to_vec(),
+                        action.clone(),
+                        running.env.clone(),
+                    );
+                    let (staged, dir) = (self.staging.located(&inputs), core.dir.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let on_disk = |path: &StorePath| {
+                            staged
+                                .get(path)
+                                .cloned()
+                                .unwrap_or_else(|| PathBuf::from(dir.display(path)))
+                        };
+                        plan.warm(unit, &inputs, &action, &env, &on_disk)
+                    })
+                    .await
+                    .expect("a backend saying what a unit keeps warm doesn't panic")
+                };
+                let warm = match wanted {
+                    Some(warm) => {
+                        let context = self.warm_context(owned, name);
+                        core.seed(&context, warm, !self.metadata[unit]).await
+                    }
+                    None => None,
+                };
+                running.warm = warm.as_ref();
+                let ran = core
                     .run_owned(
                         owned,
                         &self.staging,
-                        self.running(unit, action, drv),
+                        running,
                         release,
                         self.jobserver
                             .as_ref()
                             .expect("a build in the owned sandbox has its pool"),
                         &self.trace,
                     )
-                    .await?;
+                    .await;
+                let staged = match (ran, warm) {
+                    (Ok(staged), Some(warm)) => {
+                        self.warm_later(unit, warm, action.name().clone());
+                        staged
+                    }
+                    (Ok(staged), None) => staged,
+                    (Err(error), warm) => {
+                        // a compile that failed finished no session, so the one it took is
+                        // still the worktree's latest.
+                        if let Some(warm) = warm {
+                            core.give_back(&self.warm_context(owned, name), warm).await;
+                        }
+                        return Err(error);
+                    }
+                };
                 let output = self.queue(staged, action, drv, adds).await;
                 Ok(Produced {
                     output,
@@ -580,12 +731,56 @@ where
         action: &'a Action,
         drv: &'a StoreDerivation,
     ) -> Running<'a> {
+        let out = self.core.dir.display(
+            drv.output(shikumi_action::OUTPUT)
+                .expect("an action's derivation has its one output"),
+        );
+        let env = self.core.owned_env(action, &out);
         Running {
             unit: &self.names[unit],
             action,
             drv,
             dependents: self.dependents[unit],
+            warm: None,
+            out,
+            env,
         }
+    }
+
+    /// what the owned sandbox's warm state works with for `unit` in this build.
+    fn warm_context<'a>(
+        &'a self,
+        owned: &'a crate::owned::Owned,
+        unit: &'a UnitName,
+    ) -> crate::warm::Context<'a, P, T::Hold> {
+        crate::warm::Context {
+            store: &owned.warm,
+            plan: &*self.plan,
+            hold: &*self.hold,
+            unit,
+            trace: &self.trace,
+            warnings: &self.warnings,
+            leftovers: &self.leftovers,
+            counts: &self.counts,
+        }
+    }
+
+    /// keeps and publishes what a finished run left warm, beside the rest of the build. the task
+    /// holds the build, which joins it before it returns.
+    fn warm_later(self: &Arc<Self>, unit: usize, warm: crate::warm::WarmDir, name: StoreName) {
+        let build = self.clone();
+        self.warming
+            .lock()
+            .expect("no panic holds the build's warming")
+            .spawn(async move {
+                let owned = build
+                    .core
+                    .owned
+                    .as_ref()
+                    .expect("only the owned sandbox runs with warm state");
+                let context = build.warm_context(owned, &build.names[unit]);
+                build.core.finish(&context, warm, &name).await
+            });
     }
 
     /// a fused pair's metadata unit, taking what its codegen unit's process released.

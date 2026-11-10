@@ -4,20 +4,37 @@
 //! docs/explanation/architecture.md, under Language backends.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use shikumi_action::{Action, Family, Piece, Program, Template, Work};
+use shikumi_action::{Action, Family, Piece, Program, Template, Work, builder::BUILD_DIR};
 use shikumi_derivation::{Sha256, StoreDir, StoreName, StorePath};
-use shikumi_engine::{Pair, Plan, Unit};
-use shikumi_rust_builder::{Command, Compile, Kind, RELEASED, RunBuildScript, SEPARATOR, Stage};
+use shikumi_engine::{Pair, Plan, Unit, Warm};
+use shikumi_rust_builder::{
+    Command, Compile, Kind, RELEASED, RunBuildScript, SEPARATOR, SOURCE, Stage,
+};
 
 use crate::metadata::{Metadata, Package};
 use crate::source::Source;
 use crate::unit_graph::{GraphUnit, Mode, Profile, TargetKind, UnitGraph};
 use crate::{BUILDER, Host, RustError, Toolchain};
 
-/// every Rust unit's output family: Cargo's dev profile, without incremental state.
-const FAMILY: &str = "rust-dev";
+shikumi_contract::closed_set! {
+    /// the output families a Rust unit builds in: Cargo's dev profile, with incremental state for
+    /// the packages Cargo keeps it for, and without it for every other. the two never confirm each
+    /// other, since a crate's hash covers its definitions' spans only with incremental state.
+    RustFamily {
+        Dev = "rust-dev": "Cargo's dev profile without incremental state: registry and git packages, and every package where seeding isn't supported",
+        DevIncremental = "rust-dev-incremental": "Cargo's dev profile with an incremental session: a path package's units on Linux, where seeding is supported",
+    }
+}
+
+/// where in a unit's working directory rustc keeps an incremental session: a fixed path, since
+/// rustc 1.99.0 hashes the working directory into a session and drops one made under another
+/// (`working_dir` is a tracked option, `rustc_session/src/options.rs`).
+fn incremental_dir() -> String {
+    format!("{BUILD_DIR}/incremental")
+}
 
 /// a workspace's units, ready for the engine.
 #[derive(Debug)]
@@ -35,6 +52,9 @@ pub struct RustPlan {
     root: PathBuf,
     /// the NAR bytes planning sent to put the workspace's own sources in the store.
     source_bytes: u64,
+    /// whether units read their sources through a link at a fixed path and may keep incremental
+    /// state: on Linux, where both executors run a unit in `/build`.
+    fixed_paths: bool,
 }
 
 /// a package as the plan builds it.
@@ -53,6 +73,9 @@ pub(crate) struct Pkg {
     pub(crate) env: Vec<(String, String)>,
     /// the package's name, version and origin, which every one of its units' hashes start from.
     identity: String,
+    /// whether its compiles keep an incremental session, as Cargo's dev profile does for a path
+    /// package.
+    incremental: bool,
 }
 
 #[derive(Debug)]
@@ -673,6 +696,7 @@ impl RustPlan {
             .map(|package| (package.id.as_str(), package))
             .collect();
         let mut index: HashMap<&str, usize> = HashMap::new();
+        let fixed_paths = toolchain.system.ends_with("-linux");
         let mut making = Making {
             graph,
             host: &host,
@@ -747,6 +771,9 @@ impl RustPlan {
                 links: package.links.clone(),
                 env: package_env(package),
                 identity: format!("{}\n{}\n{origin}", package.name, package.version),
+                // Cargo keeps incremental state for a path package, never a registry or git one
+                // (Cargo 0.100.0 `profiles.rs`).
+                incremental: fixed_paths && package.source.is_none(),
             });
             index.insert(id, p);
             making.pkg_of.push(p);
@@ -777,6 +804,7 @@ impl RustPlan {
             host,
             root: metadata.workspace_root.clone(),
             source_bytes,
+            fixed_paths,
         })
     }
 
@@ -788,6 +816,12 @@ impl RustPlan {
     /// store had them all.
     pub fn source_bytes_sent(&self) -> u64 {
         self.source_bytes
+    }
+
+    /// whether path packages keep incremental sessions, which seeding needs: only where units
+    /// run at fixed paths.
+    pub fn keeps_sessions(&self) -> bool {
+        self.fixed_paths
     }
 
     /// the workspace's root directory, which roots its outputs under `.shikumi/`.
@@ -844,6 +878,107 @@ impl Plan for RustPlan {
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
         self.make(unit, inputs).map_err(|error| error.to_string())
     }
+
+    fn warm(
+        &self,
+        unit: usize,
+        inputs: &[StorePath],
+        action: &Action,
+        env: &BTreeMap<String, String>,
+        on_disk: &dyn Fn(&StorePath) -> PathBuf,
+    ) -> Option<Warm> {
+        let key = self.session_key(unit, inputs, action)?.digest();
+        // rustc's environment is the sandbox's and what the builder adds from the package's build
+        // script run, through the one function the builder uses to add it.
+        let mut env = env.clone();
+        let recipe = &self.recipes[unit];
+        for (role, input) in recipe.roles.iter().zip(inputs) {
+            if matches!(role, Role::OwnRun) {
+                let run = PathBuf::from(self.display(input));
+                let directives = shikumi_rust_builder::recorded_from(&on_disk(input), &run).ok()?;
+                env.extend(shikumi_rust_builder::compile_env(&run, &directives));
+            }
+        }
+        Some(Warm {
+            key,
+            at: PathBuf::from(incremental_dir()),
+            reads: PathBuf::from(shikumi_rust_builder::READS),
+            env,
+        })
+    }
+
+    fn suits(&self, env: &BTreeMap<String, String>, reads: &str) -> Result<(), String> {
+        match shikumi_rust_builder::unsuited(reads, |name| env.get(name).map(String::as_str)) {
+            None => Ok(()),
+            Some(name) => Err(format!("`{name}` isn't what the session's compile read")),
+        }
+    }
+}
+
+/// what makes one incremental session unusable for another compile: rustc 1.99.0 drops a session
+/// from another compiler or with other tracked options (`rustc_incremental/src/persist/load.rs`),
+/// and a seed it drops costs more than none, so a different value for any field is a miss. the
+/// compile's environment reads aren't here: they're known only once a session exists, and are
+/// checked against its recorded ones before it's seeded.
+/// nothing here changes with an edit to the crate's own sources or a dependency's: those reach a
+/// compile as store paths, which the key names by their unit instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionKey {
+    pub(crate) family: RustFamily,
+    /// every tool the compile runs, by its store path, which fixes the exact rustc.
+    pub(crate) toolchain: Vec<String>,
+    /// the target triple the crate compiles for.
+    pub(crate) target: String,
+    /// rustc's arguments, with each input's store path named by its unit.
+    pub(crate) flags: Vec<String>,
+    /// the features the crate is built with, as Cargo resolved them.
+    pub(crate) features: Vec<String>,
+    /// the package's build script run, whose recorded cfgs and variables the compile is given, by
+    /// its output's path: a run that recorded others has another.
+    pub(crate) cfgs: Option<String>,
+    /// the compile's environment, with each input's store path named by its unit.
+    pub(crate) env: Vec<(String, String)>,
+}
+
+impl SessionKey {
+    /// the key as the engine keys a session: each field labelled and length-prefixed, so no two
+    /// keys write the same text.
+    pub(crate) fn digest(&self) -> Sha256 {
+        // every field by name, with no `..`: a field added to the key fails to build here until
+        // it's digested.
+        let Self {
+            family,
+            toolchain,
+            target,
+            flags,
+            features,
+            cfgs,
+            env,
+        } = self;
+        let mut text = String::new();
+        let mut field = |label: &str, value: &str| {
+            writeln!(text, "{label} {} {value}", value.len()).expect("writing to a String");
+        };
+        field("family", family.as_str());
+        for tool in toolchain {
+            field("tool", tool);
+        }
+        field("target", target);
+        for flag in flags {
+            field("flag", flag);
+        }
+        for feature in features {
+            field("feature", feature);
+        }
+        if let Some(cfgs) = cfgs {
+            field("cfgs", cfgs);
+        }
+        for (name, value) in env {
+            field("env", name);
+            field("value", value);
+        }
+        Sha256::digest(text.as_bytes())
+    }
 }
 
 /// the builder as an action's program.
@@ -867,6 +1002,103 @@ impl RustPlan {
         self.dir.display(path)
     }
 
+    /// the output family a unit builds in: a path package's compiles keep incremental state.
+    fn family(&self, recipe: &Recipe) -> RustFamily {
+        match &recipe.what {
+            What::Compile(_) if self.packages[recipe.pkg].incremental => RustFamily::DevIncremental,
+            What::Compile(_) | What::Unpack { .. } | What::RunBuildScript { .. } => RustFamily::Dev,
+        }
+    }
+
+    /// the key of the incremental session `unit` keeps, from the action made of its inputs'
+    /// outputs; none for a unit that keeps no session.
+    pub(crate) fn session_key(
+        &self,
+        unit: usize,
+        inputs: &[StorePath],
+        action: &Action,
+    ) -> Option<SessionKey> {
+        let recipe = &self.recipes[unit];
+        let family = self.family(recipe);
+        let (RustFamily::DevIncremental, What::Compile(compiled)) = (family, &recipe.what) else {
+            return None;
+        };
+        // each input by its unit's name, and the package's source as one name, so a new output or
+        // an edit leaves the key as it was. the build script run is the exception: its path is
+        // what its recorded cfgs come with.
+        let mut names: HashMap<&str, String> = HashMap::new();
+        let mut cfgs = None;
+        for (role, input) in recipe.roles.iter().zip(inputs) {
+            match role {
+                Role::OwnRun => cfgs = Some(self.display(input)),
+                _ => {
+                    names.insert(input.hash_part(), format!("<{}>", input.store_name()));
+                }
+            }
+        }
+        if let PkgSource::Store { path, .. } = &self.packages[recipe.pkg].source {
+            names.insert(path.hash_part(), "<source>".to_owned());
+        }
+        let named = |text: &str| self.named(text, &names);
+        let args = action.args("/out");
+        let rustc = args.iter().position(|arg| arg == SEPARATOR)? + 1;
+        let flags = args[rustc..].iter().map(|arg| named(arg)).collect();
+        let env = action
+            .environment(&self.dir, "/out", 1)
+            .into_iter()
+            .map(|(name, value)| (name, named(&value)))
+            .collect();
+        let mut features = compiled.features.clone();
+        features.sort_unstable();
+        let toolchain = [
+            Some(&self.toolchain.rustc),
+            Some(&self.toolchain.cc),
+            Some(&self.toolchain.bintools),
+            self.toolchain.wild.as_ref(),
+            Some(&self.toolchain.builder),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|path| self.display(path))
+        .collect();
+        Some(SessionKey {
+            family,
+            toolchain,
+            target: self.host.triple.clone(),
+            flags,
+            features,
+            cfgs,
+            env,
+        })
+    }
+
+    /// `text` with every store path whose hash `names` holds written as that name, in one pass:
+    /// the path's whole base name goes, so a unit's new output reads as the old one did.
+    fn named(&self, text: &str, names: &HashMap<&str, String>) -> String {
+        let prefix = format!("{}/", self.dir.as_str());
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find(&prefix) {
+            let after = &rest[at + prefix.len()..];
+            match after.get(..32).and_then(|hash| names.get(hash)) {
+                Some(name) => {
+                    out.push_str(&rest[..at]);
+                    out.push_str(name);
+                    let end = after
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || "+-._?=".contains(c)))
+                        .unwrap_or(after.len());
+                    rest = &after[end..];
+                }
+                None => {
+                    out.push_str(&rest[..at + prefix.len()]);
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
     /// the package's directory in the store, given the unit's inputs.
     fn source_dir(&self, recipe: &Recipe, inputs: &[StorePath]) -> String {
         match &self.packages[recipe.pkg].source {
@@ -883,9 +1115,17 @@ impl RustPlan {
         }
     }
 
-    /// the store path rustc's paths are remapped from, and to: the root of what was added, which
-    /// for a package with files from outside its directory is above it, named by its place
-    /// relative to the workspace's root.
+    /// the root of what was added for the package, which for a package with files from outside
+    /// its directory is above it, and the package's place inside it.
+    fn source_root(&self, recipe: &Recipe, inputs: &[StorePath]) -> (String, String) {
+        match &self.packages[recipe.pkg].source {
+            PkgSource::Store { path, rel } => (self.display(path), rel.clone()),
+            PkgSource::Unit(_) => (self.source_dir(recipe, inputs), String::new()),
+        }
+    }
+
+    /// the path rustc's paths are remapped from, and to: the root of what was added, named by its
+    /// place relative to the workspace's root.
     fn remap(&self, recipe: &Recipe, inputs: &[StorePath]) -> (String, String) {
         let pkg = &self.packages[recipe.pkg];
         match &pkg.source {
@@ -926,7 +1166,8 @@ impl RustPlan {
         let recipe = &self.recipes[unit];
         let name = StoreName::new(self.units[unit].name.clone())
             .map_err(|e| RustError::Store(e.to_string()))?;
-        let family = Family::new(FAMILY).expect("the Rust family's name is a family name");
+        let family = Family::new(self.family(recipe).as_str())
+            .expect("a Rust family's name is a family name");
         let system = self.toolchain.system.clone();
         let action = match &recipe.what {
             What::Unpack { file } => Action::new(
@@ -1039,15 +1280,33 @@ impl RustPlan {
                 _ => {}
             }
         }
+        let (from, to) = self.remap(recipe, inputs);
+        // on Linux rustc reads the source through a link the builder makes in its working
+        // directory, the same path under either executor and after every edit, which is what an
+        // incremental session needs to be kept: rustc 1.99.0 hashes `--remap-path-prefix`'s
+        // absolute source side into the session's options (`rustc_session/src/options.rs`).
+        let (link, from, read_from) = if self.fixed_paths {
+            let (root, rel) = self.source_root(recipe, inputs);
+            let linked = format!("{BUILD_DIR}/{SOURCE}");
+            let read = if rel.is_empty() {
+                linked.clone()
+            } else {
+                format!("{linked}/{rel}")
+            };
+            (Some(root), linked, read)
+        } else {
+            (None, from, source.clone())
+        };
         let command = Command::Compile(Compile {
             stage: *stage,
             kind,
             target: target.name.clone(),
             build_script,
             link_search,
+            source: link,
+            incremental: pkg.incremental.then(incremental_dir),
         });
         let on = |set: bool| if set { "on" } else { "off" };
-        let (from, to) = self.remap(recipe, inputs);
         let mut args = command.args();
         args.extend([
             SEPARATOR.to_owned(),
@@ -1055,7 +1314,7 @@ impl RustPlan {
             "--crate-name".to_owned(),
             target.crate_name.clone(),
             format!("--edition={}", target.edition),
-            format!("{source}/{}", target.root),
+            format!("{read_from}/{}", target.root),
         ]);
         let shape: &[&str] = match kind {
             Kind::Lib => &["--crate-type=lib", "--emit=dep-info,metadata,link"],
@@ -1095,7 +1354,9 @@ impl RustPlan {
         if kind != Kind::BuildScript && self.is_proc_macro_package(recipe.pkg) {
             args.extend(["--extern".to_owned(), "proc_macro".to_owned()]);
         }
-        let mut search = BTreeSet::new();
+        // by the unit's name, not its store path, so an edit that changes a dependency's output
+        // leaves the order rustc is given them in as it was.
+        let mut search = BTreeMap::new();
         let mut env = self.package_env(recipe, &source);
         for (role, input) in recipe.roles.iter().zip(inputs) {
             let at = self.display(input);
@@ -1105,7 +1366,7 @@ impl RustPlan {
                         args.push("--extern".to_owned());
                         args.push(format!("{direct}={at}/{file}"));
                     }
-                    search.insert(at);
+                    search.insert(input.store_name(), at);
                 }
                 Role::Bin(bin) => {
                     env.insert(
@@ -1116,7 +1377,7 @@ impl RustPlan {
                 _ => {}
             }
         }
-        for at in search {
+        for at in search.into_values() {
             args.push("-L".to_owned());
             args.push(format!("dependency={at}"));
         }
@@ -1125,6 +1386,16 @@ impl RustPlan {
             action = action
                 .input(self.toolchain.cc.clone())
                 .input(self.toolchain.bintools.clone());
+            // gcc 16.2's collect2 runs the `wild` that `-fuse-ld=wild` names from the directories
+            // `-B` gives before `PATH` (`gcc/collect2.cc`). wild
+            // 0.11.0 linking on several threads gave a test harness's merged `.rodata` an entry
+            // size of 0 or 1 from run to run, so it links on one, which gives the same bytes.
+            if let Some(wild) = &self.toolchain.wild {
+                args.push("-Clink-arg=-fuse-ld=wild".to_owned());
+                args.push(format!("-Clink-arg=-B{}/bin", self.display(wild)));
+                args.push("-Clink-arg=-Wl,--no-threads".to_owned());
+                action = action.input(wild.clone());
+            }
         }
         env.insert("CARGO_CRATE_NAME".to_owned(), target.crate_name.clone());
         if pkg.member {
@@ -1208,5 +1479,64 @@ impl RustPlan {
             );
         }
         env
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> SessionKey {
+        SessionKey {
+            family: RustFamily::DevIncremental,
+            toolchain: vec!["/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-rustc".to_owned()],
+            target: "x86_64-unknown-linux-gnu".to_owned(),
+            flags: vec!["-Copt-level=0".to_owned()],
+            features: vec!["std".to_owned()],
+            cfgs: Some("/nix/store/1mdqa9w1p6cmli6976v4wi0sw9r4p5pr-run".to_owned()),
+            env: vec![("CARGO_PKG_NAME".to_owned(), "a".to_owned())],
+        }
+    }
+
+    /// whether changing one field of the key changes its digest: a field left out of the digest
+    /// would let a session from a compile that differs in it be seeded.
+    fn changes(change: impl FnOnce(&mut SessionKey)) -> bool {
+        let mut other = key();
+        change(&mut other);
+        other.digest() != key().digest()
+    }
+
+    #[test]
+    fn a_session_isnt_seeded_across_a_toolchain_change() {
+        assert!(changes(|key| key.toolchain[0].push('x')));
+    }
+
+    #[test]
+    fn a_session_isnt_seeded_across_a_target_change() {
+        assert!(changes(
+            |key| key.target = "aarch64-unknown-linux-gnu".to_owned()
+        ));
+    }
+
+    #[test]
+    fn a_session_isnt_seeded_across_a_flag_change() {
+        assert!(changes(|key| key.flags[0] = "-Copt-level=1".to_owned()));
+    }
+
+    #[test]
+    fn a_session_isnt_seeded_across_a_feature_change() {
+        assert!(changes(|key| key.features.push("serde".to_owned())));
+    }
+
+    #[test]
+    fn a_session_isnt_seeded_across_a_family_change() {
+        assert!(changes(|key| key.family = RustFamily::Dev));
+    }
+
+    #[test]
+    fn a_session_isnt_seeded_across_a_build_script_s_cfgs_or_the_environment() {
+        assert!(changes(|key| key.cfgs = None));
+        assert!(changes(|key| key.env[0].0 = "CARGO_PKG_VERSION".to_owned()));
+        assert!(changes(|key| key.env[0].1 = "b".to_owned()));
     }
 }

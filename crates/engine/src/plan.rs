@@ -1,11 +1,14 @@
 //! what a backend gives the engine: its units, which units each one reads the output of, a way to
-//! make a unit's action once those outputs are known, and the pairs of units the owned sandbox may
-//! run as one process. a unit's inputs are content addressed, so its action, and with it its
-//! derivation and identity, exist only once every input has finished; that's what makes the
-//! schedule dataflow.
+//! make a unit's action once those outputs are known, the pairs of units the owned sandbox may
+//! run as one process, and the warm state a unit's program keeps between runs. a unit's inputs
+//! are content addressed, so its action, and with it its derivation and identity, exist only once
+//! every input has finished; that's what makes the schedule dataflow.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use shikumi_action::Action;
-use shikumi_derivation::StorePath;
+use shikumi_derivation::{Sha256, StorePath};
 
 use crate::EngineError;
 
@@ -35,6 +38,27 @@ pub struct Pair {
     pub file: String,
 }
 
+/// a directory a unit's program keeps between runs, such as rustc's incremental session, which
+/// changes how fast it runs. the owned sandbox seeds it at a fixed path in the sandbox from the
+/// last run with the same key and keeps what the run leaves; a derivation always starts it empty.
+/// it's never one of the unit's declared inputs, so it never changes the unit's identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warm {
+    /// everything that makes one run's directory unusable for another, digested by the backend:
+    /// two units with one key may seed each other.
+    pub key: Sha256,
+    /// where the program finds the directory, inside the sandbox.
+    pub at: PathBuf,
+    /// the file, inside the directory, where a run that finished records what it read, in the
+    /// backend's words; a run that left none, as one stopped part way through, left nothing worth
+    /// keeping.
+    pub reads: PathBuf,
+    /// the environment the program's own work sees, which a seed's recorded reads are checked
+    /// against: what the sandbox gives the program, and what the program adds for the work it
+    /// runs, such as a build script's variables for rustc.
+    pub env: BTreeMap<String, String>,
+}
+
 /// a backend's units and their actions.
 pub trait Plan: Send + Sync + 'static {
     fn units(&self) -> &[Unit];
@@ -46,6 +70,27 @@ pub trait Plan: Send + Sync + 'static {
     /// the units the owned sandbox may run as one process. checked once, with the units.
     fn pairs(&self) -> &[Pair] {
         &[]
+    }
+
+    /// the warm state `unit` keeps, given its inputs' outputs, the action they made and the
+    /// environment the sandbox gives its program, if it keeps any. it may read the inputs'
+    /// outputs, from where `on_disk` says each is: an output the build made is in its run's
+    /// directory until the store has it. the engine calls it off the runtime's threads.
+    fn warm(
+        &self,
+        _unit: usize,
+        _inputs: &[StorePath],
+        _action: &Action,
+        _env: &BTreeMap<String, String>,
+        _on_disk: &dyn Fn(&StorePath) -> std::path::PathBuf,
+    ) -> Option<Warm> {
+        None
+    }
+
+    /// whether a warm directory whose run read `reads` suits work given `env`, and if not, why:
+    /// the variable whose value changed, for the warning that says it.
+    fn suits(&self, _env: &BTreeMap<String, String>, _reads: &str) -> Result<(), String> {
+        Ok(())
     }
 }
 

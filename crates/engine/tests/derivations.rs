@@ -77,6 +77,7 @@ fn cost(length: usize) -> (u64, usize) {
                 slots: NonZeroUsize::new(4).unwrap(),
                 choice: Choice::Derivations,
                 queued: shikumi_engine::QUEUED,
+                sessions: None,
             },
         )
         .await
@@ -135,6 +136,7 @@ fn a_collection_between_a_unit_s_steps_takes_nothing_the_unit_needs() {
                 slots: NonZeroUsize::new(1).unwrap(),
                 choice: Choice::Derivations,
                 queued: shikumi_engine::QUEUED,
+                sessions: None,
             },
         )
         .await

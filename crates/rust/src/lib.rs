@@ -26,7 +26,7 @@ use shikumi_derivation::{StoreDir, StorePath};
 use shikumi_trace::Trace;
 use shikumi_transport::{StoreTransport, TransportError};
 
-pub use build::{Built, Report, Request, build};
+pub use build::{Built, Report, Request, Seeding, Unseeded, build};
 pub use plan::{Executable, RustPlan};
 pub use project::rust_project;
 pub use source::source_bytes;
@@ -40,6 +40,9 @@ pub struct Toolchain {
     pub cc: StorePath,
     /// the binary tools beside it, `ar` among them, at `bin/`.
     pub bintools: StorePath,
+    /// the wild linker, wrapped for the store as `bin/wild`, which every link uses where it's
+    /// given: Linux, the one system wild links for.
+    pub wild: Option<StorePath>,
     /// Shikumi's Rust builder, at `bin/shikumi-rust-builder`.
     pub builder: StorePath,
     /// curl, at `bin/curl`, and a CA bundle at `etc/ssl/certs/ca-bundle.crt`, for registry
@@ -90,6 +93,10 @@ pub const TOOLCHAIN_LINKS: [&str; 10] = [
     "rustc", "cc", "bintools", "builder", "curl", "cacert", "tar", "gzip", "rust-src", "cargo",
 ];
 
+/// the name of the toolchain directory's link to the wild linker, which the flake makes only on
+/// Linux.
+pub const WILD_LINK: &str = "wild";
+
 impl Toolchain {
     /// the toolchain a directory of [`TOOLCHAIN_LINKS`] names, building for this machine's system.
     /// `cargo` is the store path whose `bin/cargo` resolves the workspace.
@@ -119,10 +126,22 @@ impl Toolchain {
             cargo,
         ]: [StorePath; TOOLCHAIN_LINKS.len()] =
             paths.try_into().expect("one path was read per link");
+        let link = root.join(WILD_LINK);
+        let wild = match std::fs::read_link(&link) {
+            Ok(target) => Some(dir.parse(&target.to_string_lossy()).map_err(|error| {
+                RustError::Toolchain(format!(
+                    "{} isn't a link into the store: {error}",
+                    link.display()
+                ))
+            })?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(RustError::io(&link)(error)),
+        };
         Ok(Self {
             rustc,
             cc,
             bintools,
+            wild,
             builder,
             curl,
             cacert,
@@ -357,6 +376,7 @@ mod tests {
             .collect();
         let read: BTreeSet<String> = TOOLCHAIN_LINKS
             .iter()
+            .chain(cfg!(target_os = "linux").then_some(&WILD_LINK))
             .map(|&name| name.to_owned())
             .collect();
         assert_eq!(linked, read);

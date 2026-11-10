@@ -112,6 +112,19 @@ impl MemoryStore {
             .insert(path, (info, nar));
     }
 
+    /// replaces a path's bytes and leaves what the store recorded for it, as a file changed in a
+    /// real store's directory would: a reader held to the recorded hash refuses them.
+    pub fn tamper(&self, path: &StorePath, nar: Vec<u8>) {
+        if let Some((_, held)) = self
+            .paths
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .get_mut(path)
+        {
+            *held = nar;
+        }
+    }
+
     /// drops a path as something other than a collection would, such as another user's.
     pub fn remove(&self, path: &StorePath) {
         self.paths

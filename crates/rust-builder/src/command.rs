@@ -58,7 +58,16 @@ pub struct Compile {
     pub build_script: Option<String>,
     /// dependencies' build script runs, whose search paths this compile links with.
     pub link_search: Vec<String>,
+    /// the package's source, which the builder links at [`SOURCE`] in its working directory so
+    /// rustc reads it at the same path whatever store path it has: an incremental session is
+    /// dropped when a source path it was made with changes.
+    pub source: Option<String>,
+    /// where rustc keeps its incremental session, if it keeps one.
+    pub incremental: Option<String>,
 }
+
+/// where in its working directory the builder links a compile's source.
+pub const SOURCE: &str = "source";
 
 /// a compiled build script's run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +90,8 @@ const TARGET: &str = "--target";
 const BUILD_SCRIPT: &str = "--build-script";
 const LINK_SEARCH: &str = "--link-search";
 const DEP: &str = "--dep";
+const SOURCE_FLAG: &str = "--source";
+const INCREMENTAL: &str = "--incremental";
 
 impl Command {
     /// the builder's arguments, up to the separator.
@@ -100,6 +111,12 @@ impl Command {
                 }
                 for run in &compile.link_search {
                     push(LINK_SEARCH, run);
+                }
+                if let Some(source) = &compile.source {
+                    push(SOURCE_FLAG, source);
+                }
+                if let Some(dir) = &compile.incremental {
+                    push(INCREMENTAL, dir);
                 }
                 args.insert(0, COMPILE.to_owned());
             }
@@ -126,6 +143,7 @@ impl Command {
             COMPILE => {
                 let (mut stage, mut kind, mut target) = (None, None, None);
                 let (mut build_script, mut link_search) = (None, Vec::new());
+                let (mut source, mut incremental) = (None, None);
                 while let Ok(flag) = next("a flag") {
                     match flag.as_str() {
                         STAGE => stage = Some(value(&STAGES, &next(STAGE)?, "stage")?),
@@ -133,6 +151,8 @@ impl Command {
                         TARGET => target = Some(next(TARGET)?),
                         BUILD_SCRIPT => build_script = Some(next(BUILD_SCRIPT)?),
                         LINK_SEARCH => link_search.push(next(LINK_SEARCH)?),
+                        SOURCE_FLAG => source = Some(next(SOURCE_FLAG)?),
+                        INCREMENTAL => incremental = Some(next(INCREMENTAL)?),
                         other => return Err(format!("unknown flag {other}")),
                     }
                 }
@@ -142,6 +162,8 @@ impl Command {
                     target: target.ok_or("no --target")?,
                     build_script,
                     link_search,
+                    source,
+                    incremental,
                 }))
             }
             RUN_BUILD_SCRIPT => {
@@ -178,6 +200,8 @@ mod tests {
                     target: "t".to_owned(),
                     build_script: Some("/run/own".to_owned()),
                     link_search: vec!["/run/a".to_owned(), "/run/b".to_owned()],
+                    source: Some("/run/src".to_owned()),
+                    incremental: Some("/build/incremental".to_owned()),
                 }));
             }
         }
@@ -187,6 +211,8 @@ mod tests {
             target: "t".to_owned(),
             build_script: None,
             link_search: Vec::new(),
+            source: None,
+            incremental: None,
         }));
         for command in commands {
             assert_eq!(Command::parse(&command.args()), Ok(command.clone()));

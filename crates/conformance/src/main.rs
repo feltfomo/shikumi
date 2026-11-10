@@ -14,6 +14,7 @@ mod probes;
 mod push;
 mod report;
 mod roots;
+mod rust;
 mod windows;
 
 use std::fmt;
@@ -90,6 +91,10 @@ struct Args {
     /// the unwrapped rustc the engine's opt-level 0 case compiles with, as its package's path.
     #[arg(long)]
     rustc: PathBuf,
+    /// the Rust toolchain directory `shikumi build` builds with, as the flake's rust-toolchain
+    /// package makes it, which the Rust backend's case plans and builds with.
+    #[arg(long)]
+    rust_toolchain: PathBuf,
     /// a part of a run this harness starts as a process of its own; never given by hand.
     #[arg(long = engine::CHILD, value_enum, hide = true)]
     child: Option<engine::Child>,
@@ -223,6 +228,12 @@ async fn common<T: StoreTransport>(
     Ok(())
 }
 
+/// the toolchain the Rust backend's case builds with.
+fn rust_toolchain(args: &Args, dir: &StoreDir) -> Result<shikumi_rust::Toolchain, HarnessError> {
+    shikumi_rust::Toolchain::from_links(&args.rust_toolchain, dir)
+        .map_err(|error| HarnessError::Usage(error.to_string()))
+}
+
 /// the engine cases' tools, as store paths.
 fn tools(args: &Args, dir: &StoreDir) -> Result<engine::Tools, HarnessError> {
     let package =
@@ -301,6 +312,13 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             common(&cli, &dir, &salt, &args, report).await?;
             let store = Arc::new(CliStore::connect(dir.clone(), &args.work_dir).await?);
             engine::run(store.clone(), &context, true, report).await?;
+            rust::run(
+                store.clone(),
+                &context,
+                &rust_toolchain(&args, &dir)?,
+                report,
+            )
+            .await?;
             windows::run(store, &context, report).await?;
             let rooted =
                 roots::prepare(&cli, &dir, &system, &salt, &args.work_dir, rooting).await?;
@@ -335,6 +353,10 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 Arc::new(WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?);
             let local = args.transport == Transport::Socket;
             engine::run(engines.clone(), &context, local, report).await?;
+            if local {
+                let toolchain = rust_toolchain(&args, &dir)?;
+                rust::run(engines.clone(), &context, &toolchain, report).await?;
+            }
             windows::run(engines.clone(), &context, report).await?;
             Arc::try_unwrap(engines)
                 .expect("the engine cases have dropped their engines")

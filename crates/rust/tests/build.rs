@@ -238,6 +238,64 @@ fn built(plan: &RustPlan, unit: usize) -> Vec<StorePath> {
         .collect()
 }
 
+/// a store path for each of a unit's inputs, built again with other bytes: each named as
+/// [`built`] names it, with another hash, which sorts the inputs differently. a build script's
+/// run records the same directives, so its output, which a key holds by path, stays.
+fn rebuilt(plan: &RustPlan, unit: usize) -> Vec<StorePath> {
+    built(plan, unit)
+        .into_iter()
+        .enumerate()
+        .map(|(at, path)| {
+            let name = path.base_name().split_once('-').unwrap().1.to_owned();
+            if name.ends_with("-build-run") {
+                return path;
+            }
+            StorePath::from_base_name(&format!("{:z>32}-{name}", 9 - at % 10)).unwrap()
+        })
+        .collect()
+}
+
+// an edit changes a unit's inputs' store paths, and the order those reach rustc in, never what
+// keys its session: a key that moved with them would miss the session the last build kept on
+// every edit. a library's metadata and codegen units, one rustc command, share a key.
+#[test]
+fn a_session_key_holds_across_new_input_paths_and_is_shared_by_a_pair() {
+    let world = World::new();
+    let hold = MemoryHold::default();
+    let plan = runtime().block_on(world.plan(&hold));
+    let mut keyed = 0;
+    for unit in 0..plan.units().len() {
+        let warm = |inputs: Vec<StorePath>| {
+            let action = plan.action(unit, &inputs).unwrap();
+            plan.warm(unit, &inputs, &action, &Default::default(), &|path| {
+                PathBuf::from(StoreDir::default().display(path))
+            })
+        };
+        let (first, again) = (warm(built(&plan, unit)), warm(rebuilt(&plan, unit)));
+        assert_eq!(
+            first,
+            again,
+            "{}'s key moved with its inputs' paths",
+            plan.units()[unit].name
+        );
+        keyed += usize::from(first.is_some());
+    }
+    assert!(
+        keyed > 0,
+        "no unit of the workspace's own packages keeps a session"
+    );
+    for pair in plan.pairs() {
+        let warm = |unit: usize| {
+            let inputs = built(&plan, unit);
+            let action = plan.action(unit, &inputs).unwrap();
+            plan.warm(unit, &inputs, &action, &Default::default(), &|path| {
+                PathBuf::from(StoreDir::default().display(path))
+            })
+        };
+        assert_eq!(warm(pair.metadata), warm(pair.codegen));
+    }
+}
+
 // a library's metadata unit is its codegen unit's command stopped at the `.rmeta`, which is what
 // makes their crate hashes, and a fused pair's released metadata, the same: the two actions may
 // differ in the builder's stage and nothing else.

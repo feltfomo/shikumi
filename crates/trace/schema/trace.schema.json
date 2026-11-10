@@ -310,7 +310,7 @@
           "const": "link"
         },
         {
-          "description": "a unit's warm incremental state outside the compile: recording the session it starts\nfrom, counting what rustc reused, and canonicalizing the rlib an incremental build writes.",
+          "description": "a unit's warm incremental state outside the compile: seeding the session it starts from\nand checking it, then keeping or publishing the one it leaves.",
           "type": "string",
           "const": "incremental-state"
         },

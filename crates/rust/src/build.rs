@@ -52,8 +52,44 @@ pub struct Report {
     pub output_bytes: u64,
     /// the generation that roots the build's outputs.
     pub generation: Generation,
+    /// whether the build seeded incremental sessions, and why not when it didn't.
+    pub seeding: Seeding,
+    /// what went wrong with warm state, which cost speed and failed nothing.
+    pub warnings: Vec<String>,
+    /// what the units that ran were seeded from.
+    pub seeds: shikumi_engine::Seeds,
     /// each binary and test executable, at its path in the store.
     pub executables: Vec<Built>,
+}
+
+/// whether a build seeded each crate's incremental session from an earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seeding {
+    Supported,
+    NotSupported(Unseeded),
+}
+
+/// why a build doesn't seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unseeded {
+    /// a system without the Linux sandbox's fixed paths, such as macOS.
+    NoFixedPaths,
+    /// every unit ran as a derivation, which starts every session empty.
+    Derivations,
+}
+
+impl std::fmt::Display for Unseeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoFixedPaths => {
+                "seeding needs a crate's session at a fixed path, which only the Linux sandbox \
+                 gives, so every crate builds without incremental state"
+            }
+            Self::Derivations => {
+                "only the owned sandbox seeds, and a derivation starts every session empty"
+            }
+        })
+    }
 }
 
 /// a binary or test executable a build made.
@@ -107,6 +143,13 @@ pub async fn build(request: Request) -> Result<Report, RustError> {
             slots: request.slots,
             choice: request.choice,
             queued: shikumi_engine::QUEUED,
+            // beside the worktree's root generations, so a deleted worktree's sessions go with
+            // its roots.
+            sessions: Some(
+                Generations::for_worktree(plan.root(), request.keep)
+                    .dir()
+                    .join("sessions"),
+            ),
         },
     )
     .await
@@ -175,7 +218,17 @@ pub async fn build(request: Request) -> Result<Report, RustError> {
             directory: executable.directory.to_owned(),
         })
         .collect();
+    let seeding = if !plan.keeps_sessions() {
+        Seeding::NotSupported(Unseeded::NoFixedPaths)
+    } else if engine.executor() == Executor::Derivation {
+        Seeding::NotSupported(Unseeded::Derivations)
+    } else {
+        Seeding::Supported
+    };
     Ok(Report {
+        seeding,
+        warnings: built.warnings.clone(),
+        seeds: built.seeds,
         fallback,
         executor: engine.executor(),
         units: plan.units().len(),

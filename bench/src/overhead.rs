@@ -276,6 +276,7 @@ async fn command(
             slots: overhead.slots,
             choice: setup.choice,
             queued: shikumi_engine::QUEUED,
+            sessions: None,
         },
     )
     .await

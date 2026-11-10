@@ -6,7 +6,10 @@
 //!   derivation gives a crate's metadata on stable rustc: the same command as the full compile, so
 //!   the same crate hash, cut short. with `--stage full` it lets rustc finish, and says
 //!   [`shikumi_rust_builder::RELEASED`] once the `.rmeta` is in the output, which is when the owned
-//!   sandbox hands a fused pair's metadata unit its output.
+//!   sandbox hands a fused pair's metadata unit its output. every rlib it copies is canonical
+//!   ([`shikumi_rust_builder::canonicalize`]). with `--source` it reads the package's source
+//!   through a link at a fixed path, and with `--incremental` it leaves rustc's session where the
+//!   engine can keep it ([`shikumi_rust_builder::keep_newest`]).
 //! - `run-build-script` runs a compiled build script with `OUT_DIR` inside the output and records
 //!   the directives it printed.
 
@@ -21,7 +24,8 @@ use shikumi_rust_builder::Command as Builder;
 
 use shikumi_rust_builder::{
     AS_RUSTC, Compile, DIRECTIVES, Directive, Kind, LinkTarget, OUT_DIR, OUT_TOKEN, RELEASED,
-    RunBuildScript, SEPARATOR, Stage, envify, last_string, parse, read, render,
+    RunBuildScript, SEPARATOR, SOURCE, Stage, canonicalize_file, compile_env, envify, keep_newest,
+    last_string, parse, recorded, render,
 };
 
 /// where rustc writes, under the working directory, before the builder copies its output.
@@ -86,24 +90,33 @@ fn applies(compile: &Compile, target: &LinkTarget) -> bool {
     }
 }
 
-/// the directives a build script run recorded, with its path put back.
-fn recorded(run: &Path) -> Result<Vec<Directive>, String> {
-    let file = run.join(DIRECTIVES);
-    let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let path = run.to_str().ok_or("a store path that isn't UTF-8")?;
-    read(&text, path).map_err(|e| e.to_string())
-}
-
 fn compile(compile: &Compile, program: &Path, args: &[OsString]) -> Result<ExitCode, String> {
     let out = output_dir()?;
-    let work = std::env::current_dir()
-        .map_err(|e| e.to_string())?
-        .join(RUSTC_OUT);
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let work = cwd.join(RUSTC_OUT);
     fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    if let Some(source) = &compile.source {
+        let link = cwd.join(SOURCE);
+        std::os::unix::fs::symlink(source, &link)
+            .map_err(|e| format!("linking {}: {e}", link.display()))?;
+    }
     let mut command = Command::new(program);
     command.args(args);
+    if let Some(dir) = &compile.incremental {
+        // a seed's reads are what the run it came from read; this run's are written only once it
+        // finishes, so one stopped part way leaves none and nothing keeps its session.
+        match fs::remove_file(Path::new(dir).join(shikumi_rust_builder::READS)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(format!("{dir}: {error}"));
+            }
+            _ => {}
+        }
+        command.arg(format!("-Cincremental={dir}"));
+    }
     if let Some(run) = compile.build_script.as_deref().map(Path::new) {
-        for directive in recorded(run)? {
+        let directives = recorded(run)?;
+        command.envs(compile_env(run, &directives));
+        for directive in directives {
             match directive {
                 Directive::Cfg(value) => {
                     command.arg("--cfg").arg(value);
@@ -111,9 +124,8 @@ fn compile(compile: &Compile, program: &Path, args: &[OsString]) -> Result<ExitC
                 Directive::CheckCfg(value) => {
                     command.arg("--check-cfg").arg(value);
                 }
-                Directive::Env(name, value) => {
-                    command.env(name, value);
-                }
+                // given above, with OUT_DIR, by `compile_env`.
+                Directive::Env(..) => {}
                 Directive::LinkLib(value) => {
                     command.arg("-l").arg(value);
                 }
@@ -128,7 +140,6 @@ fn compile(compile: &Compile, program: &Path, args: &[OsString]) -> Result<ExitC
                 Directive::Metadata(..) => {}
             }
         }
-        command.env("OUT_DIR", run.join(OUT_DIR));
     }
     for run in &compile.link_search {
         for directive in recorded(Path::new(run))? {
@@ -197,12 +208,28 @@ fn compile(compile: &Compile, program: &Path, args: &[OsString]) -> Result<ExitC
         return Ok(exit_code(status));
     }
     copy_outputs(&work, &out, released)?;
+    if let Some(dir) = &compile.incremental {
+        keep_newest(Path::new(dir), &dep_info(&work)?)
+            .map_err(|e| format!("keeping the session in {dir}: {e}"))?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
-/// copies what rustc wrote in `work` into the output `out`, once it has finished. `released`
-/// says the `.rmeta` is in the output already: once released, it's read while this process may
-/// still be running, so it's never written again.
+/// the dep-info rustc wrote in `work`, which says which environment variables the compile read.
+fn dep_info(work: &Path) -> Result<String, String> {
+    let entries = fs::read_dir(work).map_err(|e| format!("{}: {e}", work.display()))?;
+    for entry in entries {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|e| e == "d") {
+            return fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()));
+        }
+    }
+    Err(format!("rustc wrote no dep-info in {}", work.display()))
+}
+
+/// copies what rustc wrote in `work` into the output `out`, once it has finished, each rlib made
+/// canonical. `released` says the `.rmeta` is in the output already: once released, it's read
+/// while this process may still be running, so it's never written again.
 fn copy_outputs(work: &Path, out: &Path, released: bool) -> Result<(), String> {
     fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let entries = fs::read_dir(work).map_err(|e| format!("{}: {e}", work.display()))?;
@@ -216,7 +243,11 @@ fn copy_outputs(work: &Path, out: &Path, released: bool) -> Result<(), String> {
             continue;
         }
         let name = path.file_name().expect("a directory entry has a name");
-        fs::copy(&path, out.join(name)).map_err(|e| format!("copying {}: {e}", path.display()))?;
+        let target = out.join(name);
+        fs::copy(&path, &target).map_err(|e| format!("copying {}: {e}", path.display()))?;
+        if extension.is_some_and(|e| e == "rlib") {
+            canonicalize_file(&target).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
     }
     Ok(())
 }
@@ -355,7 +386,7 @@ mod tests {
         fs::create_dir_all(&work).unwrap();
         fs::create_dir_all(&out).unwrap();
         fs::write(work.join("libx.rmeta"), "written again").unwrap();
-        fs::write(work.join("libx.rlib"), "code").unwrap();
+        fs::write(work.join("libx.rlib"), "!<arch>\n").unwrap();
         fs::write(work.join("x.d"), "deps").unwrap();
         fs::write(out.join("libx.rmeta"), "released").unwrap();
         copy_outputs(&work, &out, true).unwrap();
@@ -363,7 +394,10 @@ mod tests {
             fs::read_to_string(out.join("libx.rmeta")).unwrap(),
             "released"
         );
-        assert_eq!(fs::read_to_string(out.join("libx.rlib")).unwrap(), "code");
+        assert_eq!(
+            fs::read_to_string(out.join("libx.rlib")).unwrap(),
+            "!<arch>\n"
+        );
         assert!(!out.join("x.d").exists());
     }
 }

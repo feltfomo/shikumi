@@ -1,7 +1,7 @@
 //! what the Rust builder program and the backend that writes its command lines share: the
 //! builder's command line, the line it writes when a fused pair's metadata is ready, the
-//! directives a build script's run records, and the token its recorded output uses for its own
-//! path.
+//! directives a build script's run records, the token its recorded output uses for its own path,
+//! the canonical rlib, and the warm directory an incremental compile leaves.
 //!
 //! the builder is an input of every Rust unit's action, so its bytes are part of every unit's
 //! identity: it depends on nothing of Shikumi's but this file, and changes only when what it does
@@ -9,9 +9,13 @@
 
 mod command;
 mod directive;
+mod rlib;
+mod session;
 
-pub use command::{Command, Compile, Kind, RunBuildScript, SEPARATOR, Stage};
+pub use command::{Command, Compile, Kind, RunBuildScript, SEPARATOR, SOURCE, Stage};
 pub use directive::{Directive, DirectiveError, LinkTarget, Parsed, parse, read, render};
+pub use rlib::{RlibError, canonicalize, canonicalize_file};
+pub use session::{READS, env_reads, keep_newest, unsuited};
 
 /// when set, the builder stands in for the rustc it names: it runs that rustc with the same
 /// arguments and without RUSTC_BOOTSTRAP. a planning cargo that needs RUSTC_BOOTSTRAP for its own
@@ -32,6 +36,39 @@ pub const DIRECTIVES: &str = "directives";
 
 /// the directory under a build script run's output that the script sees as `OUT_DIR`.
 pub const OUT_DIR: &str = "out";
+
+/// the directives a build script run at `run` recorded, with its path put back.
+pub fn recorded(run: &std::path::Path) -> Result<Vec<Directive>, String> {
+    recorded_from(run, run)
+}
+
+/// [`recorded`] for a run whose output is at `on_disk` for now, such as one an engine has yet to
+/// add to the store, with `run`, its path in the store, put back.
+pub fn recorded_from(
+    on_disk: &std::path::Path,
+    run: &std::path::Path,
+) -> Result<Vec<Directive>, String> {
+    let file = on_disk.join(DIRECTIVES);
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let path = run.to_str().ok_or("a store path that isn't UTF-8")?;
+    read(&text, path).map_err(|e| e.to_string())
+}
+
+/// what a compile's environment gains from its package's build script run at `run`: `OUT_DIR`, and
+/// each variable the script set for rustc. the builder gives a compile these, and the backend
+/// checks a session's recorded reads against them, so the two can't differ.
+pub fn compile_env(run: &std::path::Path, directives: &[Directive]) -> Vec<(String, String)> {
+    let mut env = vec![(
+        "OUT_DIR".to_owned(),
+        run.join(OUT_DIR).to_string_lossy().into_owned(),
+    )];
+    for directive in directives {
+        if let Directive::Env(name, value) = directive {
+            env.push((name.clone(), value.clone()));
+        }
+    }
+    env
+}
 
 /// a name as Cargo puts it in an environment variable's: upper case, `-` as `_`.
 pub fn envify(name: &str) -> String {

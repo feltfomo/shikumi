@@ -120,6 +120,21 @@ fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Resul
     if let Some(fallback) = &report.fallback {
         writeln!(err, "{fallback}")?;
     }
+    if let crate::Seeding::NotSupported(why) = report.seeding {
+        writeln!(err, "incremental sessions aren't seeded: {why}")?;
+    }
+    for warning in &report.warnings {
+        writeln!(err, "warm state: {warning}")?;
+    }
+    if report.seeding == crate::Seeding::Supported {
+        let seeds = report.seeds;
+        writeln!(
+            err,
+            "incremental sessions seeded: {} from the worktree's own, {} copied from it, {} from \
+             store snapshots",
+            seeds.own, seeds.own_copy, seeds.snapshot
+        )?;
+    }
     let executor = match report.executor {
         Executor::OwnedSandbox => "the owned sandbox",
         Executor::Derivation => "a derivation per unit",
