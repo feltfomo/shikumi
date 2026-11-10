@@ -37,6 +37,15 @@ const MIGRATIONS: &[&str] = &[
         derivation TEXT PRIMARY KEY NOT NULL,
         output TEXT NOT NULL
     ) STRICT, WITHOUT ROWID;",
+    // the store snapshots of incremental sessions: per key, the one recorded last, the
+    // environment it read, and whether it was made from an empty start, which alone lets it be
+    // shared.
+    "CREATE TABLE snapshots (
+        key BLOB PRIMARY KEY NOT NULL CHECK (length(key) = 32),
+        path TEXT NOT NULL,
+        reads TEXT NOT NULL,
+        shareable INTEGER NOT NULL CHECK (shareable IN (0, 1))
+    ) STRICT, WITHOUT ROWID;",
 ];
 
 /// the schema version this build of Shikumi writes.
@@ -193,6 +202,66 @@ mod tests {
         assert_eq!(actions[&drv], asserted);
         let connection = Connection::open(&copy).unwrap();
         assert_eq!(version(&connection, &copy).unwrap(), VERSION);
+    }
+
+    /// a database at schema version 3, as migrations 1 to 3 wrote it, with an asserted output in
+    /// a family, a built one without, an action and a warm row. tracked, never regenerated.
+    const V3: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/v3.sqlite");
+
+    #[test]
+    fn a_version_three_database_opens_migrated_with_its_rows_and_takes_snapshots() {
+        let directory = tempfile::tempdir().unwrap();
+        let copy = directory.path().join("state.sqlite");
+        std::fs::copy(V3, &copy).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let database = Database::open(&copy).unwrap();
+        let asserted = path("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-asserted");
+        let drv = path("2mdqa9w1p6cmli6976v4wi0sw9r4p5pr-unit.drv");
+        let (outputs, actions) = database
+            .read(|read| {
+                Ok((
+                    read.outputs(std::slice::from_ref(&asserted))?,
+                    read.actions(std::slice::from_ref(&drv))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(
+            outputs[&asserted].facts.family,
+            Some(Family::new("rust-dev").unwrap())
+        );
+        assert_eq!(actions[&drv], asserted);
+        let snapshot = crate::Snapshot {
+            key: Sha256::from_bytes([3; 32]),
+            path: path("3mdqa9w1p6cmli6976v4wi0sw9r4p5pr-session"),
+            reads: String::new(),
+            shareable: crate::Shareable::Yes,
+        };
+        database
+            .write({
+                let snapshot = snapshot.clone();
+                move |write| write.record_snapshot(&snapshot)
+            })
+            .unwrap();
+        assert_eq!(
+            database.read(|read| read.snapshot(&snapshot.key)).unwrap(),
+            Some(snapshot)
+        );
+        let connection = Connection::open(&copy).unwrap();
+        assert_eq!(version(&connection, &copy).unwrap(), VERSION);
+    }
+
+    // like the first, migrations 2 and 3 are released: the version 3 fixture is what they made.
+    #[test]
+    fn the_first_three_migrations_still_make_the_version_three_schema() {
+        let directory = tempfile::tempdir().unwrap();
+        let fresh = directory.path().join("fresh.sqlite");
+        let mut connection = Connection::open(&fresh).unwrap();
+        migrate_to(&mut connection, &fresh, 3).unwrap();
+        let fixture =
+            Connection::open_with_flags(V3, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(schema_of(&connection), schema_of(&fixture));
+        assert_eq!(version(&fixture, Path::new(V3)).unwrap(), 3);
     }
 
     // a released migration never changes, because databases made by it exist. the fixture is

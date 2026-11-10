@@ -34,7 +34,7 @@ pub enum Redistribution {
 
 /// [`Provenance`] as its column holds it; the enum is the contract crate's, so its encoding lives
 /// here, beside the schema that fixed it.
-struct Column(Provenance);
+pub(crate) struct Column(pub(crate) Provenance);
 
 impl ToSql for Column {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {

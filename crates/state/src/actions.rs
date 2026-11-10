@@ -10,8 +10,11 @@ use std::collections::HashMap;
 use rusqlite::OptionalExtension;
 use shikumi_derivation::StorePath;
 
+use shikumi_contract::Provenance;
+
 use crate::StateError;
 use crate::database::{Read, Write};
+use crate::provenance::Column;
 
 impl Read<'_> {
     /// the output each of `derivations` gave, for those the index has.
@@ -71,18 +74,33 @@ impl Read<'_> {
 
 impl Write<'_> {
     /// records the output each derivation gave, replacing what an earlier build recorded: a unit
-    /// whose output wasn't reproducible has the address its latest build gave.
+    /// whose output wasn't reproducible has the address its latest build gave. the one exception
+    /// keeps the index on bytes a sandbox built: an output recorded as asserted, such as a seeded
+    /// run's, never replaces one recorded as built. an output with no record yet replaces as any
+    /// other does, since a derivation records its own address in the same transaction after this.
     pub fn record_actions(&self, entries: &[(StorePath, StorePath)]) -> Result<(), StateError> {
         let mut statement = self
             .connection
             .prepare_cached(
                 "INSERT INTO actions (derivation, output) VALUES (?1, ?2)
-                 ON CONFLICT (derivation) DO UPDATE SET output = excluded.output",
+                 ON CONFLICT (derivation) DO UPDATE SET output = excluded.output
+                 WHERE NOT (
+                     EXISTS (SELECT 1 FROM outputs
+                         WHERE outputs.path = actions.output AND outputs.provenance = ?3)
+                     AND EXISTS (SELECT 1 FROM outputs
+                         WHERE outputs.path = excluded.output AND outputs.provenance = ?4)
+                 )",
             )
             .map_err(self.fail("prepare an action entry"))?;
+        let (built, asserted) = (Column(Provenance::Built), Column(Provenance::Asserted));
         for (derivation, output) in entries {
             statement
-                .execute([derivation.base_name(), output.base_name()])
+                .execute(rusqlite::params![
+                    derivation.base_name(),
+                    output.base_name(),
+                    built,
+                    asserted
+                ])
                 .map_err(self.fail("record an action"))?;
         }
         Ok(())
@@ -112,6 +130,53 @@ mod tests {
 
     fn path(name: &str) -> StorePath {
         StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).unwrap()
+    }
+
+    // an asserted output, such as a seeded run's, never takes a built output's place in the
+    // index; it replaces an asserted one, as the latest build's does.
+    #[test]
+    fn an_asserted_output_never_replaces_a_built_one_in_the_index() {
+        use crate::{Facts, OutputRecord, Provenance, Redistribution};
+        use shikumi_derivation::Sha256;
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let (drv, other) = (path("unit.drv"), path("other.drv"));
+        let record = |name: &str, provenance| OutputRecord {
+            path: path(name),
+            facts: Facts {
+                provenance,
+                nar_hash: Sha256::from_bytes([1; 32]),
+                redistribution: Redistribution::Allowed,
+                family: None,
+            },
+        };
+        let records = vec![
+            record("built", Provenance::Built),
+            record("first", Provenance::Asserted),
+            record("seeded", Provenance::Asserted),
+        ];
+        let entries = vec![(drv.clone(), path("built")), (other.clone(), path("first"))];
+        database
+            .write(move |write| {
+                write.record_outputs(&records)?;
+                write.record_actions(&entries)
+            })
+            .unwrap();
+        let seeded = vec![
+            (drv.clone(), path("seeded")),
+            (other.clone(), path("seeded")),
+        ];
+        database
+            .write(move |write| write.record_actions(&seeded))
+            .unwrap();
+        let found = database
+            .read(|read| read.actions(&[drv.clone(), other.clone()]))
+            .unwrap();
+        assert_eq!(
+            found,
+            HashMap::from([(drv, path("built")), (other, path("seeded"))]),
+            "a seeded output took a built one's place in the action index"
+        );
     }
 
     #[test]
