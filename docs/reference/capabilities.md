@@ -635,9 +635,14 @@ The cut points are the ones known so far.
   Cargo workspace builds through `shikumi build` from `cargo metadata` and `Cargo.lock`, with
   Cargo's dev profile at opt-level 0 and no incremental state, and two clean builds from different
   checkouts give the same bytes. The units are the ones Cargo builds for the selection below, each
-  with the features Cargo builds it with; doctests aren't built. A test that writes beside its
-  sources or updates snapshots doesn't yet behave as it does under Cargo: its `CARGO_MANIFEST_DIR` is
-  its package's source in the store, which is read-only.
+  with the features Cargo builds it with; doctests aren't built. A test that uses its checkout at
+  run time through the manifest path baked in at compile time, by writing beside its sources,
+  updating snapshots or reading files outside its package, doesn't behave as it does under Cargo:
+  its `CARGO_MANIFEST_DIR` is its package's source in the store, which is read-only and holds only
+  the package's own files and those it includes by a literal path. With `--tests` or
+  `--all-targets`, a test or bench that reads `CARGO_TARGET_TMPDIR` at compile time fails the build
+  with rustc's "not defined at compile time" error; `shikumi build` without those flags is
+  unaffected.
 - **Kotlin and Java.** Pinned downloads and binary patches are derivations. Until native JVM support
   lands, Gradle may run as one opaque offline step.
 
