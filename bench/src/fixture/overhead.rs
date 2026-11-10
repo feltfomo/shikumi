@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
 
-use shikumi_contract::{ContractError, Identifier, Sha256, Version};
+use shikumi_contract::{ContractError, Identifier, Sha256, contract_version};
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
@@ -60,7 +60,7 @@ pub struct UnitGraph {
     units: Vec<Unit>,
 }
 
-type GraphVersion = Version<1>;
+contract_version!(GraphVersion, 2, 0);
 
 /// the wire form before validation; the published schema describes this shape.
 #[derive(Deserialize, JsonSchema)]
@@ -77,7 +77,7 @@ impl TryFrom<RawGraph> for UnitGraph {
     type Error = ContractError;
 
     fn try_from(raw: RawGraph) -> Result<Self, Self::Error> {
-        let fail = |message: String| Err(ContractError(message));
+        let fail = |message: String| Err(ContractError::new(message));
         if raw.units.is_empty() {
             return fail("a unit graph needs at least one unit".to_owned());
         }
@@ -125,7 +125,7 @@ impl UnitGraph {
             })
             .collect();
         Self {
-            schema_version: Version,
+            schema_version: GraphVersion,
             shape,
             units,
         }
@@ -204,11 +204,11 @@ mod tests {
         let pinned = [
             (
                 Shape::Wide,
-                "b9010236f8303fe05ab12818689c1bc6e9a1b406cef4e80ff4668e0460e5b131",
+                "fc1b4a79c5caa724a74148e3cb85671454385afcb3f971f1854da69f06b289f9",
             ),
             (
                 Shape::Chain,
-                "fec7ec7be14409b49815cf980c93f1da612c7d5485cf210884f0edd6d014a910",
+                "d78e96b7309ebd691d66113cd8e5973df7f25ab3beb42e1012c9560368421803",
             ),
         ];
         for (shape, digest) in pinned {
@@ -229,7 +229,8 @@ mod tests {
     fn rejects_graphs_that_break_their_shape_or_order() {
         let unit = |name: &str, inputs: &[&str]| json!({ "name": name, "inputs": inputs, "action": "empty-output" });
         let graph = |shape: &str, units: Vec<serde_json::Value>| {
-            json!({ "schema_version": 1, "shape": shape, "units": units }).to_string()
+            json!({ "schema_version": { "major": 2, "minor": 0 }, "shape": shape, "units": units })
+                .to_string()
         };
         let cases = [
             graph("wide", vec![]),
@@ -242,7 +243,8 @@ mod tests {
                 vec![unit("a", &[]), unit("b", &["a"]), unit("c", &["a"])],
             ),
             graph("ring", vec![unit("a", &[])]),
-            json!({ "schema_version": 2, "shape": "wide", "units": [unit("a", &[])] }).to_string(),
+            json!({ "schema_version": 1, "shape": "wide", "units": [unit("a", &[])] }).to_string(),
+            json!({ "schema_version": { "major": 3, "minor": 0 }, "shape": "wide", "units": [unit("a", &[])] }).to_string(),
         ];
         for case in cases {
             assert!(

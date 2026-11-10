@@ -1,7 +1,7 @@
 [package]
 name = "shikumi-contract"
 version = "0.1.0"
-description = "The value types Shikumi's JSON contracts share: names, text, digests and versions"
+description = "What every Shikumi JSON contract is built from: checked strings, closed sets, names, versions and the values contracts share"
 publish = false
 edition.workspace = true
 rust-version.workspace = true

@@ -17,13 +17,17 @@ use std::sync::{Arc, Mutex};
 
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
-use shikumi_contract::{ContractError, Text, Version};
+use shikumi_contract::{ContractError, Text, contract_version};
 
 pub use shikumi_contract::Provenance;
 pub use step::Step;
 
-/// the trace contract's version.
-pub type TraceVersion = Version<2>;
+contract_version!(
+    /// the trace contract's version.
+    TraceVersion,
+    2,
+    0
+);
 
 /// where the trace's schema is tracked, from the repository's root.
 pub const SCHEMA_PATH: &str = "crates/trace/schema/trace.schema.json";
@@ -183,7 +187,7 @@ impl TryFrom<RawSpan> for Span {
 
     fn try_from(raw: RawSpan) -> Result<Self, Self::Error> {
         if raw.end_ns < raw.start_ns {
-            return Err(ContractError(format!(
+            return Err(ContractError::new(format!(
                 "a {:?} span ends at {} ns, before it starts at {} ns",
                 raw.step, raw.end_ns, raw.start_ns
             )));
@@ -227,22 +231,22 @@ pub fn read(text: &str) -> Result<Vec<Line>, ContractError> {
     let mut units = std::collections::HashSet::new();
     for (number, line) in text.lines().enumerate() {
         let line: Line = serde_json::from_str(line)
-            .map_err(|error| ContractError(format!("line {}: {error}", number + 1)))?;
+            .map_err(|error| ContractError::new(format!("line {}: {error}", number + 1)))?;
         match (&line, number) {
             (Line::Header(_), 0) => {}
             (Line::Header(_), _) => {
-                return Err(ContractError(format!(
+                return Err(ContractError::new(format!(
                     "line {}: a trace has one header, on its first line",
                     number + 1
                 )));
             }
             (_, 0) => {
-                return Err(ContractError(
+                return Err(ContractError::new(
                     "line 1: a trace starts with its header".to_owned(),
                 ));
             }
             (Line::Unit(unit), _) if !units.insert(unit.unit.as_str().to_owned()) => {
-                return Err(ContractError(format!(
+                return Err(ContractError::new(format!(
                     "line {}: unit {} has a second outcome",
                     number + 1,
                     unit.unit.as_str()
@@ -253,7 +257,9 @@ pub fn read(text: &str) -> Result<Vec<Line>, ContractError> {
         lines.push(line);
     }
     if lines.is_empty() {
-        return Err(ContractError("a trace starts with its header".to_owned()));
+        return Err(ContractError::new(
+            "a trace starts with its header".to_owned(),
+        ));
     }
     Ok(lines)
 }
@@ -398,7 +404,7 @@ impl Trace {
         let text = |name: UnitName| Arc::unwrap_or_clone(name.0);
         Ok(Finished {
             header: Header {
-                schema_version: Version,
+                schema_version: TraceVersion,
                 started_at_unix_ms: self.started_at_unix_ms,
             },
             spans: recorded
@@ -469,7 +475,7 @@ mod tests {
         let unit = Text::new("u0000").unwrap();
         vec![
             Line::Header(Header {
-                schema_version: Version,
+                schema_version: TraceVersion,
                 started_at_unix_ms: 1,
             }),
             Line::Span(Span::new(Step::Compile, Some(unit.clone()), 1, 2).unwrap()),
@@ -522,7 +528,7 @@ mod tests {
         let tracked = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
         assert!(
-            tracked == shikumi_contract::render_schema(&line_schema()),
+            tracked == shikumi_contract::render_json(&line_schema()),
             "{SCHEMA_PATH} is stale; run `shikumi-bench schema --write .` from the repository's root"
         );
     }
@@ -551,7 +557,8 @@ mod tests {
 
     #[test]
     fn a_trace_that_breaks_a_rule_is_refused() {
-        let header = r#"{"kind":"header","schema_version":2,"started_at_unix_ms":1}"#;
+        let header =
+            r#"{"kind":"header","schema_version":{"major":2,"minor":0},"started_at_unix_ms":1}"#;
         let span = |start: u64, end: u64| {
             format!(
                 r#"{{"kind":"span","step":"compile","unit":null,"start_ns":{start},"end_ns":{end}}}"#
@@ -564,6 +571,8 @@ mod tests {
             format!("{header}\n{}", span(5, 4)),
             format!("{header}\n{unit}\n{unit}"),
             r#"{"kind":"header","schema_version":1,"started_at_unix_ms":1}"#.to_owned(),
+            r#"{"kind":"header","schema_version":{"major":2,"minor":1},"started_at_unix_ms":1}"#
+                .to_owned(),
             format!(
                 "{header}\n{}",
                 r#"{"kind":"span","step":"compile","start_ns":1,"end_ns":2}"#

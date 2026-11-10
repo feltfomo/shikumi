@@ -32,10 +32,13 @@ const LOG_LINES: usize = 25;
 /// big enough that a NAR goes out in few writes, small enough to cost nothing per connection.
 const BUFFER: usize = 64 * 1024;
 
+/// the local daemon's socket where Nix puts it by default, which every implementation does.
+pub const LOCAL_SOCKET: &str = "/nix/var/nix/daemon-socket/socket";
+
 /// where a daemon is reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Endpoint {
-    /// the local daemon's socket, usually `/nix/var/nix/daemon-socket/socket`.
+    /// the local daemon's socket, usually [`LOCAL_SOCKET`].
     Socket(PathBuf),
     /// a daemon on another machine, through `ssh <destination> nix-daemon --stdio`, which is what
     /// an `ssh-ng://` store runs on every implementation. the daemon there judges the login user,
@@ -45,7 +48,7 @@ pub enum Endpoint {
 
 impl Endpoint {
     pub fn local() -> Self {
-        Self::Socket(PathBuf::from("/nix/var/nix/daemon-socket/socket"))
+        Self::Socket(PathBuf::from(LOCAL_SOCKET))
     }
 }
 

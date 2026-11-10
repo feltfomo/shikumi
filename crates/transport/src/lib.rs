@@ -37,7 +37,7 @@ pub use links::{is_temporary, make_links};
 #[cfg(feature = "memory")]
 pub use memory::{MemoryHold, MemoryStore, Operation, Pause};
 pub use shikumi_contract::Trust;
-pub use worker::{Endpoint, WorkerHold, WorkerStore};
+pub use worker::{Endpoint, LOCAL_SOCKET, WorkerHold, WorkerStore};
 
 /// some outputs of a derivation already in the store.
 #[derive(Debug, Clone, PartialEq, Eq)]

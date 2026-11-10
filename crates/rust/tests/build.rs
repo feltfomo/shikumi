@@ -9,34 +9,23 @@ use std::sync::Arc;
 
 use shikumi_derivation::{StoreDir, StorePath};
 use shikumi_engine::Plan;
-use shikumi_rust::{RustPlan, Toolchain};
+use shikumi_rust::{RustPlan, Selection, Toolchain};
 use shikumi_testing::runtime;
+use shikumi_trace::Trace;
 use shikumi_transport::{MemoryHold, MemoryStore};
 
-const TOOLCHAIN: &str = "SHIKUMI_TEST_RUST_TOOLCHAIN";
-
-/// the toolchain the flake links for tests, and every path its tools reach with its references.
+/// the toolchain the flake links, and every path its tools reach with its references.
 fn toolchain() -> (Toolchain, Vec<(StorePath, BTreeSet<StorePath>)>) {
-    let root = PathBuf::from(std::env::var_os(TOOLCHAIN).unwrap_or_else(|| {
-        panic!("{TOOLCHAIN} isn't set; run the tests in `nix develop`, which sets it")
-    }));
+    let root = PathBuf::from(
+        std::env::var_os(shikumi_rust::TOOLCHAIN_VARIABLE).unwrap_or_else(|| {
+            panic!(
+                "{} isn't set; run the tests in `nix develop`, which sets it",
+                shikumi_rust::TOOLCHAIN_VARIABLE
+            )
+        }),
+    );
     let dir = StoreDir::default();
-    let tool = |name: &str| {
-        let target = std::fs::read_link(root.join(name)).unwrap();
-        dir.parse(&target.to_string_lossy()).unwrap()
-    };
-    let toolchain = Toolchain {
-        rustc: tool("rustc"),
-        cc: tool("cc"),
-        bintools: tool("bintools"),
-        builder: tool("builder"),
-        curl: tool("curl"),
-        cacert: tool("cacert"),
-        tar: tool("tar"),
-        gzip: tool("gzip"),
-        cargo: PathBuf::from("cargo"),
-        system: shikumi_derivation::system(),
-    };
+    let toolchain = Toolchain::from_links(&root, &dir).unwrap();
     // exportReferencesGraph's format: a path, its deriver or an empty line, a count, and that
     // many references, for each path.
     let graph = std::fs::read_to_string(root.join("closure")).unwrap();
@@ -143,12 +132,18 @@ impl World {
     }
 
     async fn plan(&self, hold: &MemoryHold) -> RustPlan {
+        self.plan_selected(Selection::Tests, hold).await
+    }
+
+    async fn plan_selected(&self, selection: Selection, hold: &MemoryHold) -> RustPlan {
         shikumi_rust::plan(
             &self.store,
             &StoreDir::default(),
             &self.toolchain,
             &self.directory.path().join("ws/Cargo.toml"),
+            selection,
             hold,
+            &Trace::start(),
         )
         .await
         .unwrap()
@@ -188,6 +183,43 @@ fn the_plan_pairs_only_a_library_s_metadata_and_codegen() {
             "a codegen unit reads other than its metadata unit"
         );
     }
+}
+
+// a build selects targets as Cargo does: by default what `cargo build` builds, with no test
+// harness, and with `--tests` what `cargo test --no-run` builds besides. the libraries are the
+// same either way; only harnesses join.
+#[test]
+fn the_default_selection_builds_no_test_harness_and_tests_add_only_harnesses() {
+    let world = World::new();
+    let hold = MemoryHold::default();
+    let (default, tests) = runtime().block_on(async {
+        (
+            world.plan_selected(Selection::Default, &hold).await,
+            world.plan_selected(Selection::Tests, &hold).await,
+        )
+    });
+    let names = |plan: &RustPlan| -> BTreeSet<String> {
+        plan.units().iter().map(|unit| unit.name.clone()).collect()
+    };
+    let (default_units, test_units) = (names(&default), names(&tests));
+    assert!(
+        default.executables().all(|executable| !executable.test),
+        "the default selection built a test harness"
+    );
+    assert_eq!(
+        default
+            .executables()
+            .map(|executable| executable.target)
+            .collect::<Vec<_>>(),
+        ["app"]
+    );
+    assert!(default_units.is_subset(&test_units));
+    let added: Vec<&String> = test_units.difference(&default_units).collect();
+    assert!(
+        added.iter().all(|name| name.contains("-test-")),
+        "--tests added more than harnesses: {added:?}"
+    );
+    assert!(!added.is_empty());
 }
 
 /// a store path for each of a unit's inputs, as if each had been built.

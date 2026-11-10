@@ -73,7 +73,7 @@ struct Args {
     #[arg(long, value_enum, default_value_t = Transport::Cli)]
     transport: Transport,
     /// the daemon's socket, for `--transport socket`.
-    #[arg(long, default_value = "/nix/var/nix/daemon-socket/socket")]
+    #[arg(long, default_value = shikumi_transport::LOCAL_SOCKET)]
     socket: PathBuf,
     /// the `ssh` destination whose `nix-daemon --stdio` to talk to, for `--transport ssh`.
     #[arg(long)]

@@ -398,6 +398,7 @@ pub async fn collect(
             transport: Some(Transport::DaemonSocket),
             fixture: fixture.clone(),
             scenario,
+            selection: None,
             incremental: None,
             iteration,
             slots: None,

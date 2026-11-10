@@ -76,7 +76,18 @@
       "$ref": "#/$defs/Scenario"
     },
     "schema_version": {
-      "$ref": "#/$defs/Version4"
+      "$ref": "#/$defs/RecordVersion"
+    },
+    "selection": {
+      "description": "which of the workspace's targets the build made, by the name `shikumi build` and Cargo\nselect them by; null for a scenario that builds no workspace. a baseline row ran Cargo's\ncommand for the same selection, so rows compare only within one.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Selection"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "slots": {
       "description": "how many units the candidate let run at once; null for a candidate without build slots,\nwhich Cargo and the store's own operations are.",
@@ -143,6 +154,7 @@
     "repetition",
     "scenario",
     "schema_version",
+    "selection",
     "slots",
     "started_at_unix_ms",
     "store_valid_paths",
@@ -322,7 +334,7 @@
       ]
     },
     "Identifier": {
-      "description": "a lowercase name: a letter, then letters, digits and hyphens.",
+      "description": "an identifier: a lowercase letter, then lowercase letters, digits and hyphens",
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]*$"
     },
@@ -423,11 +435,6 @@
           "description": "one derivation per unit, built by the daemon in its sandbox.",
           "type": "string",
           "const": "derivation-per-unit"
-        },
-        {
-          "description": "one derivation per batch of ready units, with one output per unit.",
-          "type": "string",
-          "const": "batched-derivations"
         },
         {
           "description": "the executor runs the compiler in a sandbox it owns and adds outputs by content.",
@@ -716,6 +723,22 @@
       "maximum": 100,
       "minimum": 0
     },
+    "RecordVersion": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "const": 4
+        },
+        "minor": {
+          "const": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "major",
+        "minor"
+      ]
+    },
     "RustWorkspaceParams": {
       "description": "the shape of a generated workspace. the types hold each count above zero; [`Self::validate`]\nholds the rules between counts, and a record checks them when it's read.",
       "type": "object",
@@ -840,6 +863,15 @@
           "type": "string",
           "const": "path-registration"
         }
+      ]
+    },
+    "Selection": {
+      "description": "which of a workspace's targets a build makes. each is named after Cargo's selection and\nplanned from the Cargo command that builds the same set, which is also the command a\nbenchmark's Cargo baseline runs, so a comparison is always like for like.",
+      "type": "string",
+      "enum": [
+        "default",
+        "tests",
+        "all-targets"
       ]
     },
     "Setting_SandboxMode": {
@@ -1068,7 +1100,7 @@
       ]
     },
     "Text": {
-      "description": "non-blank text.",
+      "description": "non-blank text",
       "type": "string",
       "pattern": "\\S"
     },
@@ -1107,9 +1139,6 @@
           "const": "unknown"
         }
       ]
-    },
-    "Version4": {
-      "const": 4
     },
     "Warm": {
       "description": "the warm state an incremental build's units carried in.",

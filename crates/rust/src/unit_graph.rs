@@ -1,4 +1,5 @@
-//! the units Cargo would build for `cargo test --no-run --workspace`, from its unit graph
+//! the units Cargo would build for a selection's command, such as `cargo build --workspace`, from
+//! its unit graph
 //! (`--unit-graph -Z unstable-options`, Cargo 0.100.0 `src/compiler/unit_graph.rs`): each unit's
 //! package, target, mode, profile, features and dependencies, with the host and target feature
 //! sets and the dev-dependency rules Cargo's own resolver applies. Cargo is asked only to plan.
@@ -13,7 +14,7 @@ use serde::Deserialize;
 use shikumi_action::BOOTSTRAP;
 use shikumi_derivation::StoreDir;
 
-use crate::{RustError, Toolchain};
+use crate::{RustError, Selection, Toolchain};
 
 /// the only version of the graph this reads.
 const VERSION: u32 = 1;
@@ -40,6 +41,8 @@ pub(crate) struct GraphUnit {
 pub(crate) enum Mode {
     Build,
     Test,
+    /// a bench target compiled with the test harness, as `--all-targets` builds one.
+    Bench,
     RunCustomBuild,
     /// rustdoc runs a crate's doctests; it isn't a compile Shikumi makes.
     Doctest,
@@ -93,21 +96,22 @@ impl GraphTarget {
     }
 }
 
-/// the arguments that ask a cargo for the graph of the workspace at `manifest`.
-fn args(manifest: &Path) -> Vec<std::ffi::OsString> {
-    let mut args: Vec<std::ffi::OsString> = [
-        "test",
-        "--no-run",
-        "--workspace",
-        "--locked",
-        "--unit-graph",
-        "-Z",
-        "unstable-options",
-        "--manifest-path",
-    ]
-    .iter()
-    .map(Into::into)
-    .collect();
+/// the arguments that ask a cargo for the graph of the selection's targets in the workspace at
+/// `manifest`: the selection's own Cargo command, asked for its graph instead of a build.
+fn args(manifest: &Path, selection: Selection) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = selection
+        .cargo()
+        .iter()
+        .chain(&[
+            "--workspace",
+            "--locked",
+            "--unit-graph",
+            "-Z",
+            "unstable-options",
+            "--manifest-path",
+        ])
+        .map(Into::into)
+        .collect();
     args.push(manifest.into());
     args
 }
@@ -134,12 +138,13 @@ pub(crate) async fn load(
     toolchain: &Toolchain,
     dir: &StoreDir,
     manifest: &Path,
+    selection: Selection,
     bootstrap: Bootstrap,
 ) -> Result<UnitGraph, RustError> {
     let run = |bootstrapped: bool| {
         let mut command = tokio::process::Command::new(&toolchain.cargo);
         command
-            .args(args(manifest))
+            .args(args(manifest, selection))
             .stdin(std::process::Stdio::null())
             .env_remove(BOOTSTRAP);
         if bootstrapped {
@@ -209,37 +214,14 @@ async fn cargo_version(cargo: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
 
     use super::*;
 
-    /// the toolchain the flake links for tests.
+    /// the toolchain the flake links, which the dev shell names.
     fn toolchain() -> Toolchain {
-        let root = PathBuf::from(
-            std::env::var_os("SHIKUMI_TEST_RUST_TOOLCHAIN")
-                .expect("SHIKUMI_TEST_RUST_TOOLCHAIN isn't set; run the tests in `nix develop`"),
-        );
-        let dir = StoreDir::default();
-        let tool = |name: &str| {
-            dir.parse(
-                &std::fs::read_link(root.join(name))
-                    .unwrap()
-                    .to_string_lossy(),
-            )
-            .unwrap()
-        };
-        Toolchain {
-            rustc: tool("rustc"),
-            cc: tool("cc"),
-            bintools: tool("bintools"),
-            builder: tool("builder"),
-            curl: tool("curl"),
-            cacert: tool("cacert"),
-            tar: tool("tar"),
-            gzip: tool("gzip"),
-            cargo: PathBuf::from("cargo"),
-            system: shikumi_derivation::system(),
-        }
+        let root = std::env::var_os(crate::TOOLCHAIN_VARIABLE)
+            .expect("SHIKUMI_RUST_TOOLCHAIN isn't set; run the tests in `nix develop`");
+        Toolchain::from_links(std::path::Path::new(&root), &StoreDir::default()).unwrap()
     }
 
     /// a workspace whose package takes a dependency only where `ub_checks` is set, a cfg rustc
@@ -302,14 +284,20 @@ mod tests {
             .build()
             .unwrap();
         let planned = runtime
-            .block_on(load(&toolchain, &dir, &manifest, Bootstrap::Always))
+            .block_on(load(
+                &toolchain,
+                &dir,
+                &manifest,
+                Selection::Tests,
+                Bootstrap::Always,
+            ))
             .unwrap();
         assert!(
             !takes_extra(&planned),
             "the bootstrapped plan took a dependency only an unstable cfg selects"
         );
         let control = std::process::Command::new("cargo")
-            .args(args(&manifest))
+            .args(args(&manifest, Selection::Tests))
             .env(BOOTSTRAP, "1")
             .env("RUSTC", toolchain.rustc_program(&dir))
             .output()

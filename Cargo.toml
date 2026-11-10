@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["bench", "crates/conformance", "crates/derivation", "crates/outputs", "crates/transport", "tools/repo-check", "crates/state", "crates/push", "crates/parallel", "crates/contract", "crates/trace", "crates/sandbox", "crates/action", "crates/engine", "crates/testing", "crates/rust-builder", "crates/rust"]
+members = ["bench", "crates/conformance", "crates/derivation", "crates/outputs", "crates/transport", "tools/repo-check", "crates/state", "crates/push", "crates/parallel", "crates/contract", "crates/trace", "crates/sandbox", "crates/action", "crates/engine", "crates/testing", "crates/rust-builder", "crates/rust", "crates/registry", "crates/cli", "crates/lock"]
 
 [workspace.package]
 edition = "2024"
@@ -9,7 +9,7 @@ license = "MPL-2.0"
 repository = "https://github.com/feltfomo/shikumi"
 
 [workspace.dependencies]
-clap = { version = "4.6", features = ["derive"] }
+clap = { version = "4.6", features = ["derive", "env"] }
 libc = "0.2"
 pulldown-cmark = { version = "0.13", default-features = false }
 # the one data-parallel pool for CPU-bound batch work, owned by shikumi-parallel.
@@ -25,6 +25,7 @@ shikumi-bench = { path = "bench" }
 shikumi-contract = { path = "crates/contract" }
 shikumi-derivation = { path = "crates/derivation" }
 shikumi-engine = { path = "crates/engine" }
+shikumi-lock = { path = "crates/lock" }
 shikumi-outputs = { path = "crates/outputs" }
 shikumi-parallel = { path = "crates/parallel" }
 shikumi-push = { path = "crates/push" }
@@ -34,10 +35,15 @@ shikumi-sandbox = { path = "crates/sandbox" }
 shikumi-state = { path = "crates/state" }
 shikumi-trace = { path = "crates/trace" }
 shikumi-testing = { path = "crates/testing" }
+shikumi-registry = { path = "crates/registry" }
 shikumi-transport = { path = "crates/transport" }
 tempfile = "3.27"
+unicode-width = "0.2"
 # one runtime per process, as the core will run; only the parts the store transport uses.
 tokio = { version = "1.54", default-features = false, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync"] }
+# tests only: holds each contract's schema patterns, written in ECMA's regex with lookaround, to
+# the predicates that check the same strings.
+fancy-regex = "0.14"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

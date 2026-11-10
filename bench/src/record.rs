@@ -14,13 +14,14 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
-use shikumi_contract::{ContractError, Identifier, Sha256, Text, Trust, Version};
+use shikumi_contract::{ContractError, Identifier, Sha256, Text, Trust, contract_version};
+pub use shikumi_rust::Selection;
 
 use crate::fixture::overhead::{Shape, UnitGraph};
 use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams, Tracking};
 use crate::steps::{Bucket, Step};
 
-pub type RecordVersion = Version<4>;
+contract_version!(RecordVersion, 4, 0);
 
 /// one measured build whose buckets, outcome and fixture agree with each other. it holds the
 /// record as written, checked, so writing it out never regenerates or re-checks anything.
@@ -42,6 +43,7 @@ pub struct RecordParts {
     pub transport: Option<Transport>,
     pub fixture: Fixture,
     pub scenario: Scenario,
+    pub selection: Option<Selection>,
     pub incremental: Option<bool>,
     pub iteration: u32,
     pub slots: Option<NonZeroU32>,
@@ -80,6 +82,11 @@ struct RawRecord {
     transport: Option<Transport>,
     fixture: Fixture,
     scenario: Scenario,
+    /// which of the workspace's targets the build made, by the name `shikumi build` and Cargo
+    /// select them by; null for a scenario that builds no workspace. a baseline row ran Cargo's
+    /// command for the same selection, so rows compare only within one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    selection: Option<Selection>,
     /// whether rustc's incremental compilation was on; null for fixtures that run no compiler.
     #[serde(deserialize_with = "Option::deserialize")]
     incremental: Option<bool>,
@@ -119,13 +126,13 @@ impl TryFrom<RawRecord> for Record {
     fn try_from(raw: RawRecord) -> Result<Self, Self::Error> {
         let model = raw.fixture.model()?;
         if raw.unit_count != model.graph.units {
-            return Err(ContractError(format!(
+            return Err(ContractError::new(format!(
                 "unit_count {} doesn't match the fixture's {} units",
                 raw.unit_count, model.graph.units
             )));
         }
         if raw.graph_depth != model.graph.depth {
-            return Err(ContractError(format!(
+            return Err(ContractError::new(format!(
                 "graph_depth {} doesn't match the fixture's depth {}",
                 raw.graph_depth, model.graph.depth
             )));
@@ -155,7 +162,7 @@ pub fn unmet(scenario: Scenario, detail: impl fmt::Display) -> String {
 }
 
 fn refuse(scenario: Scenario, detail: impl fmt::Display) -> ContractError {
-    ContractError(unmet(scenario, detail))
+    ContractError::new(unmet(scenario, detail))
 }
 
 /// each step at most once, every one inside the timer, and every step the mechanism pays in the
@@ -176,14 +183,12 @@ fn check_buckets(raw: &RawRecord) -> Result<(), ContractError> {
         bucket.check(raw.wall_time_ns)?;
     }
     let mechanism = raw.candidate.mechanism;
-    let required = mechanism
-        .required_steps(raw.scenario, raw.incremental == Some(true))
-        .ok_or_else(|| {
-            refuse(
-                raw.scenario,
-                format!("mechanism {mechanism:?} has no such scenario"),
-            )
-        })?;
+    let required = mechanism.required_steps(raw.scenario).ok_or_else(|| {
+        refuse(
+            raw.scenario,
+            format!("mechanism {mechanism:?} has no such scenario"),
+        )
+    })?;
     let missing: Vec<&Step> = required
         .iter()
         .filter(|s| seen & (1u64 << s.index()) == 0)
@@ -314,7 +319,7 @@ impl Commit {
         {
             Ok(Self(hash))
         } else {
-            Err(ContractError(format!(
+            Err(ContractError::new(format!(
                 "{hash:?} is not a commit: 40 lowercase hex digits"
             )))
         }
@@ -363,8 +368,6 @@ pub enum Mechanism {
     Cargo,
     /// one derivation per unit, built by the daemon in its sandbox.
     DerivationPerUnit,
-    /// one derivation per batch of ready units, with one output per unit.
-    BatchedDerivations,
     /// the executor runs the compiler in a sandbox it owns and adds outputs by content.
     OwnedSandbox,
     /// the store's own operations, which no executor changes: collection and registration.
@@ -372,28 +375,45 @@ pub enum Mechanism {
 }
 
 impl Mechanism {
-    /// the steps the mechanism pays for in the scenario, each of which needs a bucket, with
-    /// seeded units' warm state among them; `None` when the mechanism has no such scenario. it
-    /// matches every pair, so a new mechanism or scenario doesn't build until it's placed here.
-    pub(crate) fn required_steps(
-        self,
-        scenario: Scenario,
-        seeded: bool,
-    ) -> Option<&'static [Step]> {
+    /// the steps the mechanism pays for in the scenario, each of which needs a bucket; `None`
+    /// when the mechanism has no such scenario. it matches every pair, so a new mechanism or
+    /// scenario doesn't build until it's placed here.
+    pub(crate) fn required_steps(self, scenario: Scenario) -> Option<&'static [Step]> {
         use Kind as K;
         use Step::*;
-        const DAEMON_BUILD: &[Step] = &[
+        // the Rust backend under either executor: its action index read, connecting, the
+        // workspace's sources scanned and added, the build's hold, each unit's derivation, and
+        // the root generation. the owned sandbox also queries its inputs' closures, which a
+        // derivation leaves to the daemon.
+        const BACKEND_DERIVATIONS: &[Step] = &[
+            State,
+            Connect,
+            SourceScan,
+            SourceAdd,
+            Hold,
+            DrvSynthesis,
+            Rooting,
+            DrvWrite,
+            Build,
+            Readdress,
+        ];
+        const BACKEND_OWNED: &[Step] = &[
             State,
             Connect,
             SourceScan,
             SourceAdd,
             ValidityQuery,
+            Hold,
             DrvSynthesis,
-            DrvWrite,
-            Build,
-            Readdress,
             Rooting,
+            ProcessStart,
+            SandboxSetup,
+            Compile,
+            OutputAdd,
         ];
+        // every unit found in the index under the build's one hold: nothing runs or is queried
+        // apart from it.
+        const BACKEND_NO_OP: &[Step] = &[State, Connect, SourceScan, Hold, DrvSynthesis, Rooting];
         // the engine's: its action index read, its build's hold, and each unit's derivation.
         const DAEMON_DO_NOTHING: &[Step] = &[
             Connect,
@@ -403,29 +423,6 @@ impl Mechanism {
             DrvWrite,
             Build,
             Readdress,
-            Rooting,
-        ];
-        const OWNED_BUILD: &[Step] = &[
-            State,
-            Connect,
-            SourceScan,
-            ValidityQuery,
-            ProcessStart,
-            SandboxSetup,
-            Compile,
-            OutputAdd,
-            Rooting,
-        ];
-        const OWNED_SEEDED_BUILD: &[Step] = &[
-            State,
-            Connect,
-            SourceScan,
-            ValidityQuery,
-            ProcessStart,
-            SandboxSetup,
-            Compile,
-            IncrementalState,
-            OutputAdd,
             Rooting,
         ];
         // the engine's too, with the path info its inputs' closure is read from: a unit's
@@ -442,29 +439,19 @@ impl Mechanism {
             OutputAdd,
             Rooting,
         ];
-        const NO_OP: &[Step] = &[State, Connect, SourceScan, ValidityQuery];
         match (self, scenario.kind()) {
             (Self::Cargo, K::RustBuild(_) | K::RustNoOp) => Some(&[Compile]),
             (Self::Cargo, K::DoNothing(_) | K::Substitution | K::Collection | K::Registration) => {
                 None
             }
-            (Self::DerivationPerUnit | Self::BatchedDerivations, K::RustNoOp) => Some(NO_OP),
-            (Self::DerivationPerUnit | Self::BatchedDerivations, K::RustBuild(_)) => {
-                Some(DAEMON_BUILD)
-            }
-            (Self::DerivationPerUnit | Self::BatchedDerivations, K::DoNothing(_)) => {
-                Some(DAEMON_DO_NOTHING)
-            }
-            (Self::DerivationPerUnit | Self::BatchedDerivations, K::Substitution) => {
+            (Self::DerivationPerUnit | Self::OwnedSandbox, K::RustNoOp) => Some(BACKEND_NO_OP),
+            (Self::DerivationPerUnit, K::RustBuild(_)) => Some(BACKEND_DERIVATIONS),
+            (Self::DerivationPerUnit, K::DoNothing(_)) => Some(DAEMON_DO_NOTHING),
+            (Self::DerivationPerUnit, K::Substitution) => {
                 Some(&[ValidityQuery, Step::Substitution])
             }
-            (
-                Self::DerivationPerUnit | Self::BatchedDerivations,
-                K::Collection | K::Registration,
-            ) => None,
-            (Self::OwnedSandbox, K::RustNoOp) => Some(NO_OP),
-            (Self::OwnedSandbox, K::RustBuild(_)) if seeded => Some(OWNED_SEEDED_BUILD),
-            (Self::OwnedSandbox, K::RustBuild(_)) => Some(OWNED_BUILD),
+            (Self::DerivationPerUnit, K::Collection | K::Registration) => None,
+            (Self::OwnedSandbox, K::RustBuild(_)) => Some(BACKEND_OWNED),
             (Self::OwnedSandbox, K::DoNothing(_)) => Some(OWNED_DO_NOTHING),
             (Self::OwnedSandbox, K::Substitution | K::Collection | K::Registration) => None,
             (Self::Store, K::Collection) => Some(&[GarbageCollection]),
@@ -479,10 +466,7 @@ impl Mechanism {
     fn tracking(self) -> Tracking {
         match self {
             Self::Cargo => Tracking::ReadFiles,
-            Self::DerivationPerUnit
-            | Self::BatchedDerivations
-            | Self::OwnedSandbox
-            | Self::Store => Tracking::UnitOutputs,
+            Self::DerivationPerUnit | Self::OwnedSandbox | Self::Store => Tracking::UnitOutputs,
         }
     }
 }
@@ -923,7 +907,11 @@ impl Outcome {
                         ),
                     };
                 }
-                check_warm(raw, *built, warm.as_ref())?;
+                // the backend's units compile without incremental state, which the row's context
+                // already holds it to, so they carry no warm state either.
+                if warm.is_some() {
+                    return fail("a row without incremental units has warm state".to_owned());
+                }
                 // an executor's outputs always have a reference, so a missing identity is a
                 // check that was skipped.
                 if identity.is_none() {
@@ -931,7 +919,7 @@ impl Outcome {
                 }
                 // a mechanism that adds sources changed one in every Rust build, cold or edited.
                 let adds_sources = mechanism
-                    .required_steps(scenario, raw.incremental == Some(true))
+                    .required_steps(scenario)
                     .is_some_and(|steps| steps.contains(&Step::SourceAdd));
                 if adds_sources
                     && matches!(scenario.kind(), Kind::RustBuild(_))
@@ -996,43 +984,6 @@ impl Outcome {
     }
 }
 
-/// an incremental row's units carried warm state exactly when an earlier build left some: a cold
-/// build and a no-op seed nothing, every unit an edit rebuilds starts from its last session, and a
-/// seeded unit reused part of it. a seeded row whose sessions rustc ignored, as it does in silence
-/// for a session without its lock file, reuses nothing and is refused.
-fn check_warm(raw: &RawRecord, built: u32, warm: Option<&Warm>) -> Result<(), ContractError> {
-    let scenario = raw.scenario;
-    let fail = |detail: String| Err(refuse(scenario, detail));
-    let incremental = raw.incremental == Some(true);
-    let Some(warm) = warm else {
-        return if incremental {
-            fail("an incremental row says nothing of its warm state".to_owned())
-        } else {
-            Ok(())
-        };
-    };
-    if !incremental {
-        return fail("a row without incremental units has warm state".to_owned());
-    }
-    let expected = if scenario.edit().is_some() { built } else { 0 };
-    if warm.seeded != expected {
-        return fail(format!(
-            "{} of {built} built units were seeded, where {expected} had a session to start from",
-            warm.seeded
-        ));
-    }
-    if warm.seeded > 0 && warm.reused == 0 {
-        return fail(format!(
-            "{} units were seeded and rustc reused none of their {} work products",
-            warm.seeded, warm.work_products
-        ));
-    }
-    if warm.reused > warm.work_products {
-        return fail("more work products reused than written".to_owned());
-    }
-    Ok(())
-}
-
 /// each unit an executor built ran its own step: a derivation per unit is one build request per
 /// unit, a batch is one request for one or more, and the owned sandbox compiles each unit once.
 fn check_runs(raw: &RawRecord, built: u32) -> Result<(), ContractError> {
@@ -1043,21 +994,24 @@ fn check_runs(raw: &RawRecord, built: u32) -> Result<(), ContractError> {
             .map_or(0, |b| b.count)
     };
     let mechanism = raw.candidate.mechanism;
-    let (step, fits): (Step, fn(u32, u32) -> bool) = match mechanism {
-        Mechanism::DerivationPerUnit => (Step::Build, |runs, built| runs == built),
-        Mechanism::BatchedDerivations => (Step::Build, |runs, built| {
-            (built == 0) == (runs == 0) && runs <= built
-        }),
-        Mechanism::OwnedSandbox => (Step::Compile, |runs, built| runs == built),
+    let (steps, runs): (&str, u32) = match mechanism {
+        Mechanism::DerivationPerUnit => ("Build", count(Step::Build)),
+        Mechanism::OwnedSandbox => ("Compile and Link", count(Step::Compile) + count(Step::Link)),
         Mechanism::Cargo | Mechanism::Store => return Ok(()),
     };
-    let runs = count(step);
-    if fits(runs, built) {
+    // an overhead unit is one run. a Rust workspace's unit is a crate, which the backend builds
+    // as several units, a library's metadata and codegen, its test harness, a binary's link, so
+    // a crate built is at least one run and a build with none built ran nothing.
+    let (fits, what) = match raw.scenario.kind() {
+        Kind::DoNothing(_) => (runs == built, "units"),
+        _ => (runs >= built && (built == 0) == (runs == 0), "crates"),
+    };
+    if fits {
         Ok(())
     } else {
         Err(refuse(
             raw.scenario,
-            format!("{mechanism:?} ran {step:?} {runs} times for {built} units built"),
+            format!("{mechanism:?} ran {steps} {runs} times for {built} {what} built"),
         ))
     }
 }
@@ -1085,7 +1039,7 @@ fn check_context(raw: &RawRecord) -> Result<(), ContractError> {
                 return fail("must say whether incremental was on and count its process tree");
             }
         }
-        Mechanism::DerivationPerUnit | Mechanism::BatchedDerivations | Mechanism::OwnedSandbox => {
+        Mechanism::DerivationPerUnit | Mechanism::OwnedSandbox => {
             if raw.slots.is_none() {
                 return fail("must say how many units it let run at once");
             }
@@ -1098,6 +1052,11 @@ fn check_context(raw: &RawRecord) -> Result<(), ContractError> {
             if raw.incremental.is_some() != raw.scenario.compiles() {
                 return fail("says whether its units are incremental exactly when it compiles");
             }
+            if raw.incremental == Some(true) {
+                return fail(
+                    "says its units are incremental, and the backend's compile without incremental state",
+                );
+            }
         }
         Mechanism::Store => {
             if raw.slots.is_some() {
@@ -1107,6 +1066,11 @@ fn check_context(raw: &RawRecord) -> Result<(), ContractError> {
                 return fail("must name the Nix and the transport it ran against");
             }
         }
+    }
+    match (raw.selection, raw.scenario.compiles()) {
+        (None, true) => return fail("builds a workspace and names no target selection"),
+        (Some(_), false) => return fail("builds no workspace, so it names no target selection"),
+        _ => {}
     }
     if raw.covered_ns > raw.wall_time_ns {
         return fail("covers more time with its buckets than its wall time");
@@ -1126,6 +1090,7 @@ impl Record {
             transport,
             fixture,
             scenario,
+            selection,
             incremental,
             iteration,
             slots,
@@ -1138,7 +1103,7 @@ impl Record {
         } = parts;
         let model = fixture.model()?;
         let raw = RawRecord {
-            schema_version: RecordVersion::default(),
+            schema_version: RecordVersion,
             started_at_unix_ms,
             machine,
             nix,
@@ -1147,6 +1112,7 @@ impl Record {
             transport,
             fixture,
             scenario,
+            selection,
             incremental,
             unit_count: model.graph.units,
             graph_depth: model.graph.depth,
@@ -1176,6 +1142,10 @@ impl Record {
         self.raw.incremental
     }
 
+    pub fn selection(&self) -> Option<Selection> {
+        self.raw.selection
+    }
+
     pub fn nix(&self) -> Option<&NixImplementation> {
         self.raw.nix.as_ref()
     }
@@ -1198,17 +1168,22 @@ impl Record {
     }
 
     pub fn from_json_line(line: &str) -> Result<Self, serde_json::Error> {
-        /// only the version, so a record from before the identity fields is refused for what it
-        /// is rather than for whichever field it lacks first.
+        /// a version written as a bare number, as every record before 4.0 was, so an older record
+        /// is refused for its version rather than for whichever field it lacks first.
         #[derive(Deserialize)]
-        struct Versioned {
+        struct Bare {
             schema_version: u32,
         }
-        if let Ok(Versioned { schema_version: 3 }) = serde_json::from_str(line) {
-            return Err(<serde_json::Error as serde::de::Error>::custom(
-                "a version 3 record predates the identity fields every record holds from version 4 \
-                 (commit, repetition and slots), so it can't be compared; measure it again",
-            ));
+        if let Ok(Bare { schema_version }) = serde_json::from_str(line) {
+            return Err(if schema_version == 3 {
+                <serde_json::Error as serde::de::Error>::custom(
+                    "a version 3 record predates the identity fields every record holds from version 4 \
+                     (commit, repetition and slots), so it can't be compared; measure it again",
+                )
+            } else {
+                RecordVersion::deserialize(serde_json::Value::from(schema_version))
+                    .expect_err("a bare number is never a version")
+            });
         }
         serde_json::from_str(line)
     }
@@ -1224,7 +1199,7 @@ impl Record {
         if regenerated == fixture.digest() {
             Ok(())
         } else {
-            Err(ContractError(format!(
+            Err(ContractError::new(format!(
                 "the fixture's digest {} isn't what its seed and parameters regenerate, {regenerated}",
                 fixture.digest()
             )))
@@ -1261,7 +1236,7 @@ mod tests {
     fn valid() -> Value {
         let digest = workspace().render().digest().to_string();
         json!({
-            "schema_version": 4,
+            "schema_version": { "major": 4, "minor": 0 },
             "started_at_unix_ms": 1_790_000_000_000u64,
             "machine": {
                 "name": "bench-host",
@@ -1281,6 +1256,7 @@ mod tests {
                 "digest": digest
             },
             "scenario": "one-function-edit",
+            "selection": "default",
             "incremental": true,
             "unit_count": 4,
             "graph_depth": 2,
@@ -1312,9 +1288,9 @@ mod tests {
     }
 
     /// a bucket for every step `mechanism` pays in `scenario`, as the record contract requires.
-    fn required(mechanism: Mechanism, scenario: Scenario, incremental: bool) -> Value {
+    fn required(mechanism: Mechanism, scenario: Scenario) -> Value {
         let steps = mechanism
-            .required_steps(scenario, incremental)
+            .required_steps(scenario)
             .expect("the mechanism runs the scenario");
         Value::Array(steps.iter().copied().map(bucket).collect())
     }
@@ -1358,11 +1334,12 @@ mod tests {
             "digest": "0".repeat(64)
         });
         value["scenario"] = json!("latency-floor");
+        value["selection"] = json!(null);
         value["unit_count"] = json!(12);
         value["graph_depth"] = json!(11);
         value["incremental"] = json!(null);
         value["cpu"]["scope"] = json!("machine");
-        value["buckets"] = required(Mechanism::DerivationPerUnit, Scenario::LatencyFloor, false);
+        value["buckets"] = required(Mechanism::DerivationPerUnit, Scenario::LatencyFloor);
         value["outcome"] = json!({
             "kind": "build",
             "built": 12,
@@ -1531,7 +1508,11 @@ mod tests {
             |v| v["schema_version"] = json!(3),
             "predates the identity fields",
         );
-        rejects(|v| v["schema_version"] = json!(2), "schema_version");
+        rejects(|v| v["schema_version"] = json!(4), "is a bare number");
+        rejects(
+            |v| v["schema_version"] = json!({ "major": 4, "minor": 1 }),
+            "not the supported version 4.0",
+        );
     }
 
     #[test]
@@ -1578,7 +1559,7 @@ mod tests {
     fn rejects_sentinels() {
         rejects(|v| v["transport"] = json!(""), "unknown variant");
         rejects(|v| v["wall_time_ns"] = json!(-1), "invalid value");
-        rejects(|v| v["candidate"]["version"] = json!(" "), "empty");
+        rejects(|v| v["candidate"]["version"] = json!(" "), "non-blank text");
         rejects_from(
             with_nix(),
             |v| v["nix"]["settings"]["sandbox"] = json!({ "state": "unknown" }),
@@ -1589,7 +1570,10 @@ mod tests {
     #[test]
     fn rejects_unknown_fields_and_versions() {
         rejects(|v| v["wall_time_s"] = json!(1.5), "unknown field");
-        rejects(|v| v["schema_version"] = json!(1), "schema_version 1");
+        rejects(
+            |v| v["schema_version"] = json!(1),
+            r#"written {"major": 4, "minor": 0}"#,
+        );
         rejects(|v| v["scenario"] = json!("warm"), "unknown variant");
         rejects(
             |v| v["buckets"][0]["step"] = json!("lunch"),
@@ -1707,17 +1691,16 @@ mod tests {
         cutoff["unit_count"] = json!(4);
         cutoff["graph_depth"] = json!(2);
         cutoff["scenario"] = json!("identical-output-edit");
-        cutoff["buckets"] = required(
-            Mechanism::OwnedSandbox,
-            Scenario::IdenticalOutputEdit,
-            false,
-        );
+        cutoff["selection"] = json!("default");
+        cutoff["buckets"] = required(Mechanism::OwnedSandbox, Scenario::IdenticalOutputEdit);
         cutoff["incremental"] = json!(false);
         bucket_of(&mut cutoff, Step::Compile)["count"] = json!(1);
         cutoff["outcome"]["built"] = json!(1);
         cutoff["outcome"]["skipped"] = json!(3);
         cutoff["outcome"]["expected_built"] = json!(1);
         cutoff["outcome"]["output_bytes_sent"] = json!(0);
+        // the edited file is in the crate's directory, so its source is sent again.
+        cutoff["outcome"]["source_bytes_sent"] = json!(100);
         parse(&cutoff).unwrap();
         rejects_from(
             cutoff,
@@ -1741,68 +1724,6 @@ mod tests {
         rejects(
             |v| v["outcome"]["warm"] = json!({ "seeded": 0, "work_products": 1, "reused": 0 }),
             "not warm state",
-        );
-    }
-
-    // the seeded controls: a seeded row whose units didn't carry their sessions in, or whose
-    // sessions rustc ignored, isn't the configuration it's named for.
-    #[test]
-    fn rejects_a_seeded_row_that_did_not_seed() {
-        let mut seeded = with_nix();
-        seeded["candidate"]["mechanism"] = json!("derivation-per-unit");
-        seeded["fixture"] = valid()["fixture"].clone();
-        seeded["unit_count"] = json!(4);
-        seeded["graph_depth"] = json!(2);
-        seeded["scenario"] = json!("one-function-edit");
-        seeded["incremental"] = json!(true);
-        seeded["buckets"] = required(
-            Mechanism::DerivationPerUnit,
-            Scenario::OneFunctionEdit,
-            true,
-        );
-        bucket_of(&mut seeded, Step::Build)["count"] = json!(1);
-        seeded["outcome"]["built"] = json!(1);
-        seeded["outcome"]["skipped"] = json!(3);
-        seeded["outcome"]["expected_built"] = json!(1);
-        seeded["outcome"]["warm"] = json!({ "seeded": 1, "work_products": 40, "reused": 38 });
-        seeded["outcome"]["source_bytes_sent"] = json!(100);
-        parse(&seeded).unwrap();
-        rejects_from(
-            seeded.clone(),
-            |v| v["outcome"]["source_bytes_sent"] = json!(0),
-            "no source bytes sent",
-        );
-        rejects_from(
-            seeded.clone(),
-            |v| v["outcome"]["warm"]["seeded"] = json!(0),
-            "had a session to start from",
-        );
-        rejects_from(
-            seeded.clone(),
-            |v| v["outcome"]["warm"]["reused"] = json!(0),
-            "reused none",
-        );
-        rejects_from(
-            seeded.clone(),
-            |v| v["outcome"]["warm"] = json!(null),
-            "says nothing of its warm state",
-        );
-        rejects_from(
-            seeded.clone(),
-            |v| v["incremental"] = json!(false),
-            "has warm state",
-        );
-        rejects_from(
-            seeded,
-            |v| {
-                v["scenario"] = json!("cold");
-                v["outcome"]["built"] = json!(4);
-                v["outcome"]["skipped"] = json!(0);
-                v["outcome"]["expected_built"] = json!(4);
-                v["outcome"]["source_bytes_sent"] = json!(100);
-                bucket_of(v, Step::Build)["count"] = json!(4);
-            },
-            "where 0 had a session",
         );
     }
 
@@ -1844,21 +1765,218 @@ mod tests {
             "incremental",
         );
         rejects_from(
-            latency.clone(),
+            latency,
             |v| v["covered_ns"] = json!(2_000_000_000u64),
             "more time",
         );
-        let mut batched = latency;
-        batched["candidate"]["mechanism"] = json!("batched-derivations");
-        bucket_of(&mut batched, Step::Build)["count"] = json!(2);
-        assert!(parse(&batched).is_ok());
-        rejects_from(
-            batched,
-            |v| bucket_of(v, Step::Build)["count"] = json!(13),
-            "ran Build 13 times",
-        );
         rejects(|v| v["incremental"] = json!(null), "incremental");
         rejects(|v| v["transport"] = json!("cli"), "Cargo has none of");
+    }
+
+    /// a cold build of the Rust workspace fixture by one of the backend's executors, with a
+    /// bucket for each step `steps` names.
+    fn backend_row(mechanism: &str, steps: &[Step]) -> Value {
+        let mut value = with_nix();
+        value["candidate"] = json!({
+            "name": "shikumi",
+            "version": "shikumi 0.1.0",
+            "mechanism": mechanism
+        });
+        value["fixture"] = valid()["fixture"].clone();
+        value["unit_count"] = json!(4);
+        value["graph_depth"] = json!(2);
+        value["scenario"] = json!("cold");
+        value["selection"] = json!("tests");
+        value["incremental"] = json!(false);
+        value["buckets"] = Value::Array(steps.iter().copied().map(bucket).collect());
+        value["outcome"] = json!({
+            "kind": "build",
+            "built": 4,
+            "skipped": 0,
+            "expected_built": 4,
+            "source_bytes_sent": 100,
+            "output_bytes_sent": 1_200,
+            "identity": { "outputs": "1".repeat(64), "reference": "1".repeat(64) },
+            "warm": null
+        });
+        value
+    }
+
+    // the steps the backend pays in a Rust build, as its executors run it: these are the
+    // record's, written out here so a change to the table has to change this too.
+    const BOTH: &[Step] = &[
+        Step::State,
+        Step::Connect,
+        Step::SourceScan,
+        Step::SourceAdd,
+        Step::Hold,
+        Step::DrvSynthesis,
+        Step::Rooting,
+    ];
+    const OWNED: &[Step] = &[
+        Step::ValidityQuery,
+        Step::ProcessStart,
+        Step::SandboxSetup,
+        Step::Compile,
+        Step::OutputAdd,
+    ];
+    const DERIVATIONS: &[Step] = &[Step::DrvWrite, Step::Build, Step::Readdress];
+
+    fn owned_row() -> Value {
+        backend_row("owned-sandbox", &[BOTH, OWNED, &[Step::Link]].concat())
+    }
+
+    fn derivations_row() -> Value {
+        backend_row("derivation-per-unit", &[BOTH, DERIVATIONS].concat())
+    }
+
+    // a fixture unit is a crate, and the backend runs several units for one: a library's
+    // metadata and codegen, its test harness, a binary's link. so a row counts the crates any of
+    // whose units ran, and its compiles and links, or its derivations, are at least that many.
+    #[test]
+    fn an_executor_s_rust_build_counts_crates_with_at_least_as_many_runs() {
+        let owned = owned_row();
+        parse(&owned).unwrap();
+        rejects_from(
+            owned.clone(),
+            |v| {
+                bucket_of(v, Step::Compile)["count"] = json!(2);
+                bucket_of(v, Step::Link)["count"] = json!(1);
+            },
+            "ran Compile and Link 3 times for 4 crates built",
+        );
+        let mut compiles_only = owned.clone();
+        compiles_only["buckets"] =
+            Value::Array([BOTH, OWNED].concat().into_iter().map(bucket).collect());
+        parse(&compiles_only).unwrap();
+        rejects_from(
+            owned.clone(),
+            |v| v["outcome"]["source_bytes_sent"] = json!(0),
+            "no source bytes sent",
+        );
+        let derivations = derivations_row();
+        parse(&derivations).unwrap();
+        rejects_from(
+            derivations,
+            |v| bucket_of(v, Step::Build)["count"] = json!(3),
+            "ran Build 3 times for 4 crates built",
+        );
+    }
+
+    // each executor pays its own steps and no other's: the owned sandbox re-addresses nothing,
+    // and a derivation per unit starts no process of Shikumi's.
+    #[test]
+    fn an_executor_s_rust_build_has_a_bucket_for_every_step_its_backend_pays() {
+        for step in [BOTH, OWNED].concat() {
+            rejects_from(
+                owned_row(),
+                |v| {
+                    let name = json!(step);
+                    v["buckets"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|bucket| bucket["step"] != name);
+                },
+                &format!("{step:?}"),
+            );
+        }
+        for step in [BOTH, DERIVATIONS].concat() {
+            rejects_from(
+                derivations_row(),
+                |v| {
+                    let name = json!(step);
+                    v["buckets"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|bucket| bucket["step"] != name);
+                },
+                &format!("{step:?}"),
+            );
+        }
+    }
+
+    // the backend's units compile without incremental state, so a row that says otherwise
+    // describes an executor that doesn't exist.
+    #[test]
+    fn an_executor_s_rust_build_has_no_incremental_units() {
+        rejects_from(
+            owned_row(),
+            |v| v["incremental"] = json!(true),
+            "without incremental state",
+        );
+        rejects_from(
+            derivations_row(),
+            |v| v["mechanism"] = json!("batched-derivations"),
+            "unknown field",
+        );
+        rejects_from(
+            derivations_row(),
+            |v| v["candidate"]["mechanism"] = json!("batched-derivations"),
+            "unknown variant",
+        );
+    }
+
+    // a no-op finds every unit in the action index under the build's one hold: nothing is
+    // queried for validity, compiled or rooted anew beyond the generation.
+    #[test]
+    fn an_executor_s_rust_no_op_pays_only_the_index_the_hold_and_the_root() {
+        let mut no_op = owned_row();
+        no_op["scenario"] = json!("no-op");
+        no_op["buckets"] = Value::Array(
+            [
+                Step::State,
+                Step::Connect,
+                Step::SourceScan,
+                Step::Hold,
+                Step::DrvSynthesis,
+                Step::Rooting,
+            ]
+            .into_iter()
+            .map(bucket)
+            .collect(),
+        );
+        no_op["outcome"]["built"] = json!(0);
+        no_op["outcome"]["skipped"] = json!(4);
+        no_op["outcome"]["expected_built"] = json!(0);
+        no_op["outcome"]["source_bytes_sent"] = json!(0);
+        no_op["outcome"]["output_bytes_sent"] = json!(0);
+        parse(&no_op).unwrap();
+        rejects_from(
+            no_op,
+            |v| {
+                let rooting = json!(Step::Rooting);
+                v["buckets"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|bucket| bucket["step"] != rooting);
+            },
+            "Rooting",
+        );
+    }
+
+    // a Rust build is compared only with another of the same selection, so a row names the one it
+    // built, and a row that builds no workspace names none.
+    #[test]
+    fn a_rust_row_names_its_selection_and_no_other_row_does() {
+        rejects(
+            |v| drop(v.as_object_mut().unwrap().remove("selection")),
+            "selection",
+        );
+        rejects(
+            |v| v["selection"] = json!(null),
+            "names no target selection",
+        );
+        rejects(|v| v["selection"] = json!("everything"), "unknown variant");
+        rejects_from(
+            with_nix(),
+            |v| v["selection"] = json!("tests"),
+            "builds no workspace",
+        );
+        for selection in ["default", "tests", "all-targets"] {
+            let mut row = valid();
+            row["selection"] = json!(selection);
+            parse(&row).unwrap();
+        }
     }
 
     #[test]

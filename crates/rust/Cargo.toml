@@ -9,15 +9,21 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+clap.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+shikumi-contract.workspace = true
 shikumi-action.workspace = true
 shikumi-derivation.workspace = true
 shikumi-engine.workspace = true
+shikumi-outputs.workspace = true
 shikumi-parallel.workspace = true
 shikumi-rust-builder.workspace = true
+shikumi-state.workspace = true
+shikumi-trace.workspace = true
 shikumi-transport.workspace = true
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process", "rt"] }
 
 [dev-dependencies]
 shikumi-testing.workspace = true

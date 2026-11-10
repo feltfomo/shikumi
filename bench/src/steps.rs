@@ -35,7 +35,12 @@ impl Bucket {
     /// time is a step the timer didn't cover, and a total that no run count could give is a
     /// bucket that wasn't measured.
     pub fn check(&self, wall_time_ns: u64) -> Result<(), ContractError> {
-        let fail = |detail: String| Err(ContractError(format!("bucket {:?} {detail}", self.step)));
+        let fail = |detail: String| {
+            Err(ContractError::new(format!(
+                "bucket {:?} {detail}",
+                self.step
+            )))
+        };
         if self.count == 0 {
             return fail("ran zero times".to_owned());
         }
@@ -69,7 +74,9 @@ pub struct Steps {
 /// finishes a build's trace and sums its spans into one bucket per step, in step order. a step
 /// that started before the trace is refused, since the record's timer didn't cover it.
 pub fn of(trace: Trace) -> Result<Steps, ContractError> {
-    let finished = trace.finish().map_err(|e| ContractError(e.to_string()))?;
+    let finished = trace
+        .finish()
+        .map_err(|e| ContractError::new(e.to_string()))?;
     let mut buckets: BTreeMap<Step, Bucket> = BTreeMap::new();
     for span in &finished.spans {
         let (start_ns, end_ns) = (span.start_ns(), span.end_ns());

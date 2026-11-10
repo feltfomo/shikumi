@@ -12,7 +12,7 @@
           "const": "header"
         },
         "schema_version": {
-          "$ref": "#/$defs/Version2"
+          "$ref": "#/$defs/TraceVersion"
         },
         "started_at_unix_ms": {
           "description": "when the trace started, in milliseconds since the Unix epoch.",
@@ -327,12 +327,25 @@
       ]
     },
     "Text": {
-      "description": "non-blank text.",
+      "description": "non-blank text",
       "type": "string",
       "pattern": "\\S"
     },
-    "Version2": {
-      "const": 2
+    "TraceVersion": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "const": 2
+        },
+        "minor": {
+          "const": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "major",
+        "minor"
+      ]
     }
   }
 }

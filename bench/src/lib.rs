@@ -1,6 +1,7 @@
 //! Shikumi's benchmark harness: fixture generators, the Cargo baseline runner and the result
 //! record every executor measures itself with.
 
+pub mod backend;
 pub mod baseline;
 pub mod fixture;
 pub mod measure;
@@ -43,7 +44,7 @@ mod tests {
             let tracked = std::fs::read_to_string(root.join(path))
                 .unwrap_or_else(|e| panic!("reading {path}: {e}"));
             assert!(
-                tracked == shikumi_contract::render_schema(&schema),
+                tracked == shikumi_contract::render_json(&schema),
                 "{path} is stale; run `shikumi-bench schema --write .` from the repository's root"
             );
         }

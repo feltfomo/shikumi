@@ -387,6 +387,7 @@ pub async fn measure(
             transport: Some(Transport::DaemonSocket),
             fixture: fixture.clone(),
             scenario,
+            selection: None,
             incremental: None,
             iteration,
             slots: Some(

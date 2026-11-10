@@ -21,6 +21,7 @@ use shikumi_derivation::{
     StoreDir, StoreName, StorePath,
 };
 use shikumi_parallel::rayon::prelude::*;
+use shikumi_trace::{Step, Trace, monotonic_ns};
 use shikumi_transport::{BuildTarget, SourceNar, StoreTransport};
 
 use crate::lock::{Key, Lock};
@@ -49,16 +50,30 @@ struct OnDisk {
 /// 0.100.0 `CRATES_IO_INDEX`, `src/sources/registry/mod.rs`).
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
-/// every package in `wanted`, by id, with its source in the store and held in `hold`.
+/// the store a plan's sources go into, the hold that keeps them valid, and the trace that times
+/// each step of getting them there.
+pub(crate) struct Context<'a, T: StoreTransport> {
+    pub(crate) store: &'a T,
+    pub(crate) dir: &'a StoreDir,
+    pub(crate) hold: &'a T::Hold,
+    pub(crate) trace: &'a Trace,
+}
+
+/// every package in `wanted`, by id, with its source in the store and held, and the NAR bytes
+/// sent to put the ones the store lacked there.
 pub(crate) async fn prepare<T: StoreTransport>(
-    store: &T,
-    dir: &StoreDir,
+    context: &Context<'_, T>,
     toolchain: &Toolchain,
     metadata: &Metadata,
     wanted: &BTreeSet<&str>,
     lock: &Lock,
-    hold: &T::Hold,
-) -> Result<HashMap<String, Source>, RustError> {
+) -> Result<(HashMap<String, Source>, u64), RustError> {
+    let Context {
+        store,
+        dir,
+        hold,
+        trace,
+    } = *context;
     let mut fetched = Vec::new();
     let mut on_disk = Vec::new();
     for package in metadata
@@ -111,26 +126,32 @@ pub(crate) async fn prepare<T: StoreTransport>(
     // that aren't are read again to be sent.
     let addressed: Vec<OnDisk> = {
         let dir = dir.clone();
-        shikumi_parallel::run(move || {
-            on_disk
-                .into_par_iter()
-                .map(|(id, name, package_dir, root)| {
-                    let (rel, nar) = package_nar(&package_dir, root.as_deref())?;
-                    let name = StoreName::new(name).map_err(|e| RustError::Store(e.to_string()))?;
-                    let address = dir
-                        .source_address(&name, nar.hash, References::default())
-                        .map_err(|e| RustError::Store(e.to_string()))?;
-                    Ok(OnDisk {
-                        id,
-                        address,
-                        rel,
-                        package_dir,
-                        root,
-                    })
-                })
-                .collect::<Result<Vec<_>, RustError>>()
-        })
-        .await?
+        trace
+            .time_async(
+                Step::SourceScan,
+                None,
+                shikumi_parallel::run(move || {
+                    on_disk
+                        .into_par_iter()
+                        .map(|(id, name, package_dir, root)| {
+                            let (rel, nar) = package_nar(&package_dir, root.as_deref())?;
+                            let name = StoreName::new(name)
+                                .map_err(|e| RustError::Store(e.to_string()))?;
+                            let address = dir
+                                .source_address(&name, nar.hash, References::default())
+                                .map_err(|e| RustError::Store(e.to_string()))?;
+                            Ok(OnDisk {
+                                id,
+                                address,
+                                rel,
+                                package_dir,
+                                root,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, RustError>>()
+                }),
+            )
+            .await?
     };
     let mut sources = HashMap::new();
     // held before anything is added or built, so each stays held whichever connection or
@@ -143,10 +164,13 @@ pub(crate) async fn prepare<T: StoreTransport>(
         held.push(drv.path().clone());
         held.push(output(drv).clone());
     }
-    let valid = store.hold(hold, &held).await?;
+    let valid = trace
+        .time_async(Step::Hold, None, store.hold(hold, &held))
+        .await?;
     let (present, absent): (Vec<OnDisk>, Vec<OnDisk>) = addressed
         .into_iter()
         .partition(|package| valid.contains(package.address.path()));
+    let added_from = monotonic_ns();
     let read_again = shikumi_parallel::run(move || {
         absent
             .into_par_iter()
@@ -164,6 +188,7 @@ pub(crate) async fn prepare<T: StoreTransport>(
     })
     .await?;
     let mut adds = Vec::with_capacity(read_again.len());
+    let mut sent = 0;
     for (package, nar) in read_again {
         sources.insert(
             package.id,
@@ -172,6 +197,7 @@ pub(crate) async fn prepare<T: StoreTransport>(
                 rel: package.rel,
             },
         );
+        sent += nar.bytes.len() as u64;
         adds.push(SourceNar {
             nar_size: nar.bytes.len() as u64,
             nar: Box::new(std::io::Cursor::new(nar.bytes)),
@@ -180,6 +206,7 @@ pub(crate) async fn prepare<T: StoreTransport>(
     }
     if !adds.is_empty() {
         store.add_sources(adds).await?;
+        trace.record(Step::SourceAdd, None, added_from, monotonic_ns());
     }
     for package in present {
         sources.insert(
@@ -196,7 +223,9 @@ pub(crate) async fn prepare<T: StoreTransport>(
         .map(|(_, drv)| drv)
         .collect();
     if !missing.is_empty() {
-        store.add_derivations(&missing).await?;
+        trace
+            .time_async(Step::DrvWrite, None, store.add_derivations(&missing))
+            .await?;
         let targets: Vec<BuildTarget> = missing
             .iter()
             .map(|drv| BuildTarget {
@@ -204,7 +233,9 @@ pub(crate) async fn prepare<T: StoreTransport>(
                 outputs: BTreeSet::from([shikumi_action::output().clone()]),
             })
             .collect();
-        store.build(&targets).await?;
+        trace
+            .time_async(Step::Build, None, store.build(&targets))
+            .await?;
     }
     for (id, drv) in fetched {
         sources.insert(
@@ -214,7 +245,7 @@ pub(crate) async fn prepare<T: StoreTransport>(
             },
         );
     }
-    Ok(sources)
+    Ok((sources, sent))
 }
 
 fn output(drv: &shikumi_derivation::StoreDerivation) -> &StorePath {
@@ -272,6 +303,12 @@ fn download(
 
 /// a package directory's files as a NAR, rooted where `root`, if any, the package and every file
 /// it includes from outside it meet, with the package's place inside it.
+/// the NAR bytes planning sends to add a workspace package's source the store doesn't have: its
+/// files, laid out under the workspace's root as planning adds them.
+pub fn source_bytes(package: &Path, workspace_root: &Path) -> Result<u64, RustError> {
+    Ok(package_nar(package, Some(workspace_root))?.1.bytes.len() as u64)
+}
+
 fn package_nar(package: &Path, root: Option<&Path>) -> Result<(String, Nar), RustError> {
     let mut files = Vec::new();
     list(package, package, &mut files)?;

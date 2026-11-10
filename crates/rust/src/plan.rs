@@ -4,7 +4,7 @@
 //! docs/explanation/architecture.md, under Language backends.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use shikumi_action::{Action, Family, Piece, Program, Template, Work};
 use shikumi_derivation::{Sha256, StoreDir, StoreName, StorePath};
@@ -31,6 +31,10 @@ pub struct RustPlan {
     toolchain: Toolchain,
     dir: StoreDir,
     host: Host,
+    /// the workspace's root directory on this machine, as Cargo names it.
+    root: PathBuf,
+    /// the NAR bytes planning sent to put the workspace's own sources in the store.
+    source_bytes: u64,
 }
 
 /// a package as the plan builds it.
@@ -69,6 +73,9 @@ pub(crate) struct TargetInfo {
     /// the target's root file, from the package's directory.
     pub(crate) root: String,
     pub(crate) edition: String,
+    /// whether it's a binary target, which Cargo names to its compile with `CARGO_BIN_NAME`. an
+    /// example links the same way and isn't named so.
+    pub(crate) binary: bool,
 }
 
 /// a crate rust-analyzer sees: a library, or a member's binary.
@@ -285,13 +292,13 @@ fn shape(unit: &GraphUnit) -> Result<Shape, RustError> {
     Ok(match unit.mode {
         Mode::Doctest => Shape::Doctest,
         Mode::RunCustomBuild => Shape::Run,
-        Mode::Test => Shape::Test,
+        Mode::Test | Mode::Bench => Shape::Test,
         Mode::Build if target.is(TargetKind::CustomBuild) => Shape::Script,
         Mode::Build if target.is(TargetKind::ProcMacro) => Shape::Library { proc_macro: true },
         Mode::Build if target.is(TargetKind::Lib) || target.is(TargetKind::Rlib) => {
             Shape::Library { proc_macro: false }
         }
-        Mode::Build if target.is(TargetKind::Bin) => Shape::Bin,
+        Mode::Build if target.is(TargetKind::Bin) || target.is(TargetKind::Example) => Shape::Bin,
         _ => {
             return Err(RustError::Workspace(format!(
                 "Cargo planned a {:?} unit of {} ({:?}), which Shikumi doesn't build",
@@ -373,6 +380,7 @@ impl Making<'_> {
             crate_name: unit.target.name.replace('-', "_"),
             root: root.to_string_lossy().into_owned(),
             edition: unit.target.edition.clone(),
+            binary: unit.target.is(TargetKind::Bin),
         })
     }
 
@@ -605,10 +613,19 @@ impl Making<'_> {
                 }
                 let is_test = self.shapes[g] == Shape::Test;
                 let what_name = match (is_test, unit.target.is(TargetKind::Bin)) {
+                    (false, _) if unit.target.is(TargetKind::Example) => {
+                        format!("example-{}", target.name)
+                    }
                     (false, _) => format!("bin-{}", target.name),
                     (true, true) => format!("test-bin-{}", target.name),
                     (true, false) if unit.target.is(TargetKind::Test) => {
                         format!("test-{}", target.name)
+                    }
+                    (true, false) if unit.target.is(TargetKind::Bench) => {
+                        format!("bench-{}", target.name)
+                    }
+                    (true, false) if unit.target.is(TargetKind::Example) => {
+                        format!("test-example-{}", target.name)
                     }
                     (true, false) => "test-lib".to_owned(),
                 };
@@ -643,6 +660,7 @@ impl RustPlan {
         metadata: &Metadata,
         graph: &UnitGraph,
         mut sources: HashMap<String, Source>,
+        source_bytes: u64,
     ) -> Result<Self, RustError> {
         let members: BTreeSet<&str> = metadata
             .workspace_members
@@ -757,12 +775,61 @@ impl RustPlan {
             toolchain,
             dir: dir.clone(),
             host,
+            root: metadata.workspace_root.clone(),
+            source_bytes,
         })
     }
 
     pub(crate) fn dir(&self) -> &StoreDir {
         &self.dir
     }
+
+    /// the NAR bytes planning sent to put the workspace's own sources in the store; zero when the
+    /// store had them all.
+    pub fn source_bytes_sent(&self) -> u64 {
+        self.source_bytes
+    }
+
+    /// the workspace's root directory, which roots its outputs under `.shikumi/`.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// the workspace's binaries and test executables, in plan order: what `cargo test --no-run`
+    /// leaves to run.
+    pub fn executables(&self) -> impl Iterator<Item = Executable<'_>> {
+        self.recipes
+            .iter()
+            .enumerate()
+            .filter_map(|(unit, recipe)| match &recipe.what {
+                What::Compile(compiled) if matches!(compiled.kind, Kind::Bin | Kind::Test) => {
+                    Some(Executable {
+                        unit,
+                        test: compiled.kind == Kind::Test,
+                        package: &self.packages[recipe.pkg].name,
+                        directory: &self.packages[recipe.pkg].disk,
+                        target: &compiled.target.name,
+                        file: &compiled.target.crate_name,
+                    })
+                }
+                _ => None,
+            })
+    }
+}
+
+/// a binary or a test executable the plan links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Executable<'a> {
+    /// its unit, whose output holds it.
+    pub unit: usize,
+    /// whether it runs tests rather than being a binary of its package.
+    pub test: bool,
+    pub package: &'a str,
+    /// the package's directory on this machine, which Cargo runs its tests from.
+    pub directory: &'a Path,
+    pub target: &'a str,
+    /// its file in the unit's output, which rustc names after the crate.
+    pub file: &'a str,
 }
 
 impl Plan for RustPlan {
@@ -1063,7 +1130,7 @@ impl RustPlan {
         if pkg.member {
             env.insert("CARGO_PRIMARY_PACKAGE".to_owned(), "1".to_owned());
         }
-        if kind == Kind::Bin {
+        if kind == Kind::Bin && target.binary {
             env.insert("CARGO_BIN_NAME".to_owned(), target.name.clone());
         }
         for arg in args {

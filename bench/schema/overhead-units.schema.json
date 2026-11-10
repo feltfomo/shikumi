@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "schema_version": {
-      "$ref": "#/$defs/Version1"
+      "$ref": "#/$defs/GraphVersion"
     },
     "shape": {
       "$ref": "#/$defs/Shape"
@@ -35,8 +35,24 @@
         }
       ]
     },
+    "GraphVersion": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "const": 2
+        },
+        "minor": {
+          "const": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "major",
+        "minor"
+      ]
+    },
     "Identifier": {
-      "description": "a lowercase name: a letter, then letters, digits and hyphens.",
+      "description": "an identifier: a lowercase letter, then lowercase letters, digits and hyphens",
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]*$"
     },
@@ -77,9 +93,6 @@
         "inputs",
         "action"
       ]
-    },
-    "Version1": {
-      "const": 1
     }
   }
 }

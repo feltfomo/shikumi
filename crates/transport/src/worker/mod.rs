@@ -28,7 +28,7 @@ use crate::{
     BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, TransportError, Trust,
 };
 
-pub use self::connection::Endpoint;
+pub use self::connection::{Endpoint, LOCAL_SOCKET};
 pub use self::hold::WorkerHold;
 
 /// the fewest paths worth a connection the pool already has open to itself. below this a split

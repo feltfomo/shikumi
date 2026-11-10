@@ -58,7 +58,7 @@ impl Percent {
         if value <= 100 {
             Ok(Self(value))
         } else {
-            Err(ContractError(format!("{value} is not a percentage")))
+            Err(ContractError::new(format!("{value} is not a percentage")))
         }
     }
 
@@ -94,7 +94,7 @@ impl JsonSchema for Percent {
 impl RustWorkspaceParams {
     pub fn validate(&self) -> Result<(), ContractError> {
         if self.crates <= self.depth {
-            return Err(ContractError(format!(
+            return Err(ContractError::new(format!(
                 "{} crates can't fill {} layers above the hub; use at least depth + 1",
                 self.crates, self.depth
             )));
@@ -102,7 +102,7 @@ impl RustWorkspaceParams {
         if let Some(large) = &self.large_crate
             && large.dependencies > self.crates
         {
-            return Err(ContractError(format!(
+            return Err(ContractError::new(format!(
                 "the large crate's dependencies must be at most the {} other crates",
                 self.crates
             )));

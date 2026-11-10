@@ -16,7 +16,7 @@ use crate::fixture::rust_workspace::{Edits, RustWorkspace};
 use crate::measure::{Measurement, run_measured};
 use crate::record::{
     Candidate, Cpu, CpuScope, Fixture, Machine, Mechanism, Outcome, Record, RecordParts,
-    RunIdentity, Scenario, unmet,
+    RunIdentity, Scenario, Selection, unmet,
 };
 use crate::steps::{self, Step};
 
@@ -28,6 +28,8 @@ pub struct BaselineConfig {
     /// run's scenarios finish.
     pub work_dir: PathBuf,
     pub cargo: PathBuf,
+    /// which targets Cargo builds, with the command `shikumi build` plans the same selection from.
+    pub selection: Selection,
     pub machine: Machine,
     pub run: RunIdentity,
 }
@@ -297,8 +299,14 @@ pub fn run(
                 let expected = scenario
                     .expected_built(Mechanism::Cargo, &model)
                     .expect("every scenario in the sequence is a build");
-                let (measurement, compiled) =
-                    build(&config.cargo, &dir, incremental, scenario, &isolation)?;
+                let (measurement, compiled) = build(
+                    &config.cargo,
+                    &dir,
+                    config.selection,
+                    incremental,
+                    scenario,
+                    &isolation,
+                )?;
                 check_compiled(scenario, compiled, expected)?;
                 if scenario == Scenario::Cold {
                     check_incremental(&dir, incremental)?;
@@ -369,6 +377,7 @@ impl Measured {
             transport: None,
             fixture: fixture.clone(),
             scenario,
+            selection: Some(config.selection),
             incremental: Some(incremental),
             iteration,
             slots: None,
@@ -399,13 +408,15 @@ impl Measured {
 fn build(
     cargo: &Path,
     dir: &Path,
+    selection: Selection,
     incremental: bool,
     scenario: Scenario,
     isolation: &Isolation,
 ) -> Result<(Measurement, u32), BaselineError> {
     let mut command = Command::new(cargo);
     command
-        .args(["build", "--offline", "--workspace"])
+        .args(selection.cargo())
+        .args(["--offline", "--workspace"])
         .current_dir(dir)
         .env("CARGO_INCREMENTAL", if incremental { "1" } else { "0" })
         .env("CARGO_TERM_COLOR", "never")
@@ -491,7 +502,8 @@ mod tests {
     }
 
     // runs real Cargo builds of a tiny workspace, so it proves the scenario order, the edit
-    // detection and the records end to end rather than any one piece.
+    // detection and the records end to end rather than any one piece, for the default selection
+    // and the one that adds test harnesses, which Cargo still reports a package at a time.
     #[test]
     fn runs_every_scenario_both_ways_and_writes_valid_records() {
         let nz = |n| NonZeroU32::new(n).unwrap();
@@ -508,55 +520,56 @@ mod tests {
                 dependencies: nz(2),
             }),
         };
-        let work = tempfile::tempdir().unwrap();
-        let config = BaselineConfig {
-            workspace: RustWorkspace::generate(11, params).unwrap(),
-            iterations: 1,
-            work_dir: work.path().to_owned(),
-            cargo: PathBuf::from(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into())),
-            machine: machine(Some(Text::new("test-machine").unwrap())).unwrap(),
-            run: crate::record::RunIdentity {
-                commit: crate::record::Commit::new("3a0bd5a0b432f2d07237e04e4c460cdd7939ce6d")
-                    .unwrap(),
-                repetition: 2,
-            },
-        };
-        let mut lines = Vec::new();
-        run(&config, &mut |record| {
-            lines.push(record.to_json_line());
-            Ok(())
-        })
-        .unwrap();
+        for selection in [Selection::Default, Selection::Tests] {
+            let work = tempfile::tempdir().unwrap();
+            let config = BaselineConfig {
+                workspace: RustWorkspace::generate(11, params.clone()).unwrap(),
+                iterations: 1,
+                work_dir: work.path().to_owned(),
+                cargo: PathBuf::from(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into())),
+                selection,
+                machine: machine(Some(Text::new("test-machine").unwrap())).unwrap(),
+                run: crate::record::RunIdentity {
+                    commit: crate::record::Commit::new("3a0bd5a0b432f2d07237e04e4c460cdd7939ce6d")
+                        .unwrap(),
+                    repetition: 2,
+                },
+            };
+            let mut lines = Vec::new();
+            run(&config, &mut |record| {
+                lines.push(record.to_json_line());
+                Ok(())
+            })
+            .unwrap();
 
-        let records: Vec<Record> = lines
-            .iter()
-            .map(|line| Record::from_json_line(line).unwrap())
-            .collect();
-        let seen: Vec<(Scenario, Option<bool>)> = records
-            .iter()
-            .map(|r| (r.scenario(), r.incremental()))
-            .collect();
-        let mut expected = Vec::new();
-        for incremental in [false, true] {
-            for scenario in SEQUENCE {
-                expected.push((scenario, Some(incremental)));
-            }
-        }
-        assert_eq!(seen, expected);
-        assert!(
-            records
+            let records: Vec<Record> = lines
                 .iter()
-                .all(|r| r.graph().units == 4 && r.nix().is_none())
-        );
-        // Cargo never reads the notes file, so the identical-output edit compiles nothing.
-        assert!(records.iter().all(|r| {
-            r.scenario() != Scenario::IdenticalOutputEdit
-                || matches!(r.outcome(), Outcome::Build { built: 0, .. })
-        }));
-        assert!(
-            std::fs::read_dir(work.path()).unwrap().next().is_none(),
-            "run directories were left behind"
-        );
+                .map(|line| Record::from_json_line(line).unwrap())
+                .collect();
+            let seen: Vec<(Scenario, Option<bool>)> = records
+                .iter()
+                .map(|r| (r.scenario(), r.incremental()))
+                .collect();
+            let mut expected = Vec::new();
+            for incremental in [false, true] {
+                for scenario in SEQUENCE {
+                    expected.push((scenario, Some(incremental)));
+                }
+            }
+            assert_eq!(seen, expected);
+            assert!(records.iter().all(|r| r.graph().units == 4
+                && r.nix().is_none()
+                && r.selection() == Some(selection)));
+            // Cargo never reads the notes file, so the identical-output edit compiles nothing.
+            assert!(records.iter().all(|r| {
+                r.scenario() != Scenario::IdenticalOutputEdit
+                    || matches!(r.outcome(), Outcome::Build { built: 0, .. })
+            }));
+            assert!(
+                std::fs::read_dir(work.path()).unwrap().next().is_none(),
+                "run directories were left behind"
+            );
+        }
     }
 
     #[test]
