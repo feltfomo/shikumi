@@ -5,7 +5,7 @@ use std::path::Path;
 
 use sha2::Digest;
 
-use crate::contract::Sha256;
+use shikumi_contract::Sha256;
 
 /// a generated file tree held in memory, keyed by `/`-separated relative path. the ordered map is
 /// what makes writing and digesting independent of generation order.

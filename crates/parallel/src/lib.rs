@@ -25,28 +25,38 @@ pub fn limit(cores: NonZeroUsize) -> Result<(), rayon::ThreadPoolBuildError> {
         .build_global()
 }
 
+/// how many bytes CPU-bound work, such as hashing or scanning one NAR, has to cover before it's
+/// worth handing to the pool. below this the work costs less than waking a pool thread and taking
+/// its result back, so it runs where it is; most store paths are far smaller.
+pub const POOL_FROM: usize = 1 << 20;
+
 /// how many threads the pool runs.
 pub fn threads() -> usize {
     rayon::current_num_threads()
 }
 
-/// runs `work` on the pool and waits for it without holding the calling thread, so async code
-/// hands its CPU-bound batches here. `work` parallelizes itself with Rayon's iterators. a panic
-/// in it carries on in the caller, as it would have if the work had run there.
+/// starts `work` on the pool and returns a future that waits for it without holding the calling
+/// thread, so async code hands its CPU-bound batches here. `work` parallelizes itself with Rayon's
+/// iterators. a panic in it carries on in the caller, as it would have if the work had run there.
 ///
-/// dropping the future doesn't stop work already started: it's CPU-bound and finishes on its
-/// own, and its result is dropped.
-pub async fn run<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+/// the work starts now, not at the future's first poll, so a caller can hand off a batch and go
+/// on with its own work while the pool runs it. dropping the future doesn't stop the work: it's
+/// CPU-bound and finishes on its own, and its result is dropped.
+pub fn run<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = T> + Send + 'static {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     rayon::spawn(move || {
         let _ = sender.send(catch_unwind(AssertUnwindSafe(work)));
     });
-    match receiver
-        .await
-        .expect("the pool runs every job it's given to the end")
-    {
-        Ok(value) => value,
-        Err(panic) => resume_unwind(panic),
+    async move {
+        match receiver
+            .await
+            .expect("the pool runs every job it's given to the end")
+        {
+            Ok(value) => value,
+            Err(panic) => resume_unwind(panic),
+        }
     }
 }
 
@@ -77,6 +87,17 @@ mod tests {
                 .collect()
         }));
         assert_eq!(ordered, (0..64u64).map(|i| i * i).collect::<Vec<_>>());
+    }
+
+    // a reader hands a batch to the pool and goes on reading while it's hashed; work that waited
+    // for its future's first poll ran only when the reader next waited, after the reading.
+    #[test]
+    fn the_work_starts_before_its_future_is_polled() {
+        let (started, starting) = std::sync::mpsc::channel();
+        let future = run(move || started.send(()).unwrap());
+        let start = starting.recv_timeout(std::time::Duration::from_secs(10));
+        drop(future);
+        assert!(start.is_ok(), "the work waited for its future to be polled");
     }
 
     #[test]

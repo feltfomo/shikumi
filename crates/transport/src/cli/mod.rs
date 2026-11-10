@@ -1,17 +1,8 @@
 //! the store transport over the Nix CLI. it's the conformance oracle and the fallback that works
 //! wherever a Nix CLI does, so it uses only commands all four supported implementations share and
-//! runs as whatever user starts it.
-//!
-//! - `.drv` files go through `nix derivation add`, in the implementation's JSON dialect, one
-//!   process per derivation since the command reads one. independent derivations are added at
-//!   once.
-//! - sources go through a local binary cache and `nix copy --no-recursive --from`.
-//! - builds, validity and path info use `nix-store`, whose output is the same on every
-//!   implementation, with many paths per invocation.
-//! - a NAR is read from `nix-store --dump`, and a root is made by `nix-store --realise
-//!   --add-root`, which makes the link and registers it with the daemon as an indirect root on
-//!   every implementation (`IndirectRootStore::addPermRoot` in CppNix 2.35.3
-//!   `src/libstore/indirect-root-store.cc`, and in Lix 2.95.4 and 2.96.0 `lix/libstore/gc.cc`).
+//! runs as whatever user starts it. which command serves each operation is in
+//! docs/explanation/architecture.md, under Store transport. `nix derivation add` reads one
+//! derivation, so it's a process per derivation, with independent ones added at once.
 
 mod derivation_json;
 mod hold;
@@ -19,8 +10,10 @@ mod implementation;
 mod process;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 
 use shikumi_derivation::{OutputName, Sha256, StoreDerivation, StoreDir, StorePath};
 
@@ -31,8 +24,7 @@ use crate::binary_cache::{CacheEntry, Durability, FileCache};
 use crate::jobs::{run_all, run_graph};
 use crate::nar::{Lazy, Verified};
 use crate::{
-    BuildTarget, GcRoot, Hold, NarReader, PathInfo, SourceNar, StoreTransport, TransportError,
-    Trust,
+    BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, TransportError, Trust,
 };
 
 pub use self::implementation::{Family, Implementation};
@@ -133,6 +125,8 @@ impl CliStore {
 }
 
 impl StoreTransport for CliStore {
+    type Hold = CliHold;
+
     async fn trust(&self) -> Result<Trust, TransportError> {
         let args = self.nix_args(["store", "ping", "--json"]);
         let command = describe("nix", &args);
@@ -276,17 +270,19 @@ impl StoreTransport for CliStore {
         Ok(built)
     }
 
-    /// holds with the indirect roots of a [`HoldDir`]: each path found valid is rooted, one
-    /// `nix-store --realise --add-root` per argument batch, which numbers the batch's links itself,
-    /// and a second check drops any that went before its root was made. a path that isn't valid
-    /// yet isn't held once it's added; the CLI is the conformance oracle, and the worker transport
-    /// holds those too. realising a derivation would build it, so a derivation isn't held here.
+    /// holds with the indirect roots of a [`HoldDir`], one per hold: each path found valid is
+    /// rooted, one `nix-store --realise --add-root` per argument batch, which numbers the batch's
+    /// links itself, and a second check drops any that went before its root was made. a path that
+    /// isn't valid yet isn't held once it's added; the CLI is the conformance oracle, and the
+    /// worker transport holds those too. realising a derivation would build it, so a derivation
+    /// isn't held here.
     async fn hold(
         &self,
+        hold: &CliHold,
         paths: &[StorePath],
-    ) -> Result<(Hold, BTreeSet<StorePath>), TransportError> {
+    ) -> Result<BTreeSet<StorePath>, TransportError> {
         if paths.is_empty() {
-            return Ok((Hold::none(), BTreeSet::new()));
+            return Ok(BTreeSet::new());
         }
         if let Some(derivation) = paths.iter().find(|path| path.name().ends_with(".drv")) {
             return Err(TransportError::Unsupported(format!(
@@ -294,18 +290,26 @@ impl StoreTransport for CliStore {
                 self.store_dir.display(derivation)
             )));
         }
-        let hold = HoldDir::create(&self.work_dir)?;
+        let held = hold
+            .held
+            .get_or_try_init(|| async {
+                Ok::<_, TransportError>(HeldDir {
+                    dir: HoldDir::create(&self.work_dir)?,
+                    attempts: AtomicUsize::new(0),
+                })
+            })
+            .await?;
         let found: Vec<StorePath> = self.query_valid(paths).await?.into_iter().collect();
         let rooted = hold::root_all(
             batches(found, |path| self.store_dir.display(path).len()),
             &Realising {
                 store: self,
-                links: hold.path(),
+                links: held.dir.path(),
             },
+            &held.attempts,
         )
         .await?;
-        let valid = self.query_valid(&rooted).await?;
-        Ok((Hold::new(hold), valid))
+        self.query_valid(&rooted).await
     }
 
     async fn query_valid(
@@ -352,7 +356,11 @@ impl StoreTransport for CliStore {
     }
 
     async fn add_roots(&self, roots: &[GcRoot]) -> Result<(), TransportError> {
-        // one root per invocation: given several paths, `--add-root` numbers the links itself.
+        // `nix-store --realise --add-root` makes the link and registers it with the daemon as an
+        // indirect root on every implementation (`IndirectRootStore::addPermRoot` in CppNix
+        // 2.35.3 `src/libstore/indirect-root-store.cc`, and in Lix 2.95.4 and 2.96.0
+        // `lix/libstore/gc.cc`). one root per invocation: given several paths, it numbers the
+        // links itself.
         let jobs = roots
             .iter()
             .map(|root| {
@@ -367,6 +375,28 @@ impl StoreTransport for CliStore {
             .collect();
         run_all(self.parallelism, jobs).await.map(drop)
     }
+}
+
+/// a [`CliStore`]'s hold: indirect roots in a directory of its own, which the next CLI transport
+/// opened on the same work directory removes once this holder is gone.
+#[derive(Default)]
+pub struct CliHold {
+    held: tokio::sync::OnceCell<HeldDir>,
+}
+
+impl fmt::Debug for CliHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliHold")
+            .field("open", &self.held.initialized())
+            .finish_non_exhaustive()
+    }
+}
+
+/// a hold's directory of roots, and how many rooting attempts calls growing it have numbered, so
+/// calls made at once never name the same link.
+struct HeldDir {
+    dir: HoldDir,
+    attempts: AtomicUsize,
 }
 
 /// roots a hold's paths with `nix-store --realise --add-root`, which roots every path it's given

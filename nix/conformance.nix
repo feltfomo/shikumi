@@ -9,6 +9,8 @@
 {
   pkgs,
   conformance,
+  # the static busybox the engine's cases run in both executors.
+  testBusybox,
   # extra harness arguments for every run, such as `[ "--perturb" "no-inputs" ]` or
   # `[ "--remove" "readdressing" ]`, to show the checks fail when a computation drifts or a step
   # is left out.
@@ -18,6 +20,10 @@ let
   inherit (pkgs) lib;
 
   implementations = import ./implementations.nix { inherit pkgs; };
+
+  # the compiler the engine's opt-level 0 case runs, unwrapped, so its closure is the compiler's
+  # own and not a wrapper's.
+  rustc = pkgs.rustc.unwrapped;
 
   transports = [
     "cli"
@@ -35,6 +41,7 @@ let
         transport=$1
         exec ${lib.getExe conformance} --work-dir "$HOME" \
           --transport "$transport" --ssh alice@localhost --collect-garbage \
+          --busybox ${lib.getExe' testBusybox "busybox"} --rustc ${rustc} \
           --expect ${lib.escapeShellArg "${family} ${package.version}"} \
           ${lib.escapeShellArgs extraArgs} \
           > "$HOME/report-$transport.txt" 2> "$HOME/stderr-$transport.txt"
@@ -68,8 +75,10 @@ let
         # each run ends by collecting garbage, and the test script's own programs are rooted only
         # by this.
         system.extraDependencies = [
-          run
+          testBusybox
           sshSetup
+          rustc
+          run
         ];
       };
       testScript = ''

@@ -66,7 +66,7 @@
       "$ref": "#/$defs/Scenario"
     },
     "schema_version": {
-      "$ref": "#/$defs/Version2"
+      "$ref": "#/$defs/Version3"
     },
     "started_at_unix_ms": {
       "description": "when the measured build started, in milliseconds since the Unix epoch.",
@@ -190,23 +190,6 @@
         "name",
         "version",
         "mechanism"
-      ]
-    },
-    "ClientTrust": {
-      "description": "what the daemon said about the client. a trusted client may override settings per connection,\nso the record says which kind it was.",
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "trusted",
-            "untrusted"
-          ]
-        },
-        {
-          "description": "the daemon didn't say, which older protocol versions and the CLI don't.",
-          "type": "string",
-          "const": "unknown"
-        }
       ]
     },
     "Cpu": {
@@ -464,7 +447,7 @@
       "type": "object",
       "properties": {
         "client_trust": {
-          "$ref": "#/$defs/ClientTrust"
+          "$ref": "#/$defs/Trust"
         },
         "environment": {
           "$ref": "#/$defs/NixEnvironment"
@@ -953,7 +936,7 @@
       ]
     },
     "Step": {
-      "description": "a kind of step an executor pays for in a build. each is its own bucket, so a cost the product\nwould pay can't hide inside another step or outside the timer.",
+      "description": "a kind of step a build pays for. each is its own span in a trace and its own bucket in\na record, so a cost the product pays can't hide inside another step or outside the\ntimer.",
       "oneOf": [
         {
           "description": "reading and writing the executor's own record of each unit's source and output, which a\nno-op and an edit start from.",
@@ -964,6 +947,11 @@
           "description": "opening the executor's connections to the store, which every command pays again.",
           "type": "string",
           "const": "connect"
+        },
+        {
+          "description": "evaluating Nix expressions, where a build has any to evaluate.",
+          "type": "string",
+          "const": "evaluation"
         },
         {
           "description": "finding which unit sources changed: stats, reads and NAR hashing of the working tree.",
@@ -979,6 +967,11 @@
           "description": "asking the store which paths are already valid.",
           "type": "string",
           "const": "validity-query"
+        },
+        {
+          "description": "holding paths from garbage collection and asking which are valid, where the answer decides\nwhat's reused, named or rooted.",
+          "type": "string",
+          "const": "hold"
         },
         {
           "description": "computing `.drv` contents and paths in memory.",
@@ -1011,19 +1004,24 @@
           "const": "rooting"
         },
         {
-          "description": "setting up a sandbox the executor owns: namespaces, mounts and identity maps.",
-          "type": "string",
-          "const": "sandbox-setup"
-        },
-        {
           "description": "creating the process a unit runs in, up to the point its sandbox setup starts.",
           "type": "string",
           "const": "process-start"
         },
         {
-          "description": "running the compiler or builder itself, from exec to exit.",
+          "description": "setting up a sandbox the executor owns: namespaces, mounts and identity maps.",
+          "type": "string",
+          "const": "sandbox-setup"
+        },
+        {
+          "description": "running a compiler or a unit's builder, from exec to exit.",
           "type": "string",
           "const": "compile"
+        },
+        {
+          "description": "running a linker, from exec to exit.",
+          "type": "string",
+          "const": "link"
         },
         {
           "description": "a unit's warm incremental state outside the compile: recording the session it starts\nfrom, counting what rustc reused, and canonicalizing the rlib an incremental build writes.",
@@ -1066,8 +1064,25 @@
         }
       ]
     },
-    "Version2": {
-      "const": 2
+    "Trust": {
+      "description": "whether the daemon treats a client as trusted. Shikumi is built to work untrusted; a trusted\nclient may override settings per connection, so a record says which kind it was.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "trusted",
+            "untrusted"
+          ]
+        },
+        {
+          "description": "the daemon didn't say, which older protocol versions and the CLI don't.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "Version3": {
+      "const": 3
     },
     "Warm": {
       "description": "the warm state an incremental build's units carried in.",

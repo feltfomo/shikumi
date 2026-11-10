@@ -9,14 +9,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::contract::{Identifier, Text};
+use shikumi_contract::{Identifier, Text};
+use shikumi_trace::Trace;
+
 use crate::fixture::rust_workspace::{Edits, RustWorkspace};
 use crate::measure::{Measurement, run_measured};
 use crate::record::{
     Candidate, Cpu, CpuScope, Fixture, Machine, Mechanism, Outcome, Record, RecordParts, Scenario,
     unmet,
 };
-use crate::steps::{Step, Timeline};
+use crate::steps::{self, Step};
 
 #[derive(Debug, Clone)]
 pub struct BaselineConfig {
@@ -104,8 +106,8 @@ const SCRUBBED_ENV: &[&str] = &[
 /// whose Cargo config sets what can't be overridden, such as a wrapper or a profile, is refused
 /// before anything is written. a config that replaces sources or names a linker, as the Nix build
 /// sandbox's does, is allowed. a wrapper isn't overridden with `--config`: any
-/// `build.rustc-wrapper` given there turns off Cargo's cache of `rustc -vV`, which costs every
-/// build about 80 ms of probes plain Cargo doesn't pay.
+/// `build.rustc-wrapper` given there turns off Cargo's cache of `rustc -vV`, which makes every
+/// build pay probes plain Cargo doesn't.
 #[derive(Debug)]
 struct Isolation {
     /// every `CARGO_PROFILE_` variable in this process's environment, read once per run.
@@ -353,10 +355,10 @@ impl Measured {
             cpu_user_ns,
             cpu_system_ns,
         } = measurement;
-        let timeline = Timeline::starting_at(start_ns);
-        timeline.record(Step::Compile, start_ns, start_ns + wall_time_ns);
+        let trace = Trace::starting_at(start_ns);
+        trace.record(Step::Compile, None, start_ns, start_ns + wall_time_ns);
         let invalid = |detail: String| BaselineError::Record { scenario, detail };
-        let steps = timeline.finish().map_err(|e| invalid(e.to_string()))?;
+        let steps = steps::of(trace).map_err(|e| invalid(e.to_string()))?;
         Record::new(RecordParts {
             started_at_unix_ms,
             machine: config.machine.clone(),
@@ -456,6 +458,34 @@ mod tests {
     use crate::fixture::rust_workspace::{LargeCrateParams, Percent, RustWorkspaceParams};
     use crate::measure::machine;
     use std::num::NonZeroU32;
+
+    // the sequence is the only place a Rust-build scenario is run from, so one missing from it
+    // would compile and never be measured. every scenario comes from the contract's own schema,
+    // so the check holds whatever's added to it.
+    #[test]
+    fn the_sequence_holds_every_rust_build_scenario_once() {
+        let schema = serde_json::to_value(schemars::schema_for!(Scenario)).unwrap();
+        let names: Vec<serde_json::Value> = match (schema.get("enum"), schema.get("oneOf")) {
+            (Some(names), _) => names.as_array().unwrap().clone(),
+            (None, Some(variants)) => variants
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|variant| variant["const"].clone())
+                .collect(),
+            (None, None) => panic!("the scenario schema lists no names: {schema}"),
+        };
+        let builds: Vec<Scenario> = names
+            .into_iter()
+            .map(|name| serde_json::from_value(name).unwrap())
+            .filter(|scenario: &Scenario| scenario.compiles())
+            .collect();
+        for scenario in &builds {
+            let times = SEQUENCE.iter().filter(|s| *s == scenario).count();
+            assert_eq!(times, 1, "{scenario:?} is in the sequence {times} times");
+        }
+        assert_eq!(SEQUENCE.len(), builds.len());
+    }
 
     // runs real Cargo builds of a tiny workspace, so it proves the scenario order, the edit
     // detection and the records end to end rather than any one piece.

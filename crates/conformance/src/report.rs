@@ -9,7 +9,7 @@ use shikumi_derivation::StoreDir;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Check {
-    pub(crate) case: &'static str,
+    pub(crate) case: String,
     pub(crate) check: String,
     pub(crate) outcome: Outcome,
 }
@@ -39,13 +39,13 @@ pub(crate) struct Report {
 impl Report {
     pub(crate) fn push(
         &mut self,
-        case: &'static str,
+        case: impl Into<String>,
         check: impl Into<String>,
         computed: impl Into<String>,
         daemon: impl Into<String>,
     ) {
         self.checks.push(Check {
-            case,
+            case: case.into(),
             check: check.into(),
             outcome: Outcome::Compared {
                 computed: computed.into(),
@@ -56,12 +56,12 @@ impl Report {
 
     pub(crate) fn note(
         &mut self,
-        case: &'static str,
+        case: impl Into<String>,
         check: impl Into<String>,
         daemon: impl Into<String>,
     ) {
         self.checks.push(Check {
-            case,
+            case: case.into(),
             check: check.into(),
             outcome: Outcome::Note(daemon.into()),
         });

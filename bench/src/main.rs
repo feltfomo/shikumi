@@ -7,13 +7,13 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 
 use shikumi_bench::baseline::{self, BaselineConfig};
-use shikumi_bench::contract::Text;
 use shikumi_bench::fixture::overhead::{Shape, UnitGraph};
 use shikumi_bench::fixture::rust_workspace::{
     LargeCrateParams, Percent, RustWorkspace, RustWorkspaceParams,
 };
-use shikumi_bench::record::{Record, Validator};
+use shikumi_bench::record::Record;
 use shikumi_bench::{measure, store};
+use shikumi_contract::Text;
 
 #[derive(Debug, Parser)]
 #[command(name = "shikumi-bench", version, about = "Shikumi's benchmark harness")]
@@ -42,9 +42,15 @@ enum Command {
         subcommand
     )]
     Store(StoreCommand),
-    #[command(about = "Print the published JSON schemas, or write them into a directory")]
+    #[command(
+        about = "Build the overhead fixture through the engine and append one record per build, or trace a build that finds an earlier one's work"
+    )]
+    Overhead(OverheadArgs),
+    #[command(
+        about = "Print the published JSON schemas, or write each to its tracked path under a repository root"
+    )]
     Schema {
-        #[arg(long)]
+        #[arg(help = "The repository root to write the schemas under", long)]
         write: Option<PathBuf>,
     },
 }
@@ -169,6 +175,81 @@ impl SessionArgs {
     }
 }
 
+/// a value of a contract type, named as the contract names it, so the command line takes the
+/// names the records carry and holds no list of its own.
+fn named<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
+    serde_json::from_value(serde_json::Value::String(text.to_owned())).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Args)]
+struct OverheadArgs {
+    #[arg(
+        help = "The graph's shape, as a record names it",
+        long,
+        value_parser = named::<Shape>
+    )]
+    shape: Shape,
+    #[arg(long)]
+    units: NonZeroU32,
+    #[arg(
+        help = "The executor, as a trace names it",
+        long,
+        value_parser = named::<shikumi_trace::Executor>
+    )]
+    executor: shikumi_trace::Executor,
+    #[arg(long, default_value = "5")]
+    iterations: u32,
+    #[arg(
+        help = "Where the Nix ran, as a record names it",
+        long,
+        value_parser = named::<shikumi_bench::record::NixEnvironment>
+    )]
+    nix_environment: shikumi_bench::record::NixEnvironment,
+    #[arg(
+        help = "The static busybox every unit runs, at <package>/bin/busybox",
+        long
+    )]
+    busybox: PathBuf,
+    #[arg(long, default_value = "/nix/var/nix/daemon-socket/socket")]
+    socket: PathBuf,
+    #[arg(
+        help = "Directory for each build's state, roots and sandbox runs",
+        long
+    )]
+    work_dir: PathBuf,
+    #[arg(
+        help = "Units run at once, and connections per transport pool",
+        long,
+        default_value = "4"
+    )]
+    slots: NonZeroUsize,
+    #[arg(
+        help = "The machine's name in the records; the host name if unset",
+        long
+    )]
+    machine: Option<String>,
+    #[arg(
+        help = "JSON lines file the records are appended to",
+        long,
+        required_unless_present = "again",
+        conflicts_with = "again"
+    )]
+    out: Option<PathBuf>,
+    #[arg(
+        help = "Build once untimed, then time a second build changed this way, and write its trace instead of a record",
+        long,
+        value_parser = named::<shikumi_bench::overhead::Again>,
+        requires = "traces"
+    )]
+    again: Option<shikumi_bench::overhead::Again>,
+    #[arg(
+        help = "Directory each timed second build's trace is written to, one file per iteration",
+        long,
+        requires = "again"
+    )]
+    traces: Option<PathBuf>,
+}
+
 #[derive(Debug, Args)]
 struct WorkspaceArgs {
     #[arg(long)]
@@ -272,6 +353,7 @@ fn run(command: Command) -> Result<(), String> {
         Command::CargoBaseline(args) => cargo_baseline(args),
         Command::Validate { records } => validate(&records),
         Command::Store(command) => store_command(command),
+        Command::Overhead(args) => overhead(args),
         Command::Schema { write } => schema(write),
     }
 }
@@ -354,6 +436,51 @@ fn measure_cell(
     ))
 }
 
+fn overhead(args: OverheadArgs) -> Result<(), String> {
+    let name = args
+        .machine
+        .map(Text::new)
+        .transpose()
+        .map_err(|e| format!("--machine: {e}"))?;
+    let overhead = shikumi_bench::overhead::Overhead {
+        shape: args.shape,
+        units: args.units,
+        executor: args.executor,
+        iterations: args.iterations,
+        machine: measure::machine(name).map_err(|e| format!("describing this machine: {e}"))?,
+        environment: args.nix_environment,
+        busybox: args.busybox,
+        socket: args.socket,
+        work_dir: args.work_dir,
+        slots: args.slots,
+    };
+    // one current-thread runtime, as the store transport is driven everywhere else.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("starting the runtime: {e}"))?;
+    if let (Some(again), Some(traces)) = (args.again, &args.traces) {
+        return runtime.block_on(shikumi_bench::overhead::again(
+            &overhead,
+            again,
+            traces,
+            &mut io::stdout().lock(),
+        ));
+    }
+    let out = args.out.ok_or("--out names the records file")?;
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&out)
+        .map_err(|e| format!("opening {}: {e}", out.display()))?;
+    let mut out = BufWriter::new(file);
+    runtime.block_on(shikumi_bench::overhead::measure(&overhead, &mut |record| {
+        out.write_all(record.to_json_line().as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|e| format!("writing a record: {e}"))
+    }))
+}
+
 fn cargo_baseline(args: BaselineArgs) -> Result<(), String> {
     let name = args
         .machine
@@ -385,12 +512,11 @@ fn validate(path: &PathBuf) -> Result<(), String> {
     let file = fs::File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
     let mut count = 0usize;
     let mut failures = 0usize;
-    let mut validator = Validator::default();
     for (index, line) in io::BufReader::new(file).lines().enumerate() {
         let line = line.map_err(|e| format!("reading {}: {e}", path.display()))?;
         let checked = Record::from_json_line(&line)
             .map_err(|e| e.to_string())
-            .and_then(|record| validator.check(&record).map_err(|e| e.to_string()));
+            .and_then(|record| record.check_fixture().map_err(|e| e.to_string()));
         match checked {
             Ok(()) => count += 1,
             Err(e) => {
@@ -410,11 +536,11 @@ fn validate(path: &PathBuf) -> Result<(), String> {
 }
 
 fn schema(write: Option<PathBuf>) -> Result<(), String> {
-    for (name, schema) in shikumi_bench::schemas() {
-        let rendered = shikumi_bench::render_schema(&schema);
+    for (name, schema) in shikumi_bench::published() {
+        let rendered = shikumi_contract::render_schema(&schema);
         match &write {
-            Some(dir) => {
-                let path = dir.join(name);
+            Some(root) => {
+                let path = root.join(name);
                 fs::write(&path, rendered)
                     .map_err(|e| format!("writing {}: {e}", path.display()))?;
             }

@@ -400,6 +400,14 @@ impl Pool {
         self.limit
     }
 
+    /// how many connections are open and waiting for an operation now.
+    pub(crate) fn idle(&self) -> usize {
+        self.idle
+            .lock()
+            .expect("no panic holds the pool's lock")
+            .len()
+    }
+
     /// waits for a free slot and returns an idle connection, or a new one.
     pub(crate) async fn acquire(self: &Arc<Self>) -> Result<Pooled, TransportError> {
         let permit = self
@@ -428,12 +436,23 @@ impl Pool {
         })
     }
 
-    /// opens a connection that's never pooled and takes no slot, for a hold, which keeps it for as
-    /// long as the caller keeps the hold: a slot held that long could starve every operation.
-    pub(crate) async fn open_unpooled(&self) -> Result<Connection, TransportError> {
-        Ok(Connection::open(&self.endpoint, self.label.clone())
-            .await?
-            .0)
+    /// a connection that leaves the pool for good and takes no slot, for a hold, which keeps it
+    /// for as long as the caller keeps the hold: a slot held that long could starve every
+    /// operation. an idle one is taken if there is one, since a new connection costs a handshake,
+    /// and on a socket-activated daemon a process of its own, on the path of whatever asked; the
+    /// pool opens another when an operation next needs one.
+    pub(crate) async fn take_unpooled(&self) -> Result<Connection, TransportError> {
+        let idle = self
+            .idle
+            .lock()
+            .expect("no panic holds the pool's lock")
+            .pop();
+        match idle {
+            Some(connection) => Ok(connection),
+            None => Ok(Connection::open(&self.endpoint, self.label.clone())
+                .await?
+                .0),
+        }
     }
 
     /// opens a connection outside any slot, for the handshake that tells a new store who it's

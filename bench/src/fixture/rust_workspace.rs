@@ -12,16 +12,16 @@ use std::num::NonZeroU32;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
+use shikumi_contract::ContractError;
 
 use super::tree::Tree;
-use crate::contract::ContractError;
 use crate::rng::SplitMix64;
 
 /// the shape of a generated workspace. the types hold each count above zero; [`Self::validate`]
 /// holds the rules between counts, and a record checks them when it's read.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = crate::contract::require_all_properties)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
 pub struct RustWorkspaceParams {
     /// crates besides the large one, the hub included. must exceed `depth`.
     pub crates: NonZeroU32,
@@ -544,7 +544,7 @@ fn build_crate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::Sha256;
+    use shikumi_contract::Sha256;
 
     fn nz(value: u32) -> NonZeroU32 {
         NonZeroU32::new(value).unwrap()

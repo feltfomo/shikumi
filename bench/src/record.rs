@@ -10,16 +10,17 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU32;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
+use shikumi_contract::{ContractError, Identifier, Sha256, Text, Trust, Version};
 
-use crate::contract::{ContractError, Identifier, Sha256, Text, Version};
 use crate::fixture::overhead::{Shape, UnitGraph};
 use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams, Tracking};
 use crate::steps::{Bucket, Step};
 
-pub type RecordVersion = Version<2>;
+pub type RecordVersion = Version<3>;
 
 /// one measured build whose buckets, outcome and fixture agree with each other. it holds the
 /// record as written, checked, so writing it out never regenerates or re-checks anything.
@@ -56,7 +57,7 @@ pub struct RecordParts {
 #[serde(deny_unknown_fields)]
 #[schemars(
     title = "Shikumi benchmark record",
-    transform = crate::contract::require_all_properties
+    transform = shikumi_contract::require_all_properties
 )]
 struct RawRecord {
     schema_version: RecordVersion,
@@ -147,10 +148,11 @@ fn refuse(scenario: Scenario, detail: impl fmt::Display) -> ContractError {
 /// each step at most once, every one inside the timer, and every step the mechanism pays in the
 /// scenario present: a missing bucket is a step the record's timer didn't measure.
 fn check_buckets(raw: &RawRecord) -> Result<(), ContractError> {
-    // a step's discriminant indexes a bit, so a record's buckets are checked without allocating.
+    // a step's index is a bit, so a record's buckets are checked without allocating.
+    const _: () = assert!(Step::ALL.len() <= u64::BITS as usize);
     let mut seen = 0u64;
     for bucket in &raw.buckets {
-        let bit = 1u64 << (bucket.step as u32);
+        let bit = 1u64 << bucket.step.index();
         if seen & bit != 0 {
             return Err(refuse(
                 raw.scenario,
@@ -171,7 +173,7 @@ fn check_buckets(raw: &RawRecord) -> Result<(), ContractError> {
         })?;
     let missing: Vec<&Step> = required
         .iter()
-        .filter(|s| seen & (1u64 << (**s as u32)) == 0)
+        .filter(|s| seen & (1u64 << s.index()) == 0)
         .collect();
     if missing.is_empty() {
         Ok(())
@@ -187,7 +189,7 @@ fn check_buckets(raw: &RawRecord) -> Result<(), ContractError> {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = crate::contract::require_all_properties)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
 pub struct Machine {
     /// the host's name, or the name given on the command line.
     pub name: Text,
@@ -211,7 +213,7 @@ pub struct NixImplementation {
     pub version: Text,
     pub environment: NixEnvironment,
     pub settings: NixSettings,
-    pub client_trust: ClientTrust,
+    pub client_trust: Trust,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -265,17 +267,6 @@ pub enum SandboxMode {
     Relaxed,
 }
 
-/// what the daemon said about the client. a trusted client may override settings per connection,
-/// so the record says which kind it was.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum ClientTrust {
-    Trusted,
-    Untrusted,
-    /// the daemon didn't say, which older protocol versions and the CLI don't.
-    Unknown,
-}
-
 /// the executor being measured.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -325,8 +316,17 @@ impl Mechanism {
             Readdress,
             Rooting,
         ];
-        const DAEMON_DO_NOTHING: &[Step] =
-            &[Connect, DrvSynthesis, DrvWrite, Build, Readdress, Rooting];
+        // the engine's: its action index read, its build's hold, and each unit's derivation.
+        const DAEMON_DO_NOTHING: &[Step] = &[
+            Connect,
+            State,
+            Hold,
+            DrvSynthesis,
+            DrvWrite,
+            Build,
+            Readdress,
+            Rooting,
+        ];
         const OWNED_BUILD: &[Step] = &[
             State,
             Connect,
@@ -350,8 +350,14 @@ impl Mechanism {
             OutputAdd,
             Rooting,
         ];
+        // the engine's too, with the path info its inputs' closure is read from: a unit's
+        // derivation names its action even when no daemon builds it.
         const OWNED_DO_NOTHING: &[Step] = &[
             Connect,
+            State,
+            ValidityQuery,
+            Hold,
+            DrvSynthesis,
             ProcessStart,
             SandboxSetup,
             Compile,
@@ -460,13 +466,39 @@ pub struct GraphFacts {
     pub depth: u32,
 }
 
-/// a fixture's model, generated once for every rule a record checks against it: its graph, and
-/// for a Rust workspace the workspace itself, which knows what each edit rebuilds.
+/// a fixture's model, for every rule a record checks against it: its graph, and for a Rust
+/// workspace the workspace itself, which knows what each edit rebuilds. it's generated once per
+/// process and shared by every record that names the fixture, so validating a file of thousands
+/// of records generates each fixture once, not once per line.
 #[derive(Debug)]
 pub struct FixtureModel {
     pub graph: GraphFacts,
     workspace: Option<RustWorkspace>,
+    /// the digest of the fixture's rendered bytes, rendered only when a record's is checked.
+    digest: OnceLock<Sha256>,
+    key: FixtureKey,
 }
+
+impl FixtureModel {
+    /// the digest the fixture's seed and parameters regenerate.
+    fn regenerated_digest(&self) -> Sha256 {
+        *self
+            .digest
+            .get_or_init(|| match (&self.workspace, &self.key) {
+                (Some(workspace), _) => workspace.render().digest(),
+                (None, FixtureKey::Overhead(shape, units)) => {
+                    UnitGraph::generate(*shape, *units).digest()
+                }
+                (None, FixtureKey::RustWorkspace(..)) => {
+                    unreachable!("a workspace's model holds its workspace")
+                }
+            })
+    }
+}
+
+/// every fixture model this process has generated, by what its bytes depend on.
+static MODELS: LazyLock<Mutex<HashMap<FixtureKey, Arc<FixtureModel>>>> =
+    LazyLock::new(Mutex::default);
 
 /// what identifies a fixture's bytes: everything but the digest a record claims for them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -479,28 +511,48 @@ impl Fixture {
     /// the fixture's model. a Rust workspace's depth depends on where the seed puts the large
     /// crate, so its model is generated, without rendering a file; generating it also checks the
     /// parameters' rules.
-    pub fn model(&self) -> Result<FixtureModel, ContractError> {
-        match self {
+    pub fn model(&self) -> Result<Arc<FixtureModel>, ContractError> {
+        let key = self.key();
+        if let Some(model) = MODELS
+            .lock()
+            .expect("no panic holds the fixture models")
+            .get(&key)
+        {
+            return Ok(model.clone());
+        }
+        // generated outside the lock, so a slow workspace doesn't hold up another fixture's
+        // record; two threads generating the same one at once keep the first.
+        let model = Arc::new(match self {
             Self::RustWorkspace {
                 seed, parameters, ..
             } => {
                 let workspace = RustWorkspace::generate(*seed, parameters.clone())?;
-                Ok(FixtureModel {
+                FixtureModel {
                     graph: GraphFacts {
                         units: parameters.unit_count(),
                         depth: workspace.graph_depth(),
                     },
                     workspace: Some(workspace),
-                })
+                    digest: OnceLock::new(),
+                    key: key.clone(),
+                }
             }
-            Self::Overhead { shape, units, .. } => Ok(FixtureModel {
+            Self::Overhead { shape, units, .. } => FixtureModel {
                 graph: GraphFacts {
                     units: units.get(),
                     depth: shape.depth(*units),
                 },
                 workspace: None,
-            }),
-        }
+                digest: OnceLock::new(),
+                key: key.clone(),
+            },
+        });
+        Ok(MODELS
+            .lock()
+            .expect("no panic holds the fixture models")
+            .entry(key)
+            .or_insert(model)
+            .clone())
     }
 
     /// the unit count and depth, from the fixture's model.
@@ -514,18 +566,6 @@ impl Fixture {
                 seed, parameters, ..
             } => FixtureKey::RustWorkspace(*seed, parameters.clone()),
             Self::Overhead { shape, units, .. } => FixtureKey::Overhead(*shape, *units),
-        }
-    }
-
-    /// the digest of the fixture regenerated from its seed and parameters.
-    fn regenerated_digest(&self) -> Result<Sha256, ContractError> {
-        match self {
-            Self::RustWorkspace {
-                seed, parameters, ..
-            } => Ok(RustWorkspace::generate(*seed, parameters.clone())?
-                .render()
-                .digest()),
-            Self::Overhead { shape, units, .. } => Ok(UnitGraph::generate(*shape, *units).digest()),
         }
     }
 
@@ -608,7 +648,7 @@ impl Scenario {
     }
 
     /// whether the scenario runs rustc, and so has to say whether its units were incremental.
-    fn compiles(self) -> bool {
+    pub(crate) fn compiles(self) -> bool {
         matches!(self.kind(), Kind::RustBuild(_) | Kind::RustNoOp)
     }
 
@@ -662,7 +702,7 @@ impl Scenario {
 /// the check a timed build has to pass: it did the work its row claims, and no more or less.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-#[schemars(transform = crate::contract::require_all_variant_properties)]
+#[schemars(transform = shikumi_contract::require_all_variant_properties)]
 pub enum Outcome {
     Build {
         /// units whose compiler or builder ran.
@@ -1070,25 +1110,13 @@ impl Record {
     }
 }
 
-/// checks what a record can't check alone: that its fixture regenerates to the digest it names.
-/// regenerating a large workspace costs milliseconds, so each fixture is regenerated once, keyed
-/// by what its bytes depend on.
-#[derive(Debug, Default)]
-pub struct Validator {
-    digests: HashMap<FixtureKey, Sha256>,
-}
-
-impl Validator {
-    pub fn check(&mut self, record: &Record) -> Result<(), ContractError> {
-        let fixture = record.fixture();
-        let regenerated = match self.digests.get(&fixture.key()) {
-            Some(digest) => *digest,
-            None => {
-                let digest = fixture.regenerated_digest()?;
-                self.digests.insert(fixture.key(), digest);
-                digest
-            }
-        };
+impl Record {
+    /// checks what a record can't check as it's read: that its fixture regenerates to the digest
+    /// it names. rendering a large workspace costs milliseconds, so each fixture's model renders
+    /// it once, for every record naming it.
+    pub fn check_fixture(&self) -> Result<(), ContractError> {
+        let fixture = self.fixture();
+        let regenerated = fixture.model()?.regenerated_digest();
         if regenerated == fixture.digest() {
             Ok(())
         } else {
@@ -1129,7 +1157,7 @@ mod tests {
     fn valid() -> Value {
         let digest = workspace().render().digest().to_string();
         json!({
-            "schema_version": 2,
+            "schema_version": 3,
             "started_at_unix_ms": 1_790_000_000_000u64,
             "machine": {
                 "name": "bench-host",
@@ -1172,8 +1200,27 @@ mod tests {
         })
     }
 
-    fn bucket(step: &str) -> Value {
+    fn bucket(step: Step) -> Value {
         json!({ "step": step, "count": 12, "total_ns": 30, "first_start_ns": 0, "last_end_ns": 100 })
+    }
+
+    /// a bucket for every step `mechanism` pays in `scenario`, as the record contract requires.
+    fn required(mechanism: Mechanism, scenario: Scenario, incremental: bool) -> Value {
+        let steps = mechanism
+            .required_steps(scenario, incremental)
+            .expect("the mechanism runs the scenario");
+        Value::Array(steps.iter().copied().map(bucket).collect())
+    }
+
+    /// the bucket of `step` in a record.
+    fn bucket_of(value: &mut Value, step: Step) -> &mut Value {
+        let name = json!(step);
+        value["buckets"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|bucket| bucket["step"] == name)
+            .unwrap_or_else(|| panic!("the record has no {step:?} bucket"))
     }
 
     fn with_nix() -> Value {
@@ -1207,17 +1254,7 @@ mod tests {
         value["graph_depth"] = json!(11);
         value["incremental"] = json!(null);
         value["cpu"]["scope"] = json!("machine");
-        value["buckets"] = json!(
-            [
-                "connect",
-                "drv-synthesis",
-                "drv-write",
-                "build",
-                "readdress",
-                "rooting"
-            ]
-            .map(bucket)
-        );
+        value["buckets"] = required(Mechanism::DerivationPerUnit, Scenario::LatencyFloor, false);
         value["outcome"] = json!({
             "kind": "build",
             "built": 12,
@@ -1268,7 +1305,7 @@ mod tests {
         value["scenario"] = json!("garbage-collection");
         value["unit_count"] = json!(20000);
         value["graph_depth"] = json!(0);
-        value["buckets"] = json!([bucket("garbage-collection")]);
+        value["buckets"] = json!([bucket(Step::GarbageCollection)]);
         value["covered_ns"] = json!(30);
         value["outcome"] = json!({
             "kind": "collection",
@@ -1470,7 +1507,13 @@ mod tests {
     fn rejects_a_row_whose_timer_misses_a_step() {
         rejects_from(
             with_nix(),
-            |v| drop(v["buckets"].as_array_mut().unwrap().remove(4)),
+            |v| {
+                let readdress = json!(Step::Readdress);
+                v["buckets"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|bucket| bucket["step"] != readdress);
+            },
             "Readdress",
         );
         rejects(
@@ -1518,22 +1561,13 @@ mod tests {
         cutoff["unit_count"] = json!(4);
         cutoff["graph_depth"] = json!(2);
         cutoff["scenario"] = json!("identical-output-edit");
-        cutoff["buckets"] = json!(
-            [
-                "state",
-                "connect",
-                "source-scan",
-                "validity-query",
-                "process-start",
-                "sandbox-setup",
-                "compile",
-                "output-add",
-                "rooting"
-            ]
-            .map(bucket)
+        cutoff["buckets"] = required(
+            Mechanism::OwnedSandbox,
+            Scenario::IdenticalOutputEdit,
+            false,
         );
         cutoff["incremental"] = json!(false);
-        cutoff["buckets"][6]["count"] = json!(1);
+        bucket_of(&mut cutoff, Step::Compile)["count"] = json!(1);
         cutoff["outcome"]["built"] = json!(1);
         cutoff["outcome"]["skipped"] = json!(3);
         cutoff["outcome"]["expected_built"] = json!(1);
@@ -1575,22 +1609,12 @@ mod tests {
         seeded["graph_depth"] = json!(2);
         seeded["scenario"] = json!("one-function-edit");
         seeded["incremental"] = json!(true);
-        seeded["buckets"] = json!(
-            [
-                "state",
-                "connect",
-                "source-scan",
-                "source-add",
-                "validity-query",
-                "drv-synthesis",
-                "drv-write",
-                "build",
-                "readdress",
-                "rooting"
-            ]
-            .map(bucket)
+        seeded["buckets"] = required(
+            Mechanism::DerivationPerUnit,
+            Scenario::OneFunctionEdit,
+            true,
         );
-        seeded["buckets"][7]["count"] = json!(1);
+        bucket_of(&mut seeded, Step::Build)["count"] = json!(1);
         seeded["outcome"]["built"] = json!(1);
         seeded["outcome"]["skipped"] = json!(3);
         seeded["outcome"]["expected_built"] = json!(1);
@@ -1630,7 +1654,7 @@ mod tests {
                 v["outcome"]["skipped"] = json!(0);
                 v["outcome"]["expected_built"] = json!(4);
                 v["outcome"]["source_bytes_sent"] = json!(100);
-                v["buckets"][7]["count"] = json!(4);
+                bucket_of(v, Step::Build)["count"] = json!(4);
             },
             "where 0 had a session",
         );
@@ -1654,7 +1678,7 @@ mod tests {
         );
         rejects_from(
             latency.clone(),
-            |v| v["buckets"][3]["count"] = json!(1),
+            |v| bucket_of(v, Step::Build)["count"] = json!(1),
             "ran Build 1 times for 12 units built",
         );
         rejects_from(
@@ -1680,11 +1704,11 @@ mod tests {
         );
         let mut batched = latency;
         batched["candidate"]["mechanism"] = json!("batched-derivations");
-        batched["buckets"][3]["count"] = json!(2);
+        bucket_of(&mut batched, Step::Build)["count"] = json!(2);
         assert!(parse(&batched).is_ok());
         rejects_from(
             batched,
-            |v| v["buckets"][3]["count"] = json!(13),
+            |v| bucket_of(v, Step::Build)["count"] = json!(13),
             "ran Build 13 times",
         );
         rejects(|v| v["incremental"] = json!(null), "incremental");
@@ -1693,13 +1717,13 @@ mod tests {
 
     #[test]
     fn a_fixture_whose_digest_does_not_regenerate_is_refused() {
-        let mut validator = Validator::default();
         let good = parse(&valid()).unwrap();
-        validator.check(&good).unwrap();
+        good.check_fixture().unwrap();
         let mut stale = valid();
         stale["fixture"]["digest"] = json!("0".repeat(64));
-        let error = validator
-            .check(&parse(&stale).unwrap())
+        let error = parse(&stale)
+            .unwrap()
+            .check_fixture()
             .unwrap_err()
             .to_string();
         assert!(error.contains("isn't what its seed"), "{error}");
@@ -1712,8 +1736,8 @@ mod tests {
             .digest()
             .to_string()
         );
-        validator.check(&parse(&overhead).unwrap()).unwrap();
-        assert!(validator.check(&parse(&with_nix()).unwrap()).is_err());
+        parse(&overhead).unwrap().check_fixture().unwrap();
+        assert!(parse(&with_nix()).unwrap().check_fixture().is_err());
     }
 
     #[test]

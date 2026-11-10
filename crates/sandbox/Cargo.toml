@@ -1,0 +1,21 @@
+[package]
+name = "shikumi-sandbox"
+version = "0.1.0"
+description = "The owned sandbox: a unit's program run in unprivileged namespaces that show it only its inputs"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+shikumi-testing.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[lints]
+workspace = true

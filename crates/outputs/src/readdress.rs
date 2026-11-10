@@ -5,7 +5,7 @@
 //! the address is computed here, from the NAR hash and references the daemon records for the
 //! output, with the same code that computes every other path. bytes move only for an address
 //! that isn't valid yet, which is exactly when the output changed and its dependents rebuild
-//! anyway; an unchanged output costs one path-info and one validity query for the whole batch.
+//! anyway.
 //!
 //! re-addressing owns its addresses' provenance: each is recorded with its output's record before
 //! the daemon holds it, so an asserted output's bytes stay asserted under their new path.
@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
 use shikumi_derivation::{References, SelfReference, SourceAddress, StoreDir, StorePath};
-use shikumi_state::{Database, StateError};
-use shikumi_transport::{Hold, NarReader, PathInfo, SourceNar, StoreTransport, TransportError};
+use shikumi_state::{Database, StateError, Write};
+use shikumi_transport::{NarReader, PathInfo, SourceNar, StoreTransport, TransportError};
 use tokio::io::{AsyncRead, ReadBuf};
 
 /// one output, re-addressed.
@@ -91,8 +91,8 @@ pub fn output_address(dir: &StoreDir, info: &PathInfo) -> Result<SourceAddress, 
     )
 }
 
-/// re-addresses each output, in input order, with a hold on every address that the caller keeps
-/// while it builds on them: an address found valid isn't sent again, and without the hold an
+/// re-addresses each output, in input order, putting every address into `hold`, which the caller
+/// keeps while it builds on them: an address found valid isn't sent again, and without the hold an
 /// unrooted one could be collected between that check and the build that names it. the outputs
 /// must be valid, held by the caller, and have a provenance record in `database`. an output whose
 /// references include itself, or that has no record, fails the whole batch before anything is
@@ -106,8 +106,31 @@ pub async fn readdress<T: StoreTransport>(
     dir: &StoreDir,
     database: &Database,
     outputs: &[StorePath],
-) -> Result<(Vec<Readdressed>, Hold), ReaddressError> {
+    hold: &T::Hold,
+) -> Result<Vec<Readdressed>, ReaddressError> {
     let infos = store.query_path_info(outputs).await?;
+    let (readdressed, ()) =
+        readdress_with(store, dir, database, infos, hold, |_, _| Ok(())).await?;
+    Ok(readdressed)
+}
+
+/// [`readdress`] for outputs whose path info the caller already has, with `within` run in the
+/// same write transaction as the records the addresses carry, before them. it sees the addresses
+/// in input order. a caller that records its outputs makes one transaction and one path-info
+/// query per batch this way, where recording them first would make two of each.
+pub async fn readdress_with<T, R>(
+    store: &T,
+    dir: &StoreDir,
+    database: &Database,
+    infos: Vec<PathInfo>,
+    hold: &T::Hold,
+    within: impl FnOnce(&Write<'_>, &[SourceAddress]) -> Result<R, StateError> + Send + 'static,
+) -> Result<(Vec<Readdressed>, R), ReaddressError>
+where
+    T: StoreTransport,
+    R: Send + 'static,
+{
+    let outputs: Vec<StorePath> = infos.iter().map(|info| info.path.clone()).collect();
     let mut addresses = Vec::with_capacity(infos.len());
     let mut refusing = Vec::new();
     for info in &infos {
@@ -126,14 +149,19 @@ pub async fn readdress<T: StoreTransport>(
         .zip(&addresses)
         .map(|(output, address)| (output.clone(), address.path().clone()))
         .collect();
-    database
-        .write_blocking(move |write| write.carry(&carried))
+    let seen = addresses.clone();
+    let within = database
+        .write_blocking(move |write| {
+            let within = within(write, &seen)?;
+            write.carry(&carried)?;
+            Ok(within)
+        })
         .await?;
     let paths: Vec<StorePath> = addresses
         .iter()
         .map(|address| address.path().clone())
         .collect();
-    let (hold, valid) = store.hold(&paths).await?;
+    let valid = store.hold(hold, &paths).await?;
     let counters: Vec<Arc<AtomicU64>> = infos.iter().map(|_| Arc::default()).collect();
     // two outputs with the same bytes and name share an address; its bytes go once.
     let mut sending = HashSet::new();
@@ -164,7 +192,7 @@ pub async fn readdress<T: StoreTransport>(
             sent: counter.load(Ordering::Relaxed),
         })
         .collect();
-    Ok((readdressed, hold))
+    Ok((readdressed, within))
 }
 
 /// counts what a reader yields, so what a re-add sent is measured where it's read rather than
@@ -193,8 +221,8 @@ impl AsyncRead for Counted {
 mod tests {
     use super::*;
     use shikumi_derivation::{NarNode, Sha256, StoreName};
-    use shikumi_state::{OutputRecord, Provenance, Redistribution};
-    use shikumi_transport::MemoryStore;
+    use shikumi_state::{Facts, OutputRecord, Provenance, Redistribution};
+    use shikumi_transport::{MemoryHold, MemoryStore};
     use std::collections::BTreeSet;
 
     fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -245,12 +273,15 @@ mod tests {
         ) {
             let record = OutputRecord {
                 path: path.clone(),
-                provenance,
-                nar_hash: Sha256::digest(&nar),
-                redistribution,
+                facts: Facts {
+                    provenance,
+                    nar_hash: Sha256::digest(&nar),
+                    redistribution,
+                    family: None,
+                },
             };
             self.database
-                .write(|write| write.record_outputs(std::slice::from_ref(&record)))
+                .write(move |write| write.record_outputs(&[record]))
                 .unwrap();
             self.store.insert(path.clone(), references, nar);
         }
@@ -266,15 +297,21 @@ mod tests {
         }
 
         fn readdress(&self, outputs: &[StorePath]) -> Result<Vec<Readdressed>, ReaddressError> {
-            self.readdress_held(outputs)
-                .map(|(readdressed, _)| readdressed)
+            self.readdress_held(outputs, &MemoryHold::default())
         }
 
         fn readdress_held(
             &self,
             outputs: &[StorePath],
-        ) -> Result<(Vec<Readdressed>, Hold), ReaddressError> {
-            block_on(readdress(&self.store, &self.dir, &self.database, outputs))
+            hold: &MemoryHold,
+        ) -> Result<Vec<Readdressed>, ReaddressError> {
+            block_on(readdress(
+                &self.store,
+                &self.dir,
+                &self.database,
+                outputs,
+                hold,
+            ))
         }
 
         fn record(&self, path: &StorePath) -> Option<OutputRecord> {
@@ -391,7 +428,7 @@ mod tests {
             world.record(address),
             Some(OutputRecord {
                 path: address.clone(),
-                ..world.record(&asserted).unwrap()
+                facts: world.record(&asserted).unwrap().facts,
             }),
             "the re-addressed path has no record of its own"
         );
@@ -438,7 +475,8 @@ mod tests {
         }]))
         .unwrap();
         world.store.collect_after_next_query();
-        let (later, _hold) = world.readdress_held(&[rebuilt]).unwrap();
+        let hold = MemoryHold::default();
+        let later = world.readdress_held(&[rebuilt], &hold).unwrap();
         assert_eq!(later[0].address, earlier[0].address);
         assert!(
             world.store.holds(later[0].address.path()),

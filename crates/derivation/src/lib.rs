@@ -9,9 +9,21 @@ mod derivation;
 mod hash;
 mod nar;
 mod path;
+mod references;
 
 pub use address::{ContentAddress, FixedHash, Ingestion, References, SelfReference, SourceAddress};
 pub use derivation::{Derivation, DerivationError, OutputName, Outputs, StoreDerivation};
 pub use hash::{HashParseError, Sha256};
-pub use nar::{Nar, NarError, NarNode};
+pub use nar::{Nar, NarError, NarNode, dump};
 pub use path::{HASH_PART_LEN, PathError, StoreDir, StoreName, StorePath};
+pub use references::scan_references;
+
+/// Nix's name for the platform this was built for, such as `x86_64-linux`, which a derivation
+/// built here names as its `system`.
+pub fn system() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    };
+    format!("{}-{os}", std::env::consts::ARCH)
+}

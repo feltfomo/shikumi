@@ -12,18 +12,27 @@ repository.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+shikumi-contract.workspace = true
 shikumi-derivation.workspace = true
+shikumi-parallel.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 
 [features]
 # an in-memory store with roots and a collector, for other crates' tests.
-memory = []
+memory = ["tokio/time"]
 # the requests the conformance harness sends to record each daemon's trust answers.
 trust-probes = []
 
 [dev-dependencies]
+libc.workspace = true
+shikumi-testing.workspace = true
 tokio = { workspace = true, features = ["time"] }
+
+# a counting allocator over the whole binary, which no other test should run under.
+[[test]]
+name = "nar_memory"
+required-features = ["memory"]
 
 [lints]
 workspace = true

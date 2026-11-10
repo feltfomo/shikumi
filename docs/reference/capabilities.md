@@ -127,13 +127,14 @@ Status: accepted target.
 | Escape hatches for generated code and build-time plugins   | Accepted target |
 | Non-redistributable marks, refused by the push path       | Current         |
 | Affected query, dependency queries, "why did this rebuild" | Accepted target |
-| Build traces                                               | Accepted target |
+| Build traces                                               | Current         |
+| An action index of the outputs units gave                  | Current         |
 | Root generations per worktree                              | Current         |
 | Eviction through a shared warm manifest                    | Current         |
 | Pushing to a local binary cache                            | Current         |
 | Remote cache and builders                                  | Accepted target |
 | Provenance records and the push path's refusal             | Current         |
-| Confirmation of asserted outputs by a sandboxed build      | Accepted target |
+| Confirmation of asserted outputs by a sandboxed build      | Current         |
 
 - **Cut points per stage.** Each language backend declares the stages of its pipeline where an output
   can be cached on its own, the unit of work at each stage, its declared inputs, and the
@@ -144,8 +145,9 @@ Status: accepted target.
 - **Re-addressing** is current: given built outputs, Shikumi computes each one's content-addressed
   path from the NAR hash and references the daemon records, and sends bytes only for a path that
   isn't valid yet. An output that refers to its own store path is refused, naming the output. The
-  conformance checks prove the cutoff end to end on every implementation; the scheduler that will
-  drive it isn't built.
+  conformance checks prove the cutoff end to end on every implementation. The engine re-addresses
+  every unit a derivation builds, and a unit whose rebuilt output keeps its bytes stops the rebuild
+  there: its dependents' actions are the ones already built.
 - **Evaluation outside the per-edit loop.** A one-file edit costs work proportional to the units it
   touches, not to the size of the repository.
 - **Third-party dependencies** are fixed-output derivations from the lock, fetched one by one.
@@ -159,7 +161,15 @@ Status: accepted target.
   a gate to them.
 - **Queries.** Dependencies, reverse dependencies, and why a unit rebuilt.
 - **Traces.** Every build can record where its time went: evaluation, `.drv` writing, store round
-  trips, sandbox setup, compiling and linking. Traces are maintained product, not a debugging aid.
+  trips, holds, sandbox setup, compiling and linking, per unit, and which executor ran each unit or
+  that it was reused. Traces are maintained product, not a debugging aid. The format is current: JSON
+  lines with a published schema, `crates/trace/schema/trace.schema.json`, whose steps are the ones a
+  benchmark record's buckets name.
+- **Action index.** Each unit's derivation names the content-addressed output it gave, whichever
+  executor ran it, so a build reuses an output without running anything once a hold says the store
+  still has it. A no-op build is one read of the index and one hold. A row whose output the store
+  has lost goes at the warm manifest's next refresh. The index is local; the cache side is a
+  target.
 - **GC roots.** Each worktree's live outputs stay rooted through one manifest per build, kept as a
   bounded number of generations under the worktree's `.shikumi/roots/`. Concurrent writers in one
   worktree never lose or tear a generation. Deleting a worktree releases what only it rooted to the
@@ -170,7 +180,8 @@ Status: accepted target.
 - **Eviction.** Nix GC has no notion of least recently used, so Shikumi keeps a warm manifest of the
   outputs any worktree used recently, with its own last-used times in the per-user state database. An
   output stays rooted until it goes unused for the expiry, then the daemon's next collection can take
-  it. The mechanism is current; the scheduler that records hits isn't built.
+  it. Each refresh also drops the action index's rows whose output the store has lost. The
+  mechanism is current; the scheduler that records hits isn't built.
 - **Remote cache and builders.** Shikumi pushes to and substitutes from binary caches, and sends
   builds to remote daemons over `ssh-ng`, as an untrusted daemon user. Two things need the machine's
   admin, and Shikumi detects and reports each when it's missing: a Shikumi cache in
@@ -181,15 +192,28 @@ Status: accepted target.
   to a shared cache until a sandboxed build confirms them. The records and the push path's refusal are
   current: a push is refused, and nothing uploaded, when a pushed output has no record, when anything
   in its closure or among the inputs of the derivations that built it is asserted, or when the cache
-  is public and anything is marked. Pushing goes to a local file binary cache; confirmation by a
-  sandboxed build, substitution and signing are targets.
+  is public and anything is marked. Pushing goes to a local file binary cache; substitution and
+  signing are targets.
+- **Confirmation** is current. An asserted output becomes built when the action that produced it,
+  built as a derivation in its own output family, gives the bytes its record holds. Other bytes leave
+  it asserted; an action in another family is refused before anything builds. An output family is
+  the flags, incremental mode among them, that decide what bytes a unit's build gives.
 - **State.** Provenance records and last-used times live in one per-user state database, which
-  concurrent commands in any worktree write without losing each other's writes. A newer Shikumi opens
-  an older database by migrating it, and an older one refuses a newer database.
+  concurrent commands in any worktree write without losing each other's writes. Within a command,
+  writes queued together commit together, each rolling back alone if it fails, and every commit
+  reaches the disk. A newer Shikumi opens an older database by migrating it, and an older one
+  refuses a newer database.
 
 ## Execution mechanism
 
-Status: accepted target.
+| Capability                                                          | Status          |
+| ------------------------------------------------------------------- | --------------- |
+| Both executors behind one action record, scheduled as dataflow      | Current         |
+| The owned sandbox on Linux                                          | Current         |
+| One derivation per unit                                             | Current         |
+| Falling back to derivations where the sandbox can't start, saying why | Current       |
+| Seeding a Rust unit's incremental state in the owned sandbox        | Accepted target |
+| Every unit as a derivation on macOS                                 | Current, unverified on macOS |
 
 Two executors run the same actions, and a language backend never knows which one ran a unit.
 
@@ -198,16 +222,29 @@ Two executors run the same actions, and a language backend never knows which one
 | The owned sandbox | the edit loop on a developer's machine | asserted, local only |
 | One derivation per unit | confirmation, CI, the push path and remote builders | built, shareable |
 
-- **The owned sandbox.** Shikumi runs the compiler itself, with the unit's incremental state seeded,
-  and adds its output to the store by content. A unit sees only its declared inputs: on Linux each
-  runs in its own unprivileged mount, user and network namespace, with those inputs bound read-only.
+- **Dataflow.** A unit starts as soon as its own inputs have outputs, never by graph level, and at
+  most a build's slot count run at once, whichever executor runs them. Ctrl-C stops a build: every
+  unit's processes are killed, and the daemon stops its builds and drops what the build held.
+- **The owned sandbox.** Shikumi runs the unit's program itself and adds its output to the store by
+  content. A unit sees only its declared inputs and their closure, read-only, and the program sees
+  what a daemon's Linux sandbox would show the unit's derivation: the same arguments, environment,
+  output path, working directory, user and `/etc`, though not the daemon's empty list of
+  supplementary groups, which an unprivileged sandbox can't drop. It has no network and gains no
+  privilege, and
+  nothing it starts outlives it. It needs unprivileged user namespaces and Linux 5.12 or later, and
+  builds against the local daemon's store.
+- **Where the sandbox can't start**, every unit runs as a derivation, and Shikumi says which
+  restriction stopped it and what would lift it: Ubuntu's AppArmor restriction, on by default from
+  24.04, `kernel.unprivileged_userns_clone`, `user.max_user_namespaces`, or a kernel without user
+  namespaces.
 - **macOS.** There's no per-unit sandbox on macOS, since no Seatbelt profile provides one, so every
   unit runs as a derivation there.
-- **One derivation per unit.** The daemon builds each unit in its own sandbox. Batched derivations
-  aren't provided.
+- **One derivation per unit.** The daemon builds each unit in its own sandbox, and its output is
+  re-addressed by content. Batched derivations aren't provided.
 - **Transport.** Both use the worker protocol over the local daemon's socket by default.
 
-The build graph's capabilities above hold whichever executor ran a unit.
+The build graph's capabilities above hold whichever executor ran a unit. The conformance checks build
+the same actions with both on every implementation and compare the bytes.
 
 ## Languages
 
@@ -395,7 +432,19 @@ and records its value beside the daemon's for every check:
   expired one is collected. Over `ssh-ng` the root is refused.
 - **Push**: an asserted output is refused and stays out of the cache; a built one is uploaded to a
   local binary cache, and the implementation's own `nix store verify` reads it back.
+- **Executors**: the overhead fixture's empty output, a unit reading it, a unit writing everything a
+  builder sees, and a fixture crate compiled at opt-level 0 give the same output path from the owned
+  sandbox as from one derivation per unit. The owned sandbox starts as the untrusted user.
+- **Confirmation**: an asserted output rebuilt in its own family with its bytes is confirmed, one
+  rebuilt with other bytes isn't, and an action in another family is refused.
+- **Fallback**: in a process the kernel refuses a user namespace, the engine falls back to
+  derivations, says why, and gives the same outputs.
+- **Ctrl-C**: a build interrupted while a unit runs, through either executor, leaves none of the
+  unit's processes running, and the output its build held isn't a root.
 - **Trust**: the daemon reports the user as untrusted, on the socket and on the far side of `ssh-ng`.
+
+The owned sandbox binds its inputs from the machine's own store, so the executor, confirmation,
+fallback and Ctrl-C checks run on the socket and the CLI; over `ssh-ng` the derivations alone run.
 
 What each daemon answers a user it doesn't trust, from the runs on the socket and over `ssh-ng`:
 
@@ -435,13 +484,21 @@ Every candidate's and every backend's speed claims are measured with the same fi
   session the previous one left, through five scenarios: cold, no-op, a private function edit, a
   public signature edit, and an edit to a file in the hub's crate directory that rustc never reads,
   whose rebuilt output is byte-identical. It runs with incremental compilation on and off.
-- **The result record.** One JSON line per measured build, in a published schema at version 2, so
+- **The result record.** One JSON line per measured build, in a published schema at version 3, so
   comparing a candidate with the baseline is a join on the record's fields. Each record carries its
   wall and CPU time, a bucket per kind of step the build paid for, and the outcome its scenario
   claims: units built and skipped against the fixture's model, bytes sent, the outputs' identity
   against a reference, and, for incremental units, how many started from a session and how much of
   it rustc reused. Scenarios cover the Rust fixture, the overhead fixture's per-unit overhead and
   latency floor, substitution, garbage collection and path registration.
+- **The engine's overhead.** `shikumi-bench overhead` builds the overhead fixture through the engine
+  with either executor, every unit new to the store, and appends a record per build whose buckets
+  come from the build's own trace. With `--again` it builds the fixture once untimed and syncs the
+  disk, so the first build's writeback isn't timed, then times a second command over the same
+  state, unchanged or with one leaf edited, and writes that command's trace, from which the hold's
+  share of a no-op or an edit is read. An edit runs the leaf and the
+  units that take its output, whose identical outputs cut it off there, and the command stops if
+  the second build runs anything else.
 - **The store's own operations.** `shikumi-bench store populate` fills a store to a size, and
   `store gc` measures the daemon's collection while a worktree's root generations keep part of a
   fresh unit set, one record per collection. `store delete` frees the same store by one

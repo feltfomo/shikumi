@@ -9,6 +9,7 @@
 
 mod cases;
 mod cutoff;
+mod engine;
 mod probes;
 mod push;
 mod report;
@@ -16,8 +17,9 @@ mod roots;
 
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
 use shikumi_derivation::{
@@ -38,12 +40,11 @@ enum Transport {
 }
 
 impl Transport {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Cli => "cli",
-            Self::Socket => "socket",
-            Self::Ssh => "ssh",
-        }
+    fn name(self) -> String {
+        self.to_possible_value()
+            .expect("no transport is skipped")
+            .get_name()
+            .to_owned()
     }
 }
 
@@ -82,6 +83,15 @@ struct Args {
     /// ends with a garbage collection over the whole store, which the root case checks against.
     #[arg(long)]
     collect_garbage: bool,
+    /// the static busybox the engine's cases run, at `<package>/bin/busybox` in the store.
+    #[arg(long)]
+    busybox: PathBuf,
+    /// the unwrapped rustc the engine's opt-level 0 case compiles with, as its package's path.
+    #[arg(long)]
+    rustc: PathBuf,
+    /// a part of a run this harness starts as a process of its own; never given by hand.
+    #[arg(long = engine::CHILD, value_enum, hide = true)]
+    child: Option<engine::Child>,
 }
 
 /// a suffix on every name a run gives a path, so a run in a store an earlier run used, such as
@@ -184,15 +194,6 @@ impl From<PushError> for HarnessError {
     }
 }
 
-/// the system string Nix uses for this build's platform, so the cases build where they run.
-fn system() -> String {
-    let os = match std::env::consts::OS {
-        "macos" => "darwin",
-        os => os,
-    };
-    format!("{}-{os}", std::env::consts::ARCH)
-}
-
 /// the checks every transport runs.
 async fn common<T: StoreTransport>(
     store: &T,
@@ -201,7 +202,7 @@ async fn common<T: StoreTransport>(
     args: &Args,
     report: &mut Report,
 ) -> Result<(), HarnessError> {
-    let system = system();
+    let system = shikumi_derivation::system();
     // re-addressing carries each output's provenance record to its address, so the cutoff cases
     // record what they build in a state database of their own.
     let database = Database::open(
@@ -221,8 +222,64 @@ async fn common<T: StoreTransport>(
     Ok(())
 }
 
+/// the engine cases' tools, as store paths.
+fn tools(args: &Args, dir: &StoreDir) -> Result<engine::Tools, HarnessError> {
+    let package =
+        |path: &Path, levels: usize| -> Result<shikumi_derivation::StorePath, HarnessError> {
+            let package = path.ancestors().nth(levels).ok_or_else(|| {
+                HarnessError::Usage(format!("{} isn't in a package", path.display()))
+            })?;
+            Ok(dir.parse(&package.to_string_lossy())?)
+        };
+    Ok(engine::Tools {
+        busybox: package(&args.busybox, 2)?,
+        rustc: package(&args.rustc, 0)?,
+    })
+}
+
+/// a part of a run in a process of its own. what it prints is what the run that started it reads,
+/// so it prints no report.
+async fn run_child(args: Args, mode: engine::Child) -> Result<(), HarnessError> {
+    let dir = StoreDir::default();
+    let salt = Salt(args.transport.name());
+    let system = shikumi_derivation::system();
+    let tools = tools(&args, &dir)?;
+    let context = engine::Context {
+        dir: &dir,
+        system: &system,
+        salt: &salt,
+        tools: &tools,
+        work_dir: &args.work_dir,
+    };
+    match args.transport {
+        Transport::Cli => {
+            let store = Arc::new(CliStore::connect(dir.clone(), &args.work_dir).await?);
+            engine::child(mode, store, &context).await
+        }
+        Transport::Socket | Transport::Ssh => {
+            let store = WorkerStore::connect(
+                Endpoint::Socket(args.socket.clone()),
+                dir.clone(),
+                NonZeroUsize::new(4).expect("four isn't zero"),
+            )
+            .await?;
+            engine::child(mode, Arc::new(store), &context).await
+        }
+    }
+}
+
 async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
     let dir = StoreDir::default();
+    let salt = Salt(args.transport.name());
+    let system = shikumi_derivation::system();
+    let tools = tools(&args, &dir)?;
+    let context = engine::Context {
+        dir: &dir,
+        system: &system,
+        salt: &salt,
+        tools: &tools,
+        work_dir: &args.work_dir,
+    };
     let cli = CliStore::connect(dir.clone(), &args.work_dir).await?;
     let found = cli.implementation();
     println!("implementation\t{}", found.banner);
@@ -234,15 +291,15 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             format!("{} {}", found.family, found.version),
         );
     }
-    let salt = Salt(args.transport.name().to_owned());
     let rooting = args.remove != Some(Step::Root);
-    let system = system();
     // more than one, so every pool in the transport holds several connections even in a VM with
     // one core.
     let connections = NonZeroUsize::new(4).expect("four isn't zero");
     match args.transport {
         Transport::Cli => {
             common(&cli, &dir, &salt, &args, report).await?;
+            let store = Arc::new(CliStore::connect(dir.clone(), &args.work_dir).await?);
+            engine::run(store, &context, true, report).await?;
             let rooted =
                 roots::prepare(&cli, &dir, &system, &salt, &args.work_dir, rooting).await?;
             // the CLI holds no connection between invocations, so nothing of this run's is open.
@@ -270,6 +327,16 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             report.note("transport", "daemon version", store.daemon_version());
             report.note("transport", "protocol", store.protocol());
             common(&store, &dir, &salt, &args, report).await?;
+            // the engine's own store, closed before the collection like this one: a daemon
+            // worker it left open would keep what it held.
+            let engines =
+                Arc::new(WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?);
+            let local = args.transport == Transport::Socket;
+            engine::run(engines.clone(), &context, local, report).await?;
+            Arc::try_unwrap(engines)
+                .expect("the engine cases have dropped their engines")
+                .close()
+                .await?;
             probes::trust(&store, &dir, &system, &salt, &args.work_dir, report).await?;
             probes::all_valid(&store, &dir, report).await?;
             if args.transport == Transport::Ssh {
@@ -338,6 +405,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(mode) = args.child {
+        return match runtime.block_on(run_child(args, mode)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("shikumi-conformance: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let mut report = Report::default();
     let result = runtime.block_on(run(args, &mut report));
     print!("{}", report.render());

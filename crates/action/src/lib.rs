@@ -1,0 +1,344 @@
+//! the action record: what a unit runs, the same whichever executor runs it. a backend makes one
+//! per unit once the unit's inputs are known: the program and its arguments and environment, its
+//! declared inputs as store paths, the output family its flags put it in, and whether it compiles
+//! or links. it writes to one output, [`OUTPUT`].
+//!
+//! an action defines its own derivation, and that derivation's path is the action's identity: two
+//! actions with the same derivation are the same action, which is what the action index keys on.
+//! the derivation is also how the second executor runs it. the owned sandbox runs the same program
+//! with the same arguments, environment, user, working directory and output path a daemon's Linux
+//! sandbox gives the derivation's builder ([`builder`]), so the program can't tell which one ran
+//! it and a backend never has to.
+
+pub mod builder;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::LazyLock;
+
+use shikumi_derivation::{
+    Derivation, DerivationError, OutputName, Outputs, StoreDerivation, StoreDir, StoreName,
+    StorePath,
+};
+use shikumi_trace::Step;
+
+pub use shikumi_contract::Family;
+
+/// the name of an action's one output.
+pub const OUTPUT: &str = "out";
+
+/// [`OUTPUT`] as a derivation's output name.
+pub fn output() -> &'static OutputName {
+    static OUTPUT_NAME: LazyLock<OutputName> =
+        LazyLock::new(|| OutputName::new(OUTPUT).expect("`out` is an output name"));
+    &OUTPUT_NAME
+}
+
+/// what an action's program does, which decides the step a trace times it as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Work {
+    Compile,
+    Link,
+}
+
+impl Work {
+    pub fn step(self) -> Step {
+        match self {
+            Self::Compile => Step::Compile,
+            Self::Link => Step::Link,
+        }
+    }
+}
+
+/// a part of an argument or an environment value: text, or the path the output is written to,
+/// which each executor fills in, since neither knows it until it runs the action.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Piece {
+    Text(String),
+    Output,
+}
+
+/// an argument or environment value, as pieces.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Template(Vec<Piece>);
+
+impl Template {
+    pub fn new(pieces: Vec<Piece>) -> Self {
+        Self(pieces)
+    }
+
+    pub fn text(text: impl Into<String>) -> Self {
+        Self(vec![Piece::Text(text.into())])
+    }
+
+    /// the output's path on its own.
+    pub fn output() -> Self {
+        Self(vec![Piece::Output])
+    }
+
+    /// the value with `output` where the output's path goes.
+    pub fn render(&self, output: &str) -> String {
+        let mut rendered = String::new();
+        for piece in &self.0 {
+            match piece {
+                Piece::Text(text) => rendered.push_str(text),
+                Piece::Output => rendered.push_str(output),
+            }
+        }
+        rendered
+    }
+}
+
+impl From<&str> for Template {
+    fn from(text: &str) -> Self {
+        Self::text(text)
+    }
+}
+
+/// a program inside a store path, such as `bin/rustc` in a toolchain.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Program {
+    pub package: StorePath,
+    /// the program's path inside the package, without a leading `/`.
+    pub path: String,
+}
+
+impl Program {
+    /// the program's absolute path.
+    pub fn absolute(&self, dir: &StoreDir) -> String {
+        format!("{}/{}", dir.display(&self.package), self.path)
+    }
+
+    /// the name the program sees as its own: the file name of its path, as a daemon passes it.
+    pub fn arg0(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+}
+
+/// one unit's action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Action {
+    name: StoreName,
+    family: Family,
+    work: Work,
+    system: String,
+    program: Program,
+    args: Vec<Template>,
+    env: BTreeMap<String, Template>,
+    inputs: BTreeSet<StorePath>,
+}
+
+impl Action {
+    /// an action running `program`, whose package is a declared input from the start. `name` is
+    /// the output's name, the unit's.
+    pub fn new(
+        name: StoreName,
+        family: Family,
+        work: Work,
+        system: impl Into<String>,
+        program: Program,
+    ) -> Self {
+        Self {
+            inputs: BTreeSet::from([program.package.clone()]),
+            name,
+            family,
+            work,
+            system: system.into(),
+            program,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    pub fn arg(mut self, arg: impl Into<Template>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    /// sets an environment variable. a variable the daemon sets for every builder, or that
+    /// Shikumi sets for every action, is refused, since an executor couldn't honour it the same
+    /// way the other does.
+    pub fn env(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<Template>,
+    ) -> Result<Self, ActionError> {
+        let name = name.into();
+        if builder::reserved(&name) {
+            return Err(ActionError::Reserved(name));
+        }
+        self.env.insert(name, value.into());
+        Ok(self)
+    }
+
+    /// declares an input: a store path the program may read, with everything it refers to.
+    pub fn input(mut self, path: StorePath) -> Self {
+        self.inputs.insert(path);
+        self
+    }
+
+    pub fn name(&self) -> &StoreName {
+        &self.name
+    }
+
+    pub fn family(&self) -> &Family {
+        &self.family
+    }
+
+    pub fn work(&self) -> Work {
+        self.work
+    }
+
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
+    pub fn inputs(&self) -> &BTreeSet<StorePath> {
+        &self.inputs
+    }
+
+    /// the arguments, with `output` as the output's path.
+    pub fn args(&self, output: &str) -> Vec<String> {
+        self.args.iter().map(|arg| arg.render(output)).collect()
+    }
+
+    /// the action's derivation: its program as the builder, its inputs as input sources and
+    /// `out` as its one output. the output's path appears in arguments and the environment as its
+    /// placeholder, which the daemon replaces as the build starts. the family is in the
+    /// environment too, so two actions in different families never share a derivation, and the
+    /// output is never substituted: a unit's output is found through Shikumi's action index.
+    pub fn derivation(&self, dir: &StoreDir) -> Result<StoreDerivation, ActionError> {
+        let placeholder = output().placeholder();
+        let mut drv = Derivation::new(
+            self.name.clone(),
+            Outputs::InputAddressed(BTreeSet::from([output().clone()])),
+            self.system.clone(),
+            self.program.absolute(dir),
+        );
+        for arg in &self.args {
+            drv.arg(arg.render(&placeholder));
+        }
+        for (name, value) in self.derivation_env(&placeholder) {
+            drv.env(name, value);
+        }
+        for input in &self.inputs {
+            drv.input_source(input.clone());
+        }
+        Ok(dir.synthesize(drv)?)
+    }
+
+    /// the variables the action's derivation sets, with `output` as the output's path; a daemon
+    /// adds `out` itself.
+    fn derivation_env(&self, output: &str) -> BTreeMap<String, String> {
+        let mut env: BTreeMap<String, String> = self
+            .env
+            .iter()
+            .map(|(name, value)| (name.clone(), value.render(output)))
+            .collect();
+        env.insert(builder::FAMILY.to_owned(), self.family.as_str().to_owned());
+        env.insert(builder::ALLOW_SUBSTITUTES.to_owned(), String::new());
+        env
+    }
+
+    /// the environment the program runs with, as a daemon's Linux sandbox builds it for the
+    /// action's derivation: `output` is the derivation's real output path, and `cores` what
+    /// `NIX_BUILD_CORES` says.
+    pub fn environment(
+        &self,
+        dir: &StoreDir,
+        output: &str,
+        cores: u32,
+    ) -> BTreeMap<String, String> {
+        let mut env = self.derivation_env(output);
+        env.insert(OUTPUT.to_owned(), output.to_owned());
+        builder::environment(dir, env, cores)
+    }
+}
+
+#[derive(Debug)]
+pub enum ActionError {
+    /// a variable an executor sets itself.
+    Reserved(String),
+    Derivation(DerivationError),
+}
+
+impl fmt::Display for ActionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reserved(name) => write!(
+                f,
+                "an action can't set {name}: every builder gets it from its executor"
+            ),
+            Self::Derivation(error) => write!(f, "the action's derivation: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ActionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Derivation(error) => Some(error),
+            Self::Reserved(_) => None,
+        }
+    }
+}
+
+impl From<DerivationError> for ActionError {
+    fn from(error: DerivationError) -> Self {
+        Self::Derivation(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(name: &str) -> StorePath {
+        StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).unwrap()
+    }
+
+    fn action(family: &str) -> Action {
+        Action::new(
+            StoreName::new("unit").unwrap(),
+            Family::new(family).unwrap(),
+            Work::Compile,
+            "x86_64-linux",
+            Program {
+                package: path("busybox"),
+                path: "bin/busybox".to_owned(),
+            },
+        )
+        .arg("touch")
+        .arg(Template::output())
+    }
+
+    // the derivation names the output through its placeholder, which every implementation
+    // replaces, and the program's environment names it by the path the derivation gives it: the
+    // same path the daemon puts in place of the placeholder.
+    #[test]
+    fn the_output_is_the_placeholder_in_the_derivation_and_its_path_in_the_environment() {
+        let dir = StoreDir::default();
+        let drv = action("opt0").derivation(&dir).unwrap();
+        let placeholder = output().placeholder();
+        assert_eq!(drv.args(), ["touch".to_owned(), placeholder]);
+        let out = dir.display(drv.output(OUTPUT).unwrap());
+        let env = action("opt0").environment(&dir, &out, 1);
+        assert_eq!(env[OUTPUT], out);
+        assert_eq!(drv.env()[OUTPUT], out);
+        assert_eq!(
+            drv.builder(),
+            format!("{}/bin/busybox", dir.display(&path("busybox")))
+        );
+        assert!(drv.input_sources().contains(&path("busybox")));
+    }
+
+    // the action index keys on the derivation, so an action in another family has to be another
+    // derivation even when its program and arguments are the same.
+    #[test]
+    fn actions_in_two_families_are_two_derivations() {
+        let dir = StoreDir::default();
+        let opt0 = action("opt0").derivation(&dir).unwrap();
+        let incremental = action("opt0-incremental").derivation(&dir).unwrap();
+        assert_ne!(opt0.path(), incremental.path());
+    }
+}

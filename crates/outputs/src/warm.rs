@@ -3,11 +3,12 @@
 //! last-used times are in the state database; the daemon's collector, which knows nothing of
 //! recent use, takes whatever expired and nothing else roots.
 //!
-//! a hit is a few indexed writes. a refresh expires old entries, checks the rest are still valid,
-//! and writes the next generation of the manifest, which re-adds only the parts of its tree whose
-//! membership changed. it reads the whole warm set, so it's linear in it, and belongs to an
-//! eviction pass rather than to every build.
+//! a refresh expires old entries, checks the rest are still valid, and writes the next generation
+//! of the manifest. the same check retires the action index's rows whose output the store doesn't
+//! have. what it costs, and why it belongs to an eviction pass rather than to every build, is in
+//! docs/explanation/architecture.md, under Scale.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -65,6 +66,8 @@ pub struct Refreshed {
     pub expired: usize,
     /// outputs dropped because the store no longer held them.
     pub gone: usize,
+    /// action index rows dropped because the store no longer held their output.
+    pub stale_actions: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -94,7 +97,8 @@ impl WarmManifest {
     }
 
     /// drops what expired by `now_ms` and what the store no longer holds, and roots the rest as
-    /// the manifest's next generation.
+    /// the manifest's next generation. the action index's rows whose output the store no longer
+    /// holds go too; the rest stay, unrooted, since only a hit makes an output warm.
     pub async fn refresh<T: StoreTransport>(
         &self,
         store: &T,
@@ -110,38 +114,55 @@ impl WarmManifest {
             .database
             .write_blocking(move |write| write.expire_warm(cutoff))
             .await?;
-        let warm = self
+        let (warm, actions) = self
             .database
-            .read_blocking(|read| read.warm_paths())
+            .read_blocking(|read| Ok((read.warm_paths()?, read.action_entries()?)))
             .await?;
-        // held, not just checked: a warm output no worktree roots could otherwise be collected
-        // between this answer and the root naming it below.
-        let (_hold, valid) = store.hold(&warm).await?;
-        let gone: Vec<StorePath> = warm
+        // one validity call answers for both. held, not just checked: a warm output no worktree
+        // roots could otherwise be collected between this answer and the root naming it below.
+        let asked: Vec<StorePath> = warm
+            .iter()
+            .chain(actions.iter().map(|(_, output)| output))
+            .collect::<BTreeSet<_>>()
             .into_iter()
-            .filter(|path| !valid.contains(path))
+            .cloned()
             .collect();
-        let gone_count = gone.len();
-        if !gone.is_empty() {
+        let hold = T::Hold::default();
+        let valid = store.hold(&hold, &asked).await?;
+        let (live, gone): (Vec<StorePath>, Vec<StorePath>) =
+            warm.into_iter().partition(|path| valid.contains(path));
+        let stale: Vec<(StorePath, StorePath)> = actions
+            .into_iter()
+            .filter(|(_, output)| !valid.contains(output))
+            .collect();
+        // a build that re-adds a stale row's output and records it again before this write loses
+        // that row: the index is a hint, and the cost is one more run of that unit.
+        let (gone_count, stale_count) = (gone.len(), stale.len());
+        if gone_count + stale_count > 0 {
             self.database
-                .write_blocking(move |write| write.forget_warm(&gone))
+                .write_blocking(move |write| {
+                    write.forget_warm(&gone)?;
+                    write.forget_actions(&stale)
+                })
                 .await?;
         }
-        let kept = valid.len();
-        let generation = self.generations.write(store, dir, valid).await?;
+        let kept = live.len();
+        let generation = self
+            .generations
+            .write(store, dir, live.into_iter().collect(), &hold)
+            .await?;
         Ok(Refreshed {
             generation,
             kept,
             expired,
             gone: gone_count,
+            stale_actions: stale_count,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use shikumi_derivation::{NarNode, References, StoreName};
     use shikumi_transport::MemoryStore;
 
@@ -210,6 +231,52 @@ mod tests {
             let third = warm.refresh(&store, &dir, 21 * MINUTE).await.unwrap();
             assert_eq!((third.kept, third.expired, third.gone), (1, 0, 1));
         });
+    }
+
+    // an action whose output the store lost is a hint no build can use, so a refresh drops it,
+    // and keeps one whose output is valid. neither output was hit, so the manifest roots neither.
+    #[test]
+    fn a_refresh_drops_the_actions_whose_output_is_gone() {
+        let state = tempfile::tempdir().unwrap();
+        let state = StateDir::new(state.path());
+        let database = Database::open(&state.database()).unwrap();
+        let warm = WarmManifest::new(database.clone(), &state, Duration::from_secs(10 * 60));
+        let store = MemoryStore::default();
+        let dir = StoreDir::default();
+        let (valid, lost) = (output(&store, "valid"), output(&store, "lost"));
+        let derivation = |name: &str| {
+            StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}.drv"))
+                .unwrap()
+        };
+        let (valid_drv, lost_drv) = (derivation("valid"), derivation("lost"));
+        let entries = [
+            (valid_drv.clone(), valid.clone()),
+            (lost_drv.clone(), lost.clone()),
+        ];
+        database
+            .write(move |write| write.record_actions(&entries))
+            .unwrap();
+        store.remove(&lost);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let refreshed = runtime
+            .block_on(warm.refresh(&store, &dir, MINUTE))
+            .unwrap();
+        assert_eq!(refreshed.stale_actions, 1);
+        let found = database
+            .read(|read| read.actions(&[valid_drv.clone(), lost_drv.clone()]))
+            .unwrap();
+        assert_eq!(
+            found,
+            std::collections::HashMap::from([(valid_drv, valid.clone())])
+        );
+        store.collect_garbage();
+        assert!(
+            !store.holds(&valid),
+            "the warm manifest rooted an output nothing hit"
+        );
     }
 
     // a recently hit output no worktree roots, found valid by a refresh and collected by another

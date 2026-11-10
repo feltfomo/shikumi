@@ -137,7 +137,7 @@ pub(crate) async fn prepare<T: StoreTransport>(
     let manifest = if rooting {
         root_manifest(store, dir, live.clone(), &link).await?
     } else {
-        add_manifest(store, dir, live.clone()).await?.0
+        add_manifest(store, dir, live.clone(), &T::Hold::default()).await?
     };
     const ROOT: &str = "indirect-root";
     rooted.expect(ROOT, "manifest", manifest.path(), true);
@@ -245,9 +245,11 @@ async fn write<T: StoreTransport>(
     rooting: bool,
 ) -> Result<(), HarnessError> {
     if rooting {
-        generations.write(store, dir, live.clone()).await?;
+        generations
+            .write(store, dir, live.clone(), &T::Hold::default())
+            .await?;
     } else {
-        add_manifest(store, dir, live.clone()).await?;
+        add_manifest(store, dir, live.clone(), &T::Hold::default()).await?;
     }
     Ok(())
 }
@@ -261,7 +263,7 @@ pub(crate) async fn check<T: StoreTransport>(
     let all: Vec<StorePath> = rooted.expected.iter().map(|e| e.path.clone()).collect();
     let valid = store.query_valid(&all).await?;
     for (case, check, needed, computed) in &rooted.compared {
-        report.push(case, *check, needed.clone(), computed.clone());
+        report.push(*case, *check, needed.clone(), computed.clone());
     }
     let state = |kept: bool| if kept { "kept" } else { "collected" };
     for expected in &rooted.expected {

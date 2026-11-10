@@ -13,8 +13,8 @@ use shikumi_derivation::{
     StorePath,
 };
 use shikumi_outputs::{ReaddressError, output_address, readdress};
-use shikumi_state::{Database, OutputRecord, Provenance, Redistribution};
-use shikumi_transport::{BuildTarget, Hold, PathInfo, StoreTransport};
+use shikumi_state::{Database, Facts, OutputRecord, Provenance, Redistribution};
+use shikumi_transport::{BuildTarget, PathInfo, StoreTransport};
 use tokio::io::AsyncReadExt;
 
 use crate::report::Report;
@@ -86,13 +86,13 @@ fn validity(valid: bool) -> &'static str {
 
 /// what B is written against: A's output re-addressed, or with re-addressing removed, the output
 /// itself, which is what the cases have to catch.
-struct Feed<'a, T> {
+struct Feed<'a, T: StoreTransport> {
     store: &'a T,
     dir: &'a StoreDir,
     database: &'a Database,
     readdressing: bool,
-    /// the holds on every address fed, kept until the cases that build on them are done.
-    holds: std::sync::Mutex<Vec<Hold>>,
+    /// the hold on every address fed, kept until the cases that build on them are done.
+    hold: T::Hold,
 }
 
 impl<T: StoreTransport> Feed<'_, T> {
@@ -120,15 +120,11 @@ impl<T: StoreTransport> Feed<'_, T> {
             self.dir,
             self.database,
             std::slice::from_ref(output),
+            &self.hold,
         )
         .await
-        .map_err(HarnessError::Readdress)?;
-        let (mut readdressed, hold) = readdressed;
-        self.holds
-            .lock()
-            .expect("no panic holds the feed's lock")
-            .push(hold);
-        let readdressed = readdressed.remove(0);
+        .map_err(HarnessError::Readdress)?
+        .remove(0);
         report.push(
             case,
             check,
@@ -158,12 +154,11 @@ impl<T: StoreTransport> Feed<'_, T> {
         report.push(
             case,
             format!("{check}: provenance recorded for the address"),
-            "built",
-            match carried.get(&address).map(|record| record.provenance) {
-                Some(Provenance::Built) => "built",
-                Some(Provenance::Asserted) => "asserted",
-                None => "unrecorded",
-            },
+            format!("{:?}", Some(Provenance::Built)),
+            format!(
+                "{:?}",
+                carried.get(&address).map(|record| record.facts.provenance)
+            ),
         );
         Ok(address)
     }
@@ -175,9 +170,12 @@ async fn record_built(database: &Database, infos: &[PathInfo]) -> Result<(), Har
         .iter()
         .map(|info| OutputRecord {
             path: info.path.clone(),
-            provenance: Provenance::Built,
-            nar_hash: info.nar_hash,
-            redistribution: Redistribution::Allowed,
+            facts: Facts {
+                provenance: Provenance::Built,
+                nar_hash: info.nar_hash,
+                redistribution: Redistribution::Allowed,
+                family: None,
+            },
         })
         .collect();
     Ok(database
@@ -226,7 +224,7 @@ pub(crate) async fn run<T: StoreTransport>(
         dir,
         database,
         readdressing,
-        holds: std::sync::Mutex::default(),
+        hold: T::Hold::default(),
     };
 
     let a1 = a("1", "echo cutoff > $out")?;
@@ -413,15 +411,17 @@ pub(crate) async fn self_reference<T: StoreTransport>(
     let plain_address = output_address(dir, &plain_info)?;
     // both are recorded, so the refusal can only be the self-reference.
     record_built(database, &[plain_info, reported.clone()]).await?;
-    let observed = match readdress(store, dir, database, &[plain.clone(), built.clone()]).await {
-        Err(ReaddressError::SelfReference(outputs)) => {
-            let error = ReaddressError::SelfReference(outputs.clone());
-            eprintln!("{CASE}: refused as it should be: {error}");
-            format!("refused, naming {}", outputs.join(" "))
-        }
-        Err(other) => return Err(HarnessError::Readdress(other)),
-        Ok((readdressed, _)) => format!("re-added as {}", readdressed[1].address.path()),
-    };
+    let hold = T::Hold::default();
+    let observed =
+        match readdress(store, dir, database, &[plain.clone(), built.clone()], &hold).await {
+            Err(ReaddressError::SelfReference(outputs)) => {
+                let error = ReaddressError::SelfReference(outputs.clone());
+                eprintln!("{CASE}: refused as it should be: {error}");
+                format!("refused, naming {}", outputs.join(" "))
+            }
+            Err(other) => return Err(HarnessError::Readdress(other)),
+            Ok(readdressed) => format!("re-added as {}", readdressed[1].address.path()),
+        };
     report.push(
         CASE,
         "re-add",

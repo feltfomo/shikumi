@@ -1,23 +1,21 @@
 # the store measurement VMs, one per Nix implementation, from the same definitions the conformance
 # checks use. each is a NixOS test driver run by hand, never a check: it fills its store to millions
-# of paths and collects garbage in it.
+# of paths and collects garbage in it, or builds the overhead fixture through the engine with
+# `shikumi-bench overhead`, whose units run the busybox the flake defines for tests.
 #
 # the driver keeps its VM's state under `$XDG_RUNTIME_DIR` and shares `$XDG_RUNTIME_DIR/shared-xchg`
 # with it, which the VM sees at /tmp/shared. it runs `plan.sh` from there as the untrusted user
 # alice, and copies alice's `out` directory back there every half minute and at the end, so a run
 # that stops keeps every record it wrote. QEMU's sockets live under that directory too, so its path
-# has to stay short enough for a 108-byte socket path.
-#
-# the store is an image of the VM's closure with a disk-backed writable layer, not the host's store
-# over 9p, so a collection walks a store of the VM's own size and a filled store grows on disk as a
-# real one does. /etc/shikumi/disposable-store declares it disposable, which `shikumi-bench store`
-# refuses to run without.
-#
-# two variants of each separate what that store's shape adds. `measure-gc-optimise-*` turns on
-# auto-optimise-store, so every file is hard-linked through /nix/store/.links, which a targeted
-# delete sweeps on every call. `measure-gc-plain-*` boots from a full system disk image instead, so
-# the store is a plain directory on the root ext4 filesystem, with no image and no overlay.
-{ pkgs, bench }:
+# has to stay short enough for a 108-byte socket path. /etc/shikumi/disposable-store declares the
+# VM's store disposable, which `shikumi-bench store` refuses to run without.
+{
+  pkgs,
+  bench,
+  # the static busybox the overhead fixture's units run, which `plan.sh` finds in
+  # SHIKUMI_TEST_BUSYBOX.
+  testBusybox,
+}:
 let
   inherit (pkgs) lib;
 
@@ -26,6 +24,10 @@ let
   # two million small paths take a directory entry, an inode and a database row each.
   diskSize = 65536;
 
+  # each variant separates what one store shape adds. `optimise-` turns on auto-optimise-store, so
+  # every file is hard-linked through /nix/store/.links, which a targeted delete sweeps on every
+  # call. `plain-` boots from a full system disk image instead, so the store is a plain directory on
+  # the root ext4 filesystem, with no image and no overlay.
   variants = {
     "" = { };
     "optimise-" = {
@@ -58,6 +60,9 @@ let
           cores = 16;
           memorySize = 16384;
           inherit diskSize;
+          # an image of the VM's closure with a disk-backed writable layer, not the host's store
+          # over 9p, so a collection walks a store of the VM's own size and a filled store grows
+          # on disk as a real one does.
           useNixStoreImage = true;
           writableStore = true;
           writableStoreUseTmpfs = false;
@@ -75,13 +80,15 @@ let
         };
         # the test instrumentation forces `clocksource=acpi_pm` (nixos/modules/testing/
         # test-instrumentation.nix in the pinned nixpkgs), where every clock read traps. the daemon
-        # reads the clock all the time, which made Lix 2.96.0's collection about 2.6 times slower
-        # than on kvm-clock. the kernel takes the last `clocksource=` it's given.
+        # reads the clock all the time, so a collection measured there measures the trap. the
+        # kernel takes the last `clocksource=` it's given.
         boot.kernelParams = lib.mkAfter [ "clocksource=kvm-clock" ];
         users.users.alice.isNormalUser = true;
-        environment.etc."shikumi/disposable-store".text =
-          "this VM's store is collected and filled by measurements\n";
-        environment.systemPackages = [ bench ];
+        environment = {
+          etc."shikumi/disposable-store".text = "this VM's store is collected and filled by measurements\n";
+          systemPackages = [ bench ];
+          variables.SHIKUMI_TEST_BUSYBOX = lib.getExe' testBusybox "busybox";
+        };
         systemd.services.shikumi-sync = {
           path = [ pkgs.coreutils ];
           script = ''
@@ -93,7 +100,10 @@ let
           '';
         };
         # collections run inside, and the measurement's own tools are rooted only by this.
-        system.extraDependencies = [ bench ];
+        system.extraDependencies = [
+          testBusybox
+          bench
+        ];
       };
       testScript = ''
         machine.wait_for_unit("multi-user.target")

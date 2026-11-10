@@ -7,20 +7,12 @@
 //! - an asserted path anywhere in the runtime closure, such as a content-addressed input that
 //!   re-addresses an asserted output's bytes, since re-addressing carries the record over;
 //! - an asserted path among the inputs of the derivation that built a path in the closure, so a
-//!   built output whose producer broke the rule below is caught as well;
+//!   built output whose producer recorded it built from an asserted input is caught as well;
 //! - for a public cache, a path marked not redistributable.
 //!
-//! an output a sandbox built from an asserted input rests on unconfirmed bytes, so whoever
-//! records it records it asserted. a path in the closure without a record is one Shikumi didn't
-//! produce, such as a toolchain, and passes. every refusal is reported together and nothing is
-//! uploaded when there's one.
-//!
-//! the upload is to a local file binary cache. the walk costs one path-info query per level of
-//! the closure, plus one for the derivations that built it, and one indexed lookup per path in
-//! the state database; the upload sends only the paths the cache doesn't list. the closure is
-//! held from the walk's end until the upload's, so a collection meanwhile can't take a NAR the
-//! push is about to read; one that took a path before the hold fails the push before anything is
-//! uploaded.
+//! a path in the closure without a record is one Shikumi didn't produce, such as a toolchain, and
+//! passes. every refusal is reported together, and nothing is uploaded when there's one. what makes
+//! an output asserted is in docs/explanation/architecture.md, under Provenance.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -134,7 +126,12 @@ pub struct Pushed {
     pub bytes: u64,
 }
 
-/// pushes `paths` and their closure to `cache`, at most `limit` NARs at once, or refuses.
+/// pushes `paths` and their closure to `cache`, a local file binary cache, at most `limit` NARs at
+/// once, or refuses. the walk costs one path-info query per level of the closure, plus one for the
+/// derivations that built it, and one indexed lookup per path in the state database; the upload
+/// sends only the paths the cache doesn't list. the closure is held from the walk's end until the
+/// upload's, so a collection meanwhile can't take a NAR the push is about to read, and one that took
+/// a path before the hold fails the push before anything is uploaded.
 pub async fn push<T: StoreTransport>(
     store: &T,
     database: &Database,
@@ -150,7 +147,8 @@ pub async fn push<T: StoreTransport>(
         .iter()
         .map(|(info, _)| info.path.clone())
         .collect();
-    let (_hold, valid) = store.hold(&walked).await?;
+    let hold = T::Hold::default();
+    let valid = store.hold(&hold, &walked).await?;
     if valid.len() < walked.len() {
         return Err(PushError::Gone(
             walked
@@ -193,13 +191,14 @@ pub async fn push<T: StoreTransport>(
         if !seen.insert(path) {
             continue;
         }
-        if record.provenance == Provenance::Asserted {
+        if record.facts.provenance == Provenance::Asserted {
             refusals.push(Refusal::Asserted {
                 path: path.clone(),
                 root: paths[root].clone(),
             });
         }
-        if audience == Audience::Public && record.redistribution == Redistribution::Forbidden {
+        if audience == Audience::Public && record.facts.redistribution == Redistribution::Forbidden
+        {
             refusals.push(Refusal::NotRedistributable {
                 path: path.clone(),
                 root: paths[root].clone(),
@@ -297,9 +296,9 @@ async fn derivation_inputs<T: StoreTransport>(
 #[cfg(test)]
 mod tests {
     use shikumi_derivation::{NarNode, References, Sha256, StoreDir, StoreName};
-    use shikumi_state::OutputRecord;
-    use shikumi_transport::MemoryStore;
+    use shikumi_state::{Facts, OutputRecord};
     use shikumi_transport::binary_cache::Durability;
+    use shikumi_transport::{MemoryHold, MemoryStore};
 
     use super::*;
 
@@ -370,15 +369,17 @@ mod tests {
                 .block_on(self.store.query_path_info(std::slice::from_ref(path)))
                 .unwrap()[0]
                 .nar_hash;
+            let record = OutputRecord {
+                path: path.clone(),
+                facts: Facts {
+                    provenance,
+                    nar_hash,
+                    redistribution,
+                    family: None,
+                },
+            };
             self.database
-                .write(|write| {
-                    write.record_outputs(&[OutputRecord {
-                        path: path.clone(),
-                        provenance,
-                        nar_hash,
-                        redistribution,
-                    }])
-                })
+                .write(move |write| write.record_outputs(&[record]))
                 .unwrap();
         }
 
@@ -486,9 +487,9 @@ mod tests {
                 &StoreDir::default(),
                 &world.database,
                 std::slice::from_ref(&asserted),
+                &MemoryHold::default(),
             ))
             .unwrap()
-            .0
             .remove(0)
             .address
             .path()

@@ -5,26 +5,21 @@
 //! in the store; one that's valid but unrecorded is one the push path can't vouch for.
 //!
 //! a record only ever moves towards built and towards not redistributable. asserted becomes built
-//! when a sandboxed build produces the same bytes, which is confirmation; nothing makes a built
-//! output asserted again, and a mark once set stays.
+//! when a sandboxed build in the same output family produces the same bytes, which is
+//! confirmation; nothing makes a built output asserted again, and a mark once set stays. an output
+//! family is the set of flags, incremental mode among them, that decide what bytes a unit's build
+//! gives, so a build in another family never vouches for an asserted output, even one with the
+//! same bytes.
 
 use std::collections::HashMap;
 
 use rusqlite::OptionalExtension;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use shikumi_contract::{Family, Provenance};
 use shikumi_derivation::{Sha256, StorePath};
 
 use crate::StateError;
 use crate::database::{Read, Write};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Provenance {
-    /// a sandboxed derivation produced it from its declared inputs.
-    Built,
-    /// Shikumi produced or reused it some other way: warm state, a reused fingerprint, or the
-    /// compiler run in Shikumi's own sandbox. it stays local until a sandboxed build confirms it.
-    Asserted,
-}
 
 /// whether an output may go to a public binary cache, such as a third-party jar whose licence
 /// forbids redistribution.
@@ -37,20 +32,24 @@ pub enum Redistribution {
 // the columns' encodings, which the schema's migrations fixed: `provenance` is 0 for built,
 // `redistributable` is 1 for allowed.
 
-impl ToSql for Provenance {
+/// [`Provenance`] as its column holds it; the enum is the contract crate's, so its encoding lives
+/// here, beside the schema that fixed it.
+struct Column(Provenance);
+
+impl ToSql for Column {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::from(match self {
-            Self::Built => 0,
-            Self::Asserted => 1,
+        Ok(ToSqlOutput::from(match self.0 {
+            Provenance::Built => 0,
+            Provenance::Asserted => 1,
         }))
     }
 }
 
-impl FromSql for Provenance {
+impl FromSql for Column {
     fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
         match value.as_i64()? {
-            0 => Ok(Self::Built),
-            1 => Ok(Self::Asserted),
+            0 => Ok(Self(Provenance::Built)),
+            1 => Ok(Self(Provenance::Asserted)),
             other => Err(FromSqlError::OutOfRange(other)),
         }
     }
@@ -75,45 +74,36 @@ impl FromSql for Redistribution {
     }
 }
 
+/// an output's record: its path and what's recorded about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputRecord {
     pub path: StorePath,
+    pub facts: Facts,
+}
+
+/// what's recorded about an output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Facts {
     pub provenance: Provenance,
     pub nar_hash: Sha256,
     pub redistribution: Redistribution,
-}
-
-impl OutputRecord {
-    fn facts(&self) -> Facts {
-        Facts {
-            provenance: self.provenance,
-            nar_hash: self.nar_hash,
-            redistribution: self.redistribution,
-        }
-    }
-}
-
-/// a record without its path, which the transactions here carry around keyed by a borrowed one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Facts {
-    provenance: Provenance,
-    nar_hash: Sha256,
-    redistribution: Redistribution,
+    /// the output family the output was produced in, as the action that produced it names it;
+    /// none for a path no action produced, such as a source or a manifest.
+    pub family: Option<Family>,
 }
 
 impl Facts {
-    fn record(self, path: &StorePath) -> OutputRecord {
-        OutputRecord {
-            path: path.clone(),
-            provenance: self.provenance,
-            nar_hash: self.nar_hash,
-            redistribution: self.redistribution,
-        }
+    /// whether bytes built in `family` can vouch for this output. built bytes confirm an asserted
+    /// output only within its family: another family's flags could give the same bytes by chance
+    /// and different ones the next time. this is the one place that rule is decided, for
+    /// confirmation and for the merge of a built record into an asserted one.
+    pub fn confirmable_by(&self, family: Option<&Family>) -> bool {
+        self.family.as_ref() == family
     }
 }
 
 /// what confirming an output found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirmation {
     /// it was asserted, and the sandboxed build's bytes are the ones recorded, so it's built now.
     Confirmed,
@@ -122,6 +112,9 @@ pub enum Confirmation {
     /// the sandboxed build gave other bytes than the ones recorded, so the asserted output was
     /// wrong. the record stays asserted.
     Mismatch { recorded: Sha256 },
+    /// the output was asserted in another output family, or in none, so a build in this one
+    /// can't vouch for it whatever bytes it gave. the record stays asserted.
+    OtherFamily { recorded: Option<Family> },
     /// nothing is recorded for the path.
     Unrecorded,
 }
@@ -136,7 +129,15 @@ impl Read<'_> {
         Ok(self
             .facts(paths)?
             .into_iter()
-            .map(|(path, facts)| (path.clone(), facts.record(path)))
+            .map(|(path, facts)| {
+                (
+                    path.clone(),
+                    OutputRecord {
+                        path: path.clone(),
+                        facts,
+                    },
+                )
+            })
             .collect())
     }
 
@@ -148,7 +149,7 @@ impl Read<'_> {
         let mut statement = self
             .connection
             .prepare_cached(
-                "SELECT provenance, nar_hash, redistributable FROM outputs WHERE path = ?1",
+                "SELECT provenance, nar_hash, redistributable, family FROM outputs WHERE path = ?1",
             )
             .map_err(self.fail("prepare a provenance lookup"))?;
         let mut found = HashMap::new();
@@ -156,9 +157,10 @@ impl Read<'_> {
             let row = statement
                 .query_row([path.base_name()], |row| {
                     Ok((
-                        row.get::<_, Provenance>(0)?,
+                        row.get::<_, Column>(0)?.0,
                         row.get::<_, Vec<u8>>(1)?,
                         row.get::<_, Redistribution>(2)?,
+                        row.get::<_, Option<String>>(3)?,
                     ))
                 })
                 .optional()
@@ -169,17 +171,22 @@ impl Read<'_> {
                     ),
                     error => self.fail("look up provenance")(error),
                 })?;
-            if let Some((provenance, nar_hash, redistribution)) = row {
+            if let Some((provenance, nar_hash, redistribution, family)) = row {
                 let nar_hash =
                     Sha256::from_bytes(nar_hash.as_slice().try_into().map_err(|_| {
                         self.row(path, format!("has a {}-byte NAR hash", nar_hash.len()))
                     })?);
+                let family = family
+                    .map(Family::new)
+                    .transpose()
+                    .map_err(|error| self.row(path, format!("has {error}")))?;
                 found.insert(
                     path,
                     Facts {
                         provenance,
                         nar_hash,
                         redistribution,
+                        family,
                     },
                 );
             }
@@ -200,7 +207,11 @@ impl Write<'_> {
     /// asserted, and a forbidden mark stays. a second NAR hash for one path is refused, and with
     /// it the whole batch, since a store path's bytes never change once it's valid.
     pub fn record_outputs(&self, records: &[OutputRecord]) -> Result<(), StateError> {
-        self.merge_in(records.iter().map(|record| (&record.path, record.facts())))
+        self.merge_in(
+            records
+                .iter()
+                .map(|record| (&record.path, record.facts.clone())),
+        )
     }
 
     /// records each `to` with the provenance, NAR hash and mark of its `from`, as re-addressing
@@ -225,28 +236,41 @@ impl Write<'_> {
                 detail: missing.join(", "),
             });
         }
-        self.merge_in(pairs.iter().map(|(from, to)| (to, recorded[from])))
+        self.merge_in(pairs.iter().map(|(from, to)| (to, recorded[from].clone())))
     }
 
-    /// confirms each asserted output against the NAR hash a sandboxed build of it gave, in input
-    /// order. a match makes it built; a mismatch leaves it asserted for the caller to act on.
-    pub fn confirm(&self, built: &[(StorePath, Sha256)]) -> Result<Vec<Confirmation>, StateError> {
+    /// confirms each asserted output against the NAR hash a sandboxed build of it in `family`
+    /// gave, in input order. a match in the output's own family makes it built; a mismatch, or a
+    /// build in another family, leaves it asserted for the caller to act on.
+    pub fn confirm(
+        &self,
+        family: &Family,
+        built: &[(StorePath, Sha256)],
+    ) -> Result<Vec<Confirmation>, StateError> {
         let recorded = self.facts(built.iter().map(|(path, _)| path))?;
         let mut answers = Vec::with_capacity(built.len());
         for (path, nar_hash) in built {
             answers.push(match recorded.get(path) {
                 None => Confirmation::Unrecorded,
+                Some(facts)
+                    if facts.provenance == Provenance::Asserted
+                        && !facts.confirmable_by(Some(family)) =>
+                {
+                    Confirmation::OtherFamily {
+                        recorded: facts.family.clone(),
+                    }
+                }
                 Some(facts) if facts.nar_hash != *nar_hash => Confirmation::Mismatch {
                     recorded: facts.nar_hash,
                 },
                 Some(facts) if facts.provenance == Provenance::Built => Confirmation::AlreadyBuilt,
                 Some(facts) => {
-                    // the same bytes, so the merge would come to this too.
+                    // the same bytes in the same family, so the merge would come to this too.
                     self.upsert(
                         path,
-                        Facts {
+                        &Facts {
                             provenance: Provenance::Built,
-                            ..*facts
+                            ..facts.clone()
                         },
                     )?;
                     Confirmation::Confirmed
@@ -265,31 +289,33 @@ impl Write<'_> {
         let records: Vec<(&StorePath, Facts)> = records.into_iter().collect();
         let mut recorded = self.facts(records.iter().map(|(path, _)| *path))?;
         for (path, new) in records {
-            let merged = match recorded.get(path) {
-                Some(old) => self.merge(path, *old, new)?,
+            let merged = match recorded.remove(path) {
+                Some(old) => self.merge(path, old, new)?,
                 None => new,
             };
-            self.upsert(path, merged)?;
+            self.upsert(path, &merged)?;
             recorded.insert(path, merged);
         }
         Ok(())
     }
 
-    fn upsert(&self, path: &StorePath, facts: Facts) -> Result<(), StateError> {
+    fn upsert(&self, path: &StorePath, facts: &Facts) -> Result<(), StateError> {
         self.connection
             .prepare_cached(
-                "INSERT INTO outputs (path, provenance, nar_hash, redistributable)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO outputs (path, provenance, nar_hash, redistributable, family)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT (path) DO UPDATE SET
                      provenance = excluded.provenance,
-                     redistributable = excluded.redistributable",
+                     redistributable = excluded.redistributable,
+                     family = excluded.family",
             )
             .and_then(|mut statement| {
                 statement.execute(rusqlite::params![
                     path.base_name(),
-                    facts.provenance,
+                    Column(facts.provenance),
                     facts.nar_hash.as_bytes().as_slice(),
                     facts.redistribution,
+                    facts.family.as_ref().map(Family::as_str),
                 ])
             })
             .map_err(self.fail("record provenance"))?;
@@ -308,14 +334,26 @@ impl Write<'_> {
                 ),
             });
         }
+        // built bytes vouch for an asserted record only within its family, the rule confirmation
+        // keeps; across families the asserted record stands as it is.
+        let (provenance, family) = match (old.provenance, new.provenance) {
+            (Provenance::Built, _) => (Provenance::Built, old.family),
+            (Provenance::Asserted, Provenance::Built)
+                if old.confirmable_by(new.family.as_ref()) =>
+            {
+                (Provenance::Built, old.family)
+            }
+            (Provenance::Asserted, _) => (Provenance::Asserted, old.family),
+        };
         Ok(Facts {
-            provenance: either(old.provenance, new.provenance, Provenance::Built),
+            provenance,
             nar_hash: old.nar_hash,
             redistribution: either(
                 old.redistribution,
                 new.redistribution,
                 Redistribution::Forbidden,
             ),
+            family,
         })
     }
 }
@@ -344,10 +382,27 @@ mod tests {
         OutputRecord {
             path: StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}"))
                 .unwrap(),
-            provenance,
-            nar_hash: Sha256::from_bytes([hash; 32]),
-            redistribution: Redistribution::Allowed,
+            facts: Facts {
+                provenance,
+                nar_hash: Sha256::from_bytes([hash; 32]),
+                redistribution: Redistribution::Allowed,
+                family: None,
+            },
         }
+    }
+
+    fn record_all(database: &Database, records: Vec<OutputRecord>) -> Result<(), StateError> {
+        database.write(move |write| write.record_outputs(&records))
+    }
+
+    fn confirm_all(
+        database: &Database,
+        family: Family,
+        compared: Vec<(StorePath, Sha256)>,
+    ) -> Vec<Confirmation> {
+        database
+            .write(move |write| write.confirm(&family, &compared))
+            .unwrap()
     }
 
     fn stored(database: &Database, record: &OutputRecord) -> Option<OutputRecord> {
@@ -361,32 +416,21 @@ mod tests {
     fn a_record_moves_only_towards_built_and_forbidden() {
         let (_directory, database) = database();
         let asserted = record("a", Provenance::Asserted, 1);
-        database
-            .write(|write| write.record_outputs(std::slice::from_ref(&asserted)))
-            .unwrap();
-        let built = OutputRecord {
-            provenance: Provenance::Built,
-            ..asserted.clone()
-        };
-        database
-            .write(|write| write.record_outputs(std::slice::from_ref(&built)))
-            .unwrap();
+        record_all(&database, vec![asserted.clone()]).unwrap();
+        let built = with(&asserted, |facts| facts.provenance = Provenance::Built);
+        record_all(&database, vec![built.clone()]).unwrap();
         assert_eq!(stored(&database, &asserted), Some(built.clone()));
 
         // asserting a built output again, or recording it unmarked, changes nothing.
-        let forbidden = OutputRecord {
-            redistribution: Redistribution::Forbidden,
-            ..asserted.clone()
-        };
-        database
-            .write(|write| write.record_outputs(&[forbidden, asserted.clone()]))
-            .unwrap();
+        let forbidden = with(&asserted, |facts| {
+            facts.redistribution = Redistribution::Forbidden;
+        });
+        record_all(&database, vec![forbidden, asserted.clone()]).unwrap();
         assert_eq!(
             stored(&database, &asserted),
-            Some(OutputRecord {
-                redistribution: Redistribution::Forbidden,
-                ..built
-            })
+            Some(with(&built, |facts| {
+                facts.redistribution = Redistribution::Forbidden;
+            }))
         );
     }
 
@@ -396,68 +440,116 @@ mod tests {
     fn a_second_nar_hash_is_refused() {
         let (_directory, database) = database();
         let first = record("a", Provenance::Asserted, 1);
-        database
-            .write(|write| write.record_outputs(std::slice::from_ref(&first)))
-            .unwrap();
+        record_all(&database, vec![first.clone()]).unwrap();
         let conflicting = record("a", Provenance::Built, 9);
-        let error = database
-            .write(|write| write.record_outputs(std::slice::from_ref(&conflicting)))
-            .unwrap_err();
+        let error = record_all(&database, vec![conflicting]).unwrap_err();
         assert!(matches!(error, StateError::Conflict { .. }), "{error}");
         assert_eq!(stored(&database, &first), Some(first));
+    }
+
+    fn in_family(record: OutputRecord, name: &str) -> OutputRecord {
+        with(&record, |facts| facts.family = Some(family(name)))
+    }
+
+    fn family(name: &str) -> Family {
+        Family::new(name).unwrap()
+    }
+
+    /// `record` with its facts changed by `change`.
+    fn with(record: &OutputRecord, change: impl FnOnce(&mut Facts)) -> OutputRecord {
+        let mut changed = record.clone();
+        change(&mut changed.facts);
+        changed
     }
 
     #[test]
     fn confirming_turns_asserted_into_built_only_for_the_same_bytes() {
         let (_directory, database) = database();
-        let matching = record("a", Provenance::Asserted, 1);
-        let wrong = record("b", Provenance::Asserted, 2);
-        let built = record("c", Provenance::Built, 3);
+        let matching = in_family(record("a", Provenance::Asserted, 1), "opt0");
+        let wrong = in_family(record("b", Provenance::Asserted, 2), "opt0");
+        let built = in_family(record("c", Provenance::Built, 3), "opt0");
         let unrecorded = record("d", Provenance::Asserted, 4);
-        database
-            .write(|write| write.record_outputs(&[matching.clone(), wrong.clone(), built.clone()]))
-            .unwrap();
-        let answers = database
-            .write(|write| {
-                write.confirm(&[
-                    (matching.path.clone(), matching.nar_hash),
-                    (wrong.path.clone(), Sha256::from_bytes([7; 32])),
-                    (built.path.clone(), built.nar_hash),
-                    (unrecorded.path.clone(), unrecorded.nar_hash),
-                ])
-            })
-            .unwrap();
+        record_all(
+            &database,
+            vec![matching.clone(), wrong.clone(), built.clone()],
+        )
+        .unwrap();
+        let answers = confirm_all(
+            &database,
+            family("opt0"),
+            vec![
+                (matching.path.clone(), matching.facts.nar_hash),
+                (wrong.path.clone(), Sha256::from_bytes([7; 32])),
+                (built.path.clone(), built.facts.nar_hash),
+                (unrecorded.path.clone(), unrecorded.facts.nar_hash),
+            ],
+        );
         assert_eq!(
             answers,
             vec![
                 Confirmation::Confirmed,
                 Confirmation::Mismatch {
-                    recorded: wrong.nar_hash
+                    recorded: wrong.facts.nar_hash
                 },
                 Confirmation::AlreadyBuilt,
                 Confirmation::Unrecorded,
             ]
         );
         assert_eq!(
-            stored(&database, &matching).unwrap().provenance,
+            stored(&database, &matching).unwrap().facts.provenance,
             Provenance::Built
         );
         assert_eq!(stored(&database, &wrong), Some(wrong));
         assert_eq!(stored(&database, &unrecorded), None);
     }
 
+    // a build in another output family never vouches for an asserted output, even with the
+    // bytes it recorded: neither by confirming it, nor by a record of the same path merging in.
+    #[test]
+    fn a_build_in_another_family_never_confirms() {
+        let (_directory, database) = database();
+        let asserted = in_family(record("a", Provenance::Asserted, 1), "opt0-incremental");
+        record_all(&database, vec![asserted.clone()]).unwrap();
+        let answers = confirm_all(
+            &database,
+            family("opt0"),
+            vec![(asserted.path.clone(), asserted.facts.nar_hash)],
+        );
+        assert_eq!(
+            answers,
+            vec![Confirmation::OtherFamily {
+                recorded: Some(family("opt0-incremental"))
+            }]
+        );
+        let built_elsewhere = in_family(
+            with(&asserted, |facts| facts.provenance = Provenance::Built),
+            "opt0",
+        );
+        record_all(&database, vec![built_elsewhere]).unwrap();
+        assert_eq!(stored(&database, &asserted), Some(asserted.clone()));
+
+        let answers = confirm_all(
+            &database,
+            family("opt0-incremental"),
+            vec![(asserted.path.clone(), asserted.facts.nar_hash)],
+        );
+        assert_eq!(answers, vec![Confirmation::Confirmed]);
+    }
+
     #[test]
     fn a_readdressed_path_carries_its_outputs_record() {
         let (_directory, database) = database();
-        let output = OutputRecord {
-            redistribution: Redistribution::Forbidden,
-            ..record("out", Provenance::Asserted, 1)
-        };
+        let output = with(&record("out", Provenance::Asserted, 1), |facts| {
+            facts.redistribution = Redistribution::Forbidden;
+        });
         let address = record("readdressed", Provenance::Built, 0).path;
         database
-            .write(|write| {
-                write.record_outputs(std::slice::from_ref(&output))?;
-                write.carry(&[(output.path.clone(), address.clone())])
+            .write({
+                let (output, address) = (output.clone(), address.clone());
+                move |write| {
+                    write.record_outputs(std::slice::from_ref(&output))?;
+                    write.carry(&[(output.path.clone(), address)])
+                }
             })
             .unwrap();
         let carried = OutputRecord {
@@ -468,7 +560,7 @@ mod tests {
 
         let missing = record("missing", Provenance::Built, 0).path;
         let error = database
-            .write(|write| write.carry(&[(missing, address)]))
+            .write(move |write| write.carry(&[(missing, address)]))
             .unwrap_err();
         assert!(matches!(error, StateError::Conflict { .. }), "{error}");
     }

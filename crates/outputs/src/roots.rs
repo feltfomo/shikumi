@@ -1,30 +1,10 @@
-//! roots: what keeps live outputs through the daemon's garbage collection. a manifest is a
-//! content-addressed store path whose references are the live outputs, and one indirect root on
-//! it keeps all of them, since the collector keeps a rooted path's whole closure. removing the
-//! link releases them to the next collection.
-//!
-//! a large set is a tree of manifests, each naming at most [`FANOUT`] paths, split by the
-//! characters of the paths' hash parts. a path's place in the tree depends only on its own hash,
-//! so a build that changes a few live outputs changes the few manifests on their way to the top
-//! and finds the rest already valid. what an add sends and the daemon stores is the changed
-//! manifests. learning which ones changed still renders and hashes every manifest once, which is
-//! linear in the set: a manifest's address is its content's hash. only the addresses are kept
-//! while the tree is built, and a manifest's bytes are rendered again, identically, only when
-//! the daemon lacks it. the hashing and rendering run on the data-parallel pool, a leaf manifest per
-//! task.
-//!
-//! [`Generations`] keeps a bounded number of manifests in one directory, such as a worktree's
-//! `.shikumi/roots/`, numbered in the order they were written, each named by a plain link. the
-//! directory registers one root, `root`, on a manifest naming the kept generations' tops. the
-//! collector walks each root's closure on its own, without the paths other roots already
-//! reached (`markAlive` in CppNix 2.35.3 and Lix 2.96.0 `src/libstore/gc.cc`), so a root per
-//! generation would have it walk every output the generations share once per generation. one
-//! root walks their union once.
-//!
-//! a lock file in the directory serializes writers, every link appears by a rename, and the new
-//! `root` replaces the old one in a rename before an older generation's link goes, so the
-//! directory always roots a whole set of generations. a deleted worktree takes its links with it,
-//! and the daemon drops the dangling root and collects what only it held at its next collection.
+//! roots: what keeps live outputs through the daemon's garbage collection. this owns manifests,
+//! the trees a large set splits into, and [`Generations`], a directory's bounded set of rooted
+//! manifests. a manifest is a content-addressed store path whose references are the live outputs,
+//! so one indirect root on it keeps their whole closure, and removing the link releases them to the
+//! next collection. how the tree is split, why a directory registers one root, how writers keep it
+//! whole and what a deleted worktree leaves behind are in docs/explanation/architecture.md, under
+//! Caches and roots.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -36,7 +16,7 @@ use std::path::{Path, PathBuf};
 use shikumi_derivation::{NarNode, References, SourceAddress, StoreDir, StoreName, StorePath};
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_transport::{
-    GcRoot, Hold, SourceNar, StoreTransport, TransportError, is_temporary, make_links,
+    GcRoot, SourceNar, StoreTransport, TransportError, is_temporary, make_links,
 };
 
 /// the most paths one manifest names. a manifest's references are a row each in the daemon's
@@ -50,7 +30,8 @@ pub async fn root_manifest<T: StoreTransport>(
     live: BTreeSet<StorePath>,
     link: &Path,
 ) -> Result<SourceAddress, TransportError> {
-    let (address, hold) = add_manifest(store, dir, live).await?;
+    let hold = T::Hold::default();
+    let address = add_manifest(store, dir, live, &hold).await?;
     store
         .add_roots(&[GcRoot {
             link: link.to_owned(),
@@ -61,8 +42,8 @@ pub async fn root_manifest<T: StoreTransport>(
     Ok(address)
 }
 
-/// adds a manifest tree naming `live` without rooting it, and returns its top with a hold on the
-/// whole tree, which the caller keeps until it has rooted the top. each manifest lists the paths
+/// adds a manifest tree naming `live` without rooting it, and returns its top. the whole tree goes
+/// into `hold`, which the caller keeps until it has rooted the top. each manifest lists the paths
 /// it names one per line, so the same set gives the same tree wherever it's made. only the
 /// manifests that aren't valid yet are sent, after one hold that checks the tree's validity, so a
 /// manifest found valid and skipped is still there when its parent names it, whoever collects.
@@ -77,13 +58,14 @@ pub async fn add_manifest<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
     live: BTreeSet<StorePath>,
-) -> Result<(SourceAddress, Hold), TransportError> {
+    hold: &T::Hold,
+) -> Result<SourceAddress, TransportError> {
     let tree = {
         let dir = dir.clone();
         shikumi_parallel::run(move || Tree::address(&dir, live)).await
     };
     let paths: Vec<StorePath> = tree.nodes.iter().map(|node| node.path.clone()).collect();
-    let (hold, valid) = store.hold(&paths).await?;
+    let valid = store.hold(hold, &paths).await?;
     let missing: Vec<usize> = (0..tree.nodes.len())
         .filter(|&i| !valid.contains(&tree.nodes[i].path))
         .collect();
@@ -107,7 +89,7 @@ pub async fn add_manifest<T: StoreTransport>(
         })
         .collect();
     store.add_sources(sources).await?;
-    Ok((top, hold))
+    Ok(top)
 }
 
 /// a manifest tree by the paths its manifests' contents give and what each names, without the
@@ -232,7 +214,11 @@ pub struct Generation {
     pub link: PathBuf,
 }
 
-/// a directory of numbered root generations, of which the newest `keep` stay.
+/// a directory of numbered root generations, of which the newest `keep` stay. the directory
+/// registers one root, on a manifest naming the kept generations' tops: the collector walks each
+/// root's closure on its own, without the paths other roots already reached (`markAlive` in CppNix
+/// 2.35.3 and Lix 2.96.0 `src/libstore/gc.cc`), so a root per generation would walk every output
+/// the generations share once per generation, where one walks their union once.
 #[derive(Debug, Clone)]
 pub struct Generations {
     dir: PathBuf,
@@ -286,14 +272,17 @@ impl Generations {
     }
 
     /// adds a manifest tree naming `live` as the next generation, roots it with the newest
-    /// `keep - 1` before it, and drops the older ones.
+    /// `keep - 1` before it, and drops the older ones. `live` must be valid and held by the
+    /// caller, and the tree and the kept generations' manifests go into the same `hold`, so a
+    /// build roots its outputs without a connection of its own.
     pub async fn write<T: StoreTransport>(
         &self,
         store: &T,
         dir: &StoreDir,
         live: BTreeSet<StorePath>,
+        hold: &T::Hold,
     ) -> Result<Generation, TransportError> {
-        self.write_observed(store, dir, live, || {}).await
+        self.write_observed(store, dir, live, hold, || {}).await
     }
 
     /// [`Generations::write`], calling `on_wait` if another writer holds the directory's lock
@@ -303,11 +292,12 @@ impl Generations {
         store: &T,
         dir: &StoreDir,
         live: BTreeSet<StorePath>,
+        hold: &T::Hold,
         on_wait: impl FnOnce() + Send + 'static,
     ) -> Result<Generation, TransportError> {
         // the manifest is added before the lock is taken, since nothing about it depends on the
-        // directory. its hold keeps it until it's rooted here.
-        let (top, _top_hold) = add_manifest(store, dir, live).await?;
+        // directory. the hold keeps it until it's rooted here.
+        let top = add_manifest(store, dir, live, hold).await?;
         let held = self.lock(dir, on_wait).await?;
         let number = held
             .generations
@@ -324,14 +314,16 @@ impl Generations {
             .iter()
             .filter_map(|linked| linked.top.clone())
             .collect();
-        let (_kept_hold, valid) = store.hold(&kept_tops).await?;
+        let valid = store.hold(hold, &kept_tops).await?;
         let mut tops: BTreeSet<StorePath> = kept_tops
             .into_iter()
             .filter(|top| valid.contains(top))
             .collect();
         tops.insert(top.path().clone());
-        let (root, _root_hold) = add_manifest(store, dir, tops).await?;
+        let root = add_manifest(store, dir, tops, hold).await?;
         make_links(vec![(link.clone(), dir.display(top.path()))]).await?;
+        // the new root replaces the old one before any older generation's link goes, so the
+        // directory roots a whole set of generations at every moment.
         store
             .add_roots(&[GcRoot {
                 link: self.dir.join(ROOT),
@@ -455,11 +447,9 @@ fn remove(path: &Path) -> Result<(), TransportError> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use shikumi_derivation::{OutputName, StoreDerivation};
-    use shikumi_transport::{BuildTarget, MemoryStore, NarReader, PathInfo, Trust};
+    use shikumi_transport::{MemoryHold, MemoryStore, Operation};
     use tokio::sync::Notify;
 
     use super::*;
@@ -504,9 +494,13 @@ mod tests {
         let store = MemoryStore::default();
         let live = outputs(&store, "unit", 3);
         let top = runtime()
-            .block_on(add_manifest(&store, &StoreDir::default(), live.clone()))
-            .unwrap()
-            .0;
+            .block_on(add_manifest(
+                &store,
+                &StoreDir::default(),
+                live.clone(),
+                &MemoryHold::default(),
+            ))
+            .unwrap();
         assert_eq!(top.references(), &live);
         assert_eq!(store.len(), 4);
     }
@@ -520,9 +514,13 @@ mod tests {
         let mut live = outputs(&store, "unit", (FANOUT * 3) as u64);
         let runtime = runtime();
         let first = runtime
-            .block_on(add_manifest(&store, &dir, live.clone()))
-            .unwrap()
-            .0;
+            .block_on(add_manifest(
+                &store,
+                &dir,
+                live.clone(),
+                &MemoryHold::default(),
+            ))
+            .unwrap();
         let tree_bytes = store.received();
         assert!(first.references().len() <= FANOUT);
         assert!(first.references().len() > 1, "a set over FANOUT is split");
@@ -531,9 +529,13 @@ mod tests {
         live.insert(output(&store, "changed", 0));
         let before = store.received();
         let second = runtime
-            .block_on(add_manifest(&store, &dir, live.clone()))
-            .unwrap()
-            .0;
+            .block_on(add_manifest(
+                &store,
+                &dir,
+                live.clone(),
+                &MemoryHold::default(),
+            ))
+            .unwrap();
         assert_ne!(first, second);
         let sent = store.received() - before;
         assert!(
@@ -578,9 +580,8 @@ mod tests {
         let live = outputs(&store, "unit", (FANOUT * 5) as u64);
         let expected = serial(&dir, &live.iter().collect::<Vec<_>>(), 0);
         let top = runtime()
-            .block_on(add_manifest(&store, &dir, live))
-            .unwrap()
-            .0;
+            .block_on(add_manifest(&store, &dir, live, &MemoryHold::default()))
+            .unwrap();
         assert_eq!(top.path(), &expected);
     }
 
@@ -596,7 +597,7 @@ mod tests {
             .collect();
         for (build, live) in sets.iter().enumerate() {
             let generation = runtime
-                .block_on(generations.write(&store, &dir, live.clone()))
+                .block_on(generations.write(&store, &dir, live.clone(), &MemoryHold::default()))
                 .unwrap();
             assert_eq!(generation.number, build as u64 + 1);
         }
@@ -636,6 +637,7 @@ mod tests {
                     &store,
                     &dir,
                     live.clone(),
+                    &MemoryHold::default(),
                 ))
                 .unwrap();
         }
@@ -657,69 +659,6 @@ mod tests {
         );
     }
 
-    /// a store that stops in `add_roots` until it's released, which is inside the generations'
-    /// lock, after the generation's number is chosen.
-    struct Paused<'a> {
-        store: &'a MemoryStore,
-        entered: Arc<Notify>,
-        release: Arc<Notify>,
-    }
-
-    impl StoreTransport for Paused<'_> {
-        async fn trust(&self) -> Result<Trust, TransportError> {
-            self.store.trust().await
-        }
-
-        async fn add_derivations(
-            &self,
-            derivations: &[&StoreDerivation],
-        ) -> Result<Vec<StorePath>, TransportError> {
-            self.store.add_derivations(derivations).await
-        }
-
-        async fn add_sources(&self, sources: Vec<SourceNar>) -> Result<(), TransportError> {
-            self.store.add_sources(sources).await
-        }
-
-        async fn build(
-            &self,
-            targets: &[BuildTarget],
-        ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
-            self.store.build(targets).await
-        }
-
-        async fn hold(
-            &self,
-            paths: &[StorePath],
-        ) -> Result<(Hold, BTreeSet<StorePath>), TransportError> {
-            self.store.hold(paths).await
-        }
-
-        async fn query_valid(
-            &self,
-            paths: &[StorePath],
-        ) -> Result<BTreeSet<StorePath>, TransportError> {
-            self.store.query_valid(paths).await
-        }
-
-        async fn query_path_info(
-            &self,
-            paths: &[StorePath],
-        ) -> Result<Vec<PathInfo>, TransportError> {
-            self.store.query_path_info(paths).await
-        }
-
-        fn read_nar(&self, info: &PathInfo) -> NarReader {
-            self.store.read_nar(info)
-        }
-
-        async fn add_roots(&self, roots: &[GcRoot]) -> Result<(), TransportError> {
-            self.entered.notify_one();
-            self.release.notified().await;
-            self.store.add_roots(roots).await
-        }
-    }
-
     // the interleaving that loses a generation without the lock: the first writer has chosen
     // its number and not yet made its link when the second looks. with the lock, the second
     // waits, says so, and takes the next number; without it, both would take 1 and one link
@@ -732,22 +671,23 @@ mod tests {
         let generations = Generations::for_worktree(worktree.path(), keep(2));
         let first_set = outputs(&store, "first", 2);
         let second_set = outputs(&store, "second", 2);
-        let paused = Paused {
-            store: &store,
-            entered: Arc::new(Notify::new()),
-            release: Arc::new(Notify::new()),
-        };
+        // the first writer's root waits inside the generations' lock, after its number is chosen.
+        let paused = store.pause(Operation::AddRoots);
         let waited = Arc::new(Notify::new());
         let runtime = runtime();
         let (first, (waited_on_lock, second)) = runtime.block_on(async {
-            let first = generations.write(&paused, &dir, first_set.clone());
+            let (first_hold, second_hold) = (MemoryHold::default(), MemoryHold::default());
+            let first = generations.write(&store, &dir, first_set.clone(), &first_hold);
             let second = async {
                 paused.entered.notified().await;
                 let signal = waited.clone();
-                let writing =
-                    generations.write_observed(&store, &dir, second_set.clone(), move || {
-                        signal.notify_one()
-                    });
+                let writing = generations.write_observed(
+                    &store,
+                    &dir,
+                    second_set.clone(),
+                    &second_hold,
+                    move || signal.notify_one(),
+                );
                 tokio::pin!(writing);
                 // the second writer either waits on the lock, or, without one, finishes while
                 // the first is still paused. the first is let go either way, so this fails
@@ -823,14 +763,20 @@ mod tests {
         root_each(&store, &BTreeSet::from([changed.clone()]), links.path());
         let runtime = runtime();
         runtime
-            .block_on(add_manifest(&store, &dir, live.clone()))
+            .block_on(add_manifest(
+                &store,
+                &dir,
+                live.clone(),
+                &MemoryHold::default(),
+            ))
             .unwrap();
 
         live.pop_first();
         live.insert(changed);
         store.collect_after_next_query();
-        let top = runtime.block_on(add_manifest(&store, &dir, live.clone()));
-        let (top, _hold) = top.expect("the add failed on a manifest it had found valid");
+        let hold = MemoryHold::default();
+        let top = runtime.block_on(add_manifest(&store, &dir, live.clone(), &hold));
+        let top = top.expect("the add failed on a manifest it had found valid");
         let info = &runtime
             .block_on(store.query_path_info(std::slice::from_ref(top.path())))
             .unwrap()[0];

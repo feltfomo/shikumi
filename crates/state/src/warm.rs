@@ -1,10 +1,8 @@
 //! the warm manifest's last-used times: one row per output a command recently hit, shared by every
 //! worktree, so an output one worktree used stays rooted for another until it goes unused for long
-//! enough. Shikumi keeps these because Nix's collector has no notion of recent use.
-//!
-//! a hit costs one indexed upsert per output. expiring is a range delete on the time index, so it
-//! costs what it removes, and listing what's left is one scan of the table, which a read
-//! transaction makes beside other commands' writes.
+//! enough. Shikumi keeps these because Nix's collector has no notion of recent use. expiring is a
+//! range delete on the time index; what each operation costs is in
+//! docs/explanation/architecture.md, under Scale.
 
 use shikumi_derivation::StorePath;
 
@@ -109,14 +107,18 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
         let (a, b, c) = (path("a"), path("b"), path("c"));
+        let all = [a.clone(), b.clone(), c.clone()];
         database
-            .write(|write| write.touch_warm(&[a.clone(), b.clone(), c.clone()], 100))
+            .write(move |write| write.touch_warm(&all, 100))
             .unwrap();
         // a is hit again later, and a hit from a clock behind keeps b's later time.
         database
-            .write(|write| {
-                write.touch_warm(std::slice::from_ref(&a), 300)?;
-                write.touch_warm(std::slice::from_ref(&b), 50)
+            .write({
+                let (a, b) = (a.clone(), b.clone());
+                move |write| {
+                    write.touch_warm(std::slice::from_ref(&a), 300)?;
+                    write.touch_warm(std::slice::from_ref(&b), 50)
+                }
             })
             .unwrap();
         let expired = database.write(|write| write.expire_warm(200)).unwrap();
@@ -130,8 +132,9 @@ mod tests {
             vec![a.clone()]
         );
 
+        let forgotten = a.clone();
         database
-            .write(|write| write.forget_warm(std::slice::from_ref(&a)))
+            .write(move |write| write.forget_warm(std::slice::from_ref(&forgotten)))
             .unwrap();
         assert!(database.read(|read| read.warm()).unwrap().is_empty());
     }

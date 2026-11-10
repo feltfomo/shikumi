@@ -7,7 +7,7 @@ use std::path::Path;
 
 use shikumi_derivation::{StoreDir, StorePath};
 use shikumi_push::{Audience, PushError, push};
-use shikumi_state::{Database, OutputRecord, Provenance, Redistribution};
+use shikumi_state::{Database, Facts, OutputRecord, Provenance, Redistribution};
 use shikumi_transport::StoreTransport;
 use shikumi_transport::binary_cache::{Durability, FileCache};
 
@@ -51,16 +51,22 @@ pub(crate) async fn run<T: StoreTransport>(
     let records = vec![
         OutputRecord {
             path: built.clone(),
-            provenance: Provenance::Built,
-            nar_hash: infos[0].nar_hash,
-            redistribution: Redistribution::Allowed,
+            facts: Facts {
+                provenance: Provenance::Built,
+                nar_hash: infos[0].nar_hash,
+                redistribution: Redistribution::Allowed,
+                family: None,
+            },
         },
         // an output a sandbox built, recorded as one Shikumi's own sandbox produced would be.
         OutputRecord {
             path: asserted.clone(),
-            provenance: Provenance::Asserted,
-            nar_hash: infos[1].nar_hash,
-            redistribution: Redistribution::Allowed,
+            facts: Facts {
+                provenance: Provenance::Asserted,
+                nar_hash: infos[1].nar_hash,
+                redistribution: Redistribution::Allowed,
+                family: None,
+            },
         },
     ];
     database

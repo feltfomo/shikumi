@@ -61,17 +61,58 @@ impl AsyncRead for Lazy {
     }
 }
 
+/// how many bytes a reader of a large NAR gathers before it hands them to the pool to hash. at
+/// most two batches per reader are in memory, one gathering and one hashing.
+const BATCH: usize = 1 << 20;
+
+/// the hash of a NAR so far, carried from one batch to the next, with the batch's buffer coming
+/// back to be filled again. hashing is sequential, so the batches of one NAR hash one after
+/// another; different NARs hash side by side.
+type Hashing = Pin<Box<dyn Future<Output = (sha2::Sha256, Vec<u8>)> + Send>>;
+
 /// passes a NAR through, failing at the end unless it was exactly the recorded size and hash. a
 /// short or altered NAR would otherwise reach whatever consumes it, such as a re-add that the
 /// daemon then refuses with a less useful message, or worse, a reader that trusts it.
+///
+/// the bytes go to the consumer as they arrive. the thread that polls this is one of the
+/// runtime's, so how they're hashed depends on the recorded size. a NAR below
+/// [`shikumi_parallel::POOL_FROM`], as most store paths are, is hashed as it's read, each poll
+/// hashing only what that poll read: less than the pool's wake would cost, and never more than a
+/// read's buffer at once. a larger one has a copy of its bytes hashed on the data-parallel pool, a
+/// batch at a time, so a long hash never holds the runtime's thread from every other task. a
+/// reader whose hashing falls a whole batch behind waits for it, so memory stays bounded however
+/// fast the source is. the two batches' buffers trade places for the whole read, since a fresh one
+/// per batch costs a page fault per page and a copy each time it grows.
 pub(crate) struct Verified<R> {
     inner: R,
     path: String,
     expected_size: u64,
     expected_hash: Sha256,
     read: u64,
-    hasher: sha2::Sha256,
-    finished: bool,
+    /// whether the NAR is small enough to hash as it's read rather than on the pool.
+    inline: bool,
+    /// bytes read and not yet handed to the pool.
+    gathered: Vec<u8>,
+    /// the other batch's buffer, emptied, once the pool has handed it back.
+    spare: Vec<u8>,
+    hash: Hash,
+    phase: Phase,
+}
+
+/// where the hash so far is: here, or with the pool hashing a batch, which hands it back.
+enum Hash {
+    Idle(sha2::Sha256),
+    Busy(Hashing),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// passing bytes through as the source gives them.
+    Reading,
+    /// the source ended at the recorded size; what's left is the last batch and the comparison.
+    Draining,
+    /// the end, or a failure, has been returned.
+    Done,
 }
 
 impl<R> Verified<R> {
@@ -82,16 +123,49 @@ impl<R> Verified<R> {
             expected_size: info.nar_size,
             expected_hash: info.nar_hash,
             read: 0,
-            hasher: sha2::Sha256::new(),
-            finished: false,
+            inline: info.nar_size < shikumi_parallel::POOL_FROM as u64,
+            gathered: Vec::new(),
+            spare: Vec::new(),
+            hash: Hash::Idle(sha2::Sha256::new()),
+            phase: Phase::Reading,
         }
     }
 
-    fn mismatch(&self, detail: String) -> io::Error {
+    fn mismatch(&mut self, detail: String) -> io::Error {
+        self.phase = Phase::Done;
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("the NAR of '{}' {detail}", self.path),
         )
+    }
+
+    /// hands what's gathered to the pool, if there is any and no batch is being hashed.
+    fn hand_off(&mut self) {
+        if self.gathered.is_empty() {
+            return;
+        }
+        let placeholder = Hash::Idle(sha2::Sha256::new());
+        match std::mem::replace(&mut self.hash, placeholder) {
+            Hash::Idle(mut hasher) => {
+                let batch = std::mem::replace(&mut self.gathered, std::mem::take(&mut self.spare));
+                self.hash = Hash::Busy(Box::pin(shikumi_parallel::run(move || {
+                    hasher.update(&batch);
+                    (hasher, batch)
+                })));
+            }
+            busy => self.hash = busy,
+        }
+    }
+
+    /// takes the hash back from a finished batch; pending while one is still being hashed.
+    fn poll_hashed(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Hash::Busy(hashing) = &mut self.hash {
+            let (hasher, mut batch) = ready!(hashing.as_mut().poll(cx));
+            batch.clear();
+            self.hash = Hash::Idle(hasher);
+            self.spare = batch;
+        }
+        Poll::Ready(())
     }
 }
 
@@ -102,39 +176,80 @@ impl<R: AsyncRead + Unpin> AsyncRead for Verified<R> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.finished {
-            return Poll::Ready(Ok(()));
+        match this.phase {
+            Phase::Done => return Poll::Ready(Ok(())),
+            Phase::Draining => {
+                // the last batch, if the pool hashes this NAR, then the comparison.
+                loop {
+                    ready!(this.poll_hashed(cx));
+                    if this.gathered.is_empty() {
+                        break;
+                    }
+                    this.hand_off();
+                }
+                let Hash::Idle(hasher) =
+                    std::mem::replace(&mut this.hash, Hash::Idle(sha2::Sha256::new()))
+                else {
+                    unreachable!("the last batch was taken back above")
+                };
+                let hash = Sha256::from_bytes(hasher.finalize().into());
+                if hash != this.expected_hash {
+                    let expected = this.expected_hash.to_hex();
+                    return Poll::Ready(Err(this.mismatch(format!(
+                        "hashes to {}, not the recorded {expected}",
+                        hash.to_hex()
+                    ))));
+                }
+                this.phase = Phase::Done;
+                return Poll::Ready(Ok(()));
+            }
+            Phase::Reading => {}
+        }
+        if this.gathered.len() >= BATCH {
+            ready!(this.poll_hashed(cx));
+            this.hand_off();
         }
         let before = buf.filled().len();
         ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
         let fresh = &buf.filled()[before..];
         if fresh.is_empty() {
-            this.finished = true;
             if this.read != this.expected_size {
-                return Poll::Ready(Err(this.mismatch(format!(
-                    "ended after {} of {} bytes",
-                    this.read, this.expected_size
-                ))));
+                let (read, expected) = (this.read, this.expected_size);
+                return Poll::Ready(Err(
+                    this.mismatch(format!("ended after {read} of {expected} bytes"))
+                ));
             }
-            let hash = Sha256::from_bytes(std::mem::take(&mut this.hasher).finalize().into());
-            if hash != this.expected_hash {
-                return Poll::Ready(Err(this.mismatch(format!(
-                    "hashes to {}, not the recorded {}",
-                    hash.to_hex(),
-                    this.expected_hash.to_hex()
-                ))));
-            }
-            return Poll::Ready(Ok(()));
+            // the consumer sees the end only once the hash agrees, so it never takes a NAR that
+            // turns out wrong for a whole one.
+            this.phase = Phase::Draining;
+            this.hand_off();
+            return Pin::new(this).poll_read(cx, buf);
         }
         this.read += fresh.len() as u64;
         if this.read > this.expected_size {
-            this.finished = true;
-            return Poll::Ready(Err(this.mismatch(format!(
-                "runs past its recorded {} bytes",
-                this.expected_size
-            ))));
+            let expected = this.expected_size;
+            return Poll::Ready(Err(
+                this.mismatch(format!("runs past its recorded {expected} bytes"))
+            ));
         }
-        this.hasher.update(fresh);
+        if this.inline {
+            let Hash::Idle(hasher) = &mut this.hash else {
+                unreachable!("a NAR hashed as it's read never hands a batch to the pool")
+            };
+            hasher.update(fresh);
+            return Poll::Ready(Ok(()));
+        }
+        if this.gathered.capacity() == 0 {
+            // sized once for the whole batch, or the rest of the NAR if that's smaller, so it
+            // never grows by copying.
+            let left = usize::try_from(this.expected_size - (this.read - fresh.len() as u64))
+                .unwrap_or(usize::MAX);
+            this.gathered.reserve_exact(left.min(BATCH + fresh.len()));
+        }
+        this.gathered.extend_from_slice(fresh);
+        if this.gathered.len() >= BATCH && matches!(this.hash, Hash::Idle(_)) {
+            this.hand_off();
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -188,6 +303,126 @@ mod tests {
         let verified = Verified::new(&altered.bytes[..], "a".to_owned(), &info(&nar.bytes));
         let error = read_all(verified).unwrap_err();
         assert!(error.to_string().contains("hashes to"), "{error}");
+    }
+
+    /// the CPU time this thread spends in `work`, as the kernel counts it for the thread alone.
+    fn thread_cpu<T>(work: impl FnOnce() -> T) -> (T, std::time::Duration) {
+        fn now() -> std::time::Duration {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+            // SAFETY: getrusage writes one struct into the pointer, which lives for the call.
+            let status = unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) };
+            assert_eq!(status, 0, "getrusage failed");
+            // SAFETY: getrusage returned 0, so it filled the struct.
+            let usage = unsafe { usage.assume_init() };
+            let time = |t: libc::timeval| {
+                std::time::Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000)
+            };
+            time(usage.ru_utime) + time(usage.ru_stime)
+        }
+        let start = now();
+        let value = work();
+        (value, now() - start)
+    }
+
+    // the thread that polls a NAR reader is one of the runtime's, and hashing there holds it from
+    // every other task for as long as the hash takes. reading has to cost that thread less than
+    // hashing the same bytes would; a reader that hashes as it's polled always costs more.
+    #[test]
+    fn verifying_a_nar_leaves_the_hashing_off_the_reading_thread() {
+        let bytes: Vec<u8> = (0..(8 * BATCH) as u32).map(|i| (i % 251) as u8).collect();
+        let (hash, hashing) = thread_cpu(|| Sha256::digest(&bytes));
+        let info = PathInfo {
+            nar_hash: hash,
+            ..info(b"")
+        };
+        let info = PathInfo {
+            nar_size: bytes.len() as u64,
+            ..info
+        };
+        let ((), reading) = thread_cpu(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut verified = Verified::new(&bytes[..], "a".to_owned(), &info);
+                let mut buffer = vec![0; 64 * 1024];
+                while verified.read(&mut buffer).await.unwrap() > 0 {}
+            });
+        });
+        assert!(
+            reading < hashing,
+            "reading the NAR cost its thread {reading:?}, and hashing it costs {hashing:?}: the hash runs on the thread that reads"
+        );
+    }
+
+    /// holds every thread of the pool until it's dropped, so nothing handed to the pool meanwhile
+    /// can finish.
+    struct Occupied {
+        release: std::sync::Arc<std::sync::Barrier>,
+    }
+
+    impl Occupied {
+        fn pool() -> Self {
+            use std::sync::{Arc, Barrier};
+            let threads = shikumi_parallel::threads();
+            let started = Arc::new(Barrier::new(threads + 1));
+            let release = Arc::new(Barrier::new(threads + 1));
+            for _ in 0..threads {
+                let (started, release) = (started.clone(), release.clone());
+                shikumi_parallel::rayon::spawn(move || {
+                    started.wait();
+                    release.wait();
+                });
+            }
+            started.wait();
+            Self { release }
+        }
+    }
+
+    impl Drop for Occupied {
+        fn drop(&mut self) {
+            self.release.wait();
+        }
+    }
+
+    /// polls `reader` to its end with a waker that does nothing; false if it ever has to wait.
+    fn reads_without_waiting(reader: &mut (impl AsyncRead + Unpin)) -> bool {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let mut buf = ReadBuf::new(&mut buffer);
+            match Pin::new(&mut *reader).poll_read(&mut cx, &mut buf) {
+                Poll::Ready(Ok(())) if buf.filled().is_empty() => return true,
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => panic!("{error}"),
+                Poll::Pending => return false,
+            }
+        }
+    }
+
+    // a NAR below the cutoff costs less to hash where it's read than the pool's wake would, so
+    // it never waits on the pool; from the cutoff up the hash goes to the pool, off the thread
+    // that reads. with every pool thread held, the first has to finish and the second can't.
+    #[test]
+    fn a_small_nar_hashes_where_it_s_read_and_a_large_one_on_the_pool() {
+        let of = |size: usize| (0..size).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+        let (small, large) = (
+            of(shikumi_parallel::POOL_FROM - 1),
+            of(shikumi_parallel::POOL_FROM),
+        );
+        let pool = Occupied::pool();
+        let mut reading = Verified::new(&small[..], "a".to_owned(), &info(&small));
+        assert!(
+            reads_without_waiting(&mut reading),
+            "a NAR below the cutoff waited on the pool to hash it"
+        );
+        let mut reading = Verified::new(&large[..], "a".to_owned(), &info(&large));
+        assert!(
+            !reads_without_waiting(&mut reading),
+            "a NAR at the cutoff was hashed while every pool thread was held"
+        );
+        drop(pool);
+        read_all(reading).unwrap();
     }
 
     #[test]

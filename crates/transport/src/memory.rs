@@ -1,20 +1,23 @@
 //! a store held in memory, for testing what a crate does with a transport's answers without a
 //! daemon. it keeps paths with their NARs and references, counts the NAR bytes it's sent, makes
 //! and registers roots as the worker protocol does, and collects garbage the way a daemon does, so
-//! a test can check what a collection would keep. it's behind the `memory` feature, which only
-//! tests turn on.
+//! a test can check what a collection would keep. it builds a derivation it was given by
+//! registering each output it's asked for, with the derivation's path as its only content, so a
+//! test can drive one derivation per unit without a sandbox. it's behind the `memory` feature,
+//! which only tests turn on.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use shikumi_derivation::{OutputName, Sha256, StoreDerivation, StoreDir, StorePath};
+use shikumi_derivation::{NarNode, OutputName, Sha256, StoreDerivation, StoreDir, StorePath};
 use tokio::io::AsyncReadExt;
+use tokio::sync::{Notify, OnceCell};
 
 use crate::{
-    BuildTarget, GcRoot, Hold, NarReader, PathInfo, SourceNar, StoreTransport, TransportError,
-    Trust,
+    BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, TransportError, Trust,
 };
 
 #[derive(Debug, Default)]
@@ -29,9 +32,46 @@ pub struct MemoryStore {
     /// what each live hold keeps, as a daemon keeps each connection's temporary roots.
     holds: Arc<Mutex<BTreeMap<u64, Vec<StorePath>>>>,
     next_hold: AtomicU64,
+    hooks: Mutex<HashMap<Operation, Hook>>,
+    /// the derivations added so far, which a build reads its outputs from.
+    derivations: Mutex<BTreeMap<StorePath, StoreDerivation>>,
 }
 
-/// a memory store's hold: its paths stay roots until it's dropped.
+/// an operation a test can count, slow down or stop part way, so it can force the interleaving it
+/// checks rather than hope for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Operation {
+    AddDerivations,
+    AddSources,
+    Build,
+    Hold,
+    QueryValid,
+    QueryPathInfo,
+    AddRoots,
+}
+
+#[derive(Debug, Default)]
+struct Hook {
+    calls: usize,
+    delay: Option<Duration>,
+    pause: Option<Pause>,
+}
+
+/// the next call of an operation, stopped before it does anything: `entered` is notified when it
+/// gets there, and it goes on once `release` is.
+#[derive(Debug, Clone, Default)]
+pub struct Pause {
+    pub entered: Arc<Notify>,
+    pub release: Arc<Notify>,
+}
+
+/// a [`MemoryStore`]'s hold: its paths stay roots until it's dropped.
+#[derive(Debug, Default)]
+pub struct MemoryHold {
+    held: OnceCell<Held>,
+}
+
+#[derive(Debug)]
 struct Held {
     holds: Arc<Mutex<BTreeMap<u64, Vec<StorePath>>>>,
     id: u64,
@@ -80,10 +120,58 @@ impl MemoryStore {
             .remove(path);
     }
 
-    /// makes the next validity query or hold collect garbage right after it answers, as another user's
-    /// collection landing between a caller's check and its use of what it found valid would..
+    /// makes the next validity query or hold collect garbage right after it answers, as another
+    /// user's collection landing between a caller's check and its use of what it found valid would.
     pub fn collect_after_next_query(&self) {
         self.collect_after_query.store(true, Ordering::Relaxed);
+    }
+
+    /// how many holds are open, as a daemon counts the connections keeping temporary roots.
+    pub fn open_holds(&self) -> usize {
+        self.holds
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .len()
+    }
+
+    /// how many times `operation` has been called.
+    pub fn calls(&self, operation: Operation) -> usize {
+        self.hooks().get(&operation).map_or(0, |hook| hook.calls)
+    }
+
+    /// makes every later call of `operation` wait `delay` before it answers.
+    pub fn delay(&self, operation: Operation, delay: Duration) {
+        self.hooks().entry(operation).or_default().delay = Some(delay);
+    }
+
+    /// stops the next call of `operation` until the returned pause is released.
+    pub fn pause(&self, operation: Operation) -> Pause {
+        let pause = Pause::default();
+        self.hooks().entry(operation).or_default().pause = Some(pause.clone());
+        pause
+    }
+
+    fn hooks(&self) -> std::sync::MutexGuard<'_, HashMap<Operation, Hook>> {
+        self.hooks
+            .lock()
+            .expect("the store's lock is never poisoned")
+    }
+
+    /// counts a call of `operation`, then waits as its hook says.
+    async fn called(&self, operation: Operation) {
+        let (delay, pause) = {
+            let mut hooks = self.hooks();
+            let hook = hooks.entry(operation).or_default();
+            hook.calls += 1;
+            (hook.delay, hook.pause.take())
+        };
+        if let Some(pause) = pause {
+            pause.entered.notify_one();
+            pause.release.notified().await;
+        }
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
     }
 
     /// NAR bytes received by every add so far.
@@ -130,6 +218,25 @@ impl MemoryStore {
             .filter(|link| std::fs::symlink_metadata(link).is_ok())
             .cloned()
             .collect()
+    }
+
+    /// which of `paths` are valid, collecting right after if a test asked for that.
+    fn valid(&self, paths: &[StorePath]) -> Result<BTreeSet<StorePath>, TransportError> {
+        let valid = {
+            let held = self
+                .paths
+                .lock()
+                .expect("the store's lock is never poisoned");
+            paths
+                .iter()
+                .filter(|path| held.contains_key(path))
+                .cloned()
+                .collect()
+        };
+        if self.collect_after_query.swap(false, Ordering::Relaxed) {
+            self.collect_garbage();
+        }
+        Ok(valid)
     }
 
     /// collects garbage as a daemon does and returns what it deleted. each registered root whose
@@ -180,20 +287,35 @@ impl MemoryStore {
 }
 
 impl StoreTransport for MemoryStore {
+    type Hold = MemoryHold;
+
     async fn trust(&self) -> Result<Trust, TransportError> {
         Ok(Trust::Untrusted)
     }
 
     async fn add_derivations(
         &self,
-        _derivations: &[&StoreDerivation],
+        derivations: &[&StoreDerivation],
     ) -> Result<Vec<StorePath>, TransportError> {
-        Err(TransportError::Unsupported(
-            "the in-memory store doesn't add derivations".to_owned(),
-        ))
+        self.called(Operation::AddDerivations).await;
+        let mut added = Vec::with_capacity(derivations.len());
+        for drv in derivations {
+            self.insert(
+                drv.path().clone(),
+                drv.references(),
+                drv.aterm().as_bytes().to_vec(),
+            );
+            self.derivations
+                .lock()
+                .expect("the store's lock is never poisoned")
+                .insert(drv.path().clone(), (*drv).clone());
+            added.push(drv.path().clone());
+        }
+        Ok(added)
     }
 
     async fn add_sources(&self, sources: Vec<SourceNar>) -> Result<(), TransportError> {
+        self.called(Operation::AddSources).await;
         for mut source in sources {
             let mut nar = Vec::new();
             source
@@ -238,52 +360,85 @@ impl StoreTransport for MemoryStore {
 
     async fn build(
         &self,
-        _targets: &[BuildTarget],
+        targets: &[BuildTarget],
     ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
-        Err(TransportError::Unsupported(
-            "the in-memory store doesn't build".to_owned(),
-        ))
+        self.called(Operation::Build).await;
+        let mut built = Vec::with_capacity(targets.len());
+        for target in targets {
+            let drv = self
+                .derivations
+                .lock()
+                .expect("the store's lock is never poisoned")
+                .get(&target.derivation)
+                .cloned()
+                .ok_or_else(|| {
+                    TransportError::Unsupported(format!(
+                        "'{}' wasn't added, so it can't be built",
+                        self.dir.display(&target.derivation)
+                    ))
+                })?;
+            let mut outputs = BTreeMap::new();
+            for name in &target.outputs {
+                let path = drv.output(name.as_str()).cloned().ok_or_else(|| {
+                    TransportError::Unsupported(format!(
+                        "'{}' has no output '{}'",
+                        self.dir.display(drv.path()),
+                        name.as_str()
+                    ))
+                })?;
+                if !self.holds(&path) {
+                    let nar = NarNode::regular(false, drv.path().to_string().into_bytes())
+                        .to_nar()
+                        .expect("a regular file serializes")
+                        .bytes;
+                    self.insert_built(path.clone(), BTreeSet::new(), Some(drv.path().clone()), nar);
+                }
+                outputs.insert(name.clone(), path);
+            }
+            built.push(outputs);
+        }
+        Ok(built)
     }
 
     async fn hold(
         &self,
+        hold: &MemoryHold,
         paths: &[StorePath],
-    ) -> Result<(Hold, BTreeSet<StorePath>), TransportError> {
-        let id = self.next_hold.fetch_add(1, Ordering::Relaxed);
+    ) -> Result<BTreeSet<StorePath>, TransportError> {
+        self.called(Operation::Hold).await;
+        let held = hold
+            .held
+            .get_or_init(|| async {
+                let id = self.next_hold.fetch_add(1, Ordering::Relaxed);
+                self.holds
+                    .lock()
+                    .expect("the store's lock is never poisoned")
+                    .insert(id, Vec::new());
+                Held {
+                    holds: self.holds.clone(),
+                    id,
+                }
+            })
+            .await;
         self.holds
             .lock()
             .expect("the store's lock is never poisoned")
-            .insert(id, paths.to_vec());
-        let held = Held {
-            holds: self.holds.clone(),
-            id,
-        };
-        let valid = self.query_valid(paths).await?;
-        Ok((Hold::new(held), valid))
+            .entry(held.id)
+            .or_default()
+            .extend_from_slice(paths);
+        self.valid(paths)
     }
 
     async fn query_valid(
         &self,
         paths: &[StorePath],
     ) -> Result<BTreeSet<StorePath>, TransportError> {
-        let valid = {
-            let held = self
-                .paths
-                .lock()
-                .expect("the store's lock is never poisoned");
-            paths
-                .iter()
-                .filter(|path| held.contains_key(path))
-                .cloned()
-                .collect()
-        };
-        if self.collect_after_query.swap(false, Ordering::Relaxed) {
-            self.collect_garbage();
-        }
-        Ok(valid)
+        self.called(Operation::QueryValid).await;
+        self.valid(paths)
     }
 
     async fn query_path_info(&self, paths: &[StorePath]) -> Result<Vec<PathInfo>, TransportError> {
+        self.called(Operation::QueryPathInfo).await;
         let held = self
             .paths
             .lock()
@@ -306,10 +461,17 @@ impl StoreTransport for MemoryStore {
             .get(&info.path)
             .map(|(_, nar)| nar.clone())
             .unwrap_or_default();
-        Box::new(std::io::Cursor::new(nar))
+        // held to the recorded size and hash as every transport's reader is, so a test sees the
+        // same failures a daemon's would give.
+        Box::new(crate::nar::Verified::new(
+            std::io::Cursor::new(nar),
+            self.dir.display(&info.path),
+            info,
+        ))
     }
 
     async fn add_roots(&self, roots: &[GcRoot]) -> Result<(), TransportError> {
+        self.called(Operation::AddRoots).await;
         let links = crate::links::make_links(
             roots
                 .iter()

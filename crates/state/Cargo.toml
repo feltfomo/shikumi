@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 rusqlite.workspace = true
+shikumi-contract.workspace = true
 shikumi-derivation.workspace = true
 tokio.workspace = true
 

@@ -37,7 +37,8 @@ pub(crate) async fn hold<T: StoreTransport>(
         .map_err(|source| HarnessError::Usage(format!("writing {}: {source}", file.display())))?;
     let added = nix_store(&["--add".to_owned(), file.to_string_lossy().into_owned()]).await?;
     let path = dir.parse(added.trim())?;
-    let (hold, valid) = store.hold(std::slice::from_ref(&path)).await?;
+    let hold = T::Hold::default();
+    let valid = store.hold(&hold, std::slice::from_ref(&path)).await?;
     report.push(
         CASE,
         "a path added elsewhere, held",
@@ -270,7 +271,7 @@ async fn live(marker: &str, builders: &[u32]) -> Result<Vec<u32>, HarnessError> 
 /// the processes whose command line holds `marker`. a builder runs as a build user in its own
 /// namespaces, but its process is still listed in this machine's `/proc`. an unreadable `/proc`
 /// is an error: it would otherwise read as every builder having stopped.
-async fn scan(marker: &str) -> Result<Vec<u32>, HarnessError> {
+pub(crate) async fn scan(marker: &str) -> Result<Vec<u32>, HarnessError> {
     let marker = marker.to_owned();
     tokio::task::spawn_blocking(move || {
         let entries = std::fs::read_dir("/proc")

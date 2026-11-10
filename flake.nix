@@ -54,15 +54,26 @@
 
           cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
 
-          # runs Cargo over the workspace with the vendored dependencies and records success.
+          # a static busybox, whose closure is its own store path, for tests that run a program in
+          # Shikumi's own sandbox and have to bind everything it needs. tests find it through
+          # SHIKUMI_TEST_BUSYBOX, which the shell, the nextest check and the conformance VMs set. the
+          # sandbox exists on Linux only, and so does the variable.
+          testBusybox = pkgs.pkgsStatic.busybox;
+          testEnv = lib.optionalAttrs (lib.hasSuffix "-linux" system) {
+            SHIKUMI_TEST_BUSYBOX = "${testBusybox}/bin/busybox";
+          };
+
+          # runs Cargo over the workspace with the vendored dependencies and records success. `env`
+          # becomes the build's environment, for what the command's tests read.
           cargoCheck =
             {
               name,
               tools,
               command,
+              env ? { },
             }:
             pkgs.stdenv.mkDerivation {
-              inherit name cargoDeps;
+              inherit name cargoDeps env;
               src = rustSource;
               nativeBuildInputs =
                 (with pkgs; [
@@ -129,10 +140,11 @@
             inherit conformance;
           }
           // lib.optionalAttrs (lib.hasSuffix "-linux" system) (
-            import ./nix/measure.nix { inherit pkgs bench; }
+            import ./nix/measure.nix { inherit pkgs bench testBusybox; }
           );
 
           devShells.default = pkgs.mkShell {
+            env = testEnv;
             packages = with pkgs; [
               cargo-nextest
               deadnix
@@ -149,7 +161,7 @@
           # the system string decides, not `pkgs.stdenv`, so listing the checks forces no package set.
           checks =
             lib.optionalAttrs (lib.hasSuffix "-linux" system) (
-              import ./nix/conformance.nix { inherit pkgs conformance; }
+              import ./nix/conformance.nix { inherit pkgs conformance testBusybox; }
             )
             // {
               # rustfmt reads sources only, so this check leaves out the vendored dependencies and
@@ -191,6 +203,7 @@
                 name = "nextest";
                 tools = [ pkgs.cargo-nextest ];
                 command = "cargo nextest run --offline --workspace --no-tests fail";
+                env = testEnv;
               };
               links = repoCheckRun {
                 name = "links";

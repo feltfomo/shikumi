@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
 
-use crate::contract::{ContractError, Identifier, Sha256, Version};
+use shikumi_contract::{ContractError, Identifier, Sha256, Version};
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, clap::ValueEnum,

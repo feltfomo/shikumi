@@ -5,11 +5,11 @@
 use std::process::Command;
 
 use serde_json::Value;
+use shikumi_contract::Text;
 use shikumi_transport::{Family, Implementation, Trust};
 
-use crate::contract::Text;
 use crate::record::{
-    ClientTrust, NixEnvironment, NixFlavor, NixImplementation, NixSettings, SandboxMode, Setting,
+    NixEnvironment, NixFlavor, NixImplementation, NixSettings, SandboxMode, Setting,
 };
 
 /// reads the daemon-wide settings through `nix config show`, with the user's own configuration
@@ -89,10 +89,6 @@ pub fn implementation(
         version: Text::new(found.version.clone()).map_err(|e| e.to_string())?,
         environment,
         settings,
-        client_trust: match trust {
-            Trust::Trusted => ClientTrust::Trusted,
-            Trust::Untrusted => ClientTrust::Untrusted,
-            Trust::Unknown => ClientTrust::Unknown,
-        },
+        client_trust: trust,
     })
 }

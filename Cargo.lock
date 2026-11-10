@@ -568,6 +568,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "shikumi-action"
+version = "0.1.0"
+dependencies = [
+ "shikumi-contract",
+ "shikumi-derivation",
+ "shikumi-trace",
+]
+
+[[package]]
 name = "shikumi-bench"
 version = "0.1.0"
 dependencies = [
@@ -577,8 +586,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "shikumi-action",
+ "shikumi-contract",
  "shikumi-derivation",
+ "shikumi-engine",
  "shikumi-outputs",
+ "shikumi-state",
+ "shikumi-trace",
  "shikumi-transport",
  "tempfile",
  "tokio",
@@ -589,12 +603,29 @@ name = "shikumi-conformance"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "shikumi-action",
+ "shikumi-bench",
  "shikumi-derivation",
+ "shikumi-engine",
  "shikumi-outputs",
  "shikumi-push",
  "shikumi-state",
+ "shikumi-trace",
  "shikumi-transport",
  "tokio",
+]
+
+[[package]]
+name = "shikumi-contract"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -602,6 +633,25 @@ name = "shikumi-derivation"
 version = "0.1.0"
 dependencies = [
  "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "shikumi-engine"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "shikumi-action",
+ "shikumi-derivation",
+ "shikumi-outputs",
+ "shikumi-parallel",
+ "shikumi-sandbox",
+ "shikumi-state",
+ "shikumi-testing",
+ "shikumi-trace",
+ "shikumi-transport",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -637,23 +687,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "shikumi-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "shikumi-testing",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "shikumi-state"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "shikumi-contract",
  "shikumi-derivation",
  "tempfile",
  "tokio",
 ]
 
 [[package]]
+name = "shikumi-testing"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
+name = "shikumi-trace"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "schemars",
+ "serde",
+ "serde_json",
+ "shikumi-contract",
+]
+
+[[package]]
 name = "shikumi-transport"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "sha2",
+ "shikumi-contract",
  "shikumi-derivation",
+ "shikumi-parallel",
+ "shikumi-testing",
  "tempfile",
  "tokio",
 ]

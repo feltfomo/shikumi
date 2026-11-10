@@ -1,0 +1,17 @@
+[package]
+name = "shikumi-action"
+version = "0.1.0"
+description = "The action record: what a unit runs, the same whichever executor runs it"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+shikumi-contract.workspace = true
+shikumi-derivation.workspace = true
+shikumi-trace.workspace = true
+
+[lints]
+workspace = true

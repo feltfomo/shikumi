@@ -7,30 +7,39 @@
 //! two of them could each read the same value and one would either lose the other's update or
 //! fail when its snapshot turned out stale. a write that finds the lock taken waits in the busy
 //! handler below, so contention costs time, never a write.
+//!
+//! within one process every write goes through its committer, which groups what's queued into one
+//! transaction, so the busy handler only ever waits for another process. reads run on a few
+//! connections of their own beside it.
 
 use std::fmt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 
 use crate::StateError;
+use crate::commit::Committer;
 use crate::schema;
 
 /// how long a transaction waits for another command's write before it gives up. every write is
 /// a short batch, so a wait this long means a command is stuck, not busy.
 const WAIT: Duration = Duration::from_secs(60);
-/// connections kept open between transactions. more than this run at once only when that many
-/// blocking threads use the database together, and those extra ones are closed when they finish.
+/// connections kept open for reads between transactions, and how many reads async callers run at
+/// once. a build starts a lookup per unit as units become ready, and a wide graph readies a
+/// thousand at once: run together, each would open a connection of its own, three descriptors and
+/// a WAL handshake apiece, and run out of descriptors. more than this run at once only when
+/// blocking callers read together, and those extra connections close when they finish.
 const IDLE: usize = 8;
 
 /// called when a transaction finds another command holding the write lock and starts to wait,
 /// once per wait, so a command can say why it's paused.
 pub type Contention = Arc<dyn Fn() + Send + Sync>;
 
-/// the per-user state database. cloning it shares the same connections.
+/// the per-user state database. cloning it shares the same connections and committer.
 #[derive(Clone)]
 pub struct Database {
     inner: Arc<Inner>,
@@ -39,8 +48,12 @@ pub struct Database {
 struct Inner {
     path: PathBuf,
     idle: Mutex<Vec<Connection>>,
+    /// a permit per read an async caller has on the blocking pool, [`IDLE`] in all.
+    running: Arc<tokio::sync::Semaphore>,
     on_contention: Option<Contention>,
-    wait: Duration,
+    /// writes asked for through any handle on this database, failed ones included.
+    writes: AtomicU64,
+    committer: Committer,
 }
 
 impl fmt::Debug for Database {
@@ -59,10 +72,17 @@ pub struct Read<'a> {
 }
 
 /// a write transaction. it holds the write lock from its start, and everything it does commits
-/// together or not at all. it reads what it's about to change through [`Read`].
+/// together or not at all. it reads what it's about to change through [`Read`], and sees what
+/// writes grouped before it in the same transaction did.
 #[derive(Debug)]
 pub struct Write<'a> {
     read: Read<'a>,
+}
+
+impl<'a> Write<'a> {
+    pub(crate) fn new(read: Read<'a>) -> Self {
+        Self { read }
+    }
 }
 
 impl<'a> Deref for Write<'a> {
@@ -99,15 +119,16 @@ impl Database {
                 source,
             })?;
         }
+        let mut connection = connect(path, on_contention.clone())?;
+        schema::migrate(&mut connection, path)?;
         let inner = Inner {
             path: path.to_owned(),
-            idle: Mutex::default(),
+            idle: Mutex::new(vec![connection]),
+            running: Arc::new(tokio::sync::Semaphore::new(IDLE)),
+            committer: Committer::start(connect(path, on_contention.clone())?, path)?,
             on_contention,
-            wait: WAIT,
+            writes: AtomicU64::new(0),
         };
-        let mut connection = inner.connect()?;
-        schema::migrate(&mut connection, &inner.path)?;
-        inner.put_back(connection);
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -117,28 +138,21 @@ impl Database {
         &self.inner.path
     }
 
+    /// how many writes callers have asked for through any handle on this database, so a test can
+    /// check what a path costs in writes.
+    pub fn writes(&self) -> u64 {
+        self.inner.writes.load(Ordering::Relaxed)
+    }
+
     /// runs `run` in a write transaction and commits what it did, or rolls all of it back when it
-    /// fails. this blocks, so async code calls [`Database::write_blocking`] instead.
-    pub fn write<T>(
+    /// fails. the committer runs it, grouped with whatever else is queued, and this blocks until
+    /// that commits, so async code calls [`Database::write_blocking`] instead.
+    pub fn write<T: Send + 'static>(
         &self,
-        run: impl FnOnce(&Write<'_>) -> Result<T, StateError>,
+        run: impl FnOnce(&Write<'_>) -> Result<T, StateError> + Send + 'static,
     ) -> Result<T, StateError> {
-        let path = &self.inner.path;
-        self.inner.with_connection(|connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(failure(path, "start a write"))?;
-            let value = run(&Write {
-                read: Read {
-                    connection: &transaction,
-                    path,
-                },
-            })?;
-            transaction
-                .commit()
-                .map_err(failure(path, "commit a write"))?;
-            Ok(value)
-        })
+        self.inner.writes.fetch_add(1, Ordering::Relaxed);
+        self.inner.committer.write_blocking(run)
     }
 
     /// runs `run` in a read transaction, which sees one snapshot and never waits for a writer.
@@ -160,28 +174,46 @@ impl Database {
         })
     }
 
-    /// [`Database::write`] on Tokio's blocking pool, so a transaction waiting for the lock or for
-    /// the disk never holds one of the runtime's worker threads.
+    /// [`Database::write`] for async code: the write waits in the committer's queue and its
+    /// transaction runs on the committer's thread, so neither the wait for the lock nor the one for
+    /// the disk holds one of the runtime's worker threads.
     pub async fn write_blocking<T: Send + 'static>(
         &self,
         run: impl FnOnce(&Write<'_>) -> Result<T, StateError> + Send + 'static,
     ) -> Result<T, StateError> {
-        let database = self.clone();
-        joined(tokio::task::spawn_blocking(move || database.write(run)).await)
+        self.inner.writes.fetch_add(1, Ordering::Relaxed);
+        self.inner.committer.write(run).await
     }
 
-    /// [`Database::read`] on Tokio's blocking pool.
+    /// [`Database::read`] on Tokio's blocking pool, waiting its turn among the [`IDLE`] that run at
+    /// once without holding a thread.
     pub async fn read_blocking<T: Send + 'static>(
         &self,
         run: impl FnOnce(&Read<'_>) -> Result<T, StateError> + Send + 'static,
     ) -> Result<T, StateError> {
         let database = self.clone();
-        joined(tokio::task::spawn_blocking(move || database.read(run)).await)
+        // the turn moves into the read's closure, so a caller dropped while the read runs still
+        // holds it until the read ends.
+        let turn = self
+            .inner
+            .running
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the database's semaphore is never closed");
+        joined(
+            tokio::task::spawn_blocking(move || {
+                let read = database.read(run);
+                drop(turn);
+                read
+            })
+            .await,
+        )
     }
 }
 
-/// a blocking transaction's result. a panic inside it carries on in the caller, as it would have
-/// if the transaction had run there.
+/// a blocking read's result. a panic inside it carries on in the caller, as it would have if the
+/// read had run there.
 fn joined<T>(
     result: Result<Result<T, StateError>, tokio::task::JoinError>,
 ) -> Result<T, StateError> {
@@ -192,50 +224,62 @@ fn joined<T>(
     }
 }
 
-impl Inner {
-    fn connect(&self) -> Result<Connection, StateError> {
-        let path = &self.path;
-        let mut connection = Connection::open(path).map_err(failure(path, "open"))?;
-        // WAL is a property of the file and persists, so setting it again is a no-op once one
-        // connection has. it's what lets a read run while another command writes.
-        let mode: String = connection
-            .pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))
-            .map_err(failure(path, "switch to WAL"))?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            return Err(StateError::Row {
-                path: path.clone(),
-                detail: format!("its journal mode stays '{mode}' when set to WAL"),
-            });
-        }
-        // in WAL mode NORMAL can lose the last commits on power loss. a provenance record lost
-        // that way would leave an asserted output unrecorded, so every commit reaches the disk.
-        connection
-            .pragma_update(None, "synchronous", "FULL")
-            .map_err(failure(path, "set synchronous"))?;
-        let observer = self.on_contention.clone();
-        let wait = self.wait;
-        let mut started = Instant::now();
-        connection
-            .busy_handler(Some(move |count: i32| {
-                // SQLite counts from 0 for each lock it waits on, so 0 starts a new wait.
-                if count == 0 {
-                    started = Instant::now();
-                    if let Some(observer) = &observer {
-                        observer();
-                    }
-                }
-                if started.elapsed() >= wait {
-                    return false;
-                }
-                // short sleeps first, since most writes finish in a millisecond or two, doubling
-                // to no more than 32 ms so a long write isn't followed by a long idle wait.
-                std::thread::sleep(Duration::from_millis(1 << count.clamp(0, 5)));
-                true
-            }))
-            .map_err(failure(path, "set its busy handler"))?;
-        Ok(connection)
+fn connect(path: &Path, on_contention: Option<Contention>) -> Result<Connection, StateError> {
+    let mut connection = Connection::open(path).map_err(failure(path, "open"))?;
+    // WAL is a property of the file and persists, so setting it again is a no-op once one
+    // connection has. it's what lets a read run while another command writes.
+    let mode: String = connection
+        .pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))
+        .map_err(failure(path, "switch to WAL"))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(StateError::Row {
+            path: path.to_owned(),
+            detail: format!("its journal mode stays '{mode}' when set to WAL"),
+        });
     }
+    // in WAL mode NORMAL can lose the last commits on power loss. a provenance record lost
+    // that way would leave an asserted output unrecorded, so every commit reaches the disk.
+    connection
+        .pragma_update(None, "synchronous", "FULL")
+        .map_err(failure(path, "set synchronous"))?;
+    let mut started = Instant::now();
+    connection
+        .busy_handler(Some(move |count: i32| {
+            // SQLite counts from 0 for each lock it waits on, so 0 starts a new wait.
+            if count == 0 {
+                started = Instant::now();
+                if let Some(observer) = &on_contention {
+                    observer();
+                }
+            }
+            if started.elapsed() >= WAIT {
+                return false;
+            }
+            // short sleeps first, since most writes finish in a millisecond or two, doubling
+            // to no more than 32 ms so a long write isn't followed by a long idle wait.
+            std::thread::sleep(Duration::from_millis(1 << count.clamp(0, 5)));
+            true
+        }))
+        .map_err(failure(path, "set its busy handler"))?;
+    Ok(connection)
+}
 
+/// a failure because the busy handler gave up, said as the wait it was.
+pub(crate) fn waited(error: StateError, path: &Path) -> StateError {
+    match error {
+        StateError::Database { source, .. }
+            if source.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) =>
+        {
+            StateError::Busy {
+                path: path.to_owned(),
+                waited: WAIT,
+            }
+        }
+        error => error,
+    }
+}
+
+impl Inner {
     fn with_connection<T>(
         &self,
         run: impl FnOnce(&mut Connection) -> Result<T, StateError>,
@@ -247,14 +291,9 @@ impl Inner {
             .pop();
         let mut connection = match idle {
             Some(connection) => connection,
-            None => self.connect()?,
+            None => connect(&self.path, self.on_contention.clone())?,
         };
         let result = run(&mut connection);
-        self.put_back(connection);
-        result.map_err(|error| self.waited(error))
-    }
-
-    fn put_back(&self, connection: Connection) {
         let mut idle = self
             .idle
             .lock()
@@ -262,21 +301,8 @@ impl Inner {
         if idle.len() < IDLE {
             idle.push(connection);
         }
-    }
-
-    /// a failure because the busy handler gave up, said as the wait it was.
-    fn waited(&self, error: StateError) -> StateError {
-        match error {
-            StateError::Database { source, .. }
-                if source.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) =>
-            {
-                StateError::Busy {
-                    path: self.path.clone(),
-                    waited: self.wait,
-                }
-            }
-            error => error,
-        }
+        drop(idle);
+        result.map_err(|error| waited(error, &self.path))
     }
 }
 
@@ -331,7 +357,7 @@ mod tests {
         let waiting: Contention = Arc::new(move || say("waiting".to_owned()));
         let database = Database::open_with(Path::new(&path), Some(waiting)).unwrap();
         database
-            .write(|write| {
+            .write(move |write| {
                 let value = counter(write);
                 say(format!("read {value}"));
                 std::io::stdin()
@@ -465,6 +491,217 @@ mod tests {
             .unwrap();
     }
 
+    // a build readies units by the thousand and each looks itself up as it starts. run all at
+    // once, every lookup opened a connection of its own and the process ran out of descriptors.
+    // reads run no more at once than the connections kept for them, and writes one at a time on
+    // the committer's.
+    #[test]
+    fn async_transactions_run_no_more_at_once_than_the_connections_kept() {
+        use std::sync::atomic::AtomicUsize;
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        // running and most, for reads and then for writes.
+        let counts: Arc<[AtomicUsize; 4]> = Arc::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut tasks = tokio::task::JoinSet::new();
+            for i in 0..64 {
+                let (database, counts) = (database.clone(), counts.clone());
+                let kind = if i % 2 == 0 { 0 } else { 2 };
+                tasks.spawn(async move {
+                    let transaction = move |_: &Read<'_>| {
+                        let now = counts[kind].fetch_add(1, Ordering::SeqCst) + 1;
+                        counts[kind + 1].fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(20));
+                        counts[kind].fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    };
+                    if kind == 0 {
+                        database.read_blocking(transaction).await
+                    } else {
+                        database
+                            .write_blocking(move |write| transaction(write))
+                            .await
+                    }
+                });
+            }
+            while let Some(joined) = tasks.join_next().await {
+                joined.unwrap().unwrap();
+            }
+        });
+        let reads = counts[1].load(Ordering::SeqCst);
+        let writes = counts[3].load(Ordering::SeqCst);
+        assert!(
+            reads <= IDLE,
+            "{reads} reads ran at once, past the {IDLE} connections kept for them"
+        );
+        assert_eq!(
+            writes, 1,
+            "{writes} writes ran at once beside the committer"
+        );
+    }
+
+    // writers that queue while another write runs share the next commit, so a build's thousand
+    // writes pay a few fsyncs, not a thousand taken in turn through the lock. the first write here
+    // runs until four more are waiting, so the four must commit together; one of them fails after
+    // writing, and only its own row is gone.
+    #[test]
+    fn queued_writes_share_a_commit_and_a_failing_one_takes_only_its_own() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let path = |name: &str| {
+            shikumi_derivation::StorePath::from_base_name(&format!(
+                "0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}"
+            ))
+            .unwrap()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (entered, running) = std::sync::mpsc::channel();
+        let (release, go) = std::sync::mpsc::channel::<()>();
+        let results = runtime.block_on(async {
+            let first = {
+                let (database, first) = (database.clone(), path("first"));
+                tokio::spawn(async move {
+                    database
+                        .write_blocking(move |write| {
+                            entered.send(()).unwrap();
+                            go.recv().unwrap();
+                            write.touch_warm(&[first], 1)
+                        })
+                        .await
+                })
+            };
+            tokio::task::spawn_blocking(move || running.recv().unwrap())
+                .await
+                .unwrap();
+            let mut queued = Vec::new();
+            for name in ["b", "c", "d", "e"] {
+                let (database, row) = (database.clone(), path(name));
+                let fails = name == "c";
+                queued.push(tokio::spawn(async move {
+                    database
+                        .write_blocking(move |write| {
+                            write.touch_warm(&[row], 1)?;
+                            if fails {
+                                return Err(StateError::Cancelled);
+                            }
+                            Ok(())
+                        })
+                        .await
+                }));
+            }
+            while database
+                .inner
+                .committer
+                .probe
+                .waiting
+                .load(Ordering::SeqCst)
+                < 4
+            {
+                tokio::task::yield_now().await;
+            }
+            release.send(()).unwrap();
+            first.await.unwrap().unwrap();
+            let mut results = Vec::new();
+            for task in queued {
+                results.push(task.await.unwrap());
+            }
+            results
+        });
+        assert!(results[0].is_ok() && results[2].is_ok() && results[3].is_ok());
+        assert!(matches!(results[1], Err(StateError::Cancelled)));
+        let commits = database
+            .inner
+            .committer
+            .probe
+            .commits
+            .load(Ordering::SeqCst);
+        assert_eq!(
+            commits, 2,
+            "the first write and four queued behind it took {commits} commits"
+        );
+        let warm: Vec<String> = database
+            .read(|read| read.warm_paths())
+            .unwrap()
+            .iter()
+            .map(|path| path.store_name().as_str().to_owned())
+            .collect();
+        assert_eq!(warm, ["b", "d", "e", "first"]);
+    }
+
+    // the last handle can go on a runtime's worker, after Ctrl-C with writes still queued, and
+    // the committer drains them before it ends, each commit waiting for the disk. the drop
+    // mustn't hold that worker for the drain, and the drain still has to finish before the
+    // runtime does: here the write in the queue is held until well after the drop.
+    #[test]
+    fn dropping_the_last_handle_on_a_runtime_neither_waits_for_the_drain_nor_loses_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.sqlite");
+        let database = Database::open(&path).unwrap();
+        let row = shikumi_derivation::StorePath::from_base_name(COUNTER).unwrap();
+        let (entered, running) = std::sync::mpsc::channel();
+        let (release, go) = std::sync::mpsc::channel::<()>();
+        // a release that comes anyway, so a drop that waits for the drain shows as slow rather
+        // than waiting forever.
+        let (finished, done) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn({
+            let release = release.clone();
+            move || {
+                let _ = done.recv_timeout(Duration::from_secs(2));
+                let _ = release.send(());
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let dropped_in = runtime.block_on(async move {
+            let queued = tokio::spawn({
+                let database = database.clone();
+                async move {
+                    database
+                        .write_blocking(move |write| {
+                            entered.send(()).unwrap();
+                            go.recv().unwrap();
+                            write.touch_warm(&[row], 1)
+                        })
+                        .await
+                }
+            });
+            tokio::task::spawn_blocking(move || running.recv().unwrap())
+                .await
+                .unwrap();
+            // the caller gives up on its answer, which leaves the write queued and the handle
+            // below the last one.
+            queued.abort();
+            let _ = queued.await;
+            let started = Instant::now();
+            drop(database);
+            started.elapsed()
+        });
+        let _ = finished.send(());
+        let _ = release.send(());
+        drop(runtime);
+        watchdog.join().unwrap();
+        assert!(
+            dropped_in < Duration::from_secs(1),
+            "dropping the last handle held the runtime's thread for {dropped_in:?} while the queue drained"
+        );
+        // the drain runs on after the drop, on the committer's own thread.
+        let reopened = Database::open(&path).unwrap();
+        let drained = (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            reopened.read(|read| read.warm_paths()).unwrap().len() == 1
+        });
+        assert!(
+            drained,
+            "the queued write was lost when its database was dropped"
+        );
+    }
+
     // what every write promises its callers, such as a refused provenance batch: a failure
     // anywhere in it commits nothing it did before failing.
     #[test]
@@ -472,7 +709,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
         let path = shikumi_derivation::StorePath::from_base_name(COUNTER).unwrap();
-        let failed = database.write(|write| {
+        let failed = database.write(move |write| {
             write.touch_warm(std::slice::from_ref(&path), 5)?;
             Err::<(), _>(StateError::Cancelled)
         });

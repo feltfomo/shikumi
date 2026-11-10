@@ -41,6 +41,15 @@ pub enum StateError {
     NoStateDirectory,
     /// the runtime shut down before a blocking transaction could run.
     Cancelled,
+    /// the transaction a write was grouped into failed as a whole, so nothing in it committed.
+    Group {
+        path: PathBuf,
+        detail: String,
+    },
+    /// the committer stopped before it answered a write, which may or may not have committed.
+    Stopped {
+        path: PathBuf,
+    },
 }
 
 impl fmt::Display for StateError {
@@ -87,6 +96,16 @@ impl fmt::Display for StateError {
             Self::Cancelled => {
                 f.write_str("the runtime shut down before a state transaction could run")
             }
+            Self::Group { path, detail } => write!(
+                f,
+                "the state database at {} failed the transaction this write was grouped into, so none of it committed: {detail}",
+                path.display()
+            ),
+            Self::Stopped { path } => write!(
+                f,
+                "the state database at {} stopped committing before it answered this write, which may or may not have committed",
+                path.display()
+            ),
         }
     }
 }

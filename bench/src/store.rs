@@ -17,18 +17,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use shikumi_contract::{Identifier, Text};
 use shikumi_derivation::{NarNode, References, SourceAddress, StoreDir, StorePath};
 use shikumi_outputs::{Generations, add_manifest, root_manifest};
+use shikumi_trace::{Trace, monotonic_ns, unix_ms};
 use shikumi_transport::{CliStore, Endpoint, SourceNar, StoreTransport, Trust, WorkerStore};
 
-use crate::contract::{Identifier, Sha256, Text};
 use crate::fixture::overhead::{Shape, UnitGraph};
-use crate::measure::{machine_cpu, monotonic_ns, unix_ms};
+use crate::measure::machine_cpu;
 use crate::record::{
     Candidate, Cpu, CpuScope, Fixture, Machine, Mechanism, NixEnvironment, NixImplementation,
     Outcome, Record, RecordParts, Scenario, Transport,
 };
-use crate::steps::{Step, Timeline};
+use crate::steps::{self, Step};
 
 /// the file that declares this machine's store disposable. only the measurement VM has it.
 pub const DISPOSABLE: &str = "/etc/shikumi/disposable-store";
@@ -258,13 +259,12 @@ pub async fn populate(session: &Session, target: u64, batch: NonZeroU32) -> Resu
 }
 
 /// the fixture whose unit count names the paths a collection adds and decides.
-fn fixture(units: NonZeroU32) -> Result<Fixture, String> {
-    Ok(Fixture::Overhead {
+fn fixture(units: NonZeroU32) -> Fixture {
+    Fixture::Overhead {
         shape: Shape::Wide,
         units,
-        digest: Sha256::try_from(UnitGraph::generate(Shape::Wide, units).digest().to_string())
-            .map_err(|e| e.to_string())?,
-    })
+        digest: UnitGraph::generate(Shape::Wide, units).digest(),
+    }
 }
 
 /// measures `iterations` collections and hands each record to `write` as it's made.
@@ -279,7 +279,7 @@ pub async fn collect(
         .await
         .map_err(|e| format!("finding the Nix on the PATH: {e}"))?;
     let settings = crate::nix::settings()?;
-    let fixture = fixture(collection.units)?;
+    let fixture = fixture(collection.units);
     let count = u64::from(collection.units.get());
     for iteration in 0..collection.iterations {
         // whatever earlier iterations or runs left unrooted goes first, unmeasured, so the
@@ -315,14 +315,14 @@ pub async fn collect(
         let started_at_unix_ms = unix_ms();
         let (user_before, system_before) = machine_cpu().map_err(|e| e.to_string())?;
         let start_ns = monotonic_ns();
-        let timeline = Timeline::starting_at(start_ns);
-        timeline.time(Step::GarbageCollection, || match collection.freeing {
+        let trace = Trace::starting_at(start_ns);
+        trace.time(Step::GarbageCollection, || match collection.freeing {
             Freeing::Collect => nix_store_gc(),
             Freeing::Delete { .. } | Freeing::DeleteOne => nix_store_delete(&dir, &named),
         })?;
         let wall_time_ns = monotonic_ns() - start_ns;
         let (user_after, system_after) = machine_cpu().map_err(|e| e.to_string())?;
-        let steps = timeline.finish().map_err(|e| e.to_string())?;
+        let steps = steps::of(trace).map_err(|e| e.to_string())?;
 
         let store = connect(session).await?;
         let checked: Vec<StorePath> = all
@@ -452,13 +452,13 @@ async fn write_generations<T: StoreTransport>(
         let start = (build * stride).min(all.len() - window);
         let live: BTreeSet<StorePath> = all[start..start + window].iter().cloned().collect();
         if collection.unrooted {
-            let (top, _hold) = add_manifest(store, dir, live.clone())
+            let top = add_manifest(store, dir, live.clone(), &T::Hold::default())
                 .await
                 .map_err(|e| format!("writing root generation {build}: {e}"))?;
             tops.insert(top.path().clone());
         } else {
             let generation = generations
-                .write(store, dir, live.clone())
+                .write(store, dir, live.clone(), &T::Hold::default())
                 .await
                 .map_err(|e| format!("writing root generation {build}: {e}"))?;
             tops.extend(target(&generation.link)?);

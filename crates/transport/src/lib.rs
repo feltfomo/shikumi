@@ -31,22 +31,13 @@ use std::path::PathBuf;
 use shikumi_derivation::{OutputName, Sha256, SourceAddress, StoreDerivation, StorePath};
 use tokio::io::AsyncRead;
 
-pub use cli::{CliStore, Family, Implementation};
+pub use cli::{CliHold, CliStore, Family, Implementation};
 pub use error::TransportError;
 pub use links::{is_temporary, make_links};
 #[cfg(feature = "memory")]
-pub use memory::MemoryStore;
-pub use worker::{Endpoint, WorkerStore};
-
-/// whether the daemon treats this client as trusted. Shikumi is built to work untrusted, and the
-/// conformance harness proves it runs that way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Trust {
-    Trusted,
-    Untrusted,
-    /// the daemon didn't say, which older protocol versions don't.
-    Unknown,
-}
+pub use memory::{MemoryHold, MemoryStore, Operation, Pause};
+pub use shikumi_contract::Trust;
+pub use worker::{Endpoint, WorkerHold, WorkerStore};
 
 /// some outputs of a derivation already in the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,33 +78,6 @@ impl fmt::Debug for SourceNar {
     }
 }
 
-/// paths kept from garbage collection for as long as this lives, whoever collects meanwhile: a
-/// daemon's temporary roots on a connection kept open for them, or a transport's own roots. a
-/// path a hold found valid stays valid until it's dropped, so whatever a caller decided from that
-/// answer, reusing the path or naming it in something it adds or roots, still holds when it acts.
-pub struct Hold {
-    _held: Option<Box<dyn std::any::Any + Send>>,
-}
-
-impl Hold {
-    pub(crate) fn new(held: impl std::any::Any + Send) -> Self {
-        Self {
-            _held: Some(Box::new(held)),
-        }
-    }
-
-    /// a hold on nothing, for a caller that has no paths to hold.
-    pub fn none() -> Self {
-        Self { _held: None }
-    }
-}
-
-impl fmt::Debug for Hold {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Hold").finish_non_exhaustive()
-    }
-}
-
 /// a garbage collector root: `link` is made a symlink to `path` and registered with the daemon as
 /// an indirect root, so `path` and its closure stay alive while the link does. removing the link
 /// lets the next collection take them.
@@ -124,6 +88,18 @@ pub struct GcRoot {
 }
 
 pub trait StoreTransport {
+    /// paths kept from garbage collection for as long as this lives, whoever collects meanwhile: a
+    /// daemon's temporary roots on a connection kept open for them, or a transport's own roots. a
+    /// path a hold found valid stays valid until it's dropped, so whatever a caller decided from
+    /// that answer, reusing the path or naming it in something it adds or roots, still holds when
+    /// it acts.
+    ///
+    /// a hold starts empty and grows with every [`StoreTransport::hold`] call made on it, from any
+    /// number of tasks at once: what it keeps is opened on the first call and reused after, so a
+    /// build that checks paths at many points pays for one hold, not one per check. it's the
+    /// transport's own type, so only the transport that opened a hold can grow it.
+    type Hold: Default + fmt::Debug + Send + Sync;
+
     fn trust(&self) -> impl Future<Output = Result<Trust, TransportError>> + Send;
 
     /// writes each `.drv` and returns the path the daemon registered for it, in input order. a
@@ -149,15 +125,16 @@ pub trait StoreTransport {
         targets: &[BuildTarget],
     ) -> impl Future<Output = Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError>> + Send;
 
-    /// holds `paths` from garbage collection, then says which of them are valid. the order is
-    /// what makes the answer safe to act on: a collection already running sees the hold before
-    /// the check, so a path found valid stays valid until the hold is dropped. a path that isn't
-    /// valid yet is held once it's added. use this, not [`StoreTransport::query_valid`], wherever
-    /// the answer decides what's reused, named or rooted.
+    /// adds `paths` to `hold`, then says which of them are valid. the order is what makes the
+    /// answer safe to act on: a collection already running sees the hold before the check, so a
+    /// path found valid stays valid until the hold is dropped. a path that isn't valid yet is held
+    /// once it's added. use this, not [`StoreTransport::query_valid`], wherever the answer decides
+    /// what's reused, named or rooted.
     fn hold(
         &self,
+        hold: &Self::Hold,
         paths: &[StorePath],
-    ) -> impl Future<Output = Result<(Hold, BTreeSet<StorePath>), TransportError>> + Send;
+    ) -> impl Future<Output = Result<BTreeSet<StorePath>, TransportError>> + Send;
 
     /// the subset of `paths` that's valid. nothing keeps them valid after the answer; see
     /// [`StoreTransport::hold`].

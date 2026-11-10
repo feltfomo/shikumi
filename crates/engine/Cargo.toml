@@ -1,0 +1,31 @@
+[package]
+name = "shikumi-engine"
+version = "0.1.0"
+description = "The build engine: a plan's units scheduled as dataflow and run by either executor"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+shikumi-action.workspace = true
+shikumi-derivation.workspace = true
+shikumi-outputs.workspace = true
+shikumi-parallel.workspace = true
+shikumi-sandbox.workspace = true
+shikumi-state.workspace = true
+shikumi-trace.workspace = true
+shikumi-transport.workspace = true
+# Ctrl-C, which stops a build by dropping it.
+tokio = { workspace = true, features = ["signal"] }
+
+[dev-dependencies]
+shikumi-testing.workspace = true
+libc.workspace = true
+shikumi-transport = { workspace = true, features = ["memory"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["signal", "time"] }
+
+[lints]
+workspace = true

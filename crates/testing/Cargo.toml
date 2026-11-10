@@ -1,0 +1,15 @@
+[package]
+name = "shikumi-testing"
+version = "0.1.0"
+description = "What Shikumi's tests share: the test program, a runtime and a check that processes are gone"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["time"] }
+
+[lints]
+workspace = true

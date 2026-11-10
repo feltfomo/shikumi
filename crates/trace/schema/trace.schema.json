@@ -1,0 +1,302 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Shikumi build trace line",
+  "description": "one line of a trace.",
+  "oneOf": [
+    {
+      "description": "the first line, and only the first.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "header"
+        },
+        "schema_version": {
+          "$ref": "#/$defs/Version1"
+        },
+        "started_at_unix_ms": {
+          "description": "when the trace started, in milliseconds since the Unix epoch.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "schema_version",
+        "started_at_unix_ms"
+      ]
+    },
+    {
+      "description": "one run of one step.",
+      "type": "object",
+      "properties": {
+        "end_ns": {
+          "description": "when the run ended, in nanoseconds after the trace started.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string",
+          "const": "span"
+        },
+        "start_ns": {
+          "description": "when the run started, in nanoseconds after the trace started.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "step": {
+          "$ref": "#/$defs/Step"
+        },
+        "unit": {
+          "description": "the unit the run was for; null for a step that serves the whole build.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "end_ns",
+        "kind",
+        "start_ns",
+        "step",
+        "unit"
+      ]
+    },
+    {
+      "description": "what happened to one unit.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "unit"
+        },
+        "outcome": {
+          "$ref": "#/$defs/Outcome"
+        },
+        "unit": {
+          "$ref": "#/$defs/Text"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "outcome",
+        "unit"
+      ]
+    }
+  ],
+  "$defs": {
+    "Executor": {
+      "description": "which executor ran a unit. a backend never sees this; the trace does, so a profile can tell\nthe two apart.",
+      "oneOf": [
+        {
+          "description": "Shikumi ran the unit's program in its own sandbox and added the output by content.",
+          "type": "string",
+          "const": "owned-sandbox"
+        },
+        {
+          "description": "the daemon built the unit's derivation in its sandbox.",
+          "type": "string",
+          "const": "derivation"
+        }
+      ]
+    },
+    "Outcome": {
+      "description": "what a build did with one unit.",
+      "oneOf": [
+        {
+          "description": "an executor ran the unit and its output was added.",
+          "type": "object",
+          "properties": {
+            "executor": {
+              "$ref": "#/$defs/Executor"
+            },
+            "kind": {
+              "type": "string",
+              "const": "ran"
+            },
+            "provenance": {
+              "$ref": "#/$defs/Provenance"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "executor",
+            "provenance"
+          ]
+        },
+        {
+          "description": "the action index named an output the store still held, so nothing ran.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "reused"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "an executor ran the unit and it failed.",
+          "type": "object",
+          "properties": {
+            "executor": {
+              "$ref": "#/$defs/Executor"
+            },
+            "kind": {
+              "type": "string",
+              "const": "failed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "executor"
+          ]
+        }
+      ]
+    },
+    "Provenance": {
+      "description": "whether a sandboxed derivation produced an output from its declared inputs. the state database\nrecords it per output and the build trace reports it per unit, both from this one definition.",
+      "oneOf": [
+        {
+          "description": "a sandboxed derivation produced it from its declared inputs.",
+          "type": "string",
+          "const": "built"
+        },
+        {
+          "description": "Shikumi produced or reused it some other way, such as in its own sandbox, or a derivation\nbuilt it from an asserted input. it stays local until a sandboxed build confirms it.",
+          "type": "string",
+          "const": "asserted"
+        }
+      ]
+    },
+    "Step": {
+      "description": "a kind of step a build pays for. each is its own span in a trace and its own bucket in\na record, so a cost the product pays can't hide inside another step or outside the\ntimer.",
+      "oneOf": [
+        {
+          "description": "reading and writing the executor's own record of each unit's source and output, which a\nno-op and an edit start from.",
+          "type": "string",
+          "const": "state"
+        },
+        {
+          "description": "opening the executor's connections to the store, which every command pays again.",
+          "type": "string",
+          "const": "connect"
+        },
+        {
+          "description": "evaluating Nix expressions, where a build has any to evaluate.",
+          "type": "string",
+          "const": "evaluation"
+        },
+        {
+          "description": "finding which unit sources changed: stats, reads and NAR hashing of the working tree.",
+          "type": "string",
+          "const": "source-scan"
+        },
+        {
+          "description": "adding changed unit sources to the store as content-addressed paths.",
+          "type": "string",
+          "const": "source-add"
+        },
+        {
+          "description": "asking the store which paths are already valid.",
+          "type": "string",
+          "const": "validity-query"
+        },
+        {
+          "description": "holding paths from garbage collection and asking which are valid, where the answer decides\nwhat's reused, named or rooted.",
+          "type": "string",
+          "const": "hold"
+        },
+        {
+          "description": "computing `.drv` contents and paths in memory.",
+          "type": "string",
+          "const": "drv-synthesis"
+        },
+        {
+          "description": "sending `.drv` files to the store.",
+          "type": "string",
+          "const": "drv-write"
+        },
+        {
+          "description": "a build request to the daemon, from send to reply: its sandbox setup and the builder\nitself are inside, because the daemon reports neither apart.",
+          "type": "string",
+          "const": "build"
+        },
+        {
+          "description": "re-adding built outputs at the content-addressed path their bytes give.",
+          "type": "string",
+          "const": "readdress"
+        },
+        {
+          "description": "adding outputs an executor produced itself to the store by content.",
+          "type": "string",
+          "const": "output-add"
+        },
+        {
+          "description": "writing the root manifest and registering its root.",
+          "type": "string",
+          "const": "rooting"
+        },
+        {
+          "description": "creating the process a unit runs in, up to the point its sandbox setup starts.",
+          "type": "string",
+          "const": "process-start"
+        },
+        {
+          "description": "setting up a sandbox the executor owns: namespaces, mounts and identity maps.",
+          "type": "string",
+          "const": "sandbox-setup"
+        },
+        {
+          "description": "running a compiler or a unit's builder, from exec to exit.",
+          "type": "string",
+          "const": "compile"
+        },
+        {
+          "description": "running a linker, from exec to exit.",
+          "type": "string",
+          "const": "link"
+        },
+        {
+          "description": "a unit's warm incremental state outside the compile: recording the session it starts\nfrom, counting what rustc reused, and canonicalizing the rlib an incremental build writes.",
+          "type": "string",
+          "const": "incremental-state"
+        },
+        {
+          "description": "fetching paths from a binary cache into the store.",
+          "type": "string",
+          "const": "substitution"
+        },
+        {
+          "description": "the daemon's garbage collection.",
+          "type": "string",
+          "const": "garbage-collection"
+        }
+      ]
+    },
+    "Text": {
+      "description": "non-blank text.",
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "Version1": {
+      "const": 1
+    }
+  }
+}

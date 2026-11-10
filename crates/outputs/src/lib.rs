@@ -7,6 +7,6 @@ mod readdress;
 mod roots;
 mod warm;
 
-pub use readdress::{ReaddressError, Readdressed, output_address, readdress};
+pub use readdress::{ReaddressError, Readdressed, output_address, readdress, readdress_with};
 pub use roots::{FANOUT, Generation, Generations, add_manifest, root_manifest};
 pub use warm::{EvictionError, Refreshed, WarmManifest};

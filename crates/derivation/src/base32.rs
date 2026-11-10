@@ -25,8 +25,20 @@ pub(crate) fn encode(bytes: &[u8]) -> String {
     out
 }
 
+/// whether each byte is a digit of [`ALPHABET`], by the byte's value, so a scan over a whole NAR
+/// tests a byte with one load.
+const DIGITS: [bool; 256] = {
+    let mut digits = [false; 256];
+    let mut i = 0;
+    while i < ALPHABET.len() {
+        digits[ALPHABET[i] as usize] = true;
+        i += 1;
+    }
+    digits
+};
+
 pub(crate) fn is_digit(c: u8) -> bool {
-    ALPHABET.contains(&c)
+    DIGITS[usize::from(c)]
 }
 
 #[cfg(test)]

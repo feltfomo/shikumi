@@ -41,12 +41,13 @@ pub(crate) async fn run<T: StoreTransport>(
     salt: &Salt,
     report: &mut Report,
 ) -> Result<(), HarnessError> {
-    let trust = match store.trust().await? {
-        Trust::Trusted => "trusted",
-        Trust::Untrusted => "untrusted",
-        Trust::Unknown => "unknown",
-    };
-    report.push("untrusted", "client trust", "untrusted", trust);
+    let trust = store.trust().await?;
+    report.push(
+        "untrusted",
+        "client trust",
+        format!("{:?}", Trust::Untrusted),
+        format!("{trust:?}"),
+    );
 
     let mut sources = sources(dir, salt)?;
     // dependents come first, so the transport has to order the batch itself. the NAR bytes move
@@ -183,7 +184,7 @@ pub(crate) async fn run<T: StoreTransport>(
     for ((case, name, _, contents), info) in outputs.iter().zip(&infos) {
         let expected = NarNode::regular(false, contents.to_vec()).to_nar()?.hash;
         report.push(
-            case,
+            *case,
             format!("output {name} nar hash"),
             expected.to_hex(),
             info.nar_hash.to_hex(),
@@ -469,7 +470,14 @@ fn derivations(
     let mut drv = ia("self-reference", &["out"])?;
     drv.arg("-c").arg("echo $out > $out");
     let self_ref = dir.synthesize(drv)?;
-    let self_contents = format!("{}\n", dir.display(self_ref.output("out").expect("out")));
+    let self_contents = format!(
+        "{}\n",
+        dir.display(
+            self_ref
+                .output("out")
+                .expect("the derivation was made with an `out` output")
+        )
+    );
 
     // a fixed output's inputs reach its `.drv` path but not its output path or its hash modulo.
     let mut drv = fixed(

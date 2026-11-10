@@ -10,10 +10,17 @@ repository.workspace = true
 
 [dependencies]
 clap.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shikumi-action.workspace = true
+shikumi-bench.workspace = true
 shikumi-derivation.workspace = true
+shikumi-engine.workspace = true
 shikumi-outputs.workspace = true
 shikumi-push.workspace = true
 shikumi-state.workspace = true
+shikumi-trace.workspace = true
 shikumi-transport = { workspace = true, features = ["trust-probes"] }
 tokio = { workspace = true, features = ["time"] }
 

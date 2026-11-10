@@ -30,6 +30,13 @@ const MIGRATIONS: &[&str] = &[
         last_used_ms INTEGER NOT NULL
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX warm_by_last_use ON warm (last_used_ms);",
+    // the output family an output was produced in, which confirmation has to match, and the
+    // action index: which output each unit's derivation gave. older rows have no family.
+    "ALTER TABLE outputs ADD COLUMN family TEXT CHECK (family IS NULL OR length(family) > 0);
+    CREATE TABLE actions (
+        derivation TEXT PRIMARY KEY NOT NULL,
+        output TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID;",
 ];
 
 /// the schema version this build of Shikumi writes.
@@ -93,7 +100,7 @@ mod tests {
     use shikumi_derivation::{Sha256, StorePath};
 
     use super::*;
-    use crate::{Database, OutputRecord, Provenance, Redistribution};
+    use crate::{Database, Facts, Family, OutputRecord, Provenance, Redistribution};
 
     /// a database at schema version 1, as the first release of the schema wrote it, holding one
     /// asserted and one built output. it's tracked, never regenerated: a test that rebuilt it
@@ -131,29 +138,56 @@ mod tests {
             found[&asserted],
             OutputRecord {
                 path: asserted.clone(),
-                provenance: Provenance::Asserted,
-                nar_hash: Sha256::from_bytes([1; 32]),
-                redistribution: Redistribution::Allowed,
+                facts: Facts {
+                    provenance: Provenance::Asserted,
+                    nar_hash: Sha256::from_bytes([1; 32]),
+                    redistribution: Redistribution::Allowed,
+                    family: None,
+                },
             }
         );
-        assert_eq!(found[&built].provenance, Provenance::Built);
-        assert_eq!(found[&built].redistribution, Redistribution::Allowed);
+        assert_eq!(found[&built].facts.provenance, Provenance::Built);
+        assert_eq!(found[&built].facts.redistribution, Redistribution::Allowed);
 
         // what version 2 added works on the migrated file: the mark and the warm table.
         database
-            .write(|write| {
-                write.record_outputs(&[OutputRecord {
-                    redistribution: Redistribution::Forbidden,
-                    ..found[&built].clone()
-                }])?;
-                write.touch_warm(std::slice::from_ref(&built), 10)
+            .write({
+                let mut marked = found[&built].clone();
+                marked.facts.redistribution = Redistribution::Forbidden;
+                let built = built.clone();
+                move |write| {
+                    write.record_outputs(&[marked])?;
+                    write.touch_warm(std::slice::from_ref(&built), 10)
+                }
             })
             .unwrap();
         let (marked, warm) = database
             .read(|read| Ok((read.outputs(std::slice::from_ref(&built))?, read.warm()?)))
             .unwrap();
-        assert_eq!(marked[&built].redistribution, Redistribution::Forbidden);
-        assert_eq!(warm, vec![(built, 10)]);
+        assert_eq!(
+            marked[&built].facts.redistribution,
+            Redistribution::Forbidden
+        );
+        assert_eq!(warm, vec![(built.clone(), 10)]);
+
+        // and what version 3 added: a family on an older row, and the action index.
+        let drv = path("2mdqa9w1p6cmli6976v4wi0sw9r4p5pr-unit.drv");
+        database
+            .write({
+                let (drv, asserted) = (drv.clone(), asserted.clone());
+                move |write| {
+                    write.record_actions(&[(drv, asserted.clone())])?;
+                    write.confirm(
+                        &Family::new("opt0").unwrap(),
+                        &[(asserted, Sha256::from_bytes([1; 32]))],
+                    )
+                }
+            })
+            .unwrap();
+        let actions = database
+            .read(|read| read.actions(std::slice::from_ref(&drv)))
+            .unwrap();
+        assert_eq!(actions[&drv], asserted);
         let connection = Connection::open(&copy).unwrap();
         assert_eq!(version(&connection, &copy).unwrap(), VERSION);
     }

@@ -34,6 +34,16 @@ impl OutputName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// the string a derivation names this output's path with before it's known, which the
+    /// daemon replaces with the real path in the builder's arguments and environment as the build
+    /// starts: what `builtins.placeholder` gives. it's `/` and the base-32 sha256 of
+    /// `nix-output:<name>` (`hashPlaceholder` in CppNix 2.35.3 `src/libstore/derivations.cc`,
+    /// and in Lix 2.95.4 and 2.96.0 `lix/libstore/derivations.cc`).
+    pub fn placeholder(&self) -> String {
+        let hash = Sha256::digest(format!("nix-output:{}", self.0).as_bytes());
+        format!("/{}", hash.to_base32())
+    }
 }
 
 /// ordering and equality are the string's, so a map keyed by output name is looked up by `&str`.
@@ -581,6 +591,16 @@ mod tests {
         );
         drv.arg("-c").arg("echo hello > $out");
         drv
+    }
+
+    // what `builtins.placeholder "out"` evaluates to on every implementation: a different string
+    // reaches the builder unreplaced, and the output lands nowhere the builder expects.
+    #[test]
+    fn the_out_placeholder_is_the_one_nix_replaces() {
+        assert_eq!(
+            OutputName::new("out").unwrap().placeholder(),
+            "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9"
+        );
     }
 
     // `nix derivation add --dry-run` of the same derivation on Lix 2.95.4. a change to either path

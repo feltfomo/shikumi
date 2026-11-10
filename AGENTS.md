@@ -58,7 +58,9 @@ output for the current system:
   `conformance-lix-2-96`: one NixOS VM test per Nix implementation, defined in `nix/conformance.nix`.
   Inside each VM an untrusted user runs `shikumi-conformance` three times, through the CLI, the daemon
   socket and `ssh-ng`, comparing every store path Shikumi computes, and what early cutoff and roots do
-  with them, with what that VM's daemon registers and reports. Each run ends by collecting garbage in
+  with them, with what that VM's daemon registers and reports. The runs also build the same actions
+  through both of the engine's executors and compare their outputs, and check confirmation, the
+  sandbox's fallback and Ctrl-C. Each run ends by collecting garbage in
   the VM's store. These checks exist only on Linux, and they
   need KVM: without `/dev/kvm` and the `kvm` system feature the builder refuses them. Each boots a VM
   and builds its Nix if the cache lacks it; Determinate Nix is built from source.

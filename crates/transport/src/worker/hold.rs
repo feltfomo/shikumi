@@ -1,0 +1,217 @@
+//! a worker hold: the daemon's temporary roots on a connection of the hold's own. every task that
+//! grows the hold queues its paths, and whichever finds the connection free takes it, sends what
+//! every queued task asked for as one request, and hands each task its part of the answer, so no
+//! lock is held while the daemon answers.
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+use shikumi_derivation::{StoreDir, StorePath};
+use tokio::sync::{OnceCell, oneshot};
+
+use super::connection::Connection;
+use super::exchange;
+use super::wire::op;
+use crate::TransportError;
+
+/// a [`crate::WorkerStore`]'s hold. its connection opens on the first call that grows it, and the
+/// daemon drops its temporary roots when the hold is dropped and the connection closes: each
+/// connection is a daemon process of its own, whose temporary roots file goes with its store
+/// (`LocalStore::~LocalStore` in CppNix 2.35.3 `src/libstore/local-store.cc`, and in Lix 2.95.4
+/// and 2.96.0 `lix/libstore/local-store.cc`).
+#[derive(Default)]
+pub struct WorkerHold {
+    held: OnceCell<Held>,
+}
+
+impl std::fmt::Debug for WorkerHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerHold")
+            .field("open", &self.held.initialized())
+            .finish_non_exhaustive()
+    }
+}
+
+struct Held {
+    state: Mutex<State>,
+}
+
+struct State {
+    /// the connection, when no task is using it.
+    connection: Option<Connection>,
+    /// what tasks have asked for and nobody has sent yet.
+    queue: Vec<Asked>,
+    /// a request stopped part way through, by an error or by its task being dropped, and left the
+    /// connection mid-reply. its temporary roots stay until the hold goes, but nothing more can be
+    /// sent on it.
+    broken: bool,
+}
+
+struct Asked {
+    paths: Vec<StorePath>,
+    answer: oneshot::Sender<Result<BTreeSet<StorePath>, String>>,
+}
+
+impl WorkerHold {
+    /// adds `paths` to the hold and returns which are valid, opening the hold's connection with
+    /// `open` if this is its first call.
+    pub(super) async fn grow(
+        &self,
+        dir: &StoreDir,
+        paths: &[StorePath],
+        open: impl Future<Output = Result<Connection, TransportError>>,
+        endpoint: impl std::fmt::Display,
+    ) -> Result<BTreeSet<StorePath>, TransportError> {
+        let held = self
+            .held
+            .get_or_try_init(|| async {
+                Ok::<_, TransportError>(Held {
+                    state: Mutex::new(State {
+                        connection: Some(open.await?),
+                        queue: Vec::new(),
+                        broken: false,
+                    }),
+                })
+            })
+            .await?;
+        let broken = || {
+            TransportError::Unsupported(format!(
+                "a hold on {endpoint} stopped part way through an earlier call, so its connection can't be read again"
+            ))
+        };
+        let (answer, answered) = oneshot::channel();
+        let free = {
+            let mut state = held.lock();
+            if state.broken {
+                return Err(broken());
+            }
+            state.queue.push(Asked {
+                paths: paths.to_vec(),
+                answer,
+            });
+            state.connection.take()
+        };
+        if let Some(connection) = free {
+            let mut sending = Sending {
+                held,
+                connection: Some(connection),
+            };
+            sending.send_queued(dir).await;
+        }
+        match answered.await {
+            Ok(answer) => answer.map_err(TransportError::Unsupported),
+            // the task sending this request was dropped part way, which broke the connection.
+            Err(_) => Err(broken()),
+        }
+    }
+}
+
+impl Held {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().expect("no panic holds a hold's state")
+    }
+}
+
+/// a task's turn with the connection. dropped part way through a request, it marks the hold
+/// broken and drops every queued request, whose tasks then fail rather than wait.
+struct Sending<'a> {
+    held: &'a Held,
+    connection: Option<Connection>,
+}
+
+impl Sending<'_> {
+    /// sends everything queued, a batch at a time, until the queue is empty, then puts the
+    /// connection back.
+    async fn send_queued(&mut self, dir: &StoreDir) {
+        loop {
+            let batch = {
+                let mut state = self.held.lock();
+                if state.queue.is_empty() {
+                    state.connection = self.connection.take();
+                    return;
+                }
+                std::mem::take(&mut state.queue)
+            };
+            let paths: Vec<StorePath> = batch
+                .iter()
+                .flat_map(|asked| asked.paths.iter().cloned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let connection = self
+                .connection
+                .as_mut()
+                .expect("a turn holds the connection");
+            match request(connection, dir, &paths).await {
+                Ok(valid) => {
+                    for asked in batch {
+                        let mine = asked
+                            .paths
+                            .iter()
+                            .filter(|path| valid.contains(*path))
+                            .cloned()
+                            .collect();
+                        // a task that stopped waiting has nothing left to tell.
+                        let _ = asked.answer.send(Ok(mine));
+                    }
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    for asked in batch {
+                        let _ = asked.answer.send(Err(message.clone()));
+                    }
+                    // what's left of the reply is still on the stream; drop marks it broken.
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            let mut state = self.held.lock();
+            // kept open, so its temporary roots stay until the hold goes.
+            state.connection = Some(connection);
+            state.broken = true;
+            state.queue.clear();
+        }
+    }
+}
+
+/// a temporary root per path, then a validity query, on the hold's connection. a daemon that's
+/// collecting takes a new temporary root into the collection's live set before answering
+/// (`addTempRoot` in CppNix 2.35.3 `src/libstore/gc.cc`), so the validity answered after it is one
+/// the collection respects.
+async fn request(
+    connection: &mut Connection,
+    dir: &StoreDir,
+    paths: &[StorePath],
+) -> Result<BTreeSet<StorePath>, TransportError> {
+    let Connection { reader, writer, .. } = connection;
+    let write = async {
+        for path in paths {
+            writer
+                .message
+                .u64(op::ADD_TEMP_ROOT)
+                .string(&dir.display(path));
+            writer.send().await?;
+        }
+        writer
+            .message
+            .u64(op::QUERY_VALID_PATHS)
+            .paths(dir, paths.iter())
+            .u64(0);
+        writer.flush().await
+    };
+    let read = async {
+        for _ in paths {
+            reader.finish_work("add a temporary root").await?;
+            reader.decoder.u64().await?;
+        }
+        reader.finish_work("query validity").await?;
+        reader.decoder.paths::<BTreeSet<StorePath>>(dir).await
+    };
+    exchange(write, read).await
+}

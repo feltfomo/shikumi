@@ -61,12 +61,12 @@ shikumi-bench store gc --work-dir "$HOME/small" --units 2000 --builds 4 --keep 2
   --iterations 2 --out "$HOME/out/small.jsonl" --machine measure-control
 ```
 
-When you change a type in one of the harness's contracts, regenerate its tracked schema in the same
-change; a test fails until you do. [The Rust style guide](reference/rust-style.md#contracts) says how
-contract types are written.
+When you change a type in one of the harness's contracts or in the build trace, regenerate its
+tracked schema in the same change; a test fails until you do.
+[The Rust style guide](reference/rust-style.md#contracts) says how contract types are written.
 
 ```fish
-cargo run -q -p shikumi-bench -- schema --write bench/schema
+cargo run -q -p shikumi-bench -- schema --write .
 ```
 
 ## Tests

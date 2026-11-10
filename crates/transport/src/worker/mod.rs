@@ -1,19 +1,10 @@
 //! the store transport over the daemon's worker protocol, the one programmatic interface CppNix,
-//! Determinate Nix and Lix share, over a unix socket or `ssh-ng`.
-//!
-//! - validity and builds are one request for a whole batch. path info has no batched request, so
-//!   a batch's requests are written back to back on one connection while its replies are read,
-//!   and large batches are split across connections; no path waits for another's round trip.
-//! - `.drv` files and sources go to the daemon in one `AddMultipleToStore` stream, ordered so each
-//!   path's references arrive before it. each is content-addressed, so the daemon re-derives every
-//!   path from what it's sent and refuses one that doesn't reproduce.
-//! - a NAR comes back from `NarFromPath` as it's read, on a connection of its own.
-//!
-//! connections come from two pools of the same size: one for operations, one for NAR reads. an
-//! add whose sources are NARs read from this store holds one of each, and with one pool a batch of
-//! such adds could hold every slot while each waits for another.
+//! Determinate Nix and Lix share, over a unix socket or `ssh-ng`. it owns the two connection pools
+//! and how each batch maps onto requests; both are described in docs/explanation/architecture.md,
+//! under Store transport.
 
 mod connection;
+mod hold;
 #[cfg(feature = "trust-probes")]
 mod probes;
 mod wire;
@@ -34,29 +25,41 @@ use self::wire::{BuildResult, Encoder, op};
 use crate::jobs::{Graph, join_all};
 use crate::nar::{Lazy, Verified};
 use crate::{
-    BuildTarget, GcRoot, Hold, NarReader, PathInfo, SourceNar, StoreTransport, TransportError,
-    Trust,
+    BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, TransportError, Trust,
 };
 
 pub use self::connection::Endpoint;
+pub use self::hold::WorkerHold;
 
-/// the fewest paths worth a connection of their own. below this a split costs more in handshakes
-/// and daemon workers than the parallel replies save.
+/// the fewest paths worth a connection the pool already has open to itself. below this a split
+/// costs a daemon worker's turn more than the parallel replies save.
 const CHUNK: usize = 256;
+/// the fewest paths worth opening a connection for. a new connection costs a handshake, and on
+/// Lix a fresh daemon process, which is far more than the daemon spends answering an edit's few
+/// hundred paths, so a batch spreads over new connections only when it's this large.
+const FRESH: usize = 4096;
 /// how much of a NAR goes into one frame.
 const FRAME: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub struct WorkerStore {
     operations: Arc<Pool>,
+    /// NAR reads have a pool of their own: an add whose sources are NARs read from this store holds
+    /// one connection of each, and with one pool a batch of such adds could hold every connection
+    /// while each waits for another.
     nars: Arc<Pool>,
     hello: Hello,
 }
 
 impl WorkerStore {
-    /// opens one connection to learn the daemon's version and trust, and keeps it for the first
-    /// operation. at most `connections` operations and `connections` NAR reads run at once; more
-    /// wait for a slot. `store_dir` must be the daemon's store, since every path is computed
+    /// opens two connections for operations, one of which learns the daemon's version and trust,
+    /// and one for NAR reads, side by side, and keeps them for the first of each. a connection
+    /// opened only when first needed puts a handshake, and on a socket-activated daemon a process's
+    /// start, on the path of whatever needed it: of the first re-add for NAR reads, and for
+    /// operations of a build's first add, since the build's hold takes an operations connection
+    /// for good (see [`StoreTransport::hold`]). opened side by side they cost far less than one
+    /// after another. at most `connections` operations and `connections` NAR reads run at once;
+    /// more wait for a slot. `store_dir` must be the daemon's store, since every path is computed
     /// against it.
     pub async fn connect(
         endpoint: Endpoint,
@@ -64,8 +67,8 @@ impl WorkerStore {
         connections: NonZeroUsize,
     ) -> Result<Self, TransportError> {
         let operations = Arc::new(Pool::new(endpoint.clone(), store_dir.clone(), connections));
-        let hello = operations.greet().await?;
         let nars = Arc::new(Pool::new(endpoint, store_dir, connections));
+        let (hello, _, _) = tokio::try_join!(operations.greet(), operations.greet(), nars.greet())?;
         Ok(Self {
             operations,
             nars,
@@ -182,9 +185,10 @@ impl WorkerStore {
         Ok(())
     }
 
-    /// splits a batch of paths into at most one chunk per connection, each worth a connection, and
-    /// runs `operation` over every chunk at once, in this task. the chunks borrow the batch, so
-    /// no path is copied to cross a task boundary.
+    /// splits a batch of paths into chunks and runs `operation` over every chunk at once, in this
+    /// task. a chunk goes to a connection the pool has open when it holds [`CHUNK`] paths, and to
+    /// a new one only when it holds [`FRESH`], so a batch never pays a handshake it can't win
+    /// back. the chunks borrow the batch, so no path is copied to cross a task boundary.
     async fn fan_out<'a, T, F, O>(
         &self,
         paths: &'a [StorePath],
@@ -194,7 +198,10 @@ impl WorkerStore {
         F: Future<Output = Result<T, TransportError>>,
         O: Fn(&'a [StorePath]) -> F,
     {
-        let size = paths.len().div_ceil(self.operations.limit()).max(CHUNK);
+        let worth = (paths.len() / CHUNK)
+            .min(self.operations.idle().max(paths.len() / FRESH))
+            .clamp(1, self.operations.limit());
+        let size = paths.len().div_ceil(worth).max(1);
         join_all(paths.chunks(size).map(operation).collect()).await
     }
 
@@ -209,6 +216,8 @@ impl WorkerStore {
 }
 
 impl StoreTransport for WorkerStore {
+    type Hold = WorkerHold;
+
     async fn trust(&self) -> Result<Trust, TransportError> {
         Ok(self.hello.trust)
     }
@@ -302,44 +311,27 @@ impl StoreTransport for WorkerStore {
 
     /// a temporary root per path on a connection of the hold's own, then a validity query on the
     /// same connection. the daemon drops a connection's temporary roots when it closes, which is
-    /// when the hold is dropped. a daemon that's collecting takes a new temporary root into the
-    /// collection's live set before answering (`addTempRoot` in CppNix 2.35.3
-    /// `src/libstore/gc.cc`), so the validity answered after it is one the collection respects.
+    /// when the hold is dropped.
+    ///
+    /// the connection is opened by the hold's first call and kept for every later one; calls made
+    /// at once go to the daemon together, as one request. a call that stops part way, by an error
+    /// or by being dropped, leaves half a reply on it, so the hold refuses further calls; what it
+    /// already holds stays held.
     async fn hold(
         &self,
+        hold: &WorkerHold,
         paths: &[StorePath],
-    ) -> Result<(Hold, BTreeSet<StorePath>), TransportError> {
+    ) -> Result<BTreeSet<StorePath>, TransportError> {
         if paths.is_empty() {
-            return Ok((Hold::none(), BTreeSet::new()));
+            return Ok(BTreeSet::new());
         }
-        let dir = self.dir();
-        let mut connection = self.operations.open_unpooled().await?;
-        let Connection { reader, writer, .. } = &mut connection;
-        let write = async {
-            for path in paths {
-                writer
-                    .message
-                    .u64(op::ADD_TEMP_ROOT)
-                    .string(&dir.display(path));
-                writer.send().await?;
-            }
-            writer
-                .message
-                .u64(op::QUERY_VALID_PATHS)
-                .paths(dir, paths.iter())
-                .u64(0);
-            writer.flush().await
-        };
-        let read = async {
-            for _ in paths {
-                reader.finish_work("add a temporary root").await?;
-                reader.decoder.u64().await?;
-            }
-            reader.finish_work("query validity").await?;
-            reader.decoder.paths::<BTreeSet<StorePath>>(dir).await
-        };
-        let valid = exchange(write, read).await?;
-        Ok((Hold::new(connection), valid))
+        hold.grow(
+            self.dir(),
+            paths,
+            self.operations.take_unpooled(),
+            self.endpoint(),
+        )
+        .await
     }
 
     async fn query_valid(
@@ -771,6 +763,48 @@ mod tests {
         u64::from_le_bytes(word)
     }
 
+    /// how many connections a store opens as it connects: two for operations, one for NARs.
+    const CONNECTED: usize = 3;
+
+    /// accepts and greets the connections a store opens as it connects, and returns the one the
+    /// first operation comes on, with that operation, and the others, which are kept open. they
+    /// open side by side, so which one carries operations isn't known until one does.
+    async fn first_operation(listener: &UnixListener) -> (UnixStream, u64, Vec<UnixStream>) {
+        let mut streams = Vec::new();
+        for _ in 0..CONNECTED {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            greet(&mut stream).await;
+            streams.push(stream);
+        }
+        next_operation(streams).await
+    }
+
+    /// the stream of `streams` the next operation comes on, with that operation, and the rest.
+    /// each is read until one gives an operation; nothing is ever sent on the others meanwhile, so
+    /// the reads dropped with them lost no bytes. readiness alone can't tell: a stream whose
+    /// greeting was just read can still report readable.
+    async fn next_operation(mut streams: Vec<UnixStream>) -> (UnixStream, u64, Vec<UnixStream>) {
+        let (index, op) = {
+            let mut reads: Vec<_> = streams
+                .iter_mut()
+                .map(|stream| Box::pin(read_op(stream)))
+                .collect();
+            std::future::poll_fn(|cx| {
+                reads
+                    .iter_mut()
+                    .enumerate()
+                    .find_map(|(index, read)| match read.as_mut().poll(cx) {
+                        std::task::Poll::Ready(op) => Some((index, op)),
+                        std::task::Poll::Pending => None,
+                    })
+                    .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+            })
+            .await
+        };
+        let stream = streams.swap_remove(index);
+        (stream, op, streams)
+    }
+
     fn target() -> BuildTarget {
         BuildTarget {
             derivation: StorePath::from_base_name("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-a.drv")
@@ -779,10 +813,9 @@ mod tests {
         }
     }
 
-    /// reads an `AddMultipleToStore` request to its end and answers it, returning how many NAR
-    /// and header bytes the stream held.
+    /// reads an `AddMultipleToStore` request, after its operation word, to its end and answers it,
+    /// returning how many NAR and header bytes the stream held.
     async fn take_add(stream: &mut UnixStream) -> u64 {
-        assert_eq!(read_op(stream).await, op::ADD_MULTIPLE_TO_STORE);
         let mut flags = [0; 16];
         stream.read_exact(&mut flags).await.unwrap();
         let mut total = 0;
@@ -828,8 +861,8 @@ mod tests {
         runtime().block_on(async {
             let listener = UnixListener::bind(&socket).unwrap();
             let daemon = tokio::spawn(async move {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                greet(&mut stream).await;
+                let (mut stream, op, _others) = first_operation(&listener).await;
+                assert_eq!(op, op::ADD_MULTIPLE_TO_STORE);
                 take_add(&mut stream).await
             });
             let store = WorkerStore::connect(
@@ -875,6 +908,280 @@ mod tests {
         });
     }
 
+    /// what a fake daemon saw: each connection it accepted, with the operations sent on it.
+    type Seen = Arc<std::sync::Mutex<Vec<Vec<u64>>>>;
+
+    /// a daemon that greets every connection and answers validity queries with nothing valid,
+    /// temporary roots with success, and a NAR read with `nar`, logging each operation against
+    /// the connection it came on. it runs until the listener's task is dropped.
+    fn fake_daemon(listener: UnixListener, nar: Vec<u8>) -> (Seen, tokio::task::JoinHandle<()>) {
+        let seen: Seen = Arc::default();
+        let log = seen.clone();
+        let accepting = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let index = {
+                    let mut seen = log.lock().unwrap();
+                    seen.push(Vec::new());
+                    seen.len() - 1
+                };
+                let (log, nar) = (log.clone(), nar.clone());
+                connections.spawn(async move {
+                    greet(&mut stream).await;
+                    let (read, mut write) = stream.into_split();
+                    let mut decoder = super::wire::Decoder::new(
+                        tokio::io::BufReader::new(read),
+                        Arc::from("fake"),
+                    );
+                    let dir = StoreDir::default();
+                    while let Ok(op) = decoder.u64().await {
+                        log.lock().unwrap()[index].push(op);
+                        let mut reply = Encoder::default();
+                        match op {
+                            op::QUERY_VALID_PATHS => {
+                                decoder.paths::<Vec<StorePath>>(&dir).await.unwrap();
+                                decoder.u64().await.unwrap();
+                                reply.u64(STDERR_LAST).u64(0);
+                            }
+                            op::ADD_TEMP_ROOT => {
+                                decoder.string().await.unwrap();
+                                reply.u64(STDERR_LAST).u64(1);
+                            }
+                            op::NAR_FROM_PATH => {
+                                decoder.string().await.unwrap();
+                                reply.u64(STDERR_LAST);
+                                reply.bytes.extend_from_slice(&nar);
+                            }
+                            other => panic!("the fake daemon doesn't answer op {other}"),
+                        }
+                        write.write_all(&reply.bytes).await.unwrap();
+                    }
+                });
+            }
+        });
+        (seen, accepting)
+    }
+
+    fn paths(count: usize) -> Vec<StorePath> {
+        (0..count)
+            .map(|i| {
+                let hash = shikumi_derivation::Sha256::digest(&i.to_le_bytes()).to_base32();
+                StorePath::from_base_name(&format!("{}-p{i}", &hash[..32])).unwrap()
+            })
+            .collect()
+    }
+
+    // an edit's validity query names a few hundred paths, which the daemon answers in well under
+    // the cost of opening a connection, so splitting it across a connection the pool doesn't
+    // have yet makes it slower, not faster. it has to go on the one connection already open.
+    #[test]
+    fn an_edit_sized_validity_query_opens_no_connection_of_its_own() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+            let store = WorkerStore::connect(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::new(4).unwrap(),
+            )
+            .await
+            .unwrap();
+            store.query_valid(&paths(300)).await.unwrap();
+            let carried = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|ops| ops.contains(&op::QUERY_VALID_PATHS))
+                .count();
+            assert_eq!(
+                carried, 1,
+                "a 300-path validity query was split across {carried} connections"
+            );
+        });
+    }
+
+    // the first re-add of an edit reads a NAR, and a NAR pool that opens its first connection
+    // only then puts a whole handshake on the edit's path. it has to be open by the time the
+    // store is, so the read starts on a connection that's already there.
+    #[test]
+    fn the_first_nar_read_finds_its_connection_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        let nar = NarNode::regular(false, b"x".to_vec()).to_nar().unwrap();
+        runtime().block_on(async {
+            let (seen, _daemon) =
+                fake_daemon(UnixListener::bind(&socket).unwrap(), nar.bytes.clone());
+            let store = WorkerStore::connect(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::new(4).unwrap(),
+            )
+            .await
+            .unwrap();
+            let opened = seen.lock().unwrap().len();
+            let info = PathInfo {
+                path: paths(1).remove(0),
+                nar_hash: nar.hash,
+                nar_size: nar.bytes.len() as u64,
+                references: BTreeSet::new(),
+                deriver: None,
+            };
+            let mut read = Vec::new();
+            store.read_nar(&info).read_to_end(&mut read).await.unwrap();
+            assert_eq!(read, nar.bytes);
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                seen.len(),
+                opened,
+                "the first NAR read opened a connection; the store had {opened} open: {seen:?}"
+            );
+        });
+    }
+
+    // every check a build makes goes into one hold, so the build pays for one held connection,
+    // and that connection keeps every path it was asked to hold.
+    #[test]
+    fn a_hold_that_grows_keeps_one_connection() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+            let store = WorkerStore::connect(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::new(4).unwrap(),
+            )
+            .await
+            .unwrap();
+            let before = seen.lock().unwrap().len();
+            let hold = WorkerHold::default();
+            let all = paths(5);
+            store.hold(&hold, &all[..2]).await.unwrap();
+            store.hold(&hold, &all[2..]).await.unwrap();
+            let seen = seen.lock().unwrap();
+            let holding = held_on(&seen);
+            assert_eq!(holding.len(), 1, "{seen:?}");
+            let temp_roots = holding[0]
+                .iter()
+                .filter(|&&op| op == op::ADD_TEMP_ROOT)
+                .count();
+            assert_eq!(temp_roots, 5);
+            assert_eq!(seen.len(), before, "{seen:?}");
+        });
+    }
+
+    /// the connections a hold's temporary roots went to.
+    fn held_on(seen: &[Vec<u64>]) -> Vec<&Vec<u64>> {
+        seen.iter()
+            .filter(|ops| ops.contains(&op::ADD_TEMP_ROOT))
+            .collect()
+    }
+
+    // a new connection costs a handshake, and on a socket-activated daemon a process of its own,
+    // which a hold opened on the path of whatever first asked it. a connection the pool has open
+    // and idle serves instead, and the pool opens another when an operation needs one.
+    #[test]
+    fn a_hold_takes_a_connection_the_pool_has_idle() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+            let store = WorkerStore::connect(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::new(4).unwrap(),
+            )
+            .await
+            .unwrap();
+            let before = seen.lock().unwrap().len();
+            let hold = WorkerHold::default();
+            store.hold(&hold, &paths(3)).await.unwrap();
+            let opened = seen.lock().unwrap().len() - before;
+            assert_eq!(opened, 0, "the hold opened {opened} connections of its own");
+        });
+    }
+
+    // a build holds what it checks and then adds what it made, the hold on the connection it
+    // took and the add on another. when the hold has taken the only one open, the add pays a
+    // handshake, and on a socket-activated daemon a process's start, on the build's path. the
+    // store has to have one open for each.
+    #[test]
+    fn an_operation_after_a_hold_finds_its_connection_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+            let store = WorkerStore::connect(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::new(4).unwrap(),
+            )
+            .await
+            .unwrap();
+            let before = seen.lock().unwrap().len();
+            let hold = WorkerHold::default();
+            store.hold(&hold, &paths(3)).await.unwrap();
+            store.query_valid(&paths(3)).await.unwrap();
+            let opened = seen.lock().unwrap().len() - before;
+            assert_eq!(
+                opened, 0,
+                "a hold and an operation opened {opened} connections the store didn't have open"
+            );
+        });
+    }
+
+    // a build's units grow its one hold as each finds an index hit. taken in turn, each would wait
+    // for every earlier one's round trip on the hold's connection; calls made at once go to the
+    // daemon together instead.
+    #[test]
+    fn holds_grown_at_once_go_to_the_daemon_together() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+            let store = Arc::new(
+                WorkerStore::connect(
+                    Endpoint::Socket(socket.clone()),
+                    StoreDir::default(),
+                    NonZeroUsize::new(4).unwrap(),
+                )
+                .await
+                .unwrap(),
+            );
+            let before = seen.lock().unwrap().len();
+            let hold = Arc::new(WorkerHold::default());
+            let all = paths(32);
+            let mut growing = tokio::task::JoinSet::new();
+            for path in all.clone() {
+                let (store, hold) = (store.clone(), hold.clone());
+                growing.spawn(async move { store.hold(&hold, &[path]).await.unwrap() });
+            }
+            while let Some(grown) = growing.join_next().await {
+                grown.unwrap();
+            }
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), before, "{seen:?}");
+            let holding = held_on(&seen);
+            assert_eq!(holding.len(), 1, "{seen:?}");
+            let queries = holding[0]
+                .iter()
+                .filter(|&&op| op == op::QUERY_VALID_PATHS)
+                .count();
+            let temp_roots = holding[0]
+                .iter()
+                .filter(|&&op| op == op::ADD_TEMP_ROOT)
+                .count();
+            assert_eq!(temp_roots, all.len());
+            assert!(
+                queries <= 2,
+                "{} calls growing the hold at once took {queries} round trips",
+                all.len()
+            );
+        });
+    }
+
     #[test]
     fn the_handshake_reports_the_negotiated_version_and_trust() {
         let directory = tempfile::tempdir().unwrap();
@@ -882,8 +1189,10 @@ mod tests {
         runtime().block_on(async {
             let listener = UnixListener::bind(&socket).unwrap();
             let daemon = tokio::spawn(async move {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                greet(&mut stream).await;
+                for _ in 0..CONNECTED {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    greet(&mut stream).await;
+                }
             });
             let store = WorkerStore::connect(
                 Endpoint::Socket(socket.clone()),
@@ -908,9 +1217,7 @@ mod tests {
         runtime().block_on(async {
             let listener = UnixListener::bind(&socket).unwrap();
             let daemon = tokio::spawn(async move {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                greet(&mut stream).await;
-                let op = read_op(&mut stream).await;
+                let (mut stream, op, _others) = first_operation(&listener).await;
                 // the build never finishes; this returns once the client hangs up.
                 let mut rest = Vec::new();
                 stream.read_to_end(&mut rest).await.unwrap();
@@ -943,9 +1250,8 @@ mod tests {
         runtime().block_on(async {
             let listener = UnixListener::bind(&socket).unwrap();
             let daemon = tokio::spawn(async move {
-                let (mut first, _) = listener.accept().await.unwrap();
-                greet(&mut first).await;
-                assert_eq!(read_op(&mut first).await, op::QUERY_VALID_PATHS);
+                let (mut first, op, others) = first_operation(&listener).await;
+                assert_eq!(op, op::QUERY_VALID_PATHS);
                 let mut reply = Encoder::default();
                 reply
                     .u64(STDERR_NEXT)
@@ -958,9 +1264,8 @@ mod tests {
                     .u64(0)
                     .u64(0);
                 first.write_all(&reply.bytes).await.unwrap();
-                let (mut second, _) = listener.accept().await.unwrap();
-                greet(&mut second).await;
-                assert_eq!(read_op(&mut second).await, op::QUERY_VALID_PATHS);
+                let (mut second, op, _others) = next_operation(others).await;
+                assert_eq!(op, op::QUERY_VALID_PATHS);
                 let mut reply = Encoder::default();
                 reply.u64(STDERR_LAST).u64(0);
                 second.write_all(&reply.bytes).await.unwrap();
@@ -989,7 +1294,7 @@ mod tests {
                 store.query_valid(&[target().derivation]),
             )
             .await
-            .expect("the second query goes out on a new connection")
+            .expect("the second query goes out on another connection")
             .unwrap();
             assert!(valid.is_empty());
             store.close().await.unwrap();

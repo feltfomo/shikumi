@@ -1,0 +1,512 @@
+//! the overhead measurement: the overhead fixture's units built by the engine, through either
+//! executor, one record per build. every unit's program does nothing but make its empty output, so
+//! a record's time is what the executor adds per unit, for a wide graph, or per level, for a
+//! chain. each build's units are new to the store, so every one of them runs.
+//!
+//! a record's buckets come from the build's own trace, and its timer covers everything a command
+//! pays: opening the store, the engine's sandbox probe, the build and rooting its outputs.
+//!
+//! [`again`] measures a command that finds its work done instead: each iteration builds the graph
+//! once untimed and syncs the disk, then times a second command over the same state, with the
+//! graph unchanged or one leaf edited, and writes that command's trace. a trace carries the hold's
+//! spans beside the build's, so the hold's share of a no-op or an edit is read from it; no record
+//! scenario describes these builds, so none is written.
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::Deserialize;
+use shikumi_action::{Action, Family, Program, Template, Work};
+use shikumi_contract::{Identifier, Sha256, Text};
+use shikumi_derivation::{NarNode, StoreDir, StoreName, StorePath};
+use shikumi_engine::{Choice, Config, Engine, Executor, Plan, Produced, Unit};
+use shikumi_outputs::Generations;
+use shikumi_state::Database;
+use shikumi_trace::{Outcome as UnitOutcome, Step, Trace, monotonic_ns, unix_ms};
+use shikumi_transport::{CliStore, Endpoint, PathInfo, StoreTransport, Trust, WorkerStore};
+
+use crate::fixture::overhead::{Shape, UnitGraph};
+use crate::measure::machine_cpu;
+use crate::record::{
+    Candidate, Cpu, CpuScope, Fixture, Identity, Machine, Mechanism, NixEnvironment, Outcome,
+    Record, RecordParts, Scenario, Transport,
+};
+use crate::steps;
+
+/// what an overhead measurement runs.
+#[derive(Debug, Clone)]
+pub struct Overhead {
+    pub shape: Shape,
+    pub units: NonZeroU32,
+    pub executor: Executor,
+    pub iterations: u32,
+    pub machine: Machine,
+    pub environment: NixEnvironment,
+    /// the static busybox each unit runs, at `<package>/bin/busybox` in the store.
+    pub busybox: PathBuf,
+    pub socket: PathBuf,
+    pub work_dir: PathBuf,
+    /// units run at once, and connections in each of the transport's pools.
+    pub slots: NonZeroUsize,
+}
+
+/// the fixture's units as a plan: each one's action makes its empty output, named after the
+/// unit and the build, so no build finds another's outputs.
+#[derive(Debug)]
+struct Units {
+    units: Vec<Unit>,
+    names: Vec<String>,
+    busybox: StorePath,
+    system: String,
+}
+
+impl Units {
+    fn new(graph: &UnitGraph, salt: &str, busybox: StorePath) -> Self {
+        let index: std::collections::HashMap<&str, usize> = graph
+            .units()
+            .iter()
+            .enumerate()
+            .map(|(i, unit)| (unit.name.as_str(), i))
+            .collect();
+        Self {
+            units: graph
+                .units()
+                .iter()
+                .map(|unit| Unit {
+                    name: unit.name.as_str().to_owned(),
+                    inputs: unit
+                        .inputs
+                        .iter()
+                        .map(|input| index[input.as_str()])
+                        .collect(),
+                })
+                .collect(),
+            names: graph
+                .units()
+                .iter()
+                .map(|unit| format!("{salt}-{}", unit.name))
+                .collect(),
+            busybox,
+            system: shikumi_derivation::system(),
+        }
+    }
+
+    /// the first unit that takes no input. every graph starts with one.
+    fn first_leaf(&self) -> usize {
+        self.units
+            .iter()
+            .position(|unit| unit.inputs.is_empty())
+            .expect("a unit's inputs name earlier units, so the first takes none")
+    }
+
+    /// the same units with the first leaf's output renamed, so its action and the actions of the
+    /// units that take its output are new; the rest are as they were.
+    fn edited(mut self, salt: &str) -> Self {
+        let leaf = self.first_leaf();
+        self.names[leaf] = format!("{salt}-edited-{}", self.units[leaf].name);
+        self
+    }
+
+    /// how many units an edit of the first leaf runs: the leaf and the units that take its output.
+    /// those remake their empty outputs under unchanged names, and both executors address an
+    /// output by its content, so their outputs are the paths they were and early cutoff stops the
+    /// edit there.
+    fn run_by_edit(&self) -> usize {
+        let leaf = self.first_leaf();
+        1 + self
+            .units
+            .iter()
+            .filter(|unit| unit.inputs.contains(&leaf))
+            .count()
+    }
+}
+
+impl Plan for Units {
+    fn units(&self) -> &[Unit] {
+        &self.units
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        let mut action = Action::new(
+            StoreName::new(self.names[unit].clone()).map_err(|e| e.to_string())?,
+            Family::new("overhead").map_err(|e| e.to_string())?,
+            Work::Compile,
+            &self.system,
+            Program {
+                package: self.busybox.clone(),
+                path: "bin/busybox".to_owned(),
+            },
+        )
+        .arg("touch")
+        .arg(Template::output());
+        // a chain's unit doesn't read its input, but takes it, so it can't start before it.
+        for input in inputs {
+            action = action.input(input.clone());
+        }
+        Ok(action)
+    }
+}
+
+/// the NAR hash of an empty regular file, which every unit's output is.
+fn empty_hash() -> shikumi_derivation::Sha256 {
+    NarNode::regular(false, Vec::new())
+        .to_nar()
+        .expect("an empty file serializes")
+        .hash
+}
+
+/// a digest over each unit's name and output NAR hash, in unit order.
+fn identity(names: &[String], hashes: &[shikumi_derivation::Sha256]) -> Sha256 {
+    let mut text = String::new();
+    for (name, hash) in names.iter().zip(hashes) {
+        text.push_str(name);
+        text.push('\t');
+        text.push_str(&hash.to_hex());
+        text.push('\n');
+    }
+    Sha256::of(text.as_bytes())
+}
+
+/// what a timed second command changes, after the untimed first built everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Again {
+    /// nothing: every unit's action is in the index and its output in the store, so the command
+    /// is what a no-op build costs.
+    Unchanged,
+    /// the first leaf's output name, so it and the units that take its output run again.
+    Edit,
+}
+
+/// what's shared by every command an overhead measurement runs.
+struct Setup {
+    dir: StoreDir,
+    graph: UnitGraph,
+    busybox: StorePath,
+    choice: Choice,
+}
+
+impl Setup {
+    fn new(overhead: &Overhead) -> Result<Self, String> {
+        let dir = StoreDir::default();
+        let busybox = dir
+            .parse(
+                &overhead
+                    .busybox
+                    .ancestors()
+                    .nth(2)
+                    .ok_or("busybox is at <package>/bin/busybox")?
+                    .to_string_lossy(),
+            )
+            .map_err(|e| e.to_string())?;
+        let choice = match overhead.executor {
+            Executor::OwnedSandbox => Choice::Edit,
+            Executor::Derivation => Choice::Derivations,
+        };
+        Ok(Self {
+            graph: UnitGraph::generate(overhead.shape, overhead.units),
+            dir,
+            busybox,
+            choice,
+        })
+    }
+}
+
+/// one command, as a user's pays for it: opening the store, the engine's sandbox probe, the build
+/// and rooting its outputs, timed from before the connection to after the root.
+struct Command {
+    started_at_unix_ms: u64,
+    wall_time_ns: u64,
+    /// the whole machine's user and system CPU over the same time.
+    user_ns: u64,
+    system_ns: u64,
+    trace: Trace,
+    units: Vec<Produced>,
+    infos: Vec<PathInfo>,
+    trust: Trust,
+}
+
+impl Command {
+    fn ran(&self) -> usize {
+        self.units
+            .iter()
+            .filter(|unit| matches!(unit.outcome, UnitOutcome::Ran { .. }))
+            .count()
+    }
+}
+
+/// runs one command building `plan`, with its state, roots and sandbox runs under `work`, which a
+/// later command can find again.
+async fn command(
+    overhead: &Overhead,
+    setup: &Setup,
+    plan: Arc<Units>,
+    work: &Path,
+) -> Result<Command, String> {
+    let dir = &setup.dir;
+    let database = Database::open(&work.join("state.sqlite")).map_err(|e| e.to_string())?;
+    let generations = Generations::new(work.join("roots"), NonZeroUsize::MIN);
+    let started_at_unix_ms = unix_ms();
+    let (user_before, system_before) = machine_cpu().map_err(|e| e.to_string())?;
+    let start_ns = monotonic_ns();
+    let trace = Arc::new(Trace::starting_at(start_ns));
+    let store = trace
+        .time_async(
+            Step::Connect,
+            None,
+            WorkerStore::connect(
+                Endpoint::Socket(overhead.socket.clone()),
+                dir.clone(),
+                overhead.slots,
+            ),
+        )
+        .await
+        .map_err(|e| format!("connecting to {}: {e}", overhead.socket.display()))?;
+    let store = Arc::new(store);
+    let (engine, fallback) = Engine::new(
+        store.clone(),
+        database,
+        Config {
+            dir: dir.clone(),
+            work_dir: work.join("engine"),
+            slots: overhead.slots,
+            choice: setup.choice,
+            queued: shikumi_engine::QUEUED,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Some(fallback) = fallback {
+        return Err(format!(
+            "the owned sandbox can't be measured here: {fallback}"
+        ));
+    }
+    let built = engine
+        .build(plan, &trace)
+        .await
+        .map_err(|e| e.to_string())?;
+    let outputs = built.outputs();
+    trace
+        .time_async(
+            Step::Rooting,
+            None,
+            generations.write(store.as_ref(), dir, outputs, &built.hold),
+        )
+        .await
+        .map_err(|e| format!("rooting the build: {e}"))?;
+    drop(built.hold);
+    let wall_time_ns = monotonic_ns() - start_ns;
+    let (user_after, system_after) = machine_cpu().map_err(|e| e.to_string())?;
+    let trust = store.trust().await.map_err(|e| e.to_string())?;
+    drop(engine);
+    let produced: Vec<StorePath> = built.units.iter().map(|unit| unit.output.clone()).collect();
+    let infos = store
+        .query_path_info(&produced)
+        .await
+        .map_err(|e| e.to_string())?;
+    Arc::try_unwrap(store)
+        .map_err(|_| "the engine kept the store open".to_owned())?
+        .close()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Command {
+        started_at_unix_ms,
+        wall_time_ns,
+        user_ns: user_after.saturating_sub(user_before),
+        system_ns: system_after.saturating_sub(system_before),
+        trace: Arc::try_unwrap(trace).map_err(|_| "the build kept its trace".to_owned())?,
+        units: built.units,
+        infos,
+        trust,
+    })
+}
+
+/// a fresh salt for one iteration's outputs, so no iteration finds another's.
+fn salt(iteration: u32) -> String {
+    format!("o{}-{iteration}", unix_ms())
+}
+
+pub async fn measure(
+    overhead: &Overhead,
+    write: &mut dyn FnMut(&Record) -> Result<(), String>,
+) -> Result<(), String> {
+    let setup = Setup::new(overhead)?;
+    let cli = CliStore::connect(setup.dir.clone(), &overhead.work_dir)
+        .await
+        .map_err(|e| format!("finding the Nix on the PATH: {e}"))?;
+    let settings = crate::nix::settings()?;
+    let fixture = Fixture::Overhead {
+        shape: overhead.shape,
+        units: overhead.units,
+        digest: setup.graph.digest(),
+    };
+    // what each executor is measured as: its mechanism and the candidate's name.
+    let (mechanism, candidate) = match overhead.executor {
+        Executor::OwnedSandbox => (Mechanism::OwnedSandbox, "shikumi-owned-sandbox"),
+        Executor::Derivation => (Mechanism::DerivationPerUnit, "shikumi-derivations"),
+    };
+    let candidate = Identifier::new(candidate).map_err(|e| e.to_string())?;
+    let empty = empty_hash();
+    let scenario = match overhead.shape {
+        Shape::Wide => Scenario::UnitOverhead,
+        Shape::Chain => Scenario::LatencyFloor,
+    };
+    for iteration in 0..overhead.iterations {
+        let salt = salt(iteration);
+        let plan = Arc::new(Units::new(&setup.graph, &salt, setup.busybox.clone()));
+        let ran = command(
+            overhead,
+            &setup,
+            plan.clone(),
+            &overhead.work_dir.join(&salt),
+        )
+        .await?;
+        let built = ran.ran();
+        let steps = steps::of(ran.trace).map_err(|e| e.to_string())?;
+        let hashes: Vec<_> = ran.infos.iter().map(|info| info.nar_hash).collect();
+        let reference = vec![empty; plan.names.len()];
+        let record = Record::new(RecordParts {
+            started_at_unix_ms: ran.started_at_unix_ms,
+            machine: overhead.machine.clone(),
+            nix: Some(crate::nix::implementation(
+                cli.implementation(),
+                overhead.environment,
+                settings,
+                ran.trust,
+            )?),
+            candidate: Candidate {
+                name: candidate.clone(),
+                version: Text::new(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?,
+                mechanism,
+            },
+            transport: Some(Transport::DaemonSocket),
+            fixture: fixture.clone(),
+            scenario,
+            incremental: None,
+            iteration,
+            wall_time_ns: ran.wall_time_ns,
+            cpu: Cpu {
+                scope: CpuScope::Machine,
+                user_ns: ran.user_ns,
+                system_ns: ran.system_ns,
+            },
+            buckets: steps.buckets,
+            covered_ns: steps.covered_ns,
+            outcome: Outcome::Build {
+                built: u32::try_from(built).map_err(|e| e.to_string())?,
+                skipped: u32::try_from(ran.units.len() - built).map_err(|e| e.to_string())?,
+                expected_built: overhead.units.get(),
+                source_bytes_sent: 0,
+                output_bytes_sent: ran.units.iter().map(|unit| unit.sent).sum(),
+                identity: Some(Identity {
+                    outputs: identity(&plan.names, &hashes),
+                    reference: identity(&plan.names, &reference),
+                }),
+                warm: None,
+            },
+            store_valid_paths: None,
+        })
+        .map_err(|e| e.to_string())?;
+        write(&record)?;
+    }
+    Ok(())
+}
+
+/// builds the graph once untimed, then times a second command that finds that build's state,
+/// with the graph as `again` leaves it, and writes its trace to `<traces>/<iteration>.jsonl`. a
+/// line per iteration on `summary` gives the command's wall and machine CPU time, which a trace
+/// doesn't carry. the second command has to run exactly the units the change reaches before early
+/// cutoff, or the measurement stops: a no-op that ran something measures something else.
+pub async fn again(
+    overhead: &Overhead,
+    again: Again,
+    traces: &Path,
+    summary: &mut dyn Write,
+) -> Result<(), String> {
+    let setup = Setup::new(overhead)?;
+    std::fs::create_dir_all(traces).map_err(|e| format!("creating {}: {e}", traces.display()))?;
+    for iteration in 0..overhead.iterations {
+        let salt = salt(iteration);
+        let work = overhead.work_dir.join(&salt);
+        let first = Units::new(&setup.graph, &salt, setup.busybox.clone());
+        let (second, expected) = match again {
+            Again::Unchanged => (Units::new(&setup.graph, &salt, setup.busybox.clone()), 0),
+            Again::Edit => {
+                let edited = Units::new(&setup.graph, &salt, setup.busybox.clone()).edited(&salt);
+                let expected = edited.run_by_edit();
+                (edited, expected)
+            }
+        };
+        command(overhead, &setup, Arc::new(first), &work).await?;
+        // the timed command's first commit syncs the database's directory, and on btrfs that
+        // commits whatever metadata the untimed build left uncommitted beneath it, and waits for
+        // writeback already in flight: the edit would pay for the build before it.
+        tokio::task::spawn_blocking(|| {
+            // SAFETY: sync takes no arguments and can't fail.
+            unsafe { libc::sync() }
+        })
+        .await
+        .map_err(|e| format!("syncing before the timed command: {e}"))?;
+        let timed = command(overhead, &setup, Arc::new(second), &work).await?;
+        let ran = timed.ran();
+        if ran != expected {
+            return Err(format!(
+                "iteration {iteration}'s second build ran {ran} units, where its change runs {expected}"
+            ));
+        }
+        let finished = timed.trace.finish().map_err(|e| e.to_string())?;
+        let path = traces.join(format!("{iteration}.jsonl"));
+        let mut out = BufWriter::new(
+            File::create(&path).map_err(|e| format!("creating {}: {e}", path.display()))?,
+        );
+        finished
+            .write(&mut out)
+            .and_then(|()| out.flush())
+            .map_err(|e| format!("writing {}: {e}", path.display()))?;
+        writeln!(
+            summary,
+            "iteration={iteration}\twall_ns={}\tmachine_user_ns={}\tmachine_system_ns={}\tran={ran}\tunits={}\ttrace={}",
+            timed.wall_time_ns,
+            timed.user_ns,
+            timed.system_ns,
+            timed.units.len(),
+            path.display(),
+        )
+        .map_err(|e| format!("writing the summary: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // a timed second build stops the measurement unless it ran exactly what the edit made new,
+    // so the count has to follow the graph and early cutoff: the leaf's dependents remake the
+    // same empty outputs under the same names, so a chain's edit stops at its second unit.
+    #[test]
+    fn an_edit_runs_the_first_leaf_and_what_takes_its_output() {
+        let busybox =
+            StorePath::from_base_name("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-busybox").unwrap();
+        for (shape, units, expected) in [
+            (Shape::Wide, 5, 1),
+            (Shape::Chain, 1, 1),
+            (Shape::Chain, 5, 2),
+        ] {
+            let graph = UnitGraph::generate(shape, NonZeroU32::new(units).unwrap());
+            let plain = Units::new(&graph, "s", busybox.clone());
+            let edited = Units::new(&graph, "s", busybox.clone()).edited("s");
+            assert_eq!(edited.run_by_edit(), expected, "{shape:?} {units}");
+            let renamed = plain
+                .names
+                .iter()
+                .zip(&edited.names)
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(renamed, 1, "{shape:?} {units}");
+        }
+    }
+}

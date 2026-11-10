@@ -1,0 +1,19 @@
+[package]
+name = "shikumi-trace"
+version = "0.1.0"
+description = "The build trace contract: where a build's time went, as JSON lines with a schema"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shikumi-contract.workspace = true
+
+[lints]
+workspace = true

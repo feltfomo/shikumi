@@ -6,11 +6,14 @@
 //! good. each hold directory has a lock file its holder keeps locked, and the kernel releases that
 //! lock when the holder dies, however it dies. the next CLI transport opened on the same work
 //! directory removes every hold directory whose lock it can take. that's how a daemon treats its
-//! own temporary roots, whose file's lock outlives only the process holding it.
+//! own temporary roots, whose file's lock outlives only the process holding it: the collector
+//! skips a temporary roots file whose lock it can take (`findTempRoots` in CppNix 2.35.3
+//! `src/libstore/gc.cc`, and in Lix 2.95.4 and 2.96.0 `lix/libstore/gc.cc`).
 
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use shikumi_derivation::StorePath;
 
@@ -102,16 +105,17 @@ pub(crate) trait Rooting {
 /// checked: the paths no longer valid were collected since the caller found them, so they aren't
 /// held and the rest are rooted again without them. a failure that leaves every path valid is the
 /// store's own, and it's the error, since reading it as "not held" would have the caller re-add or
-/// skip work it shouldn't.
+/// skip work it shouldn't. `attempts` numbers the links, and carries on from one call to the next
+/// on the same hold, so a hold that grows never reuses a link.
 pub(crate) async fn root_all(
     batches: Vec<Vec<StorePath>>,
     rooting: &impl Rooting,
+    attempts: &AtomicUsize,
 ) -> Result<Vec<StorePath>, TransportError> {
     let mut rooted = Vec::new();
-    let mut attempt = 0;
     for mut batch in batches {
         while !batch.is_empty() {
-            attempt += 1;
+            let attempt = attempts.fetch_add(1, Ordering::Relaxed) + 1;
             let Err(error) = rooting.root(attempt, &batch).await else {
                 rooted.append(&mut batch);
                 break;
@@ -275,14 +279,19 @@ mod tests {
             gone: Some(gone.clone()),
             broken: false,
         };
-        let rooted = block_on(root_all(vec![vec![kept.clone(), gone]], &collected)).unwrap();
+        let rooted = block_on(root_all(
+            vec![vec![kept.clone(), gone]],
+            &collected,
+            &AtomicUsize::new(0),
+        ))
+        .unwrap();
         assert_eq!(rooted, vec![kept.clone()]);
 
         let broken = Fake {
             gone: None,
             broken: true,
         };
-        let failed = block_on(root_all(vec![vec![kept]], &broken));
+        let failed = block_on(root_all(vec![vec![kept]], &broken, &AtomicUsize::new(0)));
         assert!(
             matches!(&failed, Err(TransportError::Unsupported(message)) if message == "permission denied"),
             "a failure with every path still valid was taken for paths not held: {failed:?}"

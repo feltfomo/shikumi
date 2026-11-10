@@ -3,9 +3,10 @@
 
 use std::io;
 use std::process::{Command, Output};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use crate::contract::Text;
+use shikumi_contract::Text;
+
 use crate::record::Machine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,26 +19,7 @@ pub struct Measurement {
     pub cpu_system_ns: u64,
 }
 
-/// nanoseconds on the monotonic clock. it's shared by every process on the machine, so a child can
-/// report readings a parent's timeline accepts, which `Instant` can't carry across a process.
-pub fn monotonic_ns() -> u64 {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: clock_gettime writes one timespec into the pointer, which points at a live local.
-    // CLOCK_MONOTONIC exists on every platform the harness builds for, so it can't fail.
-    let status = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
-    debug_assert_eq!(status, 0, "CLOCK_MONOTONIC is always readable");
-    u64::try_from(now.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap_or(0)
-}
-
-/// milliseconds since the Unix epoch, for a record's start time.
-pub fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| saturating_u64(d.as_millis()))
-}
+use shikumi_trace::{monotonic_ns, unix_ms};
 
 /// user and system CPU time summed over every CPU of the machine, from `/proc/stat`. it's the
 /// only CPU measure that sees work a daemon does on a client's behalf, so it's what a build

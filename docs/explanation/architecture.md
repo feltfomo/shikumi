@@ -9,8 +9,9 @@ exists today is the repository's foundation (the gate, its checks in `tools/repo
 [the benchmark harness](#the-benchmark-harness)) and the base the core builds on: the path computation
 of [derivation synthesis](#derivation-synthesis), both implementations of
 [the store transport](#store-transport), the re-addressing and rooting that
-[early cutoff](#early-cutoff) and [roots](#caches-and-roots) rest on, the per-user state database, and
-the records and push path of [provenance](#provenance). Those are current.
+[early cutoff](#early-cutoff) and [roots](#caches-and-roots) rest on, the per-user state database, the
+records, confirmation and push path of [provenance](#provenance), and [execution](#execution): the
+action record, the dataflow scheduler, both executors and the build trace. Those are current.
 
 ## Shape
 
@@ -59,9 +60,16 @@ dependency.
 ## The core
 
 One process per command. One Tokio runtime per process. CPU work such as hashing and scanning runs on
-a bounded blocking pool and never on the runtime's workers. Every task belongs to the command that
-started it and is cancelled with it; Ctrl-C stops outstanding builds through the transport before the
-process exits.
+the data-parallel pool or the blocking pool and never on the runtime's workers. Every task belongs to
+the command that started it and is cancelled with it; Ctrl-C stops outstanding builds through the
+transport before the process exits.
+
+**Current:** the engine, `shikumi-engine` in `crates/engine/`, owns a build's concurrency and
+cancellation. One build-slot semaphore bounds how many units run at once, whichever executor runs
+them; the daemon's `max-jobs` is counted per connection, so it never does. Each unit is a task in
+one set owned by the build, so dropping the build's future aborts every unit: a sandboxed program
+dies with its whole process tree, and the transport's connections close, which makes the daemon stop
+their builds and drop their temporary roots. `interruptible` drops the build on Ctrl-C.
 
 ### Context cache
 
@@ -185,8 +193,9 @@ whole batch, then one add carrying only the NARs whose address isn't valid, each
 daemon back into it. It reports the NAR bytes it sent per output, so a cutoff is measured rather than
 assumed. The conformance checks build a unit, re-address it, rebuild it with a changed derivation and
 the same bytes, and check that the second re-add sent nothing and the dependent's `.drv` and output
-were already there; a changed output has to give a new dependent. The scheduler that calls it isn't
-built.
+were already there; a changed output has to give a new dependent. The derivation executor
+re-addresses every unit it builds; the owned sandbox adds its outputs at their content-addressed path
+directly.
 
 **No self-references.** A content-addressed source path can't reference itself, so a re-addressed
 unit output must contain no reference to its own store path. `readdress` refuses such an output
@@ -200,6 +209,19 @@ so the scheduler starts each unit as soon as its own inputs are ready, never wai
 the graph. The latency floor of an edit is then the depth of the edited path times one step's
 overhead: the derivation's fixed cost, the re-add, and a validity query. That floor is measured as a
 curve over depth.
+
+**Current:** a backend hands the engine a plan, its units and which units each reads, and makes a
+unit's action once the engine gives it the outputs of the unit's inputs. A build then runs in three
+steps:
+
+1. The walk goes through the plan a wave at a time: the units whose inputs the action index
+   already names have their actions and derivations made side by side on the data-parallel pool,
+   and the wave is looked up in the index in one read.
+2. One hold over everything the walk found. A unit whose output is still valid, with all its inputs
+   valid too, is reused, so a no-op build asks the store one question.
+3. The rest run as dataflow, each unit a task that starts once its own inputs are done. It looks
+   itself up again first, since an input it waited for may have given the bytes it had before, which
+   is early cutoff, and takes a build slot only to run.
 
 ### Provenance
 
@@ -224,11 +246,15 @@ without a record is one the push path can't vouch for.
 
 **Current:** the records and the refusal.
 
-- **Records.** Each output's provenance, the NAR hash it had and its non-redistributable mark are a
-  row in [the state database](#caches-and-roots), owned by `shikumi-state` in `crates/state/`. A
-  record only moves towards built and towards marked. Confirmation turns asserted into built when a
-  sandboxed build gives the recorded NAR hash, and leaves it asserted on a mismatch. Re-addressing
-  carries an output's record to its content-addressed path. The derivation that confirms is a target.
+- **Records.** Each output's provenance, the NAR hash it had, the output family it was produced in
+  and its non-redistributable mark are a row in [the state database](#caches-and-roots), owned by
+  `shikumi-state` in `crates/state/`. A record only moves towards built and towards marked, and
+  built bytes vouch for an asserted record only in its own family, even when a merge brings them.
+  Re-addressing carries an output's record to its content-addressed path.
+- **Confirmation.** The engine builds the action that asserted an output as its derivation, in the
+  action's own family, and compares the bytes with the record before re-adding them. The same bytes
+  make the output built; other bytes leave it asserted and point the action index at the built
+  output; an action in another family is refused before anything is built.
 - **The push path**, `shikumi-push` in `crates/push/`, is the one way to a shared cache. It walks the
   runtime closure of what it pushes and the direct inputs of the derivations that built it, and
   refuses, uploading nothing, when a pushed path has no record, when anything it reached is asserted,
@@ -238,24 +264,59 @@ without a record is one the push path can't vouch for.
 
 ### Execution
 
-Two executors run the same action records: the action, its inputs and its output path. A backend
-never knows which executor ran an action.
+Two executors run the same action records, and a backend never knows which executor ran an action.
+An action is a unit's program with its arguments and environment, its declared inputs as store
+paths, the output family its flags put it in, and whether it compiles or links; it writes one output,
+`out`. It defines its own derivation, and that derivation's path is the action's identity, which the
+action index keys on.
 
 | Executor | Runs | Its outputs |
 | --- | --- | --- |
 | The owned sandbox | the developer's edit loop | asserted |
 | One derivation per unit, over the daemon socket | confirmation of asserted outputs, CI, the push path, remote builders | built |
 
-- **The owned sandbox.** Shikumi runs the compiler itself in an unprivileged namespace sandbox, with
-  the unit's incremental session seeded, and adds the output to the store by content.
-- **Its invariant:** a unit sees only its declared inputs. On Linux each unit gets an unprivileged
-  mount, user and network namespace, with its declared inputs bound read-only at fixed paths. macOS
-  has no per-unit sandbox, since no Seatbelt profile provides one, so there every unit runs as a
-  derivation.
+- **The owned sandbox.** Shikumi runs the program itself in an unprivileged namespace sandbox and
+  adds the output to the store by content. Seeding a Rust unit's incremental session there is a
+  target.
+- **Its invariant:** a unit sees only its declared inputs. On Linux each run gets its own user,
+  mount, PID, network, IPC and UTS namespaces. Its store directory is a fresh directory of the run's
+  own, with the closure of its declared inputs bound into it read-only, every mount below them
+  included, and the program writes its output there. Descriptors it would inherit are closed at its
+  exec, and killing the run kills its PID namespace, so nothing it forked outlives it. It needs Linux
+  5.12 or later. macOS has no per-unit sandbox, since no Seatbelt profile provides one, so there
+  every unit runs as a derivation.
+- **What the program sees** is what a daemon's Linux sandbox shows the action's derivation's
+  builder: the same arguments and environment with the output at the derivation's own output path,
+  `/build` as its working directory, uid 1000 and gid 100, `localhost`, and the daemon's `/etc`
+  files. Its supplementary groups are the one difference: a daemon's builder has none, and an
+  unprivileged sandbox can't drop its caller's, since mapping a group needs `setgroups` denied.
+  The model is one definition in `shikumi-action`, read from CppNix 2.35.3 and Lix 2.95.4 and
+  2.96.0. The conformance checks compare what a program sees under both executors on every
+  implementation.
+- **Availability.** Unprivileged user namespaces aren't everywhere. Ubuntu 24.04 and later restrict
+  them through AppArmor by default (`kernel.apparmor_restrict_unprivileged_userns = 1`; 23.10
+  shipped it at 0): the namespace is made, but every capability in it is denied. Debian's
+  `kernel.unprivileged_userns_clone = 0` and `user.max_user_namespaces = 0` refuse the namespace
+  itself. So the engine probes before it relies on the sandbox, by setting one up the way every run
+  does. When it can't start, every unit runs as a derivation, and the engine says which setting
+  stopped it and what would lift it, or, when the probe failed before any namespace was tried, that
+  no setting is to blame.
 - **One derivation per unit** is the sandboxed build that makes an output built, and the only kind a
-  shared cache or a remote builder sees. Batched derivations aren't built.
+  shared cache or a remote builder sees. Its output is built unless one of its inputs is asserted.
+  Batched derivations aren't built.
 - **Transport.** Both go through the worker protocol over the local daemon's socket by default. The
-  CLI is the conformance oracle.
+  CLI is the conformance oracle. The owned sandbox binds its inputs from this machine's store, so it
+  runs against a local daemon only.
+
+**Current:** the action record is `shikumi-action` in `crates/action/`, the sandbox `shikumi-sandbox`
+in `crates/sandbox/`, and the scheduler, both executors and confirmation `shikumi-engine` in
+`crates/engine/`. An owned unit's dependents bind its output from where it was written while an adder
+beside the schedule records it and adds it to the store, so no unit waits for the store or the
+database's commit. A run's directory goes once its output is in the store and no running unit binds
+it, so a build's disk holds what its units in flight need. Each path's references are asked of the
+store once, by whichever unit needs them first, and kept; a unit's closure is walked over them from
+its inputs when it starts, with units walking side by side. Every build can record a
+[trace](#contracts) of where its time went.
 
 The choice rests on the overhead fixture's numbers. The owned sandbox adds 0.64 to 0.90 ms per unit and
 1.2 to 1.8 ms per graph level, against 33 to 75 ms per level for one derivation per unit. What's left
@@ -271,7 +332,8 @@ content-addressed sources, building outputs, querying validity and path info, an
 Reading a valid path's NAR is the one per-path operation, because both the CLI and the protocol
 stream one NAR at a time. A NAR is streamed both ways, so memory holds what's in flight rather than
 the batch, and a NAR reader opens nothing until it's read, so a batch of them holds one connection at
-a time.
+a time. A NAR read from the store is held to the size and hash the daemon recorded, hashed a batch at
+a time on the data-parallel pool rather than on the runtime's thread that reads it.
 
 - **Worker protocol.** `WorkerStore`, over the local daemon's unix socket or `ssh-ng`, which runs
   `nix-daemon --stdio` on the far side as Nix's own client does. It offers protocol 1.37 and speaks
@@ -282,12 +344,17 @@ a time.
     streams, the next ones are opened, so a batch of small re-added outputs doesn't pay a round trip
     each in series. Validity and builds
     are one request per batch. Path info has no batched request, so a batch's requests are written
-    back to back while the replies are read, split across connections when it's large. Each cost
-    grows linearly with its batch.
+    back to back while the replies are read. A large batch of either is split across the
+    connections the pool has open, and onto new ones only when it's large enough to win back their
+    handshakes, which an edit's few hundred paths never are. Each cost grows linearly with its
+    batch.
   - It owns its connections: two bounded pools of long-lived ones, one for operations and one for
-    NAR reads, so an add whose sources are NARs read from the same store can't wait on itself. A
-    connection is reused only after an operation finished cleanly. An error, or a dropped future,
-    closes it, and the daemon interrupts whatever it was doing for that connection, a running build
+    NAR reads, so an add whose sources are NARs read from the same store can't wait on itself. The
+    store opens three connections side by side as it connects, two for operations and one for NAR
+    reads, so neither a build's hold, which keeps an operations connection for itself, nor its
+    first add or re-add pays a handshake, which on Lix is also a fresh daemon process. A connection
+    is reused only after an operation finished cleanly. An error, or a dropped future, closes it,
+    and the daemon interrupts whatever it was doing for that connection, a running build
     included. A daemon error comes back in the daemon's words with its last log lines.
 - **CLI.** `CliStore` always works and serves as the conformance oracle. `.drv` files go through
   `nix derivation add` in the JSON dialect of the implementation on the PATH, each starting as soon as
@@ -325,7 +392,11 @@ instead of failing silently:
 
 - **Action index.** A Shikumi-level index of which unit outputs are known to exist locally and in each
   binary cache, so the core asks a cache only for paths it expects to find. A cache can publish one
-  manifest per commit, so a fresh worktree fetches one manifest and then targeted NARs.
+  manifest per commit, so a fresh worktree fetches one manifest and then targeted NARs. **Current:**
+  the local index, a row per action's derivation naming the content-addressed output it gave,
+  whichever executor ran it, in the state database. It's a hint: what decides is a hold. A row whose
+  output the store has lost goes at the warm manifest's next refresh. The cache side is a
+  target.
 - **GC roots.** Each build writes one manifest whose references are every live unit output and
   `.drv`. The worktree roots it at `.shikumi/roots/`, beside a bounded number of previous generations.
   A deleted worktree leaves a dangling root, which the next GC drops along with whatever only it held.
@@ -347,19 +418,27 @@ instead of failing silently:
   - Every check whose answer decides what's reused, named or rooted is a hold, not a bare validity
     query: the transport takes the daemon's temporary roots on the paths, on a connection kept for
     the hold, and then asks which are valid. A path found valid stays valid until the caller drops
-    the hold, whoever collects meanwhile. Building a manifest tree, writing a generation, refreshing
-    the warm manifest, re-addressing and pushing each hold what they found until they've added,
-    rooted or uploaded it. The CLI transport holds with indirect roots instead, since it keeps no
-    connection between commands: one `nix-store --realise --add-root` per batch of paths, in a
-    directory its holder keeps locked. The next CLI transport opened on the same work directory
-    removes every such directory whose holder is gone, killed or not, so its roots dangle and the
-    next collection takes what only they kept.
+    the hold, whoever collects meanwhile. A hold grows: a build puts every check it makes into one,
+    rooting its outputs included, on one connection, which the hold takes from the pool's idle ones
+    or opens on its first check, so it pays at most one handshake however many it makes. Checks
+    made at once go to the daemon together, as one request, so a thousand units finding index hits
+    at once wait for a few round trips, not a thousand in turn. Building a manifest tree, writing a
+    generation, refreshing the warm manifest, re-addressing and pushing each hold what they found
+    until they've added, rooted or uploaded it. The CLI transport holds with indirect roots instead,
+    since it keeps no connection between commands: one `nix-store --realise --add-root` per batch of
+    paths, in a directory its holder keeps locked. The next CLI transport opened on the same work
+    directory removes every such directory whose holder is gone, killed or not, so its roots dangle
+    and the next collection takes what only they kept.
 - **Eviction.** Nix GC has no notion of least recently used, so Shikumi keeps a warm manifest of
   recently hit outputs with its own last-used times, shared by every worktree, and leaves the rest to
   the daemon's GC. **Current:** `WarmManifest` in `shikumi-outputs`. A hit writes the last-used time
   to the state database. A refresh drops what expired and what the store doesn't hold, and roots
   the rest as one generation in the user's state directory, so what expired is collectable as soon as
-  it's written. The scheduler that hits and refreshes it isn't built.
+  it's written. The same refresh retires the action index: it asks the store about the warm outputs
+  and every action row's output in one batched check under one hold, and drops the warm rows and
+  action rows whose output is gone in one transaction. Action outputs it finds valid stay in the
+  index but aren't rooted, since only a hit makes an output warm. The scheduler that hits and
+  refreshes it isn't built.
 - **Non-redistributable marks** travel with an output, and the push path refuses to upload a marked
   path to a public cache. They're current, in the same record as provenance.
 - **One owner for shared state.** Commands run concurrently: two builds in two worktrees, or a build
@@ -369,13 +448,22 @@ instead of failing silently:
   written by atomic rename under a per-worktree lock. The database's schema is versioned, with
   migrations, as [Contracts](#contracts) explains. **Current:** `shikumi-state` owns the file,
   `state.sqlite` under `$XDG_STATE_HOME/shikumi`, and is the only code that opens it. It holds
-  provenance records and the warm manifest's times.
-  - It's SQLite in WAL mode, so reads run beside a write. Every write starts with `BEGIN IMMEDIATE`,
-    taking the write lock before it reads, so two commands can't both read a value and lose one's
-    update. A write that finds the lock taken waits for it.
+  provenance records, the local action index and the warm manifest's times.
+  - It's SQLite in WAL mode, so reads run beside a write. Every write transaction starts with
+    `BEGIN IMMEDIATE`, taking the write lock before it reads, so two commands can't both read a
+    value and lose one's update. A transaction that finds another command holding the lock waits
+    for it.
   - Commits are synchronous to the disk, since a lost provenance record would leave an asserted output
     unrecorded.
-  - Async code runs transactions on Tokio's blocking pool, never on the runtime's workers.
+  - A process's writes have one owner, its committer: a thread with its own connection that takes
+    every write queued for it into one transaction, each under a savepoint, and answers each caller
+    once that transaction has committed. A write that fails rolls back alone. A wide build's units
+    finish by the thousand, so their records share a few commits rather than each paying an fsync
+    in turn behind the lock, and the lock is only ever contended between processes. The queue is
+    bounded, and the committer ends with the database, after answering what's queued.
+  - Reads run on Tokio's blocking pool, never on the runtime's workers, and no more at once than
+    the connections the database keeps open for them, so a wide build's thousand lookups queue for
+    a connection rather than each opening one.
   - A migration runs under the write lock, and a database from a newer Shikumi is refused.
 
 ### Environment features
@@ -425,13 +513,17 @@ Its lifetime rules, each with a test that drives it:
 | --- | --- | --- | --- |
 | Registry document `shikumi.registry` | JSON with a schema, major and minor version | declaration layer produces it, the core validates it | every step and service, repository tools, the viewer |
 | Lock | JSON lines with a schema, one artifact per line, sorted and sharded | core | core, reviewers, grep |
-| Build trace | JSON lines with a schema | core | benchmarks, profiling tools |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 1 | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 2 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 3 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 1 | benchmark harness | the execution measurement |
 
 A contract changes only through a reviewed design change, by a version bump its schema records. The
-two benchmark contracts are current; their schemas are tracked in `bench/schema/`.
+two benchmark contracts are current; their schemas are tracked in `bench/schema/`. The build trace is
+current too, owned by `shikumi-trace` in `crates/trace/` with its schema beside it: a header line,
+then a line per run of a step, timed on the monotonic clock from the trace's start, and a line per
+unit saying which executor ran it or that it was reused. Its steps are the same closed set a
+benchmark record's buckets name, so a measurement and a trace of the same build agree.
 
 The state database isn't a contract: no other program reads it. It's the core's internal state, with
 a versioned schema and migrations so a newer Shikumi opens an older database.
@@ -448,21 +540,32 @@ says what it provides today.
 Shikumi is designed for repositories of 100k source files, a few thousand crates and many teams.
 
 - **Edit loop:** O(affected units) `.drv` writes and builds, plus one batched validity query. The
-  evaluator isn't in it.
-- **No-op build:** one batched validity query against the action index. Target 300 ms or less.
+  evaluator isn't in it. Each unit the edit reaches costs an index lookup and, when its output can
+  be reused, one more round trip on the build's hold.
+- **No-op build:** one read of the action index per wave of the walk and one hold over what it
+  names, which is one batched validity query. Synthesizing every unit's derivation for the lookup is
+  linear in the plan, spread across the data-parallel pool a wave at a time.
+  Target 300 ms or less.
 - **Shell entry on a cache hit:** a stat per keyed Nix file, rehashing only changed ones. Target 0.2 s
   or less.
+- **Closures:** a build keeps each path's references once, so its table is linear in the paths
+  and references its units read. A unit's closure is a walk of those, linear in the closure, and
+  the paths each unit binds into the owned sandbox are that many in any case.
 - **Store:** one path per unit stage, so millions of small paths over time. GC and SQLite
   registration at that scale are measured before anything depends on them.
 - **Roots:** a generation re-adds the manifests above the outputs that changed, about one per 4096
   live paths changed plus the tree's top, and one small manifest over the kept generations. Finding
   which changed hashes every manifest of the tree once, linear in the live set, across the
   data-parallel pool and keeping only their addresses in memory. A hold is a temporary root per
-  path, so it's linear in what it holds. A worktree registers one root, so a collection walks its kept generations'
-  union once.
-- **State database:** a provenance row per output and a warm row per recently hit output, each looked
-  up or written by its indexed path, so a batch costs what it touches. Expiring the warm set costs
-  what it removes; refreshing its manifest reads the whole set, so it runs in an eviction pass rather
+  path, so it's linear in what it holds. A worktree registers one root, so a collection walks its
+  kept generations' union once.
+- **State database:** a provenance row per output, an action row per unit's derivation and a warm row
+  per recently hit output, each looked up or written by its indexed path, so a batch costs what it
+  touches. A unit's build records itself in one write, and writes queued together share one
+  commit, so the fsyncs a build pays grow with how far its units' finishes are spread, not with
+  their count. Expiring the warm set costs what it removes. Refreshing its manifest reads the whole warm
+  set and the whole action index, holds their outputs in one batched check and deletes what's gone
+  by primary key, so it's linear in warm rows plus action rows and runs in an eviction pass rather
   than on every build.
 - **Lock:** linear in the number of artifacts, sharded so concurrent changes rarely conflict.
 
@@ -478,9 +581,12 @@ accepted targets like the rest of the page, except those marked current.
 | A computed `.drv` path matches each implementation's, bit for bit | [derivation synthesis](#derivation-synthesis) | the `conformance-*` gate checks against CppNix, Determinate Nix and Lix; current |
 | Cached outputs are reproducible | [each backend](#early-cutoff) | its determinism check: two sandboxed builds, compared |
 | A re-addressed output has no reference to its own store path | [early cutoff](#early-cutoff) | `readdress` refusing it, checked on every implementation; current. Before that, the determinism check's scan for the output's own path |
-| A cached output was produced with only its declared inputs visible | the Nix sandbox, or [Shikumi's own](#execution) | the sandboxed build re-checking [discovered inputs](#language-backends) |
+| A cached output was produced with only its declared inputs visible | the Nix sandbox, or [Shikumi's own](#execution) | the owned sandbox's escape tests in the gate, current; the sandboxed build re-checking [discovered inputs](#language-backends), a target |
 | An asserted output is never shared until a sandboxed build confirms it | [provenance](#provenance) | the push path's refusal, checked against every implementation; current |
 | Daemon operations work as an untrusted user | [store transport](#store-transport) | a run as an untrusted test user on every implementation, through each transport; current for adding `.drv` files and sources, building, reading NARs, indirect roots and collecting garbage |
 | A worktree never has two supervisors or a lost service | [service supervisor](#service-supervisor) | the four lifetime tests |
 | No builds during evaluation, no import-from-derivation | [declaration layer](#the-declaration-layer) | no check named yet |
 | The registry document holds no store paths and is identical across worktrees of one commit | [declaration layer](#the-declaration-layer) | no check named yet |
+
+The owned sandbox's escape tests read undeclared files and store paths from inside it, and attack
+its mounts, descriptors, network and process tree.
