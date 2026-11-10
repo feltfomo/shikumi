@@ -94,6 +94,16 @@ consume a plan the evaluation produced.
   wherever it's off.
 - Build strings and lists from fragments joined once. Don't grow them inside a fold.
 
+## Shell in Nix
+
+Every shell fragment a Nix file holds runs under pipefail: a builder phase does, and so does each
+command a NixOS test runs on a machine. So no pipe ends in a reader that stops before its input does,
+such as `grep -q`, `grep -m`, `head` or `read`. When it stops, the command writing into the pipe
+dies of SIGPIPE on its next write, and pipefail makes that the pipeline's failure, whether the
+answer was yes or not. Let the reader read a file, as `grep -qF pattern file`, or end the pipe in
+one that reads to the end, as `grep pattern > /dev/null` or `sed -n '1,20p'`. The gate's
+`lint-pipes` check holds this, and holds the same of every shell script that turns pipefail on.
+
 ## List order
 
 When the order of a list doesn't affect behavior, order its elements by rendered length, longest

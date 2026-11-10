@@ -61,6 +61,11 @@
 # each says what it holds where it's defined.
 #
 # `jq` reads the JSON and `taskset` limits a run to one core.
+#
+# under pipefail no reader that stops early, such as `grep -q` or `head`, reads from a pipe: the
+# command writing into it dies of SIGPIPE when it writes again, which fails a pipeline whose answer
+# was yes. such a reader reads files itself, or the pipe ends in one that reads to the end, as
+# repo-check's `pipes` holds.
 set -euo pipefail
 
 layer=$1
@@ -448,15 +453,16 @@ plant() {
     echo "the planted $case was not refused"
     return 1
   fi
-  grep '^error' "$out/$case.stderr" | grep -qF -- "$named" || {
+  grep '^error' "$out/$case.stderr" | grep -F -- "$named" > /dev/null || {
     echo "the planted $case failed without a finding that holds $named:"
     cat "$out/$case.stderr"
     return 1
   }
   control "$repository" "$case" "$request" && reached=1
   if [ -f "$planted/$case/reached" ]; then
-    cat "$out/$case.control.counted.json" "$out/$case.control.counted.stderr" \
-      | grep -qF -f "$planted/$case/reached" && reached=1 || reached=0
+    grep -qF -f "$planted/$case/reached" \
+      "$out/$case.control.counted.json" "$out/$case.control.counted.stderr" \
+      && reached=1 || reached=0
   fi
   [ "$reached" = 1 ] || {
     echo "the control evaluation of $case didn't reach what it planted:"
@@ -484,17 +490,17 @@ caches() {
     if [ "${codes[*]}" = "0 0" ]; then
       cmp -s "$first.out" "$second.out" || {
         echo "$case: $view differs between two cache directories:"
-        diff "$first.out" "$second.out" | head -20
+        diff "$first.out" "$second.out" > "$first.diff" || sed -n '1,20p' "$first.diff"
         return 1
       }
     elif [ "${codes[*]}" = "1 1" ]; then
       cmp -s "$first.stderr" "$second.stderr" || {
         echo "$case: $view's refusal differs between two cache directories:"
-        diff "$first.stderr" "$second.stderr" | head -20
+        diff "$first.stderr" "$second.stderr" > "$first.diff" || sed -n '1,20p' "$first.diff"
         return 1
       }
       if [ "$view" = document ] && [ -n "$named" ]; then
-        grep '^error' "$first.stderr" | grep -qF -- "$named" || {
+        grep '^error' "$first.stderr" | grep -F -- "$named" > /dev/null || {
           echo "the planted $case failed without a finding that holds $named:"
           cat "$first.stderr"
           return 1

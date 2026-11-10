@@ -333,6 +333,10 @@
                 name = "lint-attributes";
                 subcommand = "attributes";
               };
+              lint-pipes = repoCheckRun {
+                name = "lint-pipes";
+                subcommand = "pipes";
+              };
             };
 
           formatter = pkgs.nixfmt;

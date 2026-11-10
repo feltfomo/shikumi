@@ -33,7 +33,7 @@ pub(crate) fn check(path: &str, contents: &[u8]) -> Vec<Finding> {
                 if let Some(name) = silencing(contents, at) {
                     findings.push(Finding::at(
                         path,
-                        position(contents, at),
+                        Position::of(contents, at),
                         format!(
                             "an `{name}` attribute silences a lint; fix the finding instead, as docs/reference/rust-style.md says"
                         ),
@@ -209,19 +209,6 @@ fn ident(contents: &[u8], from: usize) -> (&[u8], usize) {
         .take_while(|&&byte| ident_byte(Some(byte)))
         .count();
     (&contents[from..from + length], from + length)
-}
-
-fn position(contents: &[u8], at: usize) -> Position {
-    let before = &contents[..at];
-    let line = before.iter().filter(|&&byte| byte == b'\n').count() + 1;
-    let start = before
-        .iter()
-        .rposition(|&byte| byte == b'\n')
-        .map_or(0, |newline| newline + 1);
-    Position {
-        line,
-        column: at - start + 1,
-    }
 }
 
 #[cfg(test)]

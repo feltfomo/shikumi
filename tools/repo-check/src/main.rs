@@ -6,6 +6,7 @@ mod attributes;
 mod history;
 mod links;
 mod names;
+mod pipes;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -27,6 +28,8 @@ enum Command {
     History,
     /// attributes that silence a lint in the Rust source.
     Attributes,
+    /// pipes into a reader that stops early, under pipefail.
+    Pipes,
     /// prints the digest line for a name to add to the private-name list.
     Digest,
 }
@@ -53,11 +56,12 @@ impl Command {
     /// every command, in the order the help lists them. the help and the parsing both read this, so
     /// a command can't be parsed without being listed, and a variant left out of it is never
     /// constructed, which the gate's Clippy refuses.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Links,
         Self::Names,
         Self::History,
         Self::Attributes,
+        Self::Pipes,
         Self::Digest,
     ];
 
@@ -67,13 +71,16 @@ impl Command {
             Self::Names => "names",
             Self::History => "history",
             Self::Attributes => "attributes",
+            Self::Pipes => "pipes",
             Self::Digest => "digest",
         }
     }
 
     const fn input(self) -> Input {
         match self {
-            Self::Links | Self::Names | Self::History | Self::Attributes => Input::TrackedPaths,
+            Self::Links | Self::Names | Self::History | Self::Attributes | Self::Pipes => {
+                Input::TrackedPaths
+            }
             Self::Digest => Input::Name,
         }
     }
@@ -112,6 +119,22 @@ fn usage() -> String {
 pub(crate) struct Position {
     pub(crate) line: usize,
     pub(crate) column: usize,
+}
+
+impl Position {
+    /// where byte `at` of `contents` is.
+    pub(crate) fn of(contents: &[u8], at: usize) -> Self {
+        let before = &contents[..at];
+        let line = before.iter().filter(|&&byte| byte == b'\n').count() + 1;
+        let start = before
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |newline| newline + 1);
+        Self {
+            line,
+            column: at - start + 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +195,7 @@ fn main() -> ExitCode {
         Command::Names => tracked_paths().and_then(|paths| check_names(&paths)),
         Command::History => tracked_paths().and_then(|paths| check_history(&paths)),
         Command::Attributes => tracked_paths().and_then(|paths| check_attributes(&paths)),
+        Command::Pipes => tracked_paths().and_then(|paths| check_pipes(&paths)),
     };
     match findings {
         Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,
@@ -239,6 +263,16 @@ fn check_attributes(paths: &[String]) -> io::Result<Vec<Finding>> {
         let contents = std::fs::read(path)
             .map_err(|e| io::Error::new(e.kind(), format!("reading {path}: {e}")))?;
         Ok(attributes::check(path, &contents))
+    });
+    flatten(per_file)
+}
+
+fn check_pipes(paths: &[String]) -> io::Result<Vec<Finding>> {
+    let scripts: Vec<&String> = paths.iter().filter(|p| pipes::applies(p)).collect();
+    let per_file = parallel_map(&scripts, |path| {
+        let contents = std::fs::read(path)
+            .map_err(|e| io::Error::new(e.kind(), format!("reading {path}: {e}")))?;
+        Ok(pipes::check(path, &contents))
     });
     flatten(per_file)
 }
@@ -339,7 +373,7 @@ mod tests {
         let help = usage();
         assert_eq!(
             help,
-            "usage: repo-check <links|names|history|attributes> < NUL-separated tracked paths\n       \
+            "usage: repo-check <links|names|history|attributes|pipes> < NUL-separated tracked paths\n       \
              repo-check digest < name"
         );
         for command in Command::ALL {
