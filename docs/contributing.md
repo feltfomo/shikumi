@@ -10,7 +10,8 @@ the benchmark harness in `bench/` and the gate's checks in `tools/repo-check/`) 
 of the core in `crates/`: derivation synthesis, the store transport over the worker protocol and the
 CLI, re-addressing, root generations and the warm manifest for built outputs, the per-user state
 database with its provenance records, the push path, the data-parallel pool their CPU-bound batches
-share, and the conformance harness that checks them against every supported Nix.
+share, the engine with its executors, the Rust backend and the builder program its units run, and the
+conformance harness that checks them against every supported Nix.
 
 ## The shell
 
@@ -42,12 +43,14 @@ what each fixture and the baseline measure.
 ```fish
 cargo run -q -p shikumi-bench -- generate rust-workspace --seed 1 --out .runtime/bench/ws
 cargo run -q -p shikumi-bench -- generate overhead --shape chain --units 100 --out .runtime/bench/chain.json
-cargo run -q -p shikumi-bench -- cargo-baseline --seed 1 --work-dir .runtime/bench/work --out .runtime/bench/records.jsonl
+cargo run -q -p shikumi-bench -- cargo-baseline --seed 1 --work-dir .runtime/bench/work --out .runtime/bench/records.jsonl \
+  --commit (git rev-parse HEAD) --repetition 0
 cargo run -q -p shikumi-bench -- validate .runtime/bench/records.jsonl
 ```
 
 Generating prints the fixture's digest. The baseline appends one JSON line per build to its `--out`
-file. `--help` on any subcommand lists its options.
+file. Every command that measures names the commit it measures with and which run of its campaign
+it is, `--commit` and `--repetition`, and each record it writes holds both. `--help` on any subcommand lists its options.
 
 `shikumi-bench store populate`, `store gc` and `store delete` measure the store's own operations:
 they fill a store and free space in it, so they refuse to run unless `/etc/shikumi/disposable-store`
@@ -58,8 +61,11 @@ Inside, a collection is measured like this:
 
 ```bash
 shikumi-bench store gc --work-dir "$HOME/small" --units 2000 --builds 4 --keep 2 \
-  --iterations 2 --out "$HOME/out/small.jsonl" --machine measure-control
+  --iterations 2 --out "$HOME/out/small.jsonl" --machine measure-control \
+  --commit "$COMMIT" --repetition 0
 ```
+
+`COMMIT` there is the measured commit's full hash, which `plan.sh` sets.
 
 When you change a type in one of the harness's contracts or in the build trace, regenerate its
 tracked schema in the same change; a test fails until you do.

@@ -27,7 +27,7 @@ use crate::fixture::overhead::{Shape, UnitGraph};
 use crate::measure::machine_cpu;
 use crate::record::{
     Candidate, Cpu, CpuScope, Fixture, Machine, Mechanism, NixEnvironment, NixImplementation,
-    Outcome, Record, RecordParts, Scenario, Transport,
+    Outcome, Record, RecordParts, RunIdentity, Scenario, Transport,
 };
 use crate::steps::{self, Step};
 
@@ -56,6 +56,7 @@ pub struct Collection {
     /// the units the record expects kept, and the record has to refuse it.
     pub unrooted: bool,
     pub freeing: Freeing,
+    pub run: RunIdentity,
 }
 
 /// how a measured cell frees the store.
@@ -393,11 +394,13 @@ pub async fn collect(
             machine: collection.machine.clone(),
             nix: Some(nix(&cli, settings, trust)?),
             candidate: candidate(collection)?,
+            run: collection.run.clone(),
             transport: Some(Transport::DaemonSocket),
             fixture: fixture.clone(),
             scenario,
             incremental: None,
             iteration,
+            slots: None,
             wall_time_ns,
             cpu: Cpu {
                 scope: CpuScope::Machine,
@@ -649,6 +652,11 @@ mod tests {
             machine: crate::measure::machine(None).unwrap(),
             unrooted: false,
             freeing,
+            run: crate::record::RunIdentity {
+                commit: crate::record::Commit::new("3a0bd5a0b432f2d07237e04e4c460cdd7939ce6d")
+                    .unwrap(),
+                repetition: 0,
+            },
         }
     }
 

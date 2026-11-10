@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+libc.workspace = true
 shikumi-action.workspace = true
 shikumi-derivation.workspace = true
 shikumi-outputs.workspace = true
@@ -17,12 +18,11 @@ shikumi-sandbox.workspace = true
 shikumi-state.workspace = true
 shikumi-trace.workspace = true
 shikumi-transport.workspace = true
-# Ctrl-C, which stops a build by dropping it.
-tokio = { workspace = true, features = ["signal"] }
+# Ctrl-C, which stops a build by dropping it, and the owned sandbox's jobserver FIFO.
+tokio = { workspace = true, features = ["net", "signal"] }
 
 [dev-dependencies]
 shikumi-testing.workspace = true
-libc.workspace = true
 shikumi-transport = { workspace = true, features = ["memory"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["signal", "time"] }

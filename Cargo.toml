@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["bench", "crates/conformance", "crates/derivation", "crates/outputs", "crates/transport", "tools/repo-check", "crates/state", "crates/push", "crates/parallel", "crates/contract", "crates/trace", "crates/sandbox", "crates/action", "crates/engine", "crates/testing"]
+members = ["bench", "crates/conformance", "crates/derivation", "crates/outputs", "crates/transport", "tools/repo-check", "crates/state", "crates/push", "crates/parallel", "crates/contract", "crates/trace", "crates/sandbox", "crates/action", "crates/engine", "crates/testing", "crates/rust-builder", "crates/rust"]
 
 [workspace.package]
 edition = "2024"
@@ -28,6 +28,8 @@ shikumi-engine = { path = "crates/engine" }
 shikumi-outputs = { path = "crates/outputs" }
 shikumi-parallel = { path = "crates/parallel" }
 shikumi-push = { path = "crates/push" }
+shikumi-rust = { path = "crates/rust" }
+shikumi-rust-builder = { path = "crates/rust-builder" }
 shikumi-sandbox = { path = "crates/sandbox" }
 shikumi-state = { path = "crates/state" }
 shikumi-trace = { path = "crates/trace" }

@@ -12,7 +12,7 @@
           "const": "header"
         },
         "schema_version": {
-          "$ref": "#/$defs/Version1"
+          "$ref": "#/$defs/Version2"
         },
         "started_at_unix_ms": {
           "description": "when the trace started, in milliseconds since the Unix epoch.",
@@ -118,21 +118,21 @@
           "description": "an executor ran the unit and its output was added.",
           "type": "object",
           "properties": {
-            "executor": {
-              "$ref": "#/$defs/Executor"
-            },
             "kind": {
               "type": "string",
               "const": "ran"
             },
             "provenance": {
               "$ref": "#/$defs/Provenance"
+            },
+            "run": {
+              "$ref": "#/$defs/Run"
             }
           },
           "additionalProperties": false,
           "required": [
             "kind",
-            "executor",
+            "run",
             "provenance"
           ]
         },
@@ -182,6 +182,42 @@
           "description": "Shikumi produced or reused it some other way, such as in its own sandbox, or a derivation\nbuilt it from an asserted input. it stays local until a sandboxed build confirms it.",
           "type": "string",
           "const": "asserted"
+        }
+      ]
+    },
+    "Run": {
+      "description": "which executor ran a unit, and how.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "executor": {
+              "type": "string",
+              "const": "derivation"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "executor"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "executor": {
+              "type": "string",
+              "const": "owned-sandbox"
+            },
+            "fused": {
+              "description": "whether the unit's program ran as one process with its pair's: a metadata unit released\nwhen its codegen unit's process had written the metadata, or the codegen unit whose\nprocess that was. a pair that ran apart paid a second frontend pass.",
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "executor",
+            "fused"
+          ]
         }
       ]
     },
@@ -295,8 +331,8 @@
       "type": "string",
       "pattern": "\\S"
     },
-    "Version1": {
-      "const": 1
+    "Version2": {
+      "const": 2
     }
   }
 }

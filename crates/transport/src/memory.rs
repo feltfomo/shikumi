@@ -365,6 +365,14 @@ impl StoreTransport for MemoryStore {
         self.called(Operation::Build).await;
         let mut built = Vec::with_capacity(targets.len());
         for target in targets {
+            // a daemon builds a derivation only while its `.drv` is valid, so one collected since
+            // it was added can't be built, whatever this store still remembers of it.
+            if !self.holds(&target.derivation) {
+                return Err(TransportError::Unsupported(format!(
+                    "cannot build missing derivation '{}'",
+                    self.dir.display(&target.derivation)
+                )));
+            }
             let drv = self
                 .derivations
                 .lock()

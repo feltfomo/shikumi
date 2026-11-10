@@ -24,6 +24,10 @@ use shikumi_trace::Step;
 
 pub use shikumi_contract::Family;
 
+/// what turns a stable rustc's unstable features on. it may reach the cargo that plans a Rust
+/// build, never a unit: a unit built with it on could use what a stable build refuses.
+pub const BOOTSTRAP: &str = "RUSTC_BOOTSTRAP";
+
 /// the name of an action's one output.
 pub const OUTPUT: &str = "out";
 
@@ -167,6 +171,9 @@ impl Action {
         if builder::reserved(&name) {
             return Err(ActionError::Reserved(name));
         }
+        if name == BOOTSTRAP {
+            return Err(ActionError::Bootstrap);
+        }
         self.env.insert(name, value.into());
         Ok(self)
     }
@@ -259,6 +266,8 @@ impl Action {
 pub enum ActionError {
     /// a variable an executor sets itself.
     Reserved(String),
+    /// [`BOOTSTRAP`], which no unit is given.
+    Bootstrap,
     Derivation(DerivationError),
 }
 
@@ -269,6 +278,10 @@ impl fmt::Display for ActionError {
                 f,
                 "an action can't set {name}: every builder gets it from its executor"
             ),
+            Self::Bootstrap => write!(
+                f,
+                "an action can't set {BOOTSTRAP}: no unit built through Shikumi uses unstable features"
+            ),
             Self::Derivation(error) => write!(f, "the action's derivation: {error}"),
         }
     }
@@ -278,7 +291,7 @@ impl std::error::Error for ActionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Derivation(error) => Some(error),
-            Self::Reserved(_) => None,
+            Self::Reserved(_) | Self::Bootstrap => None,
         }
     }
 }
@@ -340,5 +353,15 @@ mod tests {
         let opt0 = action("opt0").derivation(&dir).unwrap();
         let incremental = action("opt0-incremental").derivation(&dir).unwrap();
         assert_ne!(opt0.path(), incremental.path());
+    }
+
+    // a stable rustc with RUSTC_BOOTSTRAP set accepts unstable features, so a unit given it could
+    // build what a stable build refuses; no action, whoever makes it, can carry it.
+    #[test]
+    fn an_action_refuses_rustc_bootstrap() {
+        assert!(matches!(
+            action("opt0").env(BOOTSTRAP, "1"),
+            Err(ActionError::Bootstrap)
+        ));
     }
 }

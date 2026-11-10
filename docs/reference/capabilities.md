@@ -124,7 +124,9 @@ Status: accepted target.
 | Re-addressing, the mechanism early cutoff rests on         | Current         |
 | Evaluation outside the per-edit loop                       | Accepted target |
 | Third-party dependencies from the lock                     | Accepted target |
+| Rust's registry crates from `Cargo.lock`, as fixed outputs | Current         |
 | Escape hatches for generated code and build-time plugins   | Accepted target |
+| Rust's build scripts and proc macros as units              | Current         |
 | Non-redistributable marks, refused by the push path       | Current         |
 | Affected query, dependency queries, "why did this rebuild" | Accepted target |
 | Build traces                                               | Current         |
@@ -150,9 +152,13 @@ Status: accepted target.
   there: its dependents' actions are the ones already built.
 - **Evaluation outside the per-edit loop.** A one-file edit costs work proportional to the units it
   touches, not to the size of the repository.
-- **Third-party dependencies** are fixed-output derivations from the lock, fetched one by one.
+- **Third-party dependencies** are fixed-output derivations from the lock, fetched one by one. Rust's
+  are current: each crates.io crate in `Cargo.lock` downloads by its checksum and is unpacked by a
+  unit. A git dependency is read from the checkout Cargo made, as a path dependency is.
 - **Escape hatches.** Code generation, Rust build scripts, proc macros, annotation processors and
-  compiler plugins are declared steps with declared inputs and outputs. A step that can't declare its
+  compiler plugins are declared steps with declared inputs and outputs. Rust's are current: a build
+  script is compiled and run as two units, its directives reach the crates Cargo would pass them to,
+  and a proc macro is a unit built for the host. A step that can't declare its
   inputs is marked impure, runs outside the cache, and is reported as such.
 - **Non-redistributable outputs.** An output can be marked so it's never pushed to a public binary
   cache, such as a third-party jar whose licence forbids redistribution. The mark is current, recorded
@@ -212,6 +218,8 @@ Status: accepted target.
 | The owned sandbox on Linux                                          | Current         |
 | One derivation per unit                                             | Current         |
 | Falling back to derivations where the sandbox can't start, saying why | Current       |
+| A crate's metadata and codegen as one process, its metadata released early | Current |
+| One jobserver for the owned sandbox's programs and their threads    | Current         |
 | Seeding a Rust unit's incremental state in the owned sandbox        | Accepted target |
 | Every unit as a derivation on macOS                                 | Current, unverified on macOS |
 
@@ -241,6 +249,13 @@ Two executors run the same actions, and a language backend never knows which one
   unit runs as a derivation there.
 - **One derivation per unit.** The daemon builds each unit in its own sandbox, and its output is
   re-addressed by content. Batched derivations aren't provided.
+- **Fused pairs.** In the owned sandbox, a crate's metadata unit and codegen unit run as one rustc
+  process, which holds one build slot: the metadata unit is done, and its dependents start, once the
+  `.rmeta` is written, while codegen goes on. Its output is the bytes a derivation stopped at the
+  `.rmeta` gives. One derivation per unit runs the two apart, and a trace says which units ran fused.
+- **Jobserver.** Every program the owned sandbox runs holds a token of one pool, a token per core, and
+  rustc takes one more for each codegen thread beyond its own, so programs side by side don't
+  oversubscribe the machine.
 - **Transport.** Both use the worker protocol over the local daemon's socket by default.
 
 The build graph's capabilities above hold whichever executor ran a unit. The conformance checks build
@@ -248,18 +263,24 @@ the same actions with both on every implementation and compare the bytes.
 
 ## Languages
 
-Status: accepted target, for every language below. The cut points are the ones known so far.
+The cut points are the ones known so far.
 
-| Language        | Cut points                                                                                  |
-| --------------- | ------------------------------------------------------------------------------------------- |
-| C               | header discovery, compile to `.o`, archive for shared layers, check steps gating link, link |
-| Rust, per crate | metadata, codegen, proc macros built for the host, link                                     |
-| Kotlin and Java | per source set, with ABI-jar cutoff through `jvm-abi-gen`                                   |
-| Python, Nushell | format, lint and test steps; no compile                                                     |
+| Language        | Cut points                                                                                  | Status          |
+| --------------- | ------------------------------------------------------------------------------------------- | --------------- |
+| C               | header discovery, compile to `.o`, archive for shared layers, check steps gating link, link | Accepted target |
+| Rust, per crate | metadata, codegen, build scripts, proc macros built for the host, link                      | Current         |
+| Kotlin and Java | per source set, with ABI-jar cutoff through `jvm-abi-gen`                                   | Accepted target |
+| Python, Nushell | format, lint and test steps; no compile                                                     | Accepted target |
 
 - **C.** Assembly and preprocessed `.i` output aren't worth a unit each. clang and gcc are separate
   toolchain identities.
-- **Rust.** Per crate is the baseline, not the end state: the goal is granularity below the crate.
+- **Rust.** Per crate is the baseline, not the end state: the goal is granularity below the crate. A
+  Cargo workspace builds through Shikumi from `cargo metadata` and `Cargo.lock`, with Cargo's dev
+  profile at opt-level 0 and no incremental state, and two clean builds from different checkouts give
+  the same bytes. The units are the ones `cargo test --no-run --workspace` builds, each with the
+  features Cargo builds it with; doctests aren't built. A test that writes beside its sources or updates snapshots doesn't yet
+  behave as it does under Cargo: its `CARGO_MANIFEST_DIR` is its package's source in the store, which
+  is read-only.
 - **Kotlin and Java.** Pinned downloads and binary patches are derivations. Until native JVM support
   lands, Gradle may run as one opaque offline step.
 
@@ -287,11 +308,17 @@ Status: accepted target, for every language below. The cut points are the ones k
 
 ## IDE project models
 
-Status: accepted target.
+| Capability                         | Status          |
+| ---------------------------------- | --------------- |
+| `rust-project.json`                | Current         |
+| `compile_commands.json`            | Accepted target |
+| A project model for JVM IDEs       | Accepted target |
 
 Every compiling backend also generates the IDE's project model, because the IDE can't read it from a
 build tool Shikumi has replaced: `compile_commands.json` for clangd, `rust-project.json` for
-rust-analyzer, and a project model for JVM IDEs.
+rust-analyzer, and a project model for JVM IDEs. `rust-project.json` comes from a finished build, with
+a workspace member's crates rooted at its files on disk, the standard library from the toolchain's
+sources, and each build script's `OUT_DIR` and each proc macro's library from the build's outputs.
 
 ## Steps, verbs and tasks
 
@@ -425,6 +452,10 @@ and records its value beside the daemon's for every check:
   is valid with nothing built. A changed output gives a new address and a dependent that has to build.
   An output that refers to itself is refused, naming it, and nothing is registered for it.
 - **Cancellation**: a build whose future is dropped stops its builder, and its output never appears.
+- **Holds**: a path held by a hold survives a delete until the hold is dropped. A unit built as a
+  derivation while its `.drv` is deleted between its add and its build, and its output between its
+  build and the read that re-addresses it, with every idle pooled connection retired at each point,
+  still builds, and both paths stay. The CLI transport holds through `nix-store --serve --write`.
 - **Roots**: a manifest rooted through an indirect root keeps itself and everything it names through
   a collection that takes an unrooted control added the same way. Of three root generations in a
   worktree that keeps two, the oldest's own paths are collected. A deleted worktree's dangling root
@@ -484,9 +515,10 @@ Every candidate's and every backend's speed claims are measured with the same fi
   session the previous one left, through five scenarios: cold, no-op, a private function edit, a
   public signature edit, and an edit to a file in the hub's crate directory that rustc never reads,
   whose rebuilt output is byte-identical. It runs with incremental compilation on and off.
-- **The result record.** One JSON line per measured build, in a published schema at version 3, so
-  comparing a candidate with the baseline is a join on the record's fields. Each record carries its
-  wall and CPU time, a bucket per kind of step the build paid for, and the outcome its scenario
+- **The result record.** One JSON line per measured build, in a published schema at version 4, so
+  comparing a candidate with the baseline is a join on the record's fields. Each record names the
+  commit that measured it, which run of its campaign it came from and, for a candidate with build
+  slots, how many; one without them is refused. It carries its wall and CPU time, a bucket per kind of step the build paid for, and the outcome its scenario
   claims: units built and skipped against the fixture's model, bytes sent, the outputs' identity
   against a reference, and, for incremental units, how many started from a session and how much of
   it rustc reused. Scenarios cover the Rust fixture, the overhead fixture's per-unit overhead and

@@ -15,8 +15,8 @@ use shikumi_trace::Trace;
 use crate::fixture::rust_workspace::{Edits, RustWorkspace};
 use crate::measure::{Measurement, run_measured};
 use crate::record::{
-    Candidate, Cpu, CpuScope, Fixture, Machine, Mechanism, Outcome, Record, RecordParts, Scenario,
-    unmet,
+    Candidate, Cpu, CpuScope, Fixture, Machine, Mechanism, Outcome, Record, RecordParts,
+    RunIdentity, Scenario, unmet,
 };
 use crate::steps::{self, Step};
 
@@ -29,6 +29,7 @@ pub struct BaselineConfig {
     pub work_dir: PathBuf,
     pub cargo: PathBuf,
     pub machine: Machine,
+    pub run: RunIdentity,
 }
 
 #[derive(Debug)]
@@ -364,11 +365,13 @@ impl Measured {
             machine: config.machine.clone(),
             nix: None,
             candidate: candidate.clone(),
+            run: config.run.clone(),
             transport: None,
             fixture: fixture.clone(),
             scenario,
             incremental: Some(incremental),
             iteration,
+            slots: None,
             wall_time_ns,
             cpu: Cpu {
                 scope: CpuScope::ProcessTree,
@@ -512,6 +515,11 @@ mod tests {
             work_dir: work.path().to_owned(),
             cargo: PathBuf::from(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into())),
             machine: machine(Some(Text::new("test-machine").unwrap())).unwrap(),
+            run: crate::record::RunIdentity {
+                commit: crate::record::Commit::new("3a0bd5a0b432f2d07237e04e4c460cdd7939ce6d")
+                    .unwrap(),
+                repetition: 2,
+            },
         };
         let mut lines = Vec::new();
         run(&config, &mut |record| {

@@ -7,10 +7,11 @@
 //! for a build user with one uid, with the default `sandbox-build-dir`. the conformance checks
 //! compare what a program sees under both executors on every implementation.
 //!
-//! one thing differs, and can't be made not to: a daemon's builder has no supplementary groups,
-//! while a program in the owned sandbox keeps its caller's, seen mapped or as `nogroup`. writing a
-//! group map unprivileged needs `setgroups` denied first (user_namespaces(7)), so nothing in the
-//! sandbox can drop them.
+//! two things differ. a daemon's builder has no supplementary groups, while a program in the owned
+//! sandbox keeps its caller's, seen mapped or as `nogroup`: writing a group map unprivileged needs
+//! `setgroups` denied first (user_namespaces(7)), so nothing in the sandbox can drop them. and a
+//! program in the owned sandbox is told the engine's jobserver in `CARGO_MAKEFLAGS`, which a
+//! daemon's builder isn't; it decides how many threads a program runs, never what it writes.
 
 use std::collections::BTreeMap;
 

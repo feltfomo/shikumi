@@ -265,7 +265,7 @@ fn a_target_with_dot_dot_creates_nothing_outside_the_root() {
     let result = runtime().block_on(async {
         tokio::time::timeout(
             Duration::from_secs(60),
-            Sandbox::new(root.clone()).run(spec),
+            Sandbox::new(root.clone()).run(spec, None),
         )
         .await
         .expect("the run ended within a minute")
@@ -515,9 +515,11 @@ fn dropping_a_run_at_any_moment_leaves_nothing() {
     runtime().block_on(async {
         let sandbox = Sandbox::new(root.clone());
         for millis in [0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144] {
-            let dropped =
-                tokio::time::timeout(Duration::from_millis(millis), sandbox.run(spec.clone()))
-                    .await;
+            let dropped = tokio::time::timeout(
+                Duration::from_millis(millis),
+                sandbox.run(spec.clone(), None),
+            )
+            .await;
             assert!(dropped.is_err(), "the run ended by itself: {dropped:?}");
         }
     });

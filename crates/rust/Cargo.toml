@@ -1,0 +1,28 @@
+[package]
+name = "shikumi-rust"
+version = "0.1.0"
+description = "The Rust backend: a Cargo workspace's crates as units, their sources, and rust-project.json"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+shikumi-action.workspace = true
+shikumi-derivation.workspace = true
+shikumi-engine.workspace = true
+shikumi-parallel.workspace = true
+shikumi-rust-builder.workspace = true
+shikumi-transport.workspace = true
+tokio = { workspace = true, features = ["process"] }
+
+[dev-dependencies]
+shikumi-testing.workspace = true
+shikumi-transport = { workspace = true, features = ["memory"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

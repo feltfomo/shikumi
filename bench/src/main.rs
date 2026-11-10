@@ -125,9 +125,34 @@ enum StoreCommand {
     },
 }
 
+/// what every record of a run carries about the run: the code it measured with and its place in
+/// its campaign.
+#[derive(Debug, Args)]
+struct RunArgs {
+    #[arg(
+        help = "The full hash of the Shikumi commit taking the measurement",
+        long
+    )]
+    commit: String,
+    #[arg(help = "Which run of its campaign this is, from 0", long)]
+    repetition: u32,
+}
+
+impl RunArgs {
+    fn identity(&self) -> Result<shikumi_bench::record::RunIdentity, String> {
+        Ok(shikumi_bench::record::RunIdentity {
+            commit: shikumi_bench::record::Commit::new(self.commit.clone())
+                .map_err(|e| format!("--commit: {e}"))?,
+            repetition: self.repetition,
+        })
+    }
+}
+
 /// what a measured cell needs, whichever way it frees the store.
 #[derive(Debug, Args)]
 struct CellArgs {
+    #[command(flatten)]
+    run: RunArgs,
     #[command(flatten)]
     session: SessionArgs,
     #[arg(
@@ -183,6 +208,8 @@ fn named<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
 
 #[derive(Debug, Args)]
 struct OverheadArgs {
+    #[command(flatten)]
+    run: RunArgs,
     #[arg(
         help = "The graph's shape, as a record names it",
         long,
@@ -289,6 +316,8 @@ struct LargeArgs {
 
 #[derive(Debug, Args)]
 struct BaselineArgs {
+    #[command(flatten)]
+    run: RunArgs,
     #[command(flatten)]
     workspace: WorkspaceArgs,
     #[arg(long, default_value_t = 1)]
@@ -416,6 +445,7 @@ fn measure_cell(
         keep: cell.keep,
         iterations: cell.iterations,
         machine: measure::machine(name).map_err(|e| format!("describing this machine: {e}"))?,
+        run: cell.run.identity()?,
         unrooted,
         freeing,
     };
@@ -448,6 +478,7 @@ fn overhead(args: OverheadArgs) -> Result<(), String> {
         executor: args.executor,
         iterations: args.iterations,
         machine: measure::machine(name).map_err(|e| format!("describing this machine: {e}"))?,
+        run: args.run.identity()?,
         environment: args.nix_environment,
         busybox: args.busybox,
         socket: args.socket,
@@ -493,6 +524,7 @@ fn cargo_baseline(args: BaselineArgs) -> Result<(), String> {
         work_dir: args.work_dir,
         cargo: args.cargo,
         machine: measure::machine(name).map_err(|e| format!("describing this machine: {e}"))?,
+        run: args.run.identity()?,
     };
     let file = OpenOptions::new()
         .create(true)

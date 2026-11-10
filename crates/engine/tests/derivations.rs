@@ -109,3 +109,57 @@ fn a_derivation_unit_writes_its_state_once_and_asks_for_its_path_info_once() {
         "a derivation unit asked for its output's path info {queries} times"
     );
 }
+
+// a unit's `.drv` between its add and its build, and its output between its build and the read that
+// re-addresses it, may be on a connection or in a process that has ended, so only the build's hold
+// keeps them from a collection; without it the build fails with a missing derivation or output, as
+// the conformance `windows` probe shows on a daemon. a store held in memory roots nothing on its
+// own, so a collection at either point takes whatever the build's hold doesn't keep.
+#[test]
+fn a_collection_between_a_unit_s_steps_takes_nothing_the_unit_needs() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+    let store = Arc::new(MemoryStore::default());
+    store.insert(
+        StorePath::from_base_name(PROGRAM).unwrap(),
+        BTreeSet::new(),
+        b"program".to_vec(),
+    );
+    let built = runtime().block_on(async {
+        let (engine, _) = Engine::new(
+            store.clone(),
+            database,
+            Config {
+                dir: StoreDir::default(),
+                work_dir: directory.path().join("work"),
+                slots: NonZeroUsize::new(1).unwrap(),
+                choice: Choice::Derivations,
+                queued: shikumi_engine::QUEUED,
+            },
+        )
+        .await
+        .unwrap();
+        let building = store.pause(Operation::Build);
+        let reading = store.pause(Operation::QueryPathInfo);
+        let collector = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                for pause in [building, reading] {
+                    pause.entered.notified().await;
+                    store.collect_garbage();
+                    pause.release.notify_one();
+                }
+            })
+        };
+        let trace = Arc::new(Trace::start());
+        let built = engine.build(Arc::new(Chain::new(1)), &trace).await;
+        // a build that failed at the first window never reaches the second.
+        collector.abort();
+        built
+    });
+    assert!(
+        built.is_ok(),
+        "a collection between a unit's steps broke its build: {:?}",
+        built.err()
+    );
+}

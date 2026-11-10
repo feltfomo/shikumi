@@ -10,8 +10,9 @@ exists today is the repository's foundation (the gate, its checks in `tools/repo
 of [derivation synthesis](#derivation-synthesis), both implementations of
 [the store transport](#store-transport), the re-addressing and rooting that
 [early cutoff](#early-cutoff) and [roots](#caches-and-roots) rest on, the per-user state database, the
-records, confirmation and push path of [provenance](#provenance), and [execution](#execution): the
-action record, the dataflow scheduler, both executors and the build trace. Those are current.
+records, confirmation and push path of [provenance](#provenance), [execution](#execution): the
+action record, the dataflow scheduler, both executors and the build trace, and the Rust
+[language backend](#language-backends). Those are current.
 
 ## Shape
 
@@ -108,6 +109,40 @@ version. Each backend owns:
 - **IDE metadata.** `compile_commands.json`, `rust-project.json` or the JVM project model.
 
 The cut points each backend uses are on [the capability page](../reference/capabilities.md#languages).
+
+**Current:** the Rust backend, `shikumi-rust` in `crates/rust/`, and the program every Rust unit runs
+under either executor, `shikumi-rust-builder` in `crates/rust-builder/`. The builder is an input of
+every Rust unit, so it's built from its own files and libc alone, and a change elsewhere in Shikumi
+leaves every unit's identity as it was.
+
+- **Graph.** The units are the ones `cargo test --no-run --workspace` would build, from Cargo's
+  unit graph (`--unit-graph`): each unit's target, mode, profile, features and dependencies, as
+  Cargo's own resolver gives them, a package used by build scripts and by the code built twice where
+  Cargo would. Doctests, which rustdoc runs, aren't units. `cargo metadata` gives the packages'
+  facts and `Cargo.lock` the registry checksums. The graph is an unstable Cargo output, read at
+  version 1 and refused at any other. RUSTC_BOOTSTRAP appears in one place, the planning cargo, and
+  only when that cargo refuses `-Z` without it; no unit is ever given it. That cargo's rustc is then
+  the builder standing in for it without the variable, so the cfg Cargo resolves target-specific
+  dependencies against is the one a stable build sees.
+- **Sources.** A crates.io crate is a fixed-output derivation that downloads its `.crate` by its
+  checksum, unpacked by a unit. Any other package is read from disk and added by content, laid out from
+  the workspace's root with only its own files and those it includes from outside its directory by a
+  literal path. A checkout's location never reaches a unit, and a test's `CARGO_MANIFEST_DIR/../..`
+  lands where it does in the checkout.
+- **Units.** A library is a metadata unit and a codegen unit running the same rustc command, which
+  the builder stops at the `.rmeta` for the metadata unit, so both give one crate hash. A library
+  compiles against the metadata of every library it reaches; whatever links reads rlibs. A proc
+  macro, a build script's compile and its run, and each workspace member's binaries and tests are
+  units of their own. The owned sandbox runs a library's two units as [one process](#execution).
+- **Flags.** `-C metadata` is a hash of the package's name, version, origin, features, compiler and
+  its dependencies' hashes. The source's store path is remapped to its place relative to the
+  workspace's root, with `--remap-path-scope=all`.
+- **Build scripts** run under the builder, which records what they printed with their own output's
+  path as a token, since a re-addressed output can't name its own path, and hands each dependent's
+  script the `DEP_` variables Cargo would.
+- **rust-project.json** comes from a finished build: a member's crate roots are its files on disk,
+  every other crate's are in the store, and each build script's `OUT_DIR`, cfgs and variables and
+  each proc macro's library come from the build's outputs.
 
 ### Rust below the crate
 
@@ -290,8 +325,9 @@ action index keys on.
   `/build` as its working directory, uid 1000 and gid 100, `localhost`, and the daemon's `/etc`
   files. Its supplementary groups are the one difference: a daemon's builder has none, and an
   unprivileged sandbox can't drop its caller's, since mapping a group needs `setgroups` denied.
-  The model is one definition in `shikumi-action`, read from CppNix 2.35.3 and Lix 2.95.4 and
-  2.96.0. The conformance checks compare what a program sees under both executors on every
+  The jobserver in `CARGO_MAKEFLAGS` is the other, which decides how many threads a program runs,
+  never what it writes. The model is one definition in `shikumi-action`, read from CppNix 2.35.3 and
+  Lix 2.95.4 and 2.96.0. The conformance checks compare what a program sees under both executors on every
   implementation.
 - **Availability.** Unprivileged user namespaces aren't everywhere. Ubuntu 24.04 and later restrict
   them through AppArmor by default (`kernel.apparmor_restrict_unprivileged_userns = 1`; 23.10
@@ -318,10 +354,28 @@ store once, by whichever unit needs them first, and kept; a unit's closure is wa
 its inputs when it starts, with units walking side by side. Every build can record a
 [trace](#contracts) of where its time went.
 
+**Fused pairs.** A backend can pair a metadata unit with its codegen unit when the codegen unit's
+program writes, part way through, exactly what the metadata unit's would. The owned sandbox then
+runs the pair as one process: the metadata unit is done once the program says its file is written,
+which is copied out while the process goes on, and its dependents start then. The engine checks every
+pair once, with the plan: a codegen unit may read only what its metadata unit reads, never its
+metadata unit's own output. The pair's two tasks start together and settle which runs. When both
+have to, the codegen unit's task runs the process and holds its one build slot until the process
+exits, so dropping the build stops the process whichever unit is done. When one side's output is
+reused, the other runs alone, and the trace says for every unit whether it ran fused. One derivation
+per unit always runs the two apart, and an asserted metadata output is confirmed on its own bytes.
+
+**One jobserver.** The owned sandbox's programs and their threads share one pool of tokens, a token
+per core, as Cargo and its rustc processes share theirs. Each program takes a token before it starts
+and rustc takes one for each codegen thread beyond its own. The pool is a named FIFO, GNU make's
+`fifo:` jobserver, bound into every run and named in `CARGO_MAKEFLAGS`. A daemon's builder isn't
+given it, and the Rust builder makes one from `NIX_BUILD_CORES` there instead, so a derivation's
+threads stay within the daemon's `cores`.
+
 The choice rests on the overhead fixture's numbers. The owned sandbox adds 0.64 to 0.90 ms per unit and
-1.2 to 1.8 ms per graph level, against 33 to 75 ms per level for one derivation per unit. What's left
-of the gap on an edit to a crate many others depend on is pipelining, which splitting each crate into
-metadata and codegen stages addresses.
+1.2 to 1.8 ms per graph level, against 33 to 75 ms per level for one derivation per unit. The rest of
+the gap on an edit to a crate many others depend on is pipelining, which fused pairs give: a crate's
+dependents start on its metadata while its codegen runs.
 
 ### Store transport
 
@@ -424,11 +478,13 @@ instead of failing silently:
     made at once go to the daemon together, as one request, so a thousand units finding index hits
     at once wait for a few round trips, not a thousand in turn. Building a manifest tree, writing a
     generation, refreshing the warm manifest, re-addressing and pushing each hold what they found
-    until they've added, rooted or uploaded it. The CLI transport holds with indirect roots instead,
-    since it keeps no connection between commands: one `nix-store --realise --add-root` per batch of
-    paths, in a directory its holder keeps locked. The next CLI transport opened on the same work
-    directory removes every such directory whose holder is gone, killed or not, so its roots dangle
-    and the next collection takes what only they kept.
+    until they've added, rooted or uploaded it. A path about to be produced is held before it
+    exists: one derivation per unit holds a unit's `.drv` and its output before adding the one and
+    building the other, so each stays held whichever connection or process adds, builds or reads it.
+    The CLI transport keeps no connection between commands, so a hold keeps a process instead,
+    `nix-store --serve --write`, whose serve protocol takes a temporary root on every path it's asked
+    about, valid or not yet, and keeps it until the process exits. It exits with its holder, killed or
+    not, once its input closes.
 - **Eviction.** Nix GC has no notion of least recently used, so Shikumi keeps a warm manifest of
   recently hit outputs with its own last-used times, shared by every worktree, and leaves the rest to
   the daemon's GC. **Current:** `WarmManifest` in `shikumi-outputs`. A hit writes the last-used time
@@ -513,16 +569,16 @@ Its lifetime rules, each with a test that drives it:
 | --- | --- | --- | --- |
 | Registry document `shikumi.registry` | JSON with a schema, major and minor version | declaration layer produces it, the core validates it | every step and service, repository tools, the viewer |
 | Lock | JSON lines with a schema, one artifact per line, sorted and sharded | core | core, reviewers, grep |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 1 | core | benchmarks, profiling tools |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 2 | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 3 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 4 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 1 | benchmark harness | the execution measurement |
 
 A contract changes only through a reviewed design change, by a version bump its schema records. The
 two benchmark contracts are current; their schemas are tracked in `bench/schema/`. The build trace is
 current too, owned by `shikumi-trace` in `crates/trace/` with its schema beside it: a header line,
 then a line per run of a step, timed on the monotonic clock from the trace's start, and a line per
-unit saying which executor ran it or that it was reused. Its steps are the same closed set a
+unit saying which executor ran it, and whether as one process with its pair, or that it was reused. Its steps are the same closed set a
 benchmark record's buckets name, so a measurement and a trace of the same build agree.
 
 The state database isn't a contract: no other program reads it. It's the core's internal state, with

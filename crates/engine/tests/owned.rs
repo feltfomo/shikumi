@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use shikumi_action::{Action, Family, Program, Template, Work};
 use shikumi_derivation::{StoreDir, StoreName, StorePath};
-use shikumi_engine::{Choice, Config, Engine, EngineError, Executor, Plan, Unit};
+use shikumi_engine::{Choice, Config, Engine, EngineError, Executor, Pair, Plan, Unit};
 use shikumi_state::{Database, Provenance};
 use shikumi_testing::{assert_all_gone, busybox, running, runtime};
-use shikumi_trace::{Line, Outcome, Step, Trace};
+use shikumi_trace::{Line, Outcome, Run, Step, Trace};
 use shikumi_transport::{MemoryStore, StoreTransport};
 
 fn busybox_package(dir: &StoreDir) -> StorePath {
@@ -28,6 +28,7 @@ struct Shells {
     units: Vec<Unit>,
     scripts: Vec<String>,
     package: StorePath,
+    pairs: Vec<Pair>,
 }
 
 impl Shells {
@@ -45,13 +46,32 @@ impl Shells {
                 .map(|(_, _, script)| (*script).to_owned())
                 .collect(),
             package: busybox_package(&StoreDir::default()),
+            pairs: Vec::new(),
         }
     }
+
+    /// the same units, with `metadata` and `codegen` paired: the codegen script writes
+    /// [`RELEASED`] once `$out/lib.rmeta` is written.
+    fn paired(mut self, metadata: usize, codegen: usize) -> Self {
+        self.pairs.push(Pair {
+            metadata,
+            codegen,
+            line: RELEASED.to_owned(),
+            file: "lib.rmeta".to_owned(),
+        });
+        self
+    }
 }
+
+const RELEASED: &str = "metadata written";
 
 impl Plan for Shells {
     fn units(&self) -> &[Unit] {
         &self.units
+    }
+
+    fn pairs(&self) -> &[Pair] {
+        &self.pairs
     }
 
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
@@ -177,7 +197,7 @@ fn a_chain_builds_with_asserted_outputs_and_a_valid_trace() {
             assert_eq!(
                 produced.outcome,
                 Outcome::Ran {
-                    executor: Executor::OwnedSandbox,
+                    run: Run::OwnedSandbox { fused: false },
                     provenance: Provenance::Asserted,
                 },
                 "unit {unit}"
@@ -637,4 +657,165 @@ fn a_run_s_directory_goes_once_its_output_is_added_and_unbound() {
         );
     });
     assert_all_gone(&marker);
+}
+
+/// a metadata unit writing its file, its codegen unit writing the same file, saying so, then
+/// running `tail` before its own file, and a unit reading the metadata.
+fn pair_plan(tail: &str) -> Shells {
+    Shells::new(&[
+        ("meta", &[], "{bb} mkdir $out; echo interface > $out/lib.rmeta"),
+        (
+            "code",
+            &[],
+            &format!(
+                "{{bb}} mkdir $out; echo interface > $out/lib.rmeta; echo '{RELEASED}'; {tail}; echo code > $out/lib.rlib"
+            ),
+        ),
+        ("reader", &[0], "{bb} cat {input}/lib.rmeta > $out"),
+    ])
+    .paired(0, 1)
+}
+
+fn compile_window(lines: &[Line], unit: &str) -> (u64, u64) {
+    let found = spans(lines, Step::Compile, unit);
+    assert_eq!(found.len(), 1, "unit {unit} compiled {} times", found.len());
+    (found[0].start_ns(), found[0].end_ns())
+}
+
+// a pair both of whose units have to run is one process: the metadata unit's output is the file
+// the codegen unit's program wrote, released when it said so, and a unit reading the metadata
+// runs beside the rest of that process. the released output has the bytes the metadata unit's
+// own program would have given.
+#[test]
+fn a_fused_pair_runs_one_process_and_releases_its_metadata_early() {
+    let world = World::new();
+    let plan = Arc::new(pair_plan("{bb} sleep 2"));
+    let (built, lines) = runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let built = engine.build(plan.clone(), &trace).await.unwrap();
+        drop(engine);
+        (built, lines(trace))
+    });
+    for unit in [0, 1] {
+        assert_eq!(
+            built.units[unit].outcome,
+            Outcome::Ran {
+                run: Run::OwnedSandbox { fused: true },
+                provenance: Provenance::Asserted,
+            },
+            "unit {unit} didn't run fused"
+        );
+    }
+    assert!(
+        spans(&lines, Step::Compile, "meta").is_empty(),
+        "the metadata unit's own program ran beside the fused process"
+    );
+    let (_, code_end) = compile_window(&lines, "code");
+    let (reader_start, _) = compile_window(&lines, "reader");
+    assert!(
+        reader_start < code_end,
+        "the metadata's reader waited for the whole codegen process"
+    );
+
+    let alone = World::new();
+    let unpaired = Arc::new(Shells::new(&[(
+        "meta",
+        &[],
+        "{bb} mkdir $out; echo interface > $out/lib.rmeta",
+    )]));
+    let ran_alone = runtime().block_on(async {
+        alone
+            .engine()
+            .await
+            .build(unpaired, &Arc::new(Trace::start()))
+            .await
+            .unwrap()
+    });
+    assert_eq!(
+        built.units[0].output, ran_alone.units[0].output,
+        "the released metadata isn't what the metadata unit's own program gives"
+    );
+}
+
+// the pair's process takes one slot, its codegen unit's, from the moment the pair starts until
+// the process exits: with one slot, the pair still runs, and the reader of its metadata waits for
+// the slot until the process has ended.
+#[test]
+fn a_fused_pair_holds_one_slot_from_its_start_to_its_process_s_exit() {
+    let world = World::new();
+    let plan = Arc::new(pair_plan("{bb} sleep 1"));
+    let lines = runtime().block_on(async {
+        let engine = world
+            .engine_with(NonZeroUsize::new(1).unwrap(), shikumi_engine::QUEUED)
+            .await;
+        let trace = Arc::new(Trace::start());
+        let built = tokio::time::timeout(Duration::from_secs(60), engine.build(plan, &trace))
+            .await
+            .expect("a fused pair with one slot never finished: it waited for a second slot")
+            .unwrap();
+        assert!(matches!(
+            built.units[0].outcome,
+            Outcome::Ran {
+                run: Run::OwnedSandbox { fused: true },
+                ..
+            }
+        ));
+        drop(engine);
+        lines(trace)
+    });
+    let (_, code_end) = compile_window(&lines, "code");
+    let (reader_start, _) = compile_window(&lines, "reader");
+    assert!(
+        reader_start >= code_end,
+        "the metadata's reader ran while the fused process held the only slot"
+    );
+}
+
+// the process belongs to the codegen unit's task, not the metadata unit's, which is done once the
+// metadata is released. a build dropped after that still stops the process, and its slot comes
+// back: the same one-slot engine builds again.
+#[test]
+fn dropping_a_build_after_its_metadata_is_released_stops_the_fused_process() {
+    let world = World::new();
+    let marker = format!("shikumi-engine-fused-drop-{}", std::process::id());
+    let plan = Arc::new(pair_plan(&format!(
+        "{}={marker} {{bb}} sleep 1000",
+        shikumi_testing::MARKER
+    )));
+    runtime().block_on(async {
+        let engine = world
+            .engine_with(NonZeroUsize::new(1).unwrap(), shikumi_engine::QUEUED)
+            .await;
+        {
+            let trace = Arc::new(Trace::start());
+            let build = engine.build(plan, &trace);
+            tokio::pin!(build);
+            let released = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    tokio::select! {
+                        ended = &mut build => panic!("the build ended by itself: {:?}", ended.map(|b| b.units)),
+                        () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
+                    // the metadata unit's output reaches the store only once it's done.
+                    if world.store.len() > 1 && !running(&marker).is_empty() {
+                        break;
+                    }
+                }
+            })
+            .await;
+            assert!(released.is_ok(), "the metadata was never released");
+        }
+        // the dropped build's tasks end when the runtime next runs them, which this build lets
+        // it do; it needs the one slot, which the fused process held.
+        let again = Arc::new(Shells::new(&[("after", &[], "echo after > $out")]));
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            engine.build(again, &Arc::new(Trace::start())),
+        )
+        .await
+        .expect("the dropped build's fused process kept its slot")
+        .unwrap();
+        assert_all_gone(&marker);
+    });
 }

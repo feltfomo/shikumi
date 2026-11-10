@@ -40,6 +40,18 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         within: impl FnOnce(&Write<'_>, &OutputRecord) -> Result<R, StateError> + Send + 'static,
     ) -> Result<(Derived, R), EngineError> {
         let name = Some(unit);
+        // held before they exist: the `.drv` between its add and its build, and the output between
+        // its build and the read below, may each be on a connection or in a process that has
+        // ended by the time the next step runs, and only this hold keeps them from a collection.
+        let produced = [
+            drv.path().clone(),
+            drv.output(OUTPUT)
+                .expect("an action's derivation has its one output")
+                .clone(),
+        ];
+        trace
+            .time_async(Step::Hold, name, self.store.hold(hold, &produced))
+            .await?;
         trace
             .time_async(Step::DrvWrite, name, self.store.add_derivations(&[drv]))
             .await?;

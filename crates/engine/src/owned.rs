@@ -11,6 +11,8 @@
 //! until the build's adder has added an output, a dependent binds it from the directory it was
 //! written in, at the content-addressed path it's being added under. [`Staging`] owns those
 //! directories; when each goes is in docs/explanation/architecture.md, under Execution.
+//!
+//! it also runs a fused pair's codegen unit with a [`Release`], and makes each build's jobserver.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -22,10 +24,12 @@ use shikumi_action::{Action, OUTPUT, builder};
 use shikumi_derivation::{
     Nar, References, Sha256, SourceAddress, StoreDerivation, StoreDir, StorePath, scan_references,
 };
-use shikumi_sandbox::{Bind, Sandbox, Spec};
+use shikumi_sandbox::{Bind, Sandbox, Spec, Watch};
 use shikumi_trace::{Step, Trace, UnitName, monotonic_ns};
 use shikumi_transport::StoreTransport;
+use tokio::sync::oneshot;
 
+use crate::jobserver::{self, Jobserver};
 use crate::{Core, EngineError};
 
 /// the device nodes a builder gets.
@@ -49,6 +53,31 @@ pub(crate) struct Running<'a> {
     pub(crate) drv: &'a StoreDerivation,
     /// how many units read its output directly.
     pub(crate) dependents: usize,
+}
+
+/// what a fused pair's codegen unit hands its metadata unit.
+#[derive(Debug)]
+pub(crate) enum Handoff {
+    /// the released file, alone in a run directory of the metadata unit's own, under
+    /// [`RELEASED`].
+    Released { number: u64, dir: PathBuf },
+    /// the file couldn't be copied out.
+    Failed(String),
+    /// the codegen unit runs, or was reused, without the metadata unit.
+    Alone,
+}
+
+/// where in a released run directory the file waits, until the metadata unit names it after its
+/// own output.
+const RELEASED: &str = "released";
+
+/// a running codegen unit's promise to its metadata unit: when its program writes `line`, `file`
+/// inside its output is complete and stays as it is.
+#[derive(Debug)]
+pub(crate) struct Release {
+    pub(crate) line: String,
+    pub(crate) file: String,
+    pub(crate) to: oneshot::Sender<Handoff>,
 }
 
 /// an owned unit's output, addressed, with its NAR.
@@ -297,14 +326,55 @@ pub(crate) async fn retire(dirs: Vec<PathBuf>) {
     }
 }
 
+impl Owned {
+    /// a pool of a token per core for one build.
+    pub(crate) async fn pool(&self) -> std::io::Result<Jobserver> {
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        // beside the run directories, not among them: whatever walks those finds only runs.
+        let dir = self.staging.parent().unwrap_or(&self.staging);
+        tokio::fs::create_dir_all(dir).await?;
+        let path = dir.join(format!("jobserver-{}-{number}", std::process::id()));
+        let tokens = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        Jobserver::new(&path, tokens).await
+    }
+
+    /// copies `file` out of a running unit's output at `written` into a new run directory, for
+    /// its metadata unit. the process goes on while the copy runs; what keeps the copy whole is the
+    /// program's promise, a pair's, never to write the file again once it has said its line, which
+    /// the Rust builder keeps (its `copy_outputs`).
+    async fn hand(&self, staging: &Staging, written: &std::path::Path, file: &str) -> Handoff {
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        let dir = self
+            .staging
+            .join(format!("{}-{number}", std::process::id()));
+        staging.begin(number, dir.clone());
+        let (from, to) = (written.join(file), dir.join(RELEASED).join(file));
+        let copied = async {
+            let parent = to.parent().expect("a released file is under its directory");
+            tokio::fs::create_dir_all(parent).await?;
+            tokio::fs::copy(&from, &to).await
+        };
+        match copied.await {
+            Ok(_) => Handoff::Released { number, dir },
+            Err(error) => {
+                retire(staging.abandon(number)).await;
+                Handoff::Failed(format!("copying {}: {error}", from.display()))
+            }
+        }
+    }
+}
+
 impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     /// runs a unit's action in the owned sandbox and addresses its output, staging it for the
-    /// units that read it directly.
+    /// units that read it directly. with a `release`, it also hands the released file over as
+    /// soon as the program says it's written.
     pub(crate) async fn run_owned(
         &self,
         owned: &Owned,
         staging: &Staging,
         running: Running<'_>,
+        release: Option<Release>,
+        jobserver: &Jobserver,
         trace: &Trace,
     ) -> Result<Staged, EngineError> {
         let Running {
@@ -350,13 +420,22 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             }
         }));
         binds.extend(owned.devices.iter().cloned());
+        binds.push(Bind {
+            source: jobserver.path().to_owned(),
+            target: PathBuf::from(jobserver::IN_SANDBOX),
+            writable: true,
+        });
         let spec = Spec {
             program: PathBuf::from(action.program().absolute(dir)),
             arg0: OsString::from(action.program().arg0()),
             args: action.args(&out).into_iter().map(OsString::from).collect(),
+            // the jobserver is the one thing a program here is told that a daemon's builder isn't:
+            // which tokens its threads count against. it changes how fast a program runs, never
+            // what it writes.
             env: action
                 .environment(dir, &out, self.cores)
                 .into_iter()
+                .chain([("CARGO_MAKEFLAGS".to_owned(), Jobserver::makeflags())])
                 .map(|(name, value)| (OsString::from(name), OsString::from(value)))
                 .collect(),
             binds,
@@ -367,10 +446,53 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             uid: builder::UID,
             gid: builder::GID,
         };
-        let ran = owned.sandbox.run(spec).await;
-        retire(staging.release(lease)).await;
-        // where the program wrote its output: the derivation's output path, in the run's store.
+        // where the program writes its output: the derivation's output path, in the run's store.
         let written = run_dir.join(path.base_name());
+        // the program holds a token for as long as it runs, as each of its extra threads does.
+        let token = jobserver.take().await.map_err(|source| EngineError::Io {
+            path: jobserver.path().to_owned(),
+            source,
+        })?;
+        let ran = match release {
+            None => owned.sandbox.run(spec, None).await,
+            Some(Release { line, file, to }) => {
+                let (seen, said) = oneshot::channel();
+                let watch = Watch {
+                    line: line.into_bytes(),
+                    seen,
+                };
+                let from = &written;
+                let handing = async move {
+                    // a program that ends without its line drops the watch; the release is kept
+                    // to say why, once the run's end says it.
+                    if said.await.is_ok() {
+                        let _ = to.send(owned.hand(staging, from, &file).await);
+                        None
+                    } else {
+                        Some(to)
+                    }
+                };
+                let (ran, unsent) = tokio::join!(owned.sandbox.run(spec, Some(watch)), handing);
+                if let Some(to) = unsent {
+                    let why = match &ran {
+                        Ok(ran) if ran.exit.success() => {
+                            "its program finished without saying its metadata was written"
+                                .to_owned()
+                        }
+                        Ok(ran) => format!(
+                            "its program ended with {}:\n{}",
+                            ran.exit,
+                            String::from_utf8_lossy(&ran.log)
+                        ),
+                        Err(error) => error.to_string(),
+                    };
+                    let _ = to.send(Handoff::Failed(why));
+                }
+                ran
+            }
+        };
+        drop(token);
+        retire(staging.release(lease)).await;
         let staged = match ran {
             Ok(ran) => {
                 let t = ran.times;
@@ -399,6 +521,55 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             Err(error) => Err(error.into()),
         };
         match staged {
+            Ok(staged) => {
+                let duplicate =
+                    staging.stage(number, staged.address.path().clone(), written, dependents);
+                retire(duplicate.into_iter().collect()).await;
+                Ok(staged)
+            }
+            Err(error) => {
+                retire(staging.abandon(number)).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// takes a released run directory as `running`'s output: the released file, alone in a
+    /// directory at the unit's own output path, addressed and staged as if the unit had run.
+    pub(crate) async fn adopt(
+        &self,
+        staging: &Staging,
+        running: Running<'_>,
+        number: u64,
+        dir: PathBuf,
+        trace: &Trace,
+    ) -> Result<Staged, EngineError> {
+        let Running {
+            unit,
+            action,
+            drv,
+            dependents,
+        } = running;
+        let path = drv
+            .output(OUTPUT)
+            .expect("an action's derivation has its one output")
+            .clone();
+        let written = dir.join(path.base_name());
+        let adopted = async {
+            tokio::fs::rename(dir.join(RELEASED), &written)
+                .await
+                .map_err(|source| EngineError::Io {
+                    path: written.clone(),
+                    source,
+                })?;
+            let closure = self
+                .closures
+                .of(self.store.as_ref(), action.inputs(), trace, unit)
+                .await?;
+            self.address(unit, written.clone(), path, &closure, trace)
+                .await
+        };
+        match adopted.await {
             Ok(staged) => {
                 let duplicate =
                     staging.stage(number, staged.address.path().clone(), written, dependents);

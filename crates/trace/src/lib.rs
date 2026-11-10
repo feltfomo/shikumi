@@ -23,7 +23,7 @@ pub use shikumi_contract::Provenance;
 pub use step::Step;
 
 /// the trace contract's version.
-pub type TraceVersion = Version<1>;
+pub type TraceVersion = Version<2>;
 
 /// where the trace's schema is tracked, from the repository's root.
 pub const SCHEMA_PATH: &str = "crates/trace/schema/trace.schema.json";
@@ -65,14 +65,33 @@ pub enum Executor {
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Outcome {
     /// an executor ran the unit and its output was added.
-    Ran {
-        executor: Executor,
-        provenance: Provenance,
-    },
+    Ran { run: Run, provenance: Provenance },
     /// the action index named an output the store still held, so nothing ran.
     Reused,
     /// an executor ran the unit and it failed.
     Failed { executor: Executor },
+}
+
+/// which executor ran a unit, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "executor", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Run {
+    Derivation,
+    OwnedSandbox {
+        /// whether the unit's program ran as one process with its pair's: a metadata unit released
+        /// when its codegen unit's process had written the metadata, or the codegen unit whose
+        /// process that was. a pair that ran apart paid a second frontend pass.
+        fused: bool,
+    },
+}
+
+impl Run {
+    pub fn executor(self) -> Executor {
+        match self {
+            Self::Derivation => Executor::Derivation,
+            Self::OwnedSandbox { .. } => Executor::OwnedSandbox,
+        }
+    }
 }
 
 /// one line of a trace.
@@ -517,7 +536,7 @@ mod tests {
         trace.unit(
             &unit,
             Outcome::Ran {
-                executor: Executor::OwnedSandbox,
+                run: Run::OwnedSandbox { fused: false },
                 provenance: Provenance::Asserted,
             },
         );
@@ -532,7 +551,7 @@ mod tests {
 
     #[test]
     fn a_trace_that_breaks_a_rule_is_refused() {
-        let header = r#"{"kind":"header","schema_version":1,"started_at_unix_ms":1}"#;
+        let header = r#"{"kind":"header","schema_version":2,"started_at_unix_ms":1}"#;
         let span = |start: u64, end: u64| {
             format!(
                 r#"{{"kind":"span","step":"compile","unit":null,"start_ns":{start},"end_ns":{end}}}"#
@@ -544,7 +563,7 @@ mod tests {
             format!("{header}\n{header}"),
             format!("{header}\n{}", span(5, 4)),
             format!("{header}\n{unit}\n{unit}"),
-            r#"{"kind":"header","schema_version":2,"started_at_unix_ms":1}"#.to_owned(),
+            r#"{"kind":"header","schema_version":1,"started_at_unix_ms":1}"#.to_owned(),
             format!(
                 "{header}\n{}",
                 r#"{"kind":"span","step":"compile","start_ns":1,"end_ns":2}"#

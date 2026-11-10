@@ -7,7 +7,7 @@ mod connection;
 mod hold;
 #[cfg(feature = "trust-probes")]
 mod probes;
-mod wire;
+pub(crate) mod wire;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;

@@ -1,0 +1,98 @@
+//! what the Rust builder program and the backend that writes its command lines share: the
+//! builder's command line, the line it writes when a fused pair's metadata is ready, the
+//! directives a build script's run records, and the token its recorded output uses for its own
+//! path.
+//!
+//! the builder is an input of every Rust unit's action, so its bytes are part of every unit's
+//! identity: it depends on nothing of Shikumi's but this file, and changes only when what it does
+//! changes.
+
+mod command;
+mod directive;
+
+pub use command::{Command, Compile, Kind, RunBuildScript, SEPARATOR, Stage};
+pub use directive::{Directive, DirectiveError, LinkTarget, Parsed, parse, read, render};
+
+/// when set, the builder stands in for the rustc it names: it runs that rustc with the same
+/// arguments and without RUSTC_BOOTSTRAP. a planning cargo that needs RUSTC_BOOTSTRAP for its own
+/// unstable flags runs its rustc probes through it, so they report the cfg a stable build sees
+/// rather than the unstable names a bootstrapped rustc adds.
+pub const AS_RUSTC: &str = "SHIKUMI_RUST_BUILDER_RUSTC";
+
+/// the whole line the builder writes, on its own, once a full compile's `.rmeta` is in its output.
+pub const RELEASED: &str = "shikumi-rust-builder: metadata released";
+
+/// stands for a build script run's own output path in what it records. the path is the
+/// derivation's output path, which re-addressing replaces with the content-addressed one, and an
+/// output can't name its own path anyway; a reader puts back the path it found the output at.
+pub const OUT_TOKEN: &str = "@shikumi-build-script-out@";
+
+/// the file a build script run's output records its directives in, one per line.
+pub const DIRECTIVES: &str = "directives";
+
+/// the directory under a build script run's output that the script sees as `OUT_DIR`.
+pub const OUT_DIR: &str = "out";
+
+/// a name as Cargo puts it in an environment variable's: upper case, `-` as `_`.
+pub fn envify(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c == '-' {
+                '_'
+            } else {
+                c.to_ascii_uppercase()
+            }
+        })
+        .collect()
+}
+
+/// the value of the last `"field":"..."` string in one line of JSON, unescaped. rustc writes each
+/// diagnostic as one line whose children carry `"rendered":null` before the message's own, which
+/// comes last; the builder reads only that and the artifact notices, so a JSON parser would be a
+/// dependency every unit's identity carries for two fields.
+pub fn last_string(line: &str, field: &str) -> Option<String> {
+    let key = format!("\"{field}\":\"");
+    let start = line.rfind(&key)? + key.len();
+    let mut out = String::new();
+    let mut chars = line[start..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                'u' => {
+                    let code: String = chars.by_ref().take(4).collect();
+                    let unit = u32::from_str_radix(&code, 16).ok()?;
+                    // a surrogate pair is two escapes; rustc's output is UTF-8 and escapes only
+                    // control characters, so one that isn't a whole character is replaced.
+                    out.push(char::from_u32(unit).unwrap_or('\u{fffd}'));
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_message_s_own_rendering_is_read_not_a_child_s() {
+        let line = r#"{"$message_type":"diagnostic","children":[{"rendered":null}],"rendered":"error: a \"b\"\n  --> x\u001b"}"#;
+        assert_eq!(
+            last_string(line, "rendered").as_deref(),
+            Some("error: a \"b\"\n  --> x\u{1b}")
+        );
+        assert_eq!(
+            last_string(r#"{"emit":"metadata"}"#, "emit").as_deref(),
+            Some("metadata")
+        );
+    }
+}

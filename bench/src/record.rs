@@ -20,7 +20,7 @@ use crate::fixture::overhead::{Shape, UnitGraph};
 use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams, Tracking};
 use crate::steps::{Bucket, Step};
 
-pub type RecordVersion = Version<3>;
+pub type RecordVersion = Version<4>;
 
 /// one measured build whose buckets, outcome and fixture agree with each other. it holds the
 /// record as written, checked, so writing it out never regenerates or re-checks anything.
@@ -38,11 +38,13 @@ pub struct RecordParts {
     pub machine: Machine,
     pub nix: Option<NixImplementation>,
     pub candidate: Candidate,
+    pub run: RunIdentity,
     pub transport: Option<Transport>,
     pub fixture: Fixture,
     pub scenario: Scenario,
     pub incremental: Option<bool>,
     pub iteration: u32,
+    pub slots: Option<NonZeroU32>,
     pub wall_time_ns: u64,
     pub cpu: Cpu,
     pub buckets: Vec<Bucket>,
@@ -69,6 +71,9 @@ struct RawRecord {
     #[serde(deserialize_with = "Option::deserialize")]
     nix: Option<NixImplementation>,
     candidate: Candidate,
+    /// the Shikumi commit whose code took the measurement: the candidate's, or the harness's own
+    /// for a baseline it ran.
+    commit: Commit,
     /// how work and outputs move between the candidate and the store; null when the candidate
     /// has no store transport.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -83,8 +88,16 @@ struct RawRecord {
     unit_count: u32,
     /// the fixture's longest dependency chain, in edges. it must match the fixture.
     graph_depth: u32,
-    /// which repetition of the scenario this is, from 0.
+    /// which run of its campaign the record came from, from 0. a campaign that runs a command
+    /// again numbers each run, so records of one campaign can be grouped by run and compared as
+    /// a spread rather than one figure.
+    repetition: u32,
+    /// which build of the scenario this is within its run, from 0.
     iteration: u32,
+    /// how many units the candidate let run at once; null for a candidate without build slots,
+    /// which Cargo and the store's own operations are.
+    #[serde(deserialize_with = "Option::deserialize")]
+    slots: Option<NonZeroU32>,
     /// elapsed wall-clock time of the measured build, in nanoseconds.
     wall_time_ns: u64,
     cpu: Cpu,
@@ -275,6 +288,71 @@ pub struct Candidate {
     /// the version line the candidate's tool reports.
     pub version: Text,
     pub mechanism: Mechanism,
+}
+
+/// which code took a measurement, and which run of its campaign it is: what every record of a run
+/// shares, which its writer is given once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunIdentity {
+    pub commit: Commit,
+    pub repetition: u32,
+}
+
+/// a Git commit's full hash, 40 lowercase hex digits: the code a record measured with, so records
+/// taken months apart still say what they compare.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Commit(String);
+
+impl Commit {
+    pub fn new(hash: impl Into<String>) -> Result<Self, ContractError> {
+        let hash = hash.into();
+        if hash.len() == 40
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            Ok(Self(hash))
+        } else {
+            Err(ContractError(format!(
+                "{hash:?} is not a commit: 40 lowercase hex digits"
+            )))
+        }
+    }
+}
+
+impl TryFrom<String> for Commit {
+    type Error = ContractError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<Commit> for String {
+    fn from(value: Commit) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for Commit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl JsonSchema for Commit {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Commit".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "a Git commit's full hash in lowercase hex."
+        })
+    }
 }
 
 /// how a candidate runs a unit, which decides the steps it pays for.
@@ -997,6 +1075,9 @@ fn check_context(raw: &RawRecord) -> Result<(), ContractError> {
     };
     match mechanism {
         Mechanism::Cargo => {
+            if raw.slots.is_some() {
+                return fail("names build slots, which Cargo has none of");
+            }
             if raw.nix.is_some() || raw.transport.is_some() {
                 return fail("names a Nix or a transport, which Cargo has none of");
             }
@@ -1005,6 +1086,9 @@ fn check_context(raw: &RawRecord) -> Result<(), ContractError> {
             }
         }
         Mechanism::DerivationPerUnit | Mechanism::BatchedDerivations | Mechanism::OwnedSandbox => {
+            if raw.slots.is_none() {
+                return fail("must say how many units it let run at once");
+            }
             if raw.nix.is_none() || raw.transport.is_none() {
                 return fail("must name the Nix and the transport it ran against");
             }
@@ -1016,6 +1100,9 @@ fn check_context(raw: &RawRecord) -> Result<(), ContractError> {
             }
         }
         Mechanism::Store => {
+            if raw.slots.is_some() {
+                return fail("names build slots, which the store's own operations have none of");
+            }
             if raw.nix.is_none() || raw.transport.is_none() {
                 return fail("must name the Nix and the transport it ran against");
             }
@@ -1035,11 +1122,13 @@ impl Record {
             machine,
             nix,
             candidate,
+            run: RunIdentity { commit, repetition },
             transport,
             fixture,
             scenario,
             incremental,
             iteration,
+            slots,
             wall_time_ns,
             cpu,
             buckets,
@@ -1054,13 +1143,16 @@ impl Record {
             machine,
             nix,
             candidate,
+            commit,
             transport,
             fixture,
             scenario,
             incremental,
             unit_count: model.graph.units,
             graph_depth: model.graph.depth,
+            repetition,
             iteration,
+            slots,
             wall_time_ns,
             cpu,
             buckets,
@@ -1106,6 +1198,18 @@ impl Record {
     }
 
     pub fn from_json_line(line: &str) -> Result<Self, serde_json::Error> {
+        /// only the version, so a record from before the identity fields is refused for what it
+        /// is rather than for whichever field it lacks first.
+        #[derive(Deserialize)]
+        struct Versioned {
+            schema_version: u32,
+        }
+        if let Ok(Versioned { schema_version: 3 }) = serde_json::from_str(line) {
+            return Err(<serde_json::Error as serde::de::Error>::custom(
+                "a version 3 record predates the identity fields every record holds from version 4 \
+                 (commit, repetition and slots), so it can't be compared; measure it again",
+            ));
+        }
         serde_json::from_str(line)
     }
 }
@@ -1157,7 +1261,7 @@ mod tests {
     fn valid() -> Value {
         let digest = workspace().render().digest().to_string();
         json!({
-            "schema_version": 3,
+            "schema_version": 4,
             "started_at_unix_ms": 1_790_000_000_000u64,
             "machine": {
                 "name": "bench-host",
@@ -1168,6 +1272,7 @@ mod tests {
             },
             "nix": null,
             "candidate": { "name": "cargo", "version": "cargo 1.99.0", "mechanism": "cargo" },
+            "commit": "3a0bd5a0b432f2d07237e04e4c460cdd7939ce6d",
             "transport": null,
             "fixture": {
                 "kind": "rust-workspace",
@@ -1179,7 +1284,9 @@ mod tests {
             "incremental": true,
             "unit_count": 4,
             "graph_depth": 2,
+            "repetition": 0,
             "iteration": 0,
+            "slots": null,
             "wall_time_ns": 1_500_000_000u64,
             "cpu": { "scope": "process-tree", "user_ns": 2_000_000_000u64, "system_ns": 300_000_000u64 },
             "buckets": [
@@ -1243,6 +1350,7 @@ mod tests {
             "mechanism": "derivation-per-unit"
         });
         value["transport"] = json!("daemon-socket");
+        value["slots"] = json!(4);
         value["fixture"] = json!({
             "kind": "overhead",
             "shape": "chain",
@@ -1296,6 +1404,7 @@ mod tests {
             "version": "shikumi-bench 0.1.0 builds=4 keep=2",
             "mechanism": "store"
         });
+        value["slots"] = json!(null);
         value["fixture"] = json!({
             "kind": "overhead",
             "shape": "wide",
@@ -1409,6 +1518,40 @@ mod tests {
             },
             "cores",
         );
+    }
+
+    // a record's identity is in the record: the commit it measured with, its run of the
+    // campaign and, for a candidate with build slots, how many. a record without them can't be
+    // told apart from another run's, so it's refused, as is a slot count where none applies.
+    // a record written before the identity fields says version 3, and it's refused by that, not
+    // read under rules it was never written for.
+    #[test]
+    fn a_version_3_record_is_refused_as_one_from_before_the_identity_fields() {
+        rejects(
+            |v| v["schema_version"] = json!(3),
+            "predates the identity fields",
+        );
+        rejects(|v| v["schema_version"] = json!(2), "schema_version");
+    }
+
+    #[test]
+    fn rejects_a_record_without_its_identity() {
+        rejects(
+            |v| drop(v.as_object_mut().unwrap().remove("commit")),
+            "commit",
+        );
+        rejects(
+            |v| drop(v.as_object_mut().unwrap().remove("repetition")),
+            "repetition",
+        );
+        rejects(
+            |v| drop(v.as_object_mut().unwrap().remove("slots")),
+            "slots",
+        );
+        rejects(|v| v["commit"] = json!("3a0bd5a"), "not a commit");
+        rejects(|v| v["slots"] = json!(4), "names build slots");
+        rejects_from(with_nix(), |v| v["slots"] = json!(null), "how many units");
+        rejects_from(with_nix(), |v| v["slots"] = json!(0), "invalid value");
     }
 
     #[test]
@@ -1529,7 +1672,10 @@ mod tests {
         );
         rejects_from(
             with_nix(),
-            |v| v["candidate"]["mechanism"] = json!("store"),
+            |v| {
+                v["candidate"]["mechanism"] = json!("store");
+                v["slots"] = json!(null);
+            },
             "has no",
         );
     }

@@ -32,7 +32,7 @@ use crate::fixture::overhead::{Shape, UnitGraph};
 use crate::measure::machine_cpu;
 use crate::record::{
     Candidate, Cpu, CpuScope, Fixture, Identity, Machine, Mechanism, NixEnvironment, Outcome,
-    Record, RecordParts, Scenario, Transport,
+    Record, RecordParts, RunIdentity, Scenario, Transport,
 };
 use crate::steps;
 
@@ -51,6 +51,7 @@ pub struct Overhead {
     pub work_dir: PathBuf,
     /// units run at once, and connections in each of the transport's pools.
     pub slots: NonZeroUsize,
+    pub run: RunIdentity,
 }
 
 /// the fixture's units as a plan: each one's action makes its empty output, named after the
@@ -382,11 +383,16 @@ pub async fn measure(
                 version: Text::new(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?,
                 mechanism,
             },
+            run: overhead.run.clone(),
             transport: Some(Transport::DaemonSocket),
             fixture: fixture.clone(),
             scenario,
             incremental: None,
             iteration,
+            slots: Some(
+                NonZeroU32::new(u32::try_from(overhead.slots.get()).unwrap_or(u32::MAX))
+                    .expect("a slot count above zero fits"),
+            ),
             wall_time_ns: ran.wall_time_ns,
             cpu: Cpu {
                 scope: CpuScope::Machine,

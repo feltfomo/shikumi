@@ -14,6 +14,7 @@
 mod closure;
 mod confirm;
 mod derive;
+mod jobserver;
 mod owned;
 mod plan;
 mod schedule;
@@ -34,7 +35,7 @@ use shikumi_trace::{Outcome, Trace};
 use shikumi_transport::{StoreTransport, TransportError};
 use tokio::sync::Semaphore;
 
-pub use plan::{Plan, Unit};
+pub use plan::{Pair, Plan, Unit};
 pub use shikumi_state::Confirmation;
 
 use crate::closure::Closures;

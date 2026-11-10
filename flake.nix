@@ -59,8 +59,64 @@
           # SHIKUMI_TEST_BUSYBOX, which the shell, the nextest check and the conformance VMs set. the
           # sandbox exists on Linux only, and so does the variable.
           testBusybox = pkgs.pkgsStatic.busybox;
+          # Shikumi's Rust builder, the program every Rust unit runs. it's an input of every such
+          # unit, so it's built from its own two files and libc alone, never from the workspace:
+          # a change anywhere else in Shikumi leaves its store path, and every unit's identity, as
+          # they were. libc's own build script, `build.rs` in the libc crate the lock pins, only
+          # adds cfgs for other systems and old compilers, so it isn't run here.
+          rustBuilder =
+            let
+              # the libc the workspace's lock pins, so a lock bump reaches this build too.
+              libcVersion =
+                (lib.findFirst (
+                  package: package.name == "libc"
+                ) (throw "Cargo.lock has no libc") (builtins.fromTOML (builtins.readFile ./Cargo.lock)).package)
+                .version;
+              libc = "${cargoDeps}/libc-${libcVersion}";
+              builder = ./crates/rust-builder/src;
+            in
+            pkgs.runCommandCC "shikumi-rust-builder" { nativeBuildInputs = [ pkgs.rustc ]; } ''
+              flags="-Copt-level=2 -Cdebuginfo=0 --cap-lints=allow"
+              rustc $flags --edition=2021 --crate-type=rlib --crate-name=libc ${libc}/src/lib.rs -o libc.rlib
+              rustc $flags --edition=2024 --crate-type=rlib --crate-name=shikumi_rust_builder \
+                ${builder}/lib.rs -o libshikumi_rust_builder.rlib
+              mkdir -p $out/bin
+              rustc $flags --edition=2024 --crate-name=shikumi_rust_builder ${builder}/main.rs \
+                --extern libc=libc.rlib --extern shikumi_rust_builder=libshikumi_rust_builder.rlib \
+                -o $out/bin/shikumi-rust-builder
+            '';
+
+          # what the Rust backend's tests build with: each tool linked by name, and the references
+          # of everything they reach, which a test's store held in memory has to know to bind a
+          # unit's closure into the owned sandbox.
+          rustTestToolchain =
+            let
+              tools = with pkgs; {
+                rustc = rustc.unwrapped;
+                inherit (stdenv) cc;
+                bintools = stdenv.cc.bintools;
+                builder = rustBuilder;
+                curl = curl.bin;
+                tar = gnutar;
+                inherit cacert gzip;
+              };
+            in
+            pkgs.runCommand "shikumi-rust-test-toolchain"
+              {
+                exportReferencesGraph = [
+                  "closure"
+                  (pkgs.linkFarm "shikumi-rust-tools" tools)
+                ];
+              }
+              ''
+                mkdir $out
+                ${lib.concatStrings (lib.mapAttrsToList (name: tool: "ln -s ${tool} $out/${name}\n") tools)}
+                cp closure $out/closure
+              '';
+
           testEnv = lib.optionalAttrs (lib.hasSuffix "-linux" system) {
             SHIKUMI_TEST_BUSYBOX = "${testBusybox}/bin/busybox";
+            SHIKUMI_TEST_RUST_TOOLCHAIN = "${rustTestToolchain}";
           };
 
           # runs Cargo over the workspace with the vendored dependencies and records success. `env`
@@ -137,6 +193,7 @@
           # paths. like the conformance VMs they need a Linux host with KVM.
           packages = {
             repo-check = repoCheck;
+            rust-builder = rustBuilder;
             inherit conformance;
           }
           // lib.optionalAttrs (lib.hasSuffix "-linux" system) (

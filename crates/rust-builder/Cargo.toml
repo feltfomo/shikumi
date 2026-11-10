@@ -1,0 +1,18 @@
+[package]
+name = "shikumi-rust-builder"
+version = "0.1.0"
+description = "The program Rust units run under either executor: rustc stopped or released at its metadata, and build scripts"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

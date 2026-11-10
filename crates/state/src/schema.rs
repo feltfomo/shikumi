@@ -127,6 +127,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let copy = directory.path().join("state.sqlite");
         std::fs::copy(V1, &copy).unwrap();
+        // a copy keeps the fixture's mode, which a source tree in the store has made read-only.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
         let database = Database::open(&copy).unwrap();
 
         let asserted = path("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-asserted");

@@ -53,6 +53,15 @@ pub struct Spec {
     pub gid: u32,
 }
 
+/// a line to look for in what a program writes, and where to say once it's been written whole: a
+/// program can say part of its work is done before it exits.
+#[derive(Debug)]
+pub struct Watch {
+    /// the whole line, without its newline.
+    pub line: Vec<u8>,
+    pub seen: tokio::sync::oneshot::Sender<()>,
+}
+
 /// how a sandboxed program ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
@@ -150,16 +159,17 @@ impl Sandbox {
         Self { root }
     }
 
-    /// runs `spec` and waits for it. dropping the future kills the run's whole process tree. the
-    /// spec is taken whole, since preparing the run moves it off the runtime's threads.
-    pub async fn run(&self, spec: Spec) -> Result<Ran, SandboxError> {
+    /// runs `spec` and waits for it, telling `watch`, if any, when the program writes its line.
+    /// dropping the future kills the run's whole process tree. the spec is taken whole, since
+    /// preparing the run moves it off the runtime's threads.
+    pub async fn run(&self, spec: Spec, watch: Option<Watch>) -> Result<Ran, SandboxError> {
         #[cfg(target_os = "linux")]
         {
-            linux::run(&self.root, spec, linux::Mode::Run).await
+            linux::run(&self.root, spec, linux::Mode::Run, watch).await
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = spec;
+            let _ = (spec, watch);
             Err(SandboxError::Setup(Cause::Platform))
         }
     }

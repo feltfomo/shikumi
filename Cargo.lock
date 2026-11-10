@@ -687,6 +687,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "shikumi-rust"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shikumi-action",
+ "shikumi-derivation",
+ "shikumi-engine",
+ "shikumi-parallel",
+ "shikumi-rust-builder",
+ "shikumi-testing",
+ "shikumi-transport",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "shikumi-rust-builder"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "shikumi-sandbox"
 version = "0.1.0"
 dependencies = [

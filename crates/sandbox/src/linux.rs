@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 
 use crate::cause::Restrictions;
-use crate::{Bind, Cause, Exit, LOG_TAIL, Ran, SandboxError, Setup, Spec, Times};
+use crate::{Bind, Cause, Exit, LOG_TAIL, Ran, SandboxError, Setup, Spec, Times, Watch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -931,15 +931,65 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-/// keeps the last [`LOG_TAIL`] bytes a program wrote.
-async fn tail(log: OwnedFd) -> io::Result<Vec<u8>> {
+/// finds a watched line in a program's output as it arrives in pieces: a line can be split across
+/// reads, and only a whole line equal to the watched one counts.
+#[derive(Debug)]
+struct LineMatch {
+    line: Vec<u8>,
+    /// the unfinished line so far, cut short once it's longer than the watched one, since then it
+    /// can't be that line.
+    partial: Vec<u8>,
+    long: bool,
+}
+
+impl LineMatch {
+    fn new(line: Vec<u8>) -> Self {
+        Self {
+            line,
+            partial: Vec::new(),
+            long: false,
+        }
+    }
+
+    /// reads the next piece of output, and says whether a whole line in it was the watched one.
+    fn feed(&mut self, piece: &[u8]) -> bool {
+        let mut seen = false;
+        for &byte in piece {
+            if byte == b'\n' {
+                seen |= !self.long && self.partial == self.line;
+                self.partial.clear();
+                self.long = false;
+            } else if self.partial.len() < self.line.len() {
+                self.partial.push(byte);
+            } else {
+                self.long = true;
+            }
+        }
+        seen
+    }
+}
+
+/// keeps the last [`LOG_TAIL`] bytes a program wrote, and tells `watch` the first time a whole
+/// line of it is the watched one.
+async fn tail(log: OwnedFd, mut watch: Option<Watch>) -> io::Result<Vec<u8>> {
     let mut log = tokio::net::unix::pipe::Receiver::from_owned_fd(log)?;
     let mut kept = Vec::new();
     let mut buffer = vec![0; 16 * 1024];
+    let mut matching = watch
+        .as_ref()
+        .map(|watch| LineMatch::new(watch.line.clone()));
     loop {
         let read = log.read(&mut buffer).await?;
         if read == 0 {
             return Ok(kept);
+        }
+        if let Some(matcher) = &mut matching
+            && matcher.feed(&buffer[..read])
+            && let Some(watching) = watch.take()
+        {
+            matching = None;
+            // a run nobody is waiting on any more has nobody to tell.
+            let _ = watching.seen.send(());
         }
         kept.extend_from_slice(&buffer[..read]);
         if kept.len() > 2 * LOG_TAIL {
@@ -948,7 +998,12 @@ async fn tail(log: OwnedFd) -> io::Result<Vec<u8>> {
     }
 }
 
-pub(crate) async fn run(root: &Path, spec: Spec, mode: Mode) -> Result<Ran, SandboxError> {
+pub(crate) async fn run(
+    root: &Path,
+    spec: Spec,
+    mode: Mode,
+    watch: Option<Watch>,
+) -> Result<Ran, SandboxError> {
     let failed = SandboxError::Run;
     let joined = |e: tokio::task::JoinError| SandboxError::Run(io::Error::other(e));
     let (report_read, report_write) = pipe().map_err(failed)?;
@@ -992,7 +1047,7 @@ pub(crate) async fn run(root: &Path, spec: Spec, mode: Mode) -> Result<Ran, Sand
             .await?;
         Ok::<_, io::Error>(bytes)
     };
-    let (log, status, reported) = tokio::join!(tail(log_read), waited, reported);
+    let (log, status, reported) = tokio::join!(tail(log_read, watch), waited, reported);
     let exit_ns = now_ns();
     drop(kill);
     let status = status.map_err(joined)?.map_err(failed)?;
@@ -1067,9 +1122,35 @@ pub(crate) async fn probe(root: &Path) -> Result<(), Cause> {
         uid: 1000,
         gid: 100,
     };
-    match run(root, spec, Mode::Probe).await {
+    match run(root, spec, Mode::Probe, None).await {
         Ok(_) => Ok(()),
         Err(SandboxError::Setup(cause)) => Err(cause),
         Err(other) => Err(Cause::Failed(other.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // a pipe hands output over in whatever pieces it has, so the watched line can arrive split
+    // across reads and still has to be seen once it's whole.
+    #[test]
+    fn a_line_split_across_reads_is_seen_once_whole() {
+        let mut matcher = LineMatch::new(b"released".to_vec());
+        assert!(!matcher.feed(b"noise\nrel"));
+        assert!(!matcher.feed(b"eas"));
+        assert!(matcher.feed(b"ed\nmore"));
+    }
+
+    // only the whole line counts: one that starts with the watched text and goes on, one that ends
+    // with it, and one the program never finished are all something else.
+    #[test]
+    fn a_longer_line_or_an_unfinished_one_is_not_the_line() {
+        let mut matcher = LineMatch::new(b"released".to_vec());
+        assert!(!matcher.feed(b"released, and then some\n"));
+        assert!(!matcher.feed(b"not released\n"));
+        assert!(!matcher.feed(b"released"));
+        assert!(matcher.feed(b"\nreleased\n"));
     }
 }

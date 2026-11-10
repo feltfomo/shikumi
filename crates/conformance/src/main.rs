@@ -14,6 +14,7 @@ mod probes;
 mod push;
 mod report;
 mod roots;
+mod windows;
 
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -299,7 +300,8 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
         Transport::Cli => {
             common(&cli, &dir, &salt, &args, report).await?;
             let store = Arc::new(CliStore::connect(dir.clone(), &args.work_dir).await?);
-            engine::run(store, &context, true, report).await?;
+            engine::run(store.clone(), &context, true, report).await?;
+            windows::run(store, &context, report).await?;
             let rooted =
                 roots::prepare(&cli, &dir, &system, &salt, &args.work_dir, rooting).await?;
             // the CLI holds no connection between invocations, so nothing of this run's is open.
@@ -333,6 +335,7 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 Arc::new(WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?);
             let local = args.transport == Transport::Socket;
             engine::run(engines.clone(), &context, local, report).await?;
+            windows::run(engines.clone(), &context, report).await?;
             Arc::try_unwrap(engines)
                 .expect("the engine cases have dropped their engines")
                 .close()

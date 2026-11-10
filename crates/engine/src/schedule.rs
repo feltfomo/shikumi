@@ -8,20 +8,24 @@
 //! waited for may have given the bytes it had before. the adder takes the owned sandbox's outputs
 //! to the store beside the run, within the build's room for waiting outputs. what each part costs
 //! is in docs/explanation/architecture.md, under Scale.
+//! a pair's two units in the owned sandbox are a case of the run, described with the executors in
+//! docs/explanation/architecture.md, under Execution.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use shikumi_action::{Action, Family};
 use shikumi_derivation::{StoreDerivation, StoreDir, StorePath};
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_state::{Facts, OutputRecord, Provenance, Redistribution};
-use shikumi_trace::{Executor, Outcome, Step, Trace, UnitName, monotonic_ns};
+use shikumi_trace::{Outcome, Run, Step, Trace, UnitName, monotonic_ns};
 use shikumi_transport::{SourceNar, StoreTransport};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
-use crate::owned::{Running, Staged, Staging, retire};
+use crate::jobserver::Jobserver;
+use crate::owned::{Handoff, Release, Running, Staged, Staging, retire};
 use crate::plan::Graph;
 use crate::{Built, Core, EngineError, Plan, Produced};
 
@@ -43,6 +47,23 @@ struct Walked {
     indexed: Option<StorePath>,
 }
 
+/// a unit's end of a pair that runs as one process, which its task alone holds. each side holds
+/// only what it may use, so neither can send the other's message.
+enum End {
+    Metadata {
+        /// says whether the metadata unit has to run, having found no output to reuse.
+        wanted: oneshot::Sender<bool>,
+        /// the released output, or that the metadata unit runs alone.
+        handoff: oneshot::Receiver<Handoff>,
+    },
+    Codegen {
+        wanted: oneshot::Receiver<bool>,
+        handoff: oneshot::Sender<Handoff>,
+        line: String,
+        file: String,
+    },
+}
+
 /// what every task of one build shares.
 struct Build<T: StoreTransport, P> {
     core: Arc<Core<T>>,
@@ -56,6 +77,8 @@ struct Build<T: StoreTransport, P> {
     staging: Staging,
     /// a permit per byte of owned outputs the build may keep waiting for the store.
     room: Arc<Semaphore>,
+    /// the owned sandbox's pool of tokens for this build, made with it and gone with it.
+    jobserver: Option<Jobserver>,
 }
 
 /// the most owned outputs waiting for the adder at once, however small.
@@ -71,7 +94,7 @@ where
     P: Plan,
 {
     let units = plan.units();
-    let graph = Graph::new(units)?;
+    let graph = Graph::new(units, plan.pairs())?;
     let names: Arc<[UnitName]> = units
         .iter()
         .map(|unit| {
@@ -111,9 +134,36 @@ where
             });
         }
     }
+    // only the owned sandbox runs a pair as one process, and only when neither unit was reused.
+    let mut ends: Vec<Option<End>> = (0..units.len()).map(|_| None).collect();
+    if core.owned.is_some() {
+        for pair in plan.pairs() {
+            if done[pair.metadata].is_none() && done[pair.codegen].is_none() {
+                let (wanted, told) = oneshot::channel();
+                let (handoff, handed) = oneshot::channel();
+                ends[pair.metadata] = Some(End::Metadata {
+                    wanted,
+                    handoff: handed,
+                });
+                ends[pair.codegen] = Some(End::Codegen {
+                    wanted: told,
+                    handoff,
+                    line: pair.line.clone(),
+                    file: pair.file.clone(),
+                });
+            }
+        }
+    }
     // what's waiting is bounded by the room's bytes; the channel's own bound only caps how many
     // small outputs wait at once.
     let (adds, pending) = mpsc::channel(ADDS);
+    let jobserver = match &core.owned {
+        Some(owned) => Some(owned.pool().await.map_err(|source| EngineError::Io {
+            path: std::path::PathBuf::from("the owned sandbox's jobserver"),
+            source,
+        })?),
+        None => None,
+    };
     let shared = Arc::new(Build {
         core: core.clone(),
         plan,
@@ -123,9 +173,10 @@ where
         hold,
         staging: Staging::default(),
         room: Arc::new(Semaphore::new(core.queued as usize)),
+        jobserver,
     });
     let (mut done, sent) = tokio::try_join!(
-        run(&shared, &graph, done, walked, adds),
+        run(&shared, &graph, done, walked, ends, adds),
         add(&shared, pending)
     )?;
     for produced in done.iter_mut() {
@@ -252,6 +303,7 @@ async fn run<T, P>(
     graph: &Graph,
     mut done: Vec<Option<Produced>>,
     mut walked: Vec<Option<Walked>>,
+    mut ends: Vec<Option<End>>,
     adds: mpsc::Sender<Adding>,
 ) -> Result<Vec<Produced>, EngineError>
 where
@@ -267,6 +319,7 @@ where
     let start = |unit: usize,
                  done: &[Option<Produced>],
                  walked: &mut [Option<Walked>],
+                 ends: &mut [Option<End>],
                  tasks: &mut JoinSet<_>| {
         let inputs: Vec<StorePath> = units[unit]
             .inputs
@@ -282,11 +335,12 @@ where
         // an input that gave other bytes than the index named makes this a different action.
         let walked = walked[unit].take().filter(|walked| walked.inputs == inputs);
         let (shared, adds) = (shared.clone(), adds.clone());
-        tasks.spawn(async move { (unit, shared.unit(unit, inputs, walked, adds).await) });
+        let end = ends[unit].take();
+        tasks.spawn(async move { (unit, shared.unit(unit, inputs, walked, end, adds).await) });
     };
     for unit in 0..units.len() {
         if done[unit].is_none() && waiting[unit] == 0 {
-            start(unit, &done, &mut walked, &mut tasks);
+            start(unit, &done, &mut walked, &mut ends, &mut tasks);
         }
     }
     while let Some(joined) = tasks.join_next().await {
@@ -303,7 +357,7 @@ where
         for &dependent in &graph.dependents[unit] {
             waiting[dependent] -= 1;
             if waiting[dependent] == 0 && done[dependent].is_none() {
-                start(dependent, &done, &mut walked, &mut tasks);
+                start(dependent, &done, &mut walked, &mut ends, &mut tasks);
             }
         }
     }
@@ -327,11 +381,12 @@ where
         unit: usize,
         inputs: Vec<StorePath>,
         walked: Option<Walked>,
+        end: Option<End>,
         adds: mpsc::Sender<Adding>,
     ) -> Result<Produced, EngineError> {
         // the inputs' run directories stay while this unit may bind them, whatever it does.
         let inputs_held = self.staging.start(&inputs);
-        let produced = self.clone().decide(unit, inputs, walked, adds).await;
+        let produced = self.clone().decide(unit, inputs, walked, end, adds).await;
         retire(self.staging.release(inputs_held)).await;
         produced
     }
@@ -342,6 +397,7 @@ where
         unit: usize,
         inputs: Vec<StorePath>,
         walked: Option<Walked>,
+        end: Option<End>,
         adds: mpsc::Sender<Adding>,
     ) -> Result<Produced, EngineError> {
         let core = &self.core;
@@ -375,6 +431,12 @@ where
                 )
                 .await?;
             if valid.contains(&output) {
+                // a partner that has stopped waiting has nothing left to hear.
+                match end {
+                    Some(End::Metadata { wanted, .. }) => drop(wanted.send(false)),
+                    Some(End::Codegen { handoff, .. }) => drop(handoff.send(Handoff::Alone)),
+                    None => {}
+                }
                 return Ok(Produced {
                     output,
                     outcome: Outcome::Reused,
@@ -382,12 +444,66 @@ where
                 });
             }
         }
+        let mut release = None;
+        match end {
+            Some(End::Metadata { wanted, handoff }) => {
+                // a codegen unit that has stopped waiting runs alone, and says so below.
+                let _ = wanted.send(true);
+                match handoff.await {
+                    Ok(Handoff::Released { number, dir }) => {
+                        let adopted = self.adopt(unit, &action, &drv, number, dir, &adds).await;
+                        if adopted.is_err() {
+                            self.trace.unit(
+                                name,
+                                Outcome::Failed {
+                                    executor: core.executor(),
+                                },
+                            );
+                        }
+                        return adopted;
+                    }
+                    Ok(Handoff::Alone) => {}
+                    Ok(Handoff::Failed(why)) => {
+                        return Err(EngineError::Unit {
+                            unit: name.to_string(),
+                            detail: format!(
+                                "the process it shares with its codegen unit released nothing: {why}"
+                            ),
+                        });
+                    }
+                    Err(_) => {
+                        return Err(EngineError::Unit {
+                            unit: name.to_string(),
+                            detail: "its codegen unit's process ended without releasing it"
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
+            Some(End::Codegen {
+                wanted,
+                handoff,
+                line,
+                file,
+            }) => {
+                // a metadata unit that ended before saying, failing, runs nothing to fuse with.
+                if wanted.await == Ok(true) {
+                    release = Some(Release {
+                        line,
+                        file,
+                        to: handoff,
+                    });
+                }
+            }
+            None => {}
+        }
+        // the one slot a fused pair holds is the codegen unit's: its task owns the process.
         let _slot = core
             .slots
             .acquire()
             .await
             .expect("the build-slot semaphore is never closed");
-        let ran = self.execute(unit, &action, &drv, &adds).await;
+        let ran = self.execute(unit, &action, &drv, &adds, release).await;
         if ran.is_err() {
             self.trace.unit(
                 name,
@@ -399,48 +515,37 @@ where
         ran
     }
 
+    /// runs the unit in the build's executor; with `release`, as a fused pair's codegen unit.
     async fn execute(
         &self,
         unit: usize,
         action: &Action,
         drv: &StoreDerivation,
         adds: &mpsc::Sender<Adding>,
+        release: Option<Release>,
     ) -> Result<Produced, EngineError> {
         let core = &self.core;
         let name = &self.names[unit];
         match &core.owned {
             Some(owned) => {
-                let running = Running {
-                    unit: name,
-                    action,
-                    drv,
-                    dependents: self.dependents[unit],
-                };
+                let fused = release.is_some();
                 let staged = core
-                    .run_owned(owned, &self.staging, running, &self.trace)
+                    .run_owned(
+                        owned,
+                        &self.staging,
+                        self.running(unit, action, drv),
+                        release,
+                        self.jobserver
+                            .as_ref()
+                            .expect("a build in the owned sandbox has its pool"),
+                        &self.trace,
+                    )
                     .await?;
-                let output = staged.address.path().clone();
-                // an output larger than the whole room takes all of it, so it still goes alone.
-                let bytes = u32::try_from(staged.nar.bytes.len()).unwrap_or(u32::MAX);
-                let room = self
-                    .room
-                    .clone()
-                    .acquire_many_owned(bytes.clamp(1, core.queued))
-                    .await
-                    .expect("the build's room is never closed");
-                // the adder is gone only once the build failed, and that failure is the build's.
-                let _ = adds
-                    .send(Adding {
-                        derivation: drv.path().clone(),
-                        family: action.family().clone(),
-                        staged,
-                        room,
-                    })
-                    .await;
+                let output = self.queue(staged, action, drv, adds).await;
                 Ok(Produced {
                     output,
                     outcome: Outcome::Ran {
-                        executor: Executor::OwnedSandbox,
+                        run: Run::OwnedSandbox { fused },
                         provenance: Provenance::Asserted,
                     },
                     sent: 0,
@@ -454,13 +559,94 @@ where
                 Ok(Produced {
                     output,
                     outcome: Outcome::Ran {
-                        executor: Executor::Derivation,
+                        run: Run::Derivation,
                         provenance: derived.built.facts.provenance,
                     },
                     sent: derived.readdressed.sent,
                 })
             }
         }
+    }
+}
+
+impl<T, P> Build<T, P>
+where
+    T: StoreTransport + Send + Sync + 'static,
+    P: Plan,
+{
+    fn running<'a>(
+        &'a self,
+        unit: usize,
+        action: &'a Action,
+        drv: &'a StoreDerivation,
+    ) -> Running<'a> {
+        Running {
+            unit: &self.names[unit],
+            action,
+            drv,
+            dependents: self.dependents[unit],
+        }
+    }
+
+    /// a fused pair's metadata unit, taking what its codegen unit's process released.
+    async fn adopt(
+        &self,
+        unit: usize,
+        action: &Action,
+        drv: &StoreDerivation,
+        number: u64,
+        dir: PathBuf,
+        adds: &mpsc::Sender<Adding>,
+    ) -> Result<Produced, EngineError> {
+        let staged = self
+            .core
+            .adopt(
+                &self.staging,
+                self.running(unit, action, drv),
+                number,
+                dir,
+                &self.trace,
+            )
+            .await?;
+        let output = self.queue(staged, action, drv, adds).await;
+        Ok(Produced {
+            output,
+            outcome: Outcome::Ran {
+                run: Run::OwnedSandbox { fused: true },
+                provenance: Provenance::Asserted,
+            },
+            sent: 0,
+        })
+    }
+
+    /// sends an owned output to the adder once the build's room has space for it, and returns
+    /// its address.
+    async fn queue(
+        &self,
+        staged: Staged,
+        action: &Action,
+        drv: &StoreDerivation,
+        adds: &mpsc::Sender<Adding>,
+    ) -> StorePath {
+        let output = staged.address.path().clone();
+        // an output larger than the whole room takes all of it, so it still goes alone.
+        let bytes = u32::try_from(staged.nar.bytes.len()).unwrap_or(u32::MAX);
+        let room = self
+            .room
+            .clone()
+            .acquire_many_owned(bytes.clamp(1, self.core.queued))
+            .await
+            .expect("the build's room is never closed");
+        // the adder is gone only once the build failed, and that failure is the build's.
+        let _ = adds
+            .send(Adding {
+                derivation: drv.path().clone(),
+                family: action.family().clone(),
+                staged,
+                room,
+            })
+            .await;
+        output
     }
 }
 

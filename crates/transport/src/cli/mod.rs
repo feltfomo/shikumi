@@ -10,14 +10,11 @@ mod implementation;
 mod process;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
 
 use shikumi_derivation::{OutputName, Sha256, StoreDerivation, StoreDir, StorePath};
 
-use self::hold::HoldDir;
 use self::implementation::Dialect;
 use self::process::{batches, describe, run, stream};
 use crate::binary_cache::{CacheEntry, Durability, FileCache};
@@ -27,6 +24,7 @@ use crate::{
     BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, TransportError, Trust,
 };
 
+pub use self::hold::CliHold;
 pub use self::implementation::{Family, Implementation};
 
 /// every `nix` invocation turns the command on: CppNix and Lix keep it experimental, and naming an
@@ -62,8 +60,6 @@ impl CliStore {
             ))
         })?;
         let work_dir = std::path::absolute(work_dir).map_err(TransportError::io(work_dir))?;
-        // a run killed while it held paths left its roots behind; they go before this run holds any.
-        hold::sweep(&work_dir)?;
         Ok(Self {
             store_dir,
             implementation,
@@ -270,12 +266,8 @@ impl StoreTransport for CliStore {
         Ok(built)
     }
 
-    /// holds with the indirect roots of a [`HoldDir`], one per hold: each path found valid is
-    /// rooted, one `nix-store --realise --add-root` per argument batch, which numbers the batch's
-    /// links itself, and a second check drops any that went before its root was made. a path that
-    /// isn't valid yet isn't held once it's added; the CLI is the conformance oracle, and the
-    /// worker transport holds those too. realising a derivation would build it, so a derivation
-    /// isn't held here.
+    /// holds through a store server of the hold's own, which takes a temporary root on each path,
+    /// valid or not yet, and keeps it until the hold goes. see [`hold`].
     async fn hold(
         &self,
         hold: &CliHold,
@@ -284,32 +276,7 @@ impl StoreTransport for CliStore {
         if paths.is_empty() {
             return Ok(BTreeSet::new());
         }
-        if let Some(derivation) = paths.iter().find(|path| path.name().ends_with(".drv")) {
-            return Err(TransportError::Unsupported(format!(
-                "the CLI holds a path by realising it, which would build '{}'; hold derivations through the worker transport",
-                self.store_dir.display(derivation)
-            )));
-        }
-        let held = hold
-            .held
-            .get_or_try_init(|| async {
-                Ok::<_, TransportError>(HeldDir {
-                    dir: HoldDir::create(&self.work_dir)?,
-                    attempts: AtomicUsize::new(0),
-                })
-            })
-            .await?;
-        let found: Vec<StorePath> = self.query_valid(paths).await?.into_iter().collect();
-        let rooted = hold::root_all(
-            batches(found, |path| self.store_dir.display(path).len()),
-            &Realising {
-                store: self,
-                links: held.dir.path(),
-            },
-            &held.attempts,
-        )
-        .await?;
-        self.query_valid(&rooted).await
+        hold.grow(&self.store_dir, paths).await
     }
 
     async fn query_valid(
@@ -374,55 +341,6 @@ impl StoreTransport for CliStore {
             })
             .collect();
         run_all(self.parallelism, jobs).await.map(drop)
-    }
-}
-
-/// a [`CliStore`]'s hold: indirect roots in a directory of its own, which the next CLI transport
-/// opened on the same work directory removes once this holder is gone.
-#[derive(Default)]
-pub struct CliHold {
-    held: tokio::sync::OnceCell<HeldDir>,
-}
-
-impl fmt::Debug for CliHold {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CliHold")
-            .field("open", &self.held.initialized())
-            .finish_non_exhaustive()
-    }
-}
-
-/// a hold's directory of roots, and how many rooting attempts calls growing it have numbered, so
-/// calls made at once never name the same link.
-struct HeldDir {
-    dir: HoldDir,
-    attempts: AtomicUsize,
-}
-
-/// roots a hold's paths with `nix-store --realise --add-root`, which roots every path it's given
-/// in one process and numbers the links after the first itself (`rootNr` in `opRealise`, the same
-/// in CppNix 2.35.3, Determinate Nix 3.24.2 and Lix 2.95.4 and 2.96.0).
-struct Realising<'a> {
-    store: &'a CliStore,
-    links: &'a Path,
-}
-
-impl hold::Rooting for Realising<'_> {
-    async fn root(&self, attempt: usize, batch: &[StorePath]) -> Result<(), TransportError> {
-        let mut args = vec!["--realise".to_owned()];
-        args.extend(batch.iter().map(|path| self.store.store_dir.display(path)));
-        args.push("--add-root".to_owned());
-        args.push(
-            self.links
-                .join(attempt.to_string())
-                .to_string_lossy()
-                .into_owned(),
-        );
-        run("nix-store", &args, None).await.map(drop)
-    }
-
-    async fn valid(&self, batch: &[StorePath]) -> Result<BTreeSet<StorePath>, TransportError> {
-        self.store.query_valid(batch).await
     }
 }
 

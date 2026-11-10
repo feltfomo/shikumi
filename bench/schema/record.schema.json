@@ -14,6 +14,10 @@
     "candidate": {
       "$ref": "#/$defs/Candidate"
     },
+    "commit": {
+      "description": "the Shikumi commit whose code took the measurement: the candidate's, or the harness's own\nfor a baseline it ran.",
+      "$ref": "#/$defs/Commit"
+    },
     "covered_ns": {
       "description": "the wall time at least one bucket's run covered, in nanoseconds; the rest went to work no\nbucket names, such as scheduling and waiting.",
       "type": "integer",
@@ -40,7 +44,7 @@
       ]
     },
     "iteration": {
-      "description": "which repetition of the scenario this is, from 0.",
+      "description": "which build of the scenario this is within its run, from 0.",
       "type": "integer",
       "format": "uint32",
       "minimum": 0
@@ -62,11 +66,26 @@
     "outcome": {
       "$ref": "#/$defs/Outcome"
     },
+    "repetition": {
+      "description": "which run of its campaign the record came from, from 0. a campaign that runs a command\nagain numbers each run, so records of one campaign can be grouped by run and compared as\na spread rather than one figure.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
     "scenario": {
       "$ref": "#/$defs/Scenario"
     },
     "schema_version": {
-      "$ref": "#/$defs/Version3"
+      "$ref": "#/$defs/Version4"
+    },
+    "slots": {
+      "description": "how many units the candidate let run at once; null for a candidate without build slots,\nwhich Cargo and the store's own operations are.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 1
     },
     "started_at_unix_ms": {
       "description": "when the measured build started, in milliseconds since the Unix epoch.",
@@ -111,6 +130,7 @@
   "required": [
     "buckets",
     "candidate",
+    "commit",
     "covered_ns",
     "cpu",
     "fixture",
@@ -120,8 +140,10 @@
     "machine",
     "nix",
     "outcome",
+    "repetition",
     "scenario",
     "schema_version",
+    "slots",
     "started_at_unix_ms",
     "store_valid_paths",
     "transport",
@@ -191,6 +213,11 @@
         "version",
         "mechanism"
       ]
+    },
+    "Commit": {
+      "description": "a Git commit's full hash in lowercase hex.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
     },
     "Cpu": {
       "type": "object",
@@ -1081,8 +1108,8 @@
         }
       ]
     },
-    "Version3": {
-      "const": 3
+    "Version4": {
+      "const": 4
     },
     "Warm": {
       "description": "the warm state an incremental build's units carried in.",

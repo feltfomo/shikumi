@@ -144,14 +144,15 @@ fn busybox(dir: &StoreDir, tools: &Tools) -> String {
     format!("{}/bin/busybox", dir.display(&tools.busybox))
 }
 
-fn engine_error(error: impl std::fmt::Display) -> HarnessError {
+pub(crate) fn engine_error(error: impl std::fmt::Display) -> HarnessError {
     HarnessError::Usage(format!("the engine: {error}"))
 }
 
-/// what a builder sees, written to its output: everything but `NIX_BUILD_CORES`, which is each
-/// executor's own to choose, `out`, whose path in an output would make it refer to itself, and
-/// the supplementary groups, which an unprivileged sandbox can't drop (see `shikumi_action::builder`).
-const ENVIRONMENT: &str = "{ {bb} env | {bb} grep -v -e '^NIX_BUILD_CORES=' -e '^out=' | {bb} sort; {bb} id -u; {bb} id -g; {bb} id -un; {bb} id -gn; {bb} pwd; {bb} hostname; \
+/// what a builder sees, written to its output: everything but `NIX_BUILD_CORES` and the owned
+/// sandbox's jobserver in `CARGO_MAKEFLAGS`, which are each executor's own to choose, `out`, whose
+/// path in an output would make it refer to itself, and the supplementary groups, which an
+/// unprivileged sandbox can't drop (see `shikumi_action::builder`).
+const ENVIRONMENT: &str = "{ {bb} env | {bb} grep -v -e '^NIX_BUILD_CORES=' -e '^CARGO_MAKEFLAGS=' -e '^out=' | {bb} sort; {bb} id -u; {bb} id -g; {bb} id -un; {bb} id -gn; {bb} pwd; {bb} hostname; \
      {bb} cat /etc/passwd /etc/group /etc/hosts; {bb} ls -a /build; } > $out";
 
 /// the crate the opt-level 0 case compiles, from a small Rust workspace fixture: the first crate,
@@ -241,11 +242,11 @@ fn identity(salt: &Salt, system: &str, tools: &Tools, krate: (String, StorePath)
 }
 
 /// the family every case builds in, unless it's checking another.
-fn opt0() -> Family {
+pub(crate) fn opt0() -> Family {
     Family::new("opt0").expect("a family name")
 }
 
-async fn engine<T: StoreTransport + Send + Sync + 'static>(
+pub(crate) async fn engine<T: StoreTransport + Send + Sync + 'static>(
     store: &Arc<T>,
     work: &Path,
     choice: Choice,

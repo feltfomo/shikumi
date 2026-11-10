@@ -21,7 +21,7 @@ fn a_program_can_read_only_what_it_was_given() {
     runtime().block_on(async {
         let sandbox = Sandbox::new(root.clone());
         let undeclared = sandbox
-            .run(spec(&["cat", &file], Vec::new()))
+            .run(spec(&["cat", &file], Vec::new()), None)
             .await
             .unwrap();
         assert!(
@@ -30,14 +30,17 @@ fn a_program_can_read_only_what_it_was_given() {
             String::from_utf8_lossy(&undeclared.log)
         );
         let declared = sandbox
-            .run(spec(
-                &["cat", &file],
-                vec![Bind {
-                    source: secret.clone(),
-                    target: secret.clone(),
-                    writable: false,
-                }],
-            ))
+            .run(
+                spec(
+                    &["cat", &file],
+                    vec![Bind {
+                        source: secret.clone(),
+                        target: secret.clone(),
+                        writable: false,
+                    }],
+                ),
+                None,
+            )
             .await
             .unwrap();
         assert!(
@@ -71,12 +74,12 @@ fn a_read_only_input_cant_be_written_and_the_output_can() {
     runtime().block_on(async {
         let sandbox = Sandbox::new(root.clone());
         let written = sandbox
-            .run(spec(&["touch", "/in/x"], binds.clone()))
+            .run(spec(&["touch", "/in/x"], binds.clone()), None)
             .await
             .unwrap();
         assert!(!written.exit.success(), "a read-only input took a write");
         let made = sandbox
-            .run(spec(&["touch", "/out/x"], binds))
+            .run(spec(&["touch", "/out/x"], binds), None)
             .await
             .unwrap();
         assert!(
@@ -117,7 +120,7 @@ fn a_program_that_isnt_there_fails_the_run_with_the_exec_s_error() {
     let (_directory, root) = root();
     let mut spec = spec(&[], Vec::new());
     spec.program = PathBuf::from("/nowhere/program");
-    let ended = runtime().block_on(Sandbox::new(root.clone()).run(spec));
+    let ended = runtime().block_on(Sandbox::new(root.clone()).run(spec, None));
     let Err(SandboxError::Run(error)) = ended else {
         panic!("a missing program didn't fail the run: {ended:?}");
     };
@@ -143,7 +146,7 @@ fn a_run_copies_none_of_the_caller_s_memory() {
     };
     let faulted = runtime().block_on(async {
         let sandbox = Sandbox::new(root.clone());
-        let run = sandbox.run(spec(&["sleep", "1"], Vec::new()));
+        let run = sandbox.run(spec(&["sleep", "1"], Vec::new()), None);
         let rewrite = async {
             // long enough for the run's processes to have started and set up.
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -168,10 +171,10 @@ fn a_program_s_exit_code_and_output_come_back() {
     let (_directory, root) = root();
     runtime().block_on(async {
         let ran = Sandbox::new(root.clone())
-            .run(spec(
-                &["sh", "-c", "echo out; echo err >&2; exit 3"],
-                Vec::new(),
-            ))
+            .run(
+                spec(&["sh", "-c", "echo out; echo err >&2; exit 3"], Vec::new()),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(ran.exit, Exit::Code(3));
