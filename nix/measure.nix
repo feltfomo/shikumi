@@ -23,6 +23,9 @@ let
 
   implementations = import ./implementations.nix { inherit pkgs; };
 
+  # two million small paths take a directory entry, an inode and a database row each.
+  diskSize = 65536;
+
   variants = {
     "" = { };
     "optimise-" = {
@@ -35,9 +38,11 @@ let
         writableStore = lib.mkForce false;
       };
       # the system image is only as large as the closure; the disk behind it is diskSize, so the
-      # partition and the filesystem grow into it at boot.
+      # partition and the filesystem grow into it at boot. growpart runs before
+      # systemd-growfs-root, which autoResize asks for. it's set through virtualisation.fileSystems
+      # because the VM module overrides fileSystems with that, and drops a plain fileSystems."/".
       boot.growPartition = true;
-      fileSystems."/".autoResize = true;
+      virtualisation.fileSystems."/".autoResize = true;
     };
   };
 
@@ -52,8 +57,7 @@ let
         virtualisation = {
           cores = 16;
           memorySize = 16384;
-          # two million small paths take a directory entry, an inode and a database row each.
-          diskSize = 65536;
+          inherit diskSize;
           useNixStoreImage = true;
           writableStore = true;
           writableStoreUseTmpfs = false;
@@ -94,6 +98,12 @@ let
       testScript = ''
         machine.wait_for_unit("multi-user.target")
         machine.wait_for_unit("nix-daemon.socket")
+        # a store on a filesystem smaller than the disk fills partway up the sizes, so a layout
+        # that didn't grow into the disk fails here, before the plan.
+        store_kib = int(machine.succeed("df --output=size -k /nix/store | tail -n 1"))
+        assert store_kib >= ${toString diskSize} * 1024 * 9 // 10, (
+            f"the store's filesystem holds {store_kib} KiB of a ${toString diskSize} MiB disk"
+        )
         # virtiofsd runs unprivileged on the host, so only root here can write the shared
         # directory. alice writes into her home, and root copies it out.
         machine.succeed("su - alice -c 'mkdir -p out'")
