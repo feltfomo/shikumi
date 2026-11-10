@@ -577,7 +577,7 @@ shikumi.lock/toolchain/nixpkgs.jsonl
 | Falling back to derivations where the sandbox can't start, saying why | Current       |
 | A crate's metadata and codegen as one process, its metadata released early | Current |
 | One jobserver for the owned sandbox's programs and their threads    | Current         |
-| Seeding a Rust unit's incremental state in the owned sandbox        | Accepted target |
+| Seeding a Rust unit's incremental state in the owned sandbox        | Current, Linux  |
 | Every unit as a derivation on macOS                                 | Current, unverified on macOS |
 
 Two executors run the same actions, and a language backend never knows which one ran a unit.
@@ -608,15 +608,17 @@ Two executors run the same actions, and a language backend never knows which one
   re-addressed by content. Batched derivations aren't provided.
 - **Fused pairs.** In the owned sandbox, a crate's metadata unit and codegen unit run as one rustc
   process, which holds one build slot: the metadata unit is done, and its dependents start, once the
-  `.rmeta` is written, while codegen goes on. Its output is the bytes a derivation stopped at the
-  `.rmeta` gives. One derivation per unit runs the two apart, and a trace says which units ran fused.
+  `.rmeta` is written, while codegen goes on. From an empty start its output is the bytes a
+  derivation stopped at the `.rmeta` gives; a seeded one is its own, as below. One derivation per
+  unit runs the two apart, and a trace says which units ran fused.
 - **Jobserver.** Every program the owned sandbox runs holds a token of one pool, a token per core, and
   rustc takes one more for each codegen thread beyond its own, so programs side by side don't
   oversubscribe the machine.
 - **Transport.** Both use the worker protocol over the local daemon's socket by default.
 
 The build graph's capabilities above hold whichever executor ran a unit. The conformance checks build
-the same actions with both on every implementation and compare the bytes.
+the same actions with both on every implementation, each from an empty start, and compare the bytes;
+for Rust that's a generated workspace whose test binaries then run.
 
 ## Languages
 
@@ -633,16 +635,16 @@ The cut points are the ones known so far.
   toolchain identities.
 - **Rust.** Per crate is the baseline, not the end state: the goal is granularity below the crate. A
   Cargo workspace builds through `shikumi build` from `cargo metadata` and `Cargo.lock`, with
-  Cargo's dev profile at opt-level 0 and no incremental state, and two clean builds from different
-  checkouts give the same bytes. The units are the ones Cargo builds for the selection below, each
-  with the features Cargo builds it with; doctests aren't built. A test that uses its checkout at
-  run time through the manifest path baked in at compile time, by writing beside its sources,
-  updating snapshots or reading files outside its package, doesn't behave as it does under Cargo:
-  its `CARGO_MANIFEST_DIR` is its package's source in the store, which is read-only and holds only
-  the package's own files and those it includes by a literal path. With `--tests` or
-  `--all-targets`, a test or bench that reads `CARGO_TARGET_TMPDIR` at compile time fails the build
-  with rustc's "not defined at compile time" error; `shikumi build` without those flags is
-  unaffected.
+  Cargo's dev profile at opt-level 0, incremental state for path packages on Linux, and wild as the
+  linker there, and two clean builds from different checkouts give the same bytes. The units are the
+  ones Cargo builds for the selection below, each with the features Cargo builds it with; doctests
+  aren't built. A test that uses its checkout at run time through the manifest path baked in at
+  compile time, by writing beside its sources, updating snapshots or reading files outside its
+  package, doesn't behave as it does under Cargo: its `CARGO_MANIFEST_DIR` is its package's source
+  in the store, which is read-only and holds only the package's own files and those it includes by a
+  literal path. With `--tests` or `--all-targets`, a test or bench that reads `CARGO_TARGET_TMPDIR`
+  at compile time fails the build with rustc's "not defined at compile time" error; `shikumi build`
+  without those flags is unaffected.
 - **Kotlin and Java.** Pinned downloads and binary patches are derivations. Until native JVM support
   lands, Gradle may run as one opaque offline step.
 
@@ -667,21 +669,29 @@ tasks](#steps-verbs-and-tasks).
 
 | Capability                                                  | Status                             |
 | ----------------------------------------------------------- | ---------------------------------- |
-| Store-seeded incremental state for dev builds, on Linux     | Accepted target                    |
-| Store-seeded incremental state on macOS                     | Limited, waits on a macOS mechanism |
+| Seeded incremental state for dev builds, on Linux           | Current                            |
+| Seeded incremental state on macOS                           | Limited, waits on a macOS mechanism |
 | Cross-crate reuse on an interface hash                      | Limited, waits on upstream rustc   |
 
-- **Store-seeded incremental state.** A dev build of a crate starts from a snapshot of an earlier
-  rustc session, so an edit reuses rustc's work inside the crate. It runs on plain stable rustc, with
-  Cargo's codegen-unit count and the wild linker. There's no custom codegen driver.
-- **Snapshots are trusted input.** rustc doesn't verify its incremental cache, so only Shikumi
-  produces snapshots, and only one a sandboxed build produced from an empty start is shared. A
-  snapshot is used only for the same crate, toolchain, target, flags, features, cfgs and the
-  environment variables the crate read; anything else is a miss.
-- **Warm-built outputs are asserted** and confirmed by a cold sandboxed build with the same flags,
-  incremental mode included. Builds with different flags never confirm each other.
-- **macOS** builds Rust per crate and reports seeding as not supported, because seeding needs fixed
-  paths that only the Linux sandbox gives.
+- **Seeded incremental state.** A dev build of a crate starts from the session an earlier compile
+  of it left, so an edit reuses rustc's work inside the crate: the worktree's own latest session
+  first, and the latest store snapshot when the worktree has none. It runs on plain stable rustc,
+  with Cargo's codegen-unit count and the wild linker. There's no custom codegen driver.
+  `shikumi build` says how many units it seeded and from where, when it doesn't seed and why, and
+  what went wrong with a session, which costs speed and never fails a build. A crate whose build
+  script generates code or sets variables seeds like any other.
+- **Sessions are trusted input.** rustc doesn't verify its incremental cache, so only Shikumi
+  produces sessions, a worktree's own is checked against the digest recorded when it was kept, and
+  a store snapshot against the hash the store recorded. Only one a sandboxed build produced from an
+  empty start may be shared. A session is used only for the same crate, toolchain, target, flags,
+  features, cfgs and the environment variables the crate read; anything else is a miss.
+- **Warm-built outputs are asserted** and local. A seeded output is deterministic for its session
+  but usually not what a build from an empty start gives, as with Cargo: a reused object keeps the
+  line-table checksum of the source it was compiled from, so its debug info can name the earlier
+  file's checksum. A confirmation, or the unit's next build from an empty start, replaces it; builds
+  with different flags never confirm each other.
+- **macOS** builds Rust per crate without incremental state and reports seeding as not supported,
+  because seeding needs fixed paths that only the Linux sandbox gives.
 - **Across crates** nothing is reused: rustc records each dependency's crate hash in a dependent, so
   reuse waits on rustc recording the public-API hash there instead, so a dependent rebuilds.
 

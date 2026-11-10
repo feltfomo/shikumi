@@ -475,8 +475,18 @@ leaves every unit's identity as it was.
   macro, a build script's compile and its run, and each workspace member's binaries, examples,
   tests and benches are units of their own, a test or bench as its harness. The owned sandbox runs a library's two units as [one process](#execution).
 - **Flags.** `-C metadata` is a hash of the package's name, version, origin, features, compiler and
-  its dependencies' hashes. The source's store path is remapped to its place relative to the
-  workspace's root, with `--remap-path-scope=all`.
+  its dependencies' hashes. On Linux rustc reads a package's source through a link the builder makes
+  at `/build/source`, the same path under either executor and after every edit, since rustc hashes
+  a source's path into its incremental session through the remapping. That path is remapped to the
+  source's place relative to the workspace's root, with `--remap-path-scope=all`. Every link on
+  Linux uses wild, on one thread: wild 0.11.0 on several gives a test binary's merged `.rodata` a
+  different entry size from run to run.
+- **Families.** A path package's compiles keep an incremental session, as Cargo's dev profile
+  does, in the `rust-dev-incremental` family; registry and git packages, and everything on macOS,
+  build in `rust-dev` without one. `RustFamily` is the one definition of the two. An incremental
+  compile names its objects with a random suffix per invocation and lists them in the rlib's
+  `lib.rmeta-link`, so the builder zeroes the suffix in both, in place: the canonical rlib is the
+  output under either executor.
 - **Build scripts** run under the builder, which records what they printed with their own output's
   path as a token, since a re-addressed output can't name its own path, and hands each dependent's
   script the `DEP_` variables Cargo would.
@@ -486,25 +496,72 @@ leaves every unit's identity as it was.
 
 ### Rust below the crate
 
-Dev builds reuse work inside a crate through store-seeded incremental state, on plain stable rustc,
+Dev builds reuse work inside a crate through seeded incremental state, on plain stable rustc,
 Linux first. Each crate builds with Cargo's codegen-unit count and links with wild. There's no codegen
 driver.
 
-- **Warm state is trusted input.** A unit starts from a snapshot of an earlier session, which changes
-  how fast it builds. rustc doesn't verify its incremental cache, so a wrong snapshot can change what
-  it produces. Only Shikumi produces snapshots, and one is shareable only when a sandboxed build
-  produced it from an empty start. Warm state never crosses into a unit's declared inputs.
-- **Output families.** Warm-built outputs are asserted under [the provenance rule](#provenance), and
-  confirmed only within their output family: the same flags, incremental mode included. Above
-  opt-level 0, warm and cold builds legitimately differ, because of rustc's incremental ThinLTO, so
-  families never confirm each other.
-- **Finding a snapshot.** A snapshot is keyed by the crate's identity plus the toolchain's store path,
-  the target, the output family's flags, the resolved features and cfgs, and the environment
-  variables the crate's dep-info says it read. A different value for any of them is a miss.
-- **Publishing a snapshot.** Snapshots are content-addressed store paths. One is published only once
-  its build finished, and recorded in [the state database](#caches-and-roots) in a transaction.
+- **Warm state is trusted input.** A unit starts from a session of an earlier compile, which changes
+  how fast it builds. rustc doesn't verify its incremental cache, so a wrong session can change what
+  it produces. Only Shikumi produces sessions, and a store snapshot is shareable only when a
+  sandboxed build produced it from an empty start; one a seeded build wrote is local. Warm state
+  never crosses into a unit's declared inputs, so it never changes a unit's identity.
+- **Output families.** Confirmation is within an output family: builds with the same flags,
+  incremental mode included, compared by bytes. Both executors give the same bytes for the same
+  action from the same start: an unseeded owned run and a derivation agree byte for byte, and the
+  conformance checks compare those. A seeded run doesn't start from the same place. After an edit,
+  rustc reuses objects and metadata from the session, so the seeded output is deterministic for its
+  snapshot but usually differs from what a build from an empty start gives: reused objects keep the
+  previous source's line-table checksums, and metadata can order records differently, as Cargo's
+  own incremental output does. A seeded output therefore stays asserted and local. It stops being
+  used when its unit's next unseeded build or a confirmation in its family replaces it: a mismatch
+  points the action index at the built output, as any mismatch does, and an asserted output never
+  takes a built one's place there. Families don't confirm each other, CI's non-incremental release
+  build included, and a shared cache keys its entries by family; above opt-level 0, warm and cold
+  builds also differ because of rustc's incremental ThinLTO. CI and the push path build cold under
+  the sandbox, so shared caches hold only built outputs.
+- **Finding a session.** A session is keyed by the crate's identity plus the toolchain's store
+  path, the target, the output family's flags, the resolved features and cfgs, and the environment
+  variables the crate's dep-info says it read. A different value for any of them is a miss. The
+  key names each input by its unit rather than its store path, so an edit doesn't move it; the
+  environment reads are recorded with a session and checked against the build's own before it's
+  seeded.
+- **Lifecycle.** Each build seeds into its own scratch directory and never writes into a snapshot.
+  A worktree keeps its own latest session per key, under its per-worktree root directory and a lock
+  per key, and seeds from that first; the next build takes it by rename, so no copy sits on the
+  waiting path. The store snapshot is the fallback when the worktree has none: a first build, or a
+  build whose own session didn't check out. A build that didn't start from its worktree's own
+  session publishes the one it leaves as a store snapshot: it's added to the store, which is
+  atomic, and then recorded in [the state database](#caches-and-roots) inside a transaction, off
+  the units' waiting path. Two concurrent builds of one crate each publish a complete snapshot or
+  nothing; whichever records last is the one other worktrees fall back to. A half-written snapshot
+  can't be published, because it's only added once the build has finished. A snapshot is rooted
+  only by the generation of the build that published it, and a build seeded from its own sessions
+  publishes none, so once that generation is gone and the store collects, a new checkout starts
+  empty.
+- **However a run ends.** A run holds the session it took as hard links until it finishes, since
+  rustc replaces a session's files rather than writing them. A run that fails, a run a sibling's
+  failure or a dropped build stopped, and a run whose process was killed all give it back to the
+  worktree, at once, when the build ends, or at the next build. Each run owns its scratch through a
+  lock held as long as it runs, which the kernel releases when its process ends; a run is taken back
+  only once its lock is free, whatever pid namespace its process was in. A build joins its warm work
+  before it returns, failed or not. Warm state is a cache: anything that goes wrong with it, a slot
+  that doesn't check out included, is a warning, and the unit runs unseeded.
+- **Bounds.** A worktree's sessions go with its root directory, and only the latest per key is
+  kept. After each build, a slot nothing took, copied or kept in seven days goes, and past 8192
+  slots the ones used longest ago go too; no one build's size sets the bound, so selections of
+  different sizes keep each other's sessions.
+- **Integrity.** A store snapshot is a content-addressed store path, so one that changed doesn't
+  match the path it's looked up by, and the NAR it's restored from is held to the hash the store
+  recorded; substitution from a cache verifies its hash. A worktree's own session has no store path,
+  so a digest is recorded when it's kept and checked before it's seeded, and a mismatch is a miss.
+  rustc itself doesn't verify the session it's given, so these checks are the only integrity there
+  is.
+- **A stopped compile.** A metadata unit run alone stops rustc at its `.rmeta`, which leaves its
+  session unfinished, so the next run seeds from the last finished one. It's seeded from a copy of
+  its worktree's session, never by taking it, and keeps and publishes nothing.
 - **macOS.** Seeding needs the session at a fixed path, which only the Linux sandbox gives. macOS has
-  no mechanism for one, so it builds Rust per crate and reports seeding as not supported.
+  no mechanism for one, so it builds Rust per crate without incremental state and reports seeding as
+  not supported.
 - **Cutoff by fingerprint.** Byte-identical outputs aren't the only cutoff signal. The JVM backend can
   key downstream compiles on an ABI jar's hash, and upstream rustc's planned public-API hash keys
   dependents on the interface. The core keeps one memo table for these. Its entries are owned by the
@@ -517,6 +574,12 @@ driver.
     check before anything relies on it.
   - [Early cutoff](#early-cutoff)'s re-addressing is the case where the fingerprint is the output's
     own bytes.
+
+**Current:** seeding, in `crates/engine/src/warm.rs` for the engine's side and the Rust backend's
+`SessionKey` for the key. The builder leaves a compile's session pruned to its newest finished one,
+with its lock file and the environment it read. A worktree's sessions are in
+`.shikumi/roots/sessions/` beside its root generations. The store snapshots are the state database's
+`snapshots` table, and a build roots the ones it published in its generation.
 
 ### Derivation synthesis
 
@@ -651,8 +714,8 @@ action index keys on.
 | One derivation per unit, over the daemon socket | confirmation of asserted outputs, CI, the push path, remote builders | built |
 
 - **The owned sandbox.** Shikumi runs the program itself in an unprivileged namespace sandbox and
-  adds the output to the store by content. Seeding a Rust unit's incremental session there is a
-  target.
+  adds the output to the store by content, and seeds a unit's warm state there, as
+  [Rust below the crate](#rust-below-the-crate) describes.
 - **Its invariant:** a unit sees only its declared inputs. On Linux each run gets its own user,
   mount, PID, network, IPC and UTS namespaces. Its store directory is a fresh directory of the run's
   own, with the closure of its declared inputs bound into it read-only, every mount below them
@@ -844,7 +907,8 @@ instead of failing silently:
   written by atomic rename under a per-worktree lock. The database's schema is versioned, with
   migrations, as [Contracts](#contracts) explains. **Current:** `shikumi-state` owns the file,
   `state.sqlite` under `$XDG_STATE_HOME/shikumi`, and is the only code that opens it. It holds
-  provenance records, the local action index and the warm manifest's times.
+  provenance records, the local action index, the warm manifest's times and the store snapshots
+  of incremental sessions.
   - It's SQLite in WAL mode, so reads run beside a write. Every write transaction starts with
     `BEGIN IMMEDIATE`, taking the write lock before it reads, so two commands can't both read a
     value and lose one's update. A transaction that finds another command holding the lock waits
@@ -962,14 +1026,14 @@ Shikumi is designed for repositories of 100k source files, a few thousand crates
   data-parallel pool and keeping only their addresses in memory. A hold is a temporary root per
   path, so it's linear in what it holds. A worktree registers one root, so a collection walks its
   kept generations' union once.
-- **State database:** a provenance row per output, an action row per unit's derivation and a warm row
-  per recently hit output, each looked up or written by its indexed path, so a batch costs what it
-  touches. A unit's build records itself in one write, and writes queued together share one
-  commit, so the fsyncs a build pays grow with how far its units' finishes are spread, not with
-  their count. Expiring the warm set costs what it removes. Refreshing its manifest reads the whole warm
-  set and the whole action index, holds their outputs in one batched check and deletes what's gone
-  by primary key, so it's linear in warm rows plus action rows and runs in an eviction pass rather
-  than on every build.
+- **State database:** a provenance row per output, an action row per unit's derivation, a warm row
+  per recently hit output and a snapshot row per session key, each looked up or written by its
+  indexed path, so a batch costs what it touches. A unit's build records itself in one write, and
+  writes queued together share one commit, so the fsyncs a build pays grow with how far its units'
+  finishes are spread, not with their count. Expiring the warm set costs what it removes. Refreshing
+  its manifest reads the whole warm set and the whole action index, holds their outputs in one
+  batched check and deletes what's gone by primary key, so it's linear in warm rows plus action rows
+  and runs in an eviction pass rather than on every build.
 - **Lock:** linear in the number of artifacts, sharded so concurrent changes rarely conflict.
 
 ## Invariants
