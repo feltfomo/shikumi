@@ -38,6 +38,9 @@ steps! {
     State,
     /// opening the executor's connections to the store, which every command pays again.
     Connect,
+    /// reading the client's Nix configuration, which every derivation build tells the daemon
+    /// beside its cores.
+    ClientConfiguration,
     /// evaluating Nix expressions, where a build has any to evaluate.
     Evaluation,
     /// finding which unit sources changed: stats, reads and NAR hashing of the working tree.

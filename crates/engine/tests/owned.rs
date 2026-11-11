@@ -23,10 +23,12 @@ fn busybox_package(dir: &StoreDir) -> StorePath {
 }
 
 /// a plan of shell units: each runs `script` with busybox, where `$out` is its output and
-/// `{input}` the output of its first input.
+/// `{input}` the output of its first input. each action is named after its unit unless
+/// [`Shells::named`] says otherwise.
 struct Shells {
     units: Vec<Unit>,
     scripts: Vec<String>,
+    names: Vec<String>,
     package: StorePath,
     pairs: Vec<Pair>,
 }
@@ -45,9 +47,19 @@ impl Shells {
                 .iter()
                 .map(|(_, _, script)| (*script).to_owned())
                 .collect(),
+            names: units
+                .iter()
+                .map(|(name, _, _)| (*name).to_owned())
+                .collect(),
             package: busybox_package(&StoreDir::default()),
             pairs: Vec::new(),
         }
+    }
+
+    /// the same units, with `unit`'s action, and so its output, named `name`.
+    fn named(mut self, unit: usize, name: &str) -> Self {
+        self.names[unit] = name.to_owned();
+        self
     }
 
     /// the same units, with `metadata` and `codegen` paired: the codegen script writes
@@ -82,7 +94,7 @@ impl Plan for Shells {
             script = script.replace("{input}", &dir.display(input));
         }
         let mut action = Action::new(
-            StoreName::new(self.units[unit].name.clone()).map_err(|e| e.to_string())?,
+            StoreName::new(self.names[unit].clone()).map_err(|e| e.to_string())?,
             Family::new("test").map_err(|e| e.to_string())?,
             Work::Compile,
             "x86_64-linux",
@@ -144,6 +156,7 @@ impl World {
                 slots,
                 choice: Choice::Edit,
                 queued,
+                options: MemoryStore::OPTIONS,
                 sessions: None,
             },
         )
@@ -198,7 +211,10 @@ fn a_chain_builds_with_asserted_outputs_and_a_valid_trace() {
             assert_eq!(
                 produced.outcome,
                 Outcome::Ran {
-                    run: Run::OwnedSandbox { fused: false },
+                    run: Run::OwnedSandbox {
+                        fused: false,
+                        seeded: false
+                    },
                     provenance: Provenance::Asserted,
                 },
                 "unit {unit}"
@@ -436,6 +452,90 @@ fn a_changed_unit_with_the_same_bytes_stops_the_rebuild_there() {
     });
 }
 
+/// confines the calling thread, and the runtime and processes it starts, to two of the cores it
+/// may use, so an engine made after sizes itself for a machine of two.
+fn confine_to_two_cores() {
+    // SAFETY: a cpu_set_t is plain bits, which zeroed is the empty set; sched_getaffinity and
+    // sched_setaffinity each read or write one set of the size they're given, for this thread.
+    unsafe {
+        let mut allowed: libc::cpu_set_t = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        assert_eq!(libc::sched_getaffinity(0, size, &mut allowed), 0);
+        let mut two: libc::cpu_set_t = std::mem::zeroed();
+        let cores = (0..libc::CPU_SETSIZE as usize).filter(|&cpu| libc::CPU_ISSET(cpu, &allowed));
+        for cpu in cores.take(2) {
+            libc::CPU_SET(cpu, &mut two);
+        }
+        assert_eq!(libc::CPU_COUNT(&two), 2, "this test needs two cores");
+        assert_eq!(libc::sched_setaffinity(0, size, &two), 0);
+    }
+}
+
+// whatever runs on one engine at once shares its pool of the machine's cores: a confirmation's
+// derivation holds a token for each core it's told while it builds, so the owned sandbox's
+// programs beside it take only what's left. on two cores with four slots, every unit and
+// confirmation is told one core, so a confirmation held in its build leaves room for one program.
+#[test]
+fn a_confirmation_beside_a_build_shares_the_machine_s_cores_with_it() {
+    confine_to_two_cores();
+    let world = World::new();
+    let marker = format!("shikumi-engine-shared-cores-{}", std::process::id());
+    let asserting = Shells::new(&[("asserted", &[], "echo asserted > $out")]);
+    let sleeping = format!(
+        "{}={marker} {{bb}} sleep 1; echo $0 > $out",
+        shikumi_testing::MARKER
+    );
+    let beside = Arc::new(Shells::new(&[
+        ("one", &[], &sleeping),
+        ("two", &[], &sleeping),
+        ("three", &[], &sleeping),
+    ]));
+    let most = runtime().block_on(async {
+        let engine = world.engine().await;
+        assert_eq!(engine.cores().get(), 1, "two cores over four slots");
+        let trace = Arc::new(Trace::start());
+        let asserted = engine
+            .build(Arc::new(asserting), &trace)
+            .await
+            .unwrap()
+            .units[0]
+            .output
+            .clone();
+        let action = Shells::new(&[("asserted", &[], "echo asserted > $out")])
+            .action(0, &[])
+            .unwrap();
+        let building = world.store.pause(shikumi_transport::Operation::Build);
+        let confirming = engine.confirm(&asserted, &action, &trace);
+        let alongside = async {
+            building.entered.notified().await;
+            let build = engine.build(beside, &trace);
+            tokio::pin!(build);
+            let mut most = 0;
+            loop {
+                tokio::select! {
+                    built = &mut build => {
+                        built.unwrap();
+                        break;
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {
+                        most = most.max(running(&marker).len());
+                    }
+                }
+            }
+            building.release.notify_one();
+            most
+        };
+        let (confirmed, most) = tokio::join!(confirming, alongside);
+        confirmed.unwrap();
+        most
+    });
+    assert!(
+        most < 2,
+        "{most} programs ran beside a confirmation told one core, on two cores"
+    );
+    assert!(most >= 1, "no program of the build was seen running");
+}
+
 /// a store path this test didn't declare, from the environment it runs in.
 fn undeclared_store_path() -> String {
     std::env::var("PATH")
@@ -534,6 +634,7 @@ fn engine_and_print() {
                 slots: NonZeroUsize::MIN,
                 choice: Choice::Edit,
                 queued: shikumi_engine::QUEUED,
+                options: shikumi_transport::MemoryStore::OPTIONS,
                 sessions: None,
             },
         )
@@ -611,9 +712,9 @@ fn a_unit_the_walk_made_is_not_made_again_when_it_starts() {
     });
 }
 
-// a build's disk holds what its units in flight need, not every output it has made: once a's
-// output is in the store and nothing binds it from its run's directory, that directory goes, while
-// the build still runs. here c never ends, so the build can't be what cleaned it.
+// a build's disk doesn't keep every output it has made: once a's output is in the store and b,
+// its one reader, has started and ended, a's run directory goes while the build still runs. here c
+// never ends, so the build can't be what cleaned it.
 #[test]
 fn a_run_s_directory_goes_once_its_output_is_added_and_unbound() {
     let world = World::new();
@@ -661,6 +762,65 @@ fn a_run_s_directory_goes_once_its_output_is_added_and_unbound() {
     assert_all_gone(&marker);
 }
 
+// two units of one build whose actions differ but whose outputs have the same name and bytes
+// share one address. the run that staged it second has its directory removed at once, and its
+// output, and the add of it, are the first run's directory's. that directory has to stay until
+// the output is in the store and the unit reading both has let it go: c can't start before both
+// are staged, so the second always finds the first's directory kept.
+#[test]
+fn two_units_with_the_same_output_add_it_once_from_the_directory_kept() {
+    let world = World::new();
+    let plan = Arc::new(
+        Shells::new(&[
+            ("a", &[], "echo same > $out"),
+            ("b", &[], "printf 'same\\n' > $out"),
+            ("c", &[0, 1], "{bb} cat {input} > $out; echo c >> $out"),
+        ])
+        .named(0, "same")
+        .named(1, "same"),
+    );
+    let staging = world.work().join("staging");
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let built = engine
+            .build(plan, &Arc::new(Trace::start()))
+            .await
+            .expect("a build whose units share an output reads it while it's kept");
+        let [a, b, c] = &built.units[..] else {
+            panic!("three units were planned");
+        };
+        assert_eq!(a.output, b.output, "the two outputs have one address");
+        let nar = |contents: &[u8]| {
+            shikumi_derivation::NarNode::regular(false, contents.to_vec())
+                .to_nar()
+                .unwrap()
+                .bytes
+        };
+        let (same, read) = (nar(b"same\n"), nar(b"same\nc\n"));
+        // a unit's `sent` is its address's, so a and b both name the one add.
+        assert_eq!(
+            [a.sent, b.sent, c.sent],
+            [same.len() as u64, same.len() as u64, read.len() as u64]
+        );
+        assert_eq!(
+            world.store.received(),
+            (same.len() + read.len()) as u64,
+            "the shared output was sent more than once"
+        );
+        for (output, expected) in [(&a.output, &same), (&c.output, &read)] {
+            let info = world.store.query_path_info(std::slice::from_ref(output));
+            let info = info.await.unwrap().remove(0);
+            let mut bytes = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut world.store.read_nar(&info), &mut bytes)
+                .await
+                .unwrap();
+            assert_eq!(&bytes, expected);
+        }
+    });
+    let left = std::fs::read_dir(&staging).map_or(0, Iterator::count);
+    assert_eq!(left, 0, "{left} run directories outlived the build");
+}
+
 /// a metadata unit writing its file, its codegen unit writing the same file, saying so, then
 /// running `tail` before its own file, and a unit reading the metadata.
 fn pair_plan(tail: &str) -> Shells {
@@ -703,7 +863,10 @@ fn a_fused_pair_runs_one_process_and_releases_its_metadata_early() {
         assert_eq!(
             built.units[unit].outcome,
             Outcome::Ran {
-                run: Run::OwnedSandbox { fused: true },
+                run: Run::OwnedSandbox {
+                    fused: true,
+                    seeded: false
+                },
                 provenance: Provenance::Asserted,
             },
             "unit {unit} didn't run fused"
@@ -759,7 +922,7 @@ fn a_fused_pair_holds_one_slot_from_its_start_to_its_process_s_exit() {
         assert!(matches!(
             built.units[0].outcome,
             Outcome::Ran {
-                run: Run::OwnedSandbox { fused: true },
+                run: Run::OwnedSandbox { fused: true, .. },
                 ..
             }
         ));

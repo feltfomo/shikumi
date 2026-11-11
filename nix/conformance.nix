@@ -34,6 +34,18 @@ let
     "ssh"
   ];
 
+  # settings a derivation build tells the daemon, away from Nix's defaults, so the harness shows
+  # each implementation's `nix config show` read gives the configuration's values.
+  clientOptions = {
+    max-silent-time = 4321;
+    substitute = false;
+  };
+
+  # the daemon's own `cores`, which a derivation told nothing sees. it's set apart from the one
+  # core the engine tells each of its four slots on the VM's one core, so the harness can show
+  # which of the two a builder saw.
+  daemonCores = 3;
+
   vmTest =
     name:
     { package, family }:
@@ -47,6 +59,8 @@ let
           --busybox ${lib.getExe' testBusybox "busybox"} --rustc ${rustc} \
           --rust-toolchain ${rustToolchain} \
           --expect ${lib.escapeShellArg "${family} ${package.version}"} \
+          --expect-options ${lib.escapeShellArg "max-silent-time=${toString clientOptions.max-silent-time} substitute=${lib.boolToString clientOptions.substitute}"} \
+          --expect-daemon-cores ${toString daemonCores} \
           ${lib.escapeShellArgs extraArgs} \
           > "$HOME/report-$transport.txt" 2> "$HOME/stderr-$transport.txt"
       '';
@@ -65,7 +79,8 @@ let
       nodes.machine = {
         nix = {
           inherit package;
-          settings = {
+          settings = clientOptions // {
+            cores = daemonCores;
             # the VM has no network, and a substituter it can't reach turns every build into a
             # wait for a timeout.
             substituters = lib.mkForce [ ];

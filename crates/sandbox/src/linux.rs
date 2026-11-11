@@ -21,8 +21,10 @@
 //! it needs Linux 5.12 or later, for `mount_setattr` and `close_range`'s close-on-exec flag; an
 //! older kernel fails the probe, and every unit runs as a derivation.
 
+use std::collections::BTreeSet;
 use std::ffi::{CString, OsString};
 use std::io;
+use std::ops::Bound;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -185,6 +187,19 @@ struct Descriptors {
     _stdin: OwnedFd,
 }
 
+/// the directories `path` needs that `made` lacks, outermost first, now counted in `made`. a
+/// directory is made only with every one above it, so the walk up from `path` stops at the first
+/// one already there.
+fn unmade<'a>(path: &'a Path, made: &mut BTreeSet<PathBuf>) -> Vec<&'a Path> {
+    let mut missing: Vec<&Path> = path
+        .ancestors()
+        .take_while(|ancestor| *ancestor != Path::new("/") && !made.contains(*ancestor))
+        .collect();
+    missing.reverse();
+    made.extend(missing.iter().map(|ancestor| ancestor.to_path_buf()));
+    missing
+}
+
 fn prepare(
     root: &Path,
     spec: &Spec,
@@ -214,15 +229,11 @@ fn prepare(
         Ok(root.join(target.strip_prefix("/").expect("an absolute path")))
     };
     let mut dirs = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = BTreeSet::new();
     // every directory a target or an extra directory needs, outermost first, each once.
     let mut want = |path: &Path, dirs: &mut Vec<CString>| -> Result<(), SandboxError> {
-        let mut chain: Vec<&Path> = path.ancestors().collect();
-        chain.reverse();
-        for ancestor in chain {
-            if ancestor != Path::new("/") && seen.insert(ancestor.to_owned()) {
-                dirs.push(cstr(&inside(ancestor)?).map_err(io(ancestor))?);
-            }
+        for ancestor in unmade(path, &mut seen) {
+            dirs.push(cstr(&inside(ancestor)?).map_err(io(ancestor))?);
         }
         Ok(())
     };
@@ -230,6 +241,10 @@ fn prepare(
         want(dir, &mut dirs)?;
     }
     let mut mounts = Vec::with_capacity(spec.binds.len());
+    // the directories the mounts so far have made and that no later mount hides: a unit's
+    // thousands of inputs share their ancestors, and each skipped one is a system call less on
+    // the run's waiting path.
+    let mut made = BTreeSet::new();
     for Bind {
         source,
         target,
@@ -238,12 +253,22 @@ fn prepare(
     {
         let meta = std::fs::metadata(source).map_err(io(source))?;
         let mut ancestors = Vec::new();
-        for ancestor in target.ancestors().skip(1) {
-            if ancestor != Path::new("/") {
+        if let Some(parent) = target.parent() {
+            for ancestor in unmade(parent, &mut made) {
                 ancestors.push(cstr(&inside(ancestor)?).map_err(io(ancestor))?);
             }
         }
-        ancestors.reverse();
+        // the mount hides whatever was made at its target or below it, so a later target there
+        // makes its ancestors again, inside the mount. paths order by component, so those are
+        // the ones from the target up to its first path that isn't below it.
+        while let Some(hidden) = made
+            .range::<Path, _>((Bound::Included(target.as_path()), Bound::Unbounded))
+            .next()
+            .filter(|made| made.starts_with(target))
+            .cloned()
+        {
+            made.remove(&hidden);
+        }
         mounts.push(Mount {
             source: cstr(source).map_err(io(source))?,
             target: cstr(&inside(target)?).map_err(io(target))?,

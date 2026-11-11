@@ -13,7 +13,7 @@ use shikumi_derivation::{StoreDerivation, StorePath};
 use shikumi_outputs::{Readdressed, readdress_with};
 use shikumi_state::{Facts, OutputRecord, Provenance, Redistribution, StateError, Write};
 use shikumi_trace::{Step, Trace, UnitName};
-use shikumi_transport::{BuildTarget, StoreTransport};
+use shikumi_transport::{BuildTarget, StoreTransport, Told};
 
 use crate::{Core, EngineError};
 
@@ -78,7 +78,15 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             .time_async(
                 Step::Build,
                 name,
-                self.store.build(std::slice::from_ref(&target)),
+                self.store.build(
+                    std::slice::from_ref(&target),
+                    // a daemon on another machine builds on that machine's cores, which these
+                    // aren't, so it's told nothing and its own settings decide.
+                    self.store.local().then_some(Told {
+                        cores: self.cores,
+                        options: self.options,
+                    }),
+                ),
             )
             .await?;
         let output = reported

@@ -12,17 +12,18 @@
 //! written in, at the content-addressed path it's being added under. [`Staging`] owns those
 //! directories; when each goes is in docs/explanation/architecture.md, under Execution.
 //!
-//! it also runs a fused pair's codegen unit with a [`Release`], and makes each build's jobserver.
+//! it also runs a fused pair's codegen unit with a [`Release`], and keeps the engine's jobserver.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use shikumi_action::{Action, OUTPUT, builder};
 use shikumi_derivation::{
-    Nar, References, Sha256, SourceAddress, StoreDerivation, StoreDir, StorePath, scan_references,
+    Hashing, ReferenceScanner, References, Sha256, SourceAddress, StoreDerivation, StoreDir,
+    StorePath,
 };
 use shikumi_sandbox::{Bind, Sandbox, Spec, Watch};
 use shikumi_trace::{Step, Trace, UnitName, monotonic_ns};
@@ -47,6 +48,10 @@ pub(crate) struct Owned {
     devices: Vec<Bind>,
     /// where units' warm directories come from and go to.
     pub(crate) warm: WarmStore,
+    /// a token per core the process may use.
+    tokens: usize,
+    /// the pool everything running on the engine shares, while anything does.
+    pool: Mutex<Weak<Jobserver>>,
 }
 
 /// one unit as the owned sandbox runs it.
@@ -89,19 +94,26 @@ pub(crate) struct Release {
     pub(crate) to: oneshot::Sender<Handoff>,
 }
 
-/// an owned unit's output, addressed, with its NAR.
+/// an owned unit's output, addressed, and where its bytes are on disk until the adder streams
+/// them to the store, so no output is ever whole in memory.
 #[derive(Debug)]
 pub(crate) struct Staged {
     pub(crate) address: SourceAddress,
-    pub(crate) nar: Nar,
+    pub(crate) nar_hash: Sha256,
+    pub(crate) nar_size: u64,
+    /// the output as the program wrote it, in a run directory the staging keeps until the output
+    /// is in the store.
+    pub(crate) written: PathBuf,
 }
 
 impl Owned {
-    pub(crate) fn new(sandbox: Sandbox, staging: PathBuf, warm: WarmStore) -> Self {
+    pub(crate) fn new(sandbox: Sandbox, staging: PathBuf, warm: WarmStore, tokens: usize) -> Self {
         Self {
             sandbox,
             staging,
             warm,
+            tokens,
+            pool: Mutex::new(Weak::new()),
             next: AtomicU64::new(0),
             files: builder::files()
                 .into_iter()
@@ -156,6 +168,19 @@ impl Run {
     fn needed(&self) -> bool {
         !self.added || self.leases > 0 || self.waiting > 0
     }
+}
+
+/// what staging a run's output did.
+#[derive(Debug, PartialEq, Eq)]
+enum Stage {
+    /// it's the build's copy of those bytes.
+    New,
+    /// another run staged the same bytes first: `kept` is that run's output, and `retired` this
+    /// run's directory, to be removed.
+    Same {
+        kept: PathBuf,
+        retired: Option<PathBuf>,
+    },
 }
 
 /// the staged outputs one run binds, given back when it ends.
@@ -254,22 +279,23 @@ impl Staging {
 
     /// stages a run's output for its `dependents`, the units that read it directly, to bind. an
     /// output another run of the build already staged has the same bytes, so dependents bind that
-    /// one, and this run's directory is returned to be removed.
-    fn stage(
-        &self,
-        number: u64,
-        path: StorePath,
-        output: PathBuf,
-        dependents: usize,
-    ) -> Option<PathBuf> {
+    /// one, and this run's directory is returned to be removed, with where the kept output is.
+    fn stage(&self, number: u64, path: StorePath, output: PathBuf, dependents: usize) -> Stage {
         let mut state = self.lock();
         if let Some(&staged) = state.outputs.get(&path) {
-            state
+            let run = state
                 .runs
                 .get_mut(&staged)
-                .expect("a staged output's run is kept")
-                .waiting += dependents;
-            return state.retire(number);
+                .expect("a staged output's run is kept");
+            run.waiting += dependents;
+            let kept = run
+                .output
+                .clone()
+                .expect("a staged output's run has its output");
+            return Stage::Same {
+                kept,
+                retired: state.retire(number),
+            };
         }
         let run = state
             .runs
@@ -278,7 +304,7 @@ impl Staging {
         run.output = Some(output);
         run.waiting = dependents;
         state.outputs.insert(path, number);
-        None
+        Stage::New
     }
 
     /// marks outputs as in the store, and returns the directories nothing needs any more.
@@ -356,15 +382,25 @@ pub(crate) async fn retire(dirs: Vec<PathBuf>) {
 }
 
 impl Owned {
-    /// a pool of a token per core for one build.
-    pub(crate) async fn pool(&self) -> std::io::Result<Jobserver> {
+    /// the engine's pool of a token per core. builds and confirmations running at once share one,
+    /// so together they stay within the machine's cores; the first to need it makes it, and it
+    /// goes once the last lets it go.
+    pub(crate) fn pool(&self) -> Result<Arc<Jobserver>, EngineError> {
+        let mut shared = self.pool.lock().expect("no panic holds the engine's pool");
+        if let Some(pool) = shared.upgrade() {
+            return Ok(pool);
+        }
         let number = self.next.fetch_add(1, Ordering::Relaxed);
-        // beside the run directories, not among them: whatever walks those finds only runs.
+        // beside the run directories, not among them: whatever walks those finds only runs. it's
+        // the engine's work directory, which the engine made before it made this.
         let dir = self.staging.parent().unwrap_or(&self.staging);
-        tokio::fs::create_dir_all(dir).await?;
         let path = dir.join(format!("jobserver-{}-{number}", std::process::id()));
-        let tokens = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        Jobserver::new(&path, tokens).await
+        let pool = Arc::new(
+            Jobserver::new(&path, self.tokens)
+                .map_err(|source| EngineError::Io { path, source })?,
+        );
+        *shared = Arc::downgrade(&pool);
+        Ok(pool)
     }
 
     /// copies `files` out of a running unit's output at `written` into a new run directory, for
@@ -561,12 +597,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             Err(error) => Err(error.into()),
         };
         match staged {
-            Ok(staged) => {
-                let duplicate =
-                    staging.stage(number, staged.address.path().clone(), written, dependents);
-                retire(duplicate.into_iter().collect()).await;
-                Ok(staged)
-            }
+            Ok(staged) => Ok(stage(staging, number, staged, dependents).await),
             Err(error) => {
                 retire(staging.abandon(number)).await;
                 Err(error)
@@ -582,7 +613,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         action: &Action,
         out: &str,
     ) -> std::collections::BTreeMap<String, String> {
-        let mut env = action.environment(&self.dir, out, self.cores);
+        let mut env = action.environment(&self.dir, out, self.cores.get());
         env.insert("CARGO_MAKEFLAGS".to_owned(), Jobserver::makeflags());
         env
     }
@@ -624,12 +655,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 .await
         };
         match adopted.await {
-            Ok(staged) => {
-                let duplicate =
-                    staging.stage(number, staged.address.path().clone(), written, dependents);
-                retire(duplicate.into_iter().collect()).await;
-                Ok(staged)
-            }
+            Ok(staged) => Ok(stage(staging, number, staged, dependents).await),
             Err(error) => {
                 retire(staging.abandon(number)).await;
                 Err(error)
@@ -638,21 +664,22 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     }
 
     /// addresses the output a program wrote at `written`, the derivation's output `path`, on the
-    /// blocking pool, where its NAR is read.
+    /// blocking pool, where its NAR is read through a buffer and hashed and scanned as it goes.
     async fn address(
         &self,
         unit: &UnitName,
         written: PathBuf,
         path: StorePath,
-        closure: &BTreeSet<StorePath>,
+        closure: &Arc<BTreeSet<StorePath>>,
         trace: &Trace,
     ) -> Result<Staged, EngineError> {
         let start = monotonic_ns();
         let addressed = {
-            let (dir, named, closure) = (self.dir.clone(), unit.clone(), closure.clone());
+            // the closure is shared, not copied: a unit's reaches thousands of paths.
+            let (dir, named, closure) = (self.dir.clone(), unit.clone(), Arc::clone(closure));
             tokio::task::spawn_blocking(move || {
-                let bytes =
-                    shikumi_derivation::dump(&written).map_err(|error| EngineError::Unit {
+                let read =
+                    read_output(&written, &path, &closure).map_err(|error| EngineError::Unit {
                         unit: named.to_string(),
                         detail: if error.kind() == std::io::ErrorKind::NotFound {
                             format!("its program wrote no output at {}", dir.display(&path))
@@ -660,7 +687,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                             format!("reading its output: {error}")
                         },
                     })?;
-                address(&dir, &named, bytes, path, &closure)
+                address(&dir, &named, read, path, written)
             })
             .await
             .map_err(|error| EngineError::Unit {
@@ -676,25 +703,124 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     }
 }
 
-/// the output's NAR and its content address: its name, the hash of its bytes and the paths of the
-/// closure its bytes name. an output that names its own path can't be addressed by content.
+/// what reading an output's NAR found: its hash, its size, and the paths of the closure, or the
+/// output's own path, its bytes name.
+struct Read {
+    hash: Sha256,
+    size: u64,
+    found: BTreeSet<StorePath>,
+}
+
+/// hashes and scans a NAR as it streams by, in chunks of [`shikumi_parallel::POOL_FROM`], the
+/// size that repays waking the pool: each full chunk is hashed and scanned side by side, and only
+/// the last, shorter one has its two passes run one after the other. the reading gathers the
+/// chunks itself because the NAR's writer hands it pieces of whatever size its copy loop reads,
+/// and a `BufWriter` in between flushes short of its capacity whenever the next piece doesn't
+/// fit, which sent a share of every large output down the serial path.
+struct Reading<H, S> {
+    hashing: H,
+    scanner: S,
+    chunk: Vec<u8>,
+}
+
+impl<H: std::io::Write + Send, S: std::io::Write + Send> Reading<H, S> {
+    fn new(hashing: H, scanner: S) -> Self {
+        Self {
+            hashing,
+            scanner,
+            chunk: Vec::with_capacity(shikumi_parallel::POOL_FROM),
+        }
+    }
+
+    fn pass(hashing: &mut H, scanner: &mut S, bytes: &[u8]) -> std::io::Result<()> {
+        if bytes.len() >= shikumi_parallel::POOL_FROM {
+            let (hashed, scanned) = shikumi_parallel::rayon::join(
+                || hashing.write_all(bytes),
+                || scanner.write_all(bytes),
+            );
+            hashed.and(scanned)
+        } else {
+            hashing.write_all(bytes)?;
+            scanner.write_all(bytes)
+        }
+    }
+
+    /// passes the last chunk and gives back the two sides.
+    fn finish(self) -> std::io::Result<(H, S)> {
+        let Self {
+            mut hashing,
+            mut scanner,
+            chunk,
+        } = self;
+        Self::pass(&mut hashing, &mut scanner, &chunk)?;
+        Ok((hashing, scanner))
+    }
+}
+
+impl<H: std::io::Write + Send, S: std::io::Write + Send> std::io::Write for Reading<H, S> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let Self {
+            hashing,
+            scanner,
+            chunk,
+        } = self;
+        // a piece that's a chunk or more on its own is passed as it is, without a copy.
+        if chunk.is_empty() && bytes.len() >= shikumi_parallel::POOL_FROM {
+            Self::pass(hashing, scanner, bytes)?;
+            return Ok(bytes.len());
+        }
+        let taken = (shikumi_parallel::POOL_FROM - chunk.len()).min(bytes.len());
+        chunk.extend_from_slice(&bytes[..taken]);
+        if chunk.len() == shikumi_parallel::POOL_FROM {
+            Self::pass(hashing, scanner, chunk)?;
+            chunk.clear();
+        }
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// streams the NAR of the output at `written` through `reading`.
+fn read_through<H: std::io::Write + Send, S: std::io::Write + Send>(
+    written: &std::path::Path,
+    mut reading: Reading<H, S>,
+) -> std::io::Result<(H, S)> {
+    shikumi_derivation::dump_into(written, &mut reading)?;
+    reading.finish()
+}
+
+/// reads the output at `written` as a NAR, a buffer at a time, without keeping it.
+fn read_output(
+    written: &std::path::Path,
+    own: &StorePath,
+    closure: &BTreeSet<StorePath>,
+) -> std::io::Result<Read> {
+    let reading = Reading::new(
+        Hashing::new(std::io::sink()),
+        ReferenceScanner::new(closure.iter().chain([own])),
+    );
+    let (hashing, scanner) = read_through(written, reading)?;
+    let (hash, size, _) = hashing.finish();
+    Ok(Read {
+        hash,
+        size,
+        found: scanner.finish(),
+    })
+}
+
+/// the output's content address: its name, the hash of its bytes and the paths of the closure its
+/// bytes name. an output that names its own path can't be addressed by content.
 fn address(
     dir: &StoreDir,
     unit: &UnitName,
-    bytes: Vec<u8>,
+    read: Read,
     own: StorePath,
-    closure: &BTreeSet<StorePath>,
+    written: PathBuf,
 ) -> Result<Staged, EngineError> {
-    let hash = || Sha256::digest(&bytes);
-    let scan = || scan_references(&bytes, closure.iter().chain([&own]));
-    // hashing and scanning split across the pool only once the output is large enough to repay
-    // its wake, see [`shikumi_parallel::POOL_FROM`].
-    let (hash, found) = if bytes.len() >= shikumi_parallel::POOL_FROM {
-        shikumi_parallel::rayon::join(hash, scan)
-    } else {
-        (hash(), scan())
-    };
-    let nar = Nar { bytes, hash };
+    let Read { hash, size, found } = read;
     let references = References::of(&own, found);
     if references.has_self_reference() {
         return Err(EngineError::Unit {
@@ -706,9 +832,27 @@ fn address(
         });
     }
     let address = dir
-        .source_address(&own.store_name(), nar.hash, references)
+        .source_address(&own.store_name(), hash, references)
         .map_err(|error| EngineError::self_reference(unit.as_str(), error))?;
-    Ok(Staged { address, nar })
+    Ok(Staged {
+        address,
+        nar_hash: hash,
+        nar_size: size,
+        written,
+    })
+}
+
+/// stages a run's addressed output for its `dependents`. an output another run already staged has
+/// the same bytes, so this run's directory goes, and the adder reads the bytes from the one kept.
+async fn stage(staging: &Staging, number: u64, mut staged: Staged, dependents: usize) -> Staged {
+    let path = staged.address.path().clone();
+    if let Stage::Same { kept, retired } =
+        staging.stage(number, path, staged.written.clone(), dependents)
+    {
+        staged.written = kept;
+        retire(retired.into_iter().collect()).await;
+    }
+    staged
 }
 
 #[cfg(test)]
@@ -730,11 +874,11 @@ mod tests {
         staging.begin(1, PathBuf::from("/run/1"));
         assert_eq!(
             staging.stage(0, a.clone(), PathBuf::from("/run/0/a"), 1),
-            None
+            Stage::New
         );
         assert_eq!(
             staging.stage(1, b.clone(), PathBuf::from("/run/1/b"), 0),
-            None
+            Stage::New
         );
         // b has no reader, so it goes once it's added; a's reader hasn't started.
         assert_eq!(staging.added([&a, &b]), vec![PathBuf::from("/run/1")]);
@@ -743,5 +887,76 @@ mod tests {
         assert_eq!(sources.get(&a), Some(&PathBuf::from("/run/0/a")));
         assert!(staging.release(lease).is_empty());
         assert_eq!(staging.release(reading), vec![PathBuf::from("/run/0")]);
+    }
+
+    /// one side of a reading. each piece large enough for the pool waits for the other side to
+    /// reach its own, so run one after the other, the first waits in vain; a smaller piece runs
+    /// alone, and its bytes are counted.
+    struct Meeting {
+        here: std::sync::mpsc::SyncSender<()>,
+        there: std::sync::mpsc::Receiver<()>,
+        met: usize,
+        alone: usize,
+    }
+
+    impl Meeting {
+        fn pair() -> (Self, Self) {
+            let (to_scanner, from_hashing) = std::sync::mpsc::sync_channel(1);
+            let (to_hashing, from_scanner) = std::sync::mpsc::sync_channel(1);
+            let side = |here, there| Self {
+                here,
+                there,
+                met: 0,
+                alone: 0,
+            };
+            (
+                side(to_scanner, from_scanner),
+                side(to_hashing, from_hashing),
+            )
+        }
+    }
+
+    impl std::io::Write for Meeting {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() < shikumi_parallel::POOL_FROM {
+                self.alone += bytes.len();
+                return Ok(bytes.len());
+            }
+            let _ = self.here.send(());
+            self.there
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|_| std::io::Error::other("the other side never ran beside this one"))?;
+            self.met += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // a NAR reaches the reading in whatever pieces its writer copies a file in, and the entries
+    // before a file's contents put them off any boundary, so what decides whether hashing and
+    // scanning share the pool is how the reading gathers the pieces. only the last piece, shorter
+    // than the pool's threshold, may run its two passes one after the other.
+    #[test]
+    fn a_large_output_is_hashed_and_scanned_side_by_side() {
+        let directory = tempfile::tempdir().unwrap();
+        let written = directory.path().join("out");
+        std::fs::create_dir(&written).unwrap();
+        std::fs::write(written.join("a"), [1u8; 100]).unwrap();
+        let large = 4 * shikumi_parallel::POOL_FROM + 12_345;
+        std::fs::write(written.join("b"), vec![7u8; large]).unwrap();
+        let (hashing, scanner) = Meeting::pair();
+        let (hashing, scanner) = read_through(&written, Reading::new(hashing, scanner)).unwrap();
+        for (side, read) in [("hashing", hashing), ("scanning", scanner)] {
+            assert!(
+                read.alone < shikumi_parallel::POOL_FROM,
+                "{side} ran {} bytes alone and {} beside the other side",
+                read.alone,
+                read.met
+            );
+            assert!(read.met >= large - shikumi_parallel::POOL_FROM, "{side}");
+        }
     }
 }

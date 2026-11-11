@@ -314,6 +314,15 @@
               "type": "string",
               "const": "overhead"
             },
+            "output_bytes": {
+              "description": "how long every unit's output is; null for an empty one.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 1
+            },
             "shape": {
               "$ref": "#/$defs/Shape"
             },
@@ -339,20 +348,58 @@
       "pattern": "^[a-z][a-z0-9-]*$"
     },
     "Identity": {
-      "description": "a digest over each unit's name and output NAR hash, in unit order, beside the digest a\nreference build of the same fixture state gave.",
-      "type": "object",
-      "properties": {
-        "outputs": {
-          "$ref": "#/$defs/Sha256"
+      "description": "what a build's outputs are held to.",
+      "oneOf": [
+        {
+          "description": "a digest over each unit's name and output NAR hash, in unit order, beside the digest a\nbuild of the same fixture state from an empty start gave, which it has to equal.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "compared"
+            },
+            "outputs": {
+              "$ref": "#/$defs/Sha256"
+            },
+            "reference": {
+              "$ref": "#/$defs/Sha256"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "outputs",
+            "reference"
+          ]
         },
-        "reference": {
-          "$ref": "#/$defs/Sha256"
+        {
+          "description": "some built units started from an earlier build's session, so their outputs are asserted\nand differ from an empty start's by design: there's nothing they have to equal.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "seeded"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "no other candidate produces these outputs, as with Cargo's.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unreferenced"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
         }
-      },
-      "additionalProperties": false,
-      "required": [
-        "outputs",
-        "reference"
       ]
     },
     "LargeCrateParams": {
@@ -552,15 +599,8 @@
               "minimum": 0
             },
             "identity": {
-              "description": "the identity of every unit's output after the build, against a reference; null where\nno reference exists, as for Cargo, whose outputs no other candidate produces.",
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Identity"
-                },
-                {
-                  "type": "null"
-                }
-              ]
+              "description": "what every unit's output after the build is held to.",
+              "$ref": "#/$defs/Identity"
             },
             "kind": {
               "type": "string",
@@ -667,13 +707,12 @@
               "minimum": 0
             },
             "kept_named": {
-              "description": "for a candidate deletion, the rooted paths it was named as candidates that are still\nvalid after it, which is every one of them: a still-rooted candidate is skipped, not\nan error. its `deleted` and `expected_deleted` count the unrooted unit paths it was\nnamed. a full collection names nothing, so it leaves this out; records written before\nthe field existed don't have it.",
+              "description": "for a candidate deletion, the rooted paths it was named as candidates that are still\nvalid after it, which is every one of them: a still-rooted candidate is skipped, not\nan error. its `deleted` and `expected_deleted` count the unrooted unit paths it was\nnamed. null for a full collection, which names nothing.",
               "type": [
                 "integer",
                 "null"
               ],
               "format": "uint32",
-              "default": null,
               "minimum": 0
             },
             "kind": {
@@ -687,6 +726,7 @@
             "expected_deleted",
             "expected_kept",
             "kept",
+            "kept_named",
             "kind"
           ]
         },
@@ -727,7 +767,7 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 4
+          "const": 5
         },
         "minor": {
           "const": 0
@@ -842,6 +882,11 @@
           "description": "a chain of do-nothing units, every one built in turn: the latency an executor adds per\nlevel of depth.",
           "type": "string",
           "const": "latency-floor"
+        },
+        {
+          "description": "a fan-in graph of do-nothing units, each reaching every earlier unit and declaring them all\nas its inputs, as a crate does the libraries it reaches, every one built: what an executor\nadds per unit as its reach grows.",
+          "type": "string",
+          "const": "reach-overhead"
         },
         {
           "description": "fetching every unit's sources and outputs, through their root manifest, from a local\nbinary cache into a store that has none of them.",
@@ -991,6 +1036,11 @@
           "description": "each unit takes the one before it as its only input, for latency.",
           "type": "string",
           "const": "chain"
+        },
+        {
+          "description": "each unit takes the units 1, 2, 4, 8 and so on before it, so it reaches every earlier\nunit through a few direct inputs, as a crate reaches the libraries below it: for a unit's\ncost against its reach.",
+          "type": "string",
+          "const": "fan-in"
         }
       ]
     },
@@ -1006,6 +1056,11 @@
           "description": "opening the executor's connections to the store, which every command pays again.",
           "type": "string",
           "const": "connect"
+        },
+        {
+          "description": "reading the client's Nix configuration, which every derivation build tells the daemon\nbeside its cores.",
+          "type": "string",
+          "const": "client-configuration"
         },
         {
           "description": "evaluating Nix expressions, where a build has any to evaluate.",

@@ -28,8 +28,8 @@ use shikumi_derivation::{StoreDir, StorePath};
 use shikumi_trace::Trace;
 use shikumi_transport::{StoreTransport, TransportError};
 
-pub use build::{Built, Report, Request, Seeding, Unseeded, build};
-pub use plan::{Executable, HostVariable, RustPlan};
+pub use build::{Built, Report, Request, Seeding, Unseeded, build, sessions_dir};
+pub use plan::{Executable, HostVariable, RustFamily, RustPlan};
 pub use project::rust_project;
 pub use source::source_bytes;
 
@@ -318,6 +318,27 @@ pub async fn plan<T: StoreTransport + Send + Sync + 'static>(
     hold: &T::Hold,
     trace: &Trace,
 ) -> Result<RustPlan, RustError> {
+    let asked = ask(dir, toolchain, manifest, selection).await?;
+    prepare(store, dir, toolchain, asked, hold, trace).await
+}
+
+/// what Cargo and the compiler say of a workspace, which needs no store, so a command can ask it
+/// while it connects.
+#[derive(Debug)]
+pub(crate) struct Asked {
+    host: Host,
+    metadata: metadata::Metadata,
+    graph: unit_graph::UnitGraph,
+    lock: lock::Lock,
+}
+
+/// asks Cargo for the workspace's packages and the selection's units, and reads its lock.
+pub(crate) async fn ask(
+    dir: &StoreDir,
+    toolchain: &Toolchain,
+    manifest: &Path,
+    selection: Selection,
+) -> Result<Asked, RustError> {
     let host = Host::probe(dir, toolchain).await?;
     let (metadata, graph) = tokio::try_join!(
         metadata::load(&toolchain.cargo, manifest),
@@ -335,6 +356,29 @@ pub async fn plan<T: StoreTransport + Send + Sync + 'static>(
             .await
             .map_err(RustError::io(&lock_path))?,
     )?;
+    Ok(Asked {
+        host,
+        metadata,
+        graph,
+        lock,
+    })
+}
+
+/// the plan of what `asked` found, with its sources in the store, as [`plan`] says.
+pub(crate) async fn prepare<T: StoreTransport + Send + Sync + 'static>(
+    store: &Arc<T>,
+    dir: &StoreDir,
+    toolchain: &Toolchain,
+    asked: Asked,
+    hold: &T::Hold,
+    trace: &Trace,
+) -> Result<RustPlan, RustError> {
+    let Asked {
+        host,
+        metadata,
+        graph,
+        lock,
+    } = asked;
     let wanted: std::collections::BTreeSet<&str> = graph
         .units
         .iter()

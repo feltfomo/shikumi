@@ -158,7 +158,7 @@ pub(crate) async fn run<T: StoreTransport>(
             outputs: case.drv.outputs().keys().cloned().collect(),
         })
         .collect();
-    let built = store.build(&targets).await?;
+    let built = store.build(&targets, None).await?;
     let mut outputs: Vec<(&'static str, &OutputName, StorePath, &[u8])> = Vec::new();
     for (case, built) in cases.iter().zip(built) {
         for (name, computed) in case.drv.outputs() {

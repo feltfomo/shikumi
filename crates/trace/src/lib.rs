@@ -25,7 +25,7 @@ pub use step::Step;
 contract_version!(
     /// the trace contract's version.
     TraceVersion,
-    2,
+    3,
     0
 );
 
@@ -86,6 +86,9 @@ pub enum Run {
         /// when its codegen unit's process had written the metadata, or the codegen unit whose
         /// process that was. a pair that ran apart paid a second frontend pass.
         fused: bool,
+        /// whether the unit's program started from an incremental session an earlier build left.
+        /// a released metadata unit says no: its process is its codegen unit's, which says.
+        seeded: bool,
     },
 }
 
@@ -542,7 +545,10 @@ mod tests {
         trace.unit(
             &unit,
             Outcome::Ran {
-                run: Run::OwnedSandbox { fused: false },
+                run: Run::OwnedSandbox {
+                    fused: false,
+                    seeded: false,
+                },
                 provenance: Provenance::Asserted,
             },
         );
@@ -558,7 +564,7 @@ mod tests {
     #[test]
     fn a_trace_that_breaks_a_rule_is_refused() {
         let header =
-            r#"{"kind":"header","schema_version":{"major":2,"minor":0},"started_at_unix_ms":1}"#;
+            r#"{"kind":"header","schema_version":{"major":3,"minor":0},"started_at_unix_ms":1}"#;
         let span = |start: u64, end: u64| {
             format!(
                 r#"{{"kind":"span","step":"compile","unit":null,"start_ns":{start},"end_ns":{end}}}"#
@@ -571,7 +577,7 @@ mod tests {
             format!("{header}\n{}", span(5, 4)),
             format!("{header}\n{unit}\n{unit}"),
             r#"{"kind":"header","schema_version":1,"started_at_unix_ms":1}"#.to_owned(),
-            r#"{"kind":"header","schema_version":{"major":2,"minor":1},"started_at_unix_ms":1}"#
+            r#"{"kind":"header","schema_version":{"major":3,"minor":1},"started_at_unix_ms":1}"#
                 .to_owned(),
             format!(
                 "{header}\n{}",
@@ -587,6 +593,48 @@ mod tests {
             assert!(read(&case).is_err(), "accepted {case:?}");
         }
         assert!(read(&format!("{header}\n{}\n{unit}", span(1, 2))).is_ok());
+    }
+
+    // an owned run says whether it was seeded, which no 2.x reader required, so a trace any 2.x
+    // version wrote is refused by its version rather than read with a seeded run filled in.
+    #[test]
+    fn a_trace_an_earlier_version_wrote_is_refused() {
+        let unit = |run: &str| {
+            format!(
+                r#"{{"kind":"unit","unit":"a","outcome":{{"kind":"ran","run":{run},"provenance":"asserted"}}}}"#
+            )
+        };
+        let trace = |minor: u32, step: &str, run: &str| {
+            format!(
+                "{{\"kind\":\"header\",\"schema_version\":{{\"major\":2,\"minor\":{minor}}},\"started_at_unix_ms\":1}}\n\
+                 {{\"kind\":\"span\",\"step\":\"{step}\",\"unit\":null,\"start_ns\":1,\"end_ns\":2}}\n{}",
+                unit(run)
+            )
+        };
+        for (version, document) in [
+            (
+                "2.0",
+                trace(
+                    0,
+                    "connect",
+                    r#"{"executor":"owned-sandbox","fused":false}"#,
+                ),
+            ),
+            (
+                "2.1",
+                trace(
+                    1,
+                    "client-configuration",
+                    r#"{"executor":"owned-sandbox","fused":false,"seeded":true}"#,
+                ),
+            ),
+        ] {
+            let error = read(&document).expect_err(version).to_string();
+            assert!(
+                error.contains(&format!("{version} is not the supported version")),
+                "{version}: {error}"
+            );
+        }
     }
 
     #[test]

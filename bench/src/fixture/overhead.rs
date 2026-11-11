@@ -1,10 +1,10 @@
-//! the overhead fixture: units whose builders do nothing, so a measurement of them is the floor
-//! cost an executor adds per unit. the graph is plain JSON rather than a Nix expression or a Cargo
-//! workspace, so no executor gets a format it alone reads natively; each one translates it into its
-//! own unit of work.
+//! the overhead fixture: units whose builders do nothing but write their output, so a measurement
+//! of them is the floor cost an executor adds per unit. the graph is plain JSON rather than a Nix
+//! expression or a Cargo workspace, so no executor gets a format it alone reads natively; each one
+//! translates it into its own unit of work.
 
 use std::collections::HashSet;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,10 @@ pub enum Shape {
     Wide,
     /// each unit takes the one before it as its only input, for latency.
     Chain,
+    /// each unit takes the units 1, 2, 4, 8 and so on before it, so it reaches every earlier
+    /// unit through a few direct inputs, as a crate reaches the libraries below it: for a unit's
+    /// cost against its reach.
+    FanIn,
 }
 
 impl Shape {
@@ -27,18 +31,53 @@ impl Shape {
     pub fn depth(self, units: NonZeroU32) -> u32 {
         match self {
             Self::Wide => 0,
-            Self::Chain => units.get() - 1,
+            Self::Chain | Self::FanIn => units.get() - 1,
+        }
+    }
+
+    /// the units the unit at `index` takes as inputs, earliest first. it's the one definition of
+    /// each shape's edges, which generating a graph writes and reading one checks.
+    pub fn inputs(self, index: usize) -> Vec<usize> {
+        match self {
+            Self::Wide => Vec::new(),
+            Self::Chain => index.checked_sub(1).into_iter().collect(),
+            Self::FanIn => {
+                let mut inputs: Vec<usize> =
+                    std::iter::successors(Some(1usize), |step| step.checked_mul(2))
+                        .map_while(|step| index.checked_sub(step))
+                        .collect();
+                inputs.reverse();
+                inputs
+            }
         }
     }
 }
 
-/// what a unit's builder does.
+/// what a unit's builder does. an executor must not add a setup environment, such as nixpkgs'
+/// stdenv, whose own cost would hide the floor being measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Action {
-    /// create an empty output and nothing else. an executor must not add a setup environment, such
-    /// as nixpkgs' stdenv, whose own cost would hide the floor being measured.
+    /// create an empty output and nothing else.
     EmptyOutput,
+    /// create an output file of `bytes` zero bytes and nothing else, for what an executor pays
+    /// to hash, scan and add an output the size of a library or a linked test.
+    FilledOutput { bytes: NonZeroU64 },
+}
+
+impl Action {
+    /// the action every unit of a graph whose outputs are `bytes` long runs.
+    pub fn sized(bytes: Option<NonZeroU64>) -> Self {
+        bytes.map_or(Self::EmptyOutput, |bytes| Self::FilledOutput { bytes })
+    }
+
+    /// how long the output it writes is.
+    pub fn output_bytes(self) -> u64 {
+        match self {
+            Self::EmptyOutput => 0,
+            Self::FilledOutput { bytes } => bytes.get(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -47,7 +86,6 @@ pub struct Unit {
     pub name: Identifier,
     /// units whose outputs must exist before this one runs. each names an earlier unit.
     pub inputs: Vec<Identifier>,
-    pub action: Action,
 }
 
 /// a validated unit graph: unique names, inputs that name earlier units, and a structure that
@@ -57,10 +95,11 @@ pub struct Unit {
 pub struct UnitGraph {
     schema_version: GraphVersion,
     shape: Shape,
+    action: Action,
     units: Vec<Unit>,
 }
 
-contract_version!(GraphVersion, 2, 0);
+contract_version!(GraphVersion, 3, 0);
 
 /// the wire form before validation; the published schema describes this shape.
 #[derive(Deserialize, JsonSchema)]
@@ -69,6 +108,9 @@ contract_version!(GraphVersion, 2, 0);
 struct RawGraph {
     schema_version: GraphVersion,
     shape: Shape,
+    /// what every unit's builder does: one action for the graph, so a measurement's units all pay
+    /// for the same output.
+    action: Action,
     /// in dependency order: every unit appears after all of its inputs.
     units: Vec<Unit>,
 }
@@ -88,11 +130,12 @@ impl TryFrom<RawGraph> for UnitGraph {
             if !names.insert(&unit.name) {
                 return fail(format!("unit {} appears twice", unit.name));
             }
-            let expected: &[&Identifier] = match (raw.shape, index) {
-                (Shape::Wide, _) | (Shape::Chain, 0) => &[],
-                (Shape::Chain, _) => &[&raw.units[index - 1].name],
-            };
-            if !unit.inputs.iter().eq(expected.iter().copied()) {
+            let expected = raw.shape.inputs(index);
+            if !unit
+                .inputs
+                .iter()
+                .eq(expected.iter().map(|&input| &raw.units[input].name))
+            {
                 return fail(format!(
                     "unit {} has inputs that don't fit a {:?} graph",
                     unit.name, raw.shape
@@ -102,13 +145,16 @@ impl TryFrom<RawGraph> for UnitGraph {
         Ok(Self {
             schema_version: raw.schema_version,
             shape: raw.shape,
+            action: raw.action,
             units: raw.units,
         })
     }
 }
 
 impl UnitGraph {
-    pub fn generate(shape: Shape, units: NonZeroU32) -> Self {
+    /// a graph of `units` units of `shape`, each writing an output of `output_bytes`, or an empty
+    /// one without.
+    pub fn generate(shape: Shape, units: NonZeroU32, output_bytes: Option<NonZeroU64>) -> Self {
         let names: Vec<Identifier> = (0..units.get())
             .map(|i| Identifier::new(format!("u{i:04}")).expect("generated names are identifiers"))
             .collect();
@@ -117,22 +163,28 @@ impl UnitGraph {
             .enumerate()
             .map(|(index, name)| Unit {
                 name: name.clone(),
-                inputs: match shape {
-                    Shape::Chain if index > 0 => vec![names[index - 1].clone()],
-                    _ => Vec::new(),
-                },
-                action: Action::EmptyOutput,
+                inputs: shape
+                    .inputs(index)
+                    .into_iter()
+                    .map(|input| names[input].clone())
+                    .collect(),
             })
             .collect();
         Self {
             schema_version: GraphVersion,
             shape,
+            action: Action::sized(output_bytes),
             units,
         }
     }
 
     pub fn shape(&self) -> Shape {
         self.shape
+    }
+
+    /// what every unit's builder does.
+    pub fn action(&self) -> Action {
+        self.action
     }
 
     pub fn units(&self) -> &[Unit] {
@@ -171,21 +223,16 @@ mod tests {
 
     #[test]
     fn wide_graph_has_independent_units() {
-        let graph = UnitGraph::generate(Shape::Wide, nz(12));
+        let graph = UnitGraph::generate(Shape::Wide, nz(12), None);
         assert_eq!(graph.units().len(), 12);
         assert!(graph.units().iter().all(|u| u.inputs.is_empty()));
-        assert!(
-            graph
-                .units()
-                .iter()
-                .all(|u| u.action == Action::EmptyOutput)
-        );
+        assert_eq!(graph.action(), Action::EmptyOutput);
     }
 
     #[test]
     fn chain_graph_links_each_unit_to_the_one_before() {
         for n in 1..=30 {
-            let graph = UnitGraph::generate(Shape::Chain, nz(n));
+            let graph = UnitGraph::generate(Shape::Chain, nz(n), None);
             let units = graph.units();
             assert_eq!(units.len(), n as usize);
             assert!(units[0].inputs.is_empty());
@@ -193,8 +240,88 @@ mod tests {
                 assert_eq!(pair[1].inputs, [pair[0].name.clone()]);
             }
         }
-        let graph = UnitGraph::generate(Shape::Chain, nz(3));
+        let graph = UnitGraph::generate(Shape::Chain, nz(3), None);
         assert_eq!(names(graph.units()), ["u0000", "u0001", "u0002"]);
+    }
+
+    // a fan-in unit has to reach every earlier unit, the way a crate reaches the libraries below
+    // it, while taking only the few at powers of two back, so a graph of thousands stays small.
+    #[test]
+    fn a_fan_in_unit_reaches_every_earlier_unit_through_a_few_inputs() {
+        let graph = UnitGraph::generate(Shape::FanIn, nz(100), None);
+        let index: std::collections::HashMap<&Identifier, usize> = graph
+            .units()
+            .iter()
+            .enumerate()
+            .map(|(i, unit)| (&unit.name, i))
+            .collect();
+        let mut reach: Vec<HashSet<usize>> = Vec::new();
+        for (i, unit) in graph.units().iter().enumerate() {
+            let inputs: Vec<usize> = unit.inputs.iter().map(|name| index[name]).collect();
+            assert!(inputs.len() <= 7, "unit {i} takes {} inputs", inputs.len());
+            let mut reached = HashSet::new();
+            for input in inputs {
+                reached.insert(input);
+                reached.extend(&reach[input]);
+            }
+            assert_eq!(reached, (0..i).collect(), "unit {i} misses an earlier unit");
+            reach.push(reached);
+        }
+        assert_eq!(Shape::FanIn.inputs(6), [2, 4, 5]);
+        assert_eq!(Shape::FanIn.depth(nz(100)), 99);
+    }
+
+    #[test]
+    fn a_filled_graph_round_trips_and_names_its_size() {
+        let bytes = NonZeroU64::new(1 << 20).unwrap();
+        let graph = UnitGraph::generate(Shape::FanIn, nz(9), Some(bytes));
+        assert_eq!(graph.action(), Action::FilledOutput { bytes });
+        let json = graph.to_canonical_json();
+        assert!(json.contains("\"filled-output\""), "{json}");
+        let back: UnitGraph = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, graph);
+        assert_ne!(
+            graph.digest(),
+            UnitGraph::generate(Shape::FanIn, nz(9), None).digest()
+        );
+    }
+
+    // the action is the graph's rather than each unit's, which no 2.x reader required, so a graph
+    // any 2.x version wrote is refused by its version rather than read with its actions dropped.
+    #[test]
+    fn a_graph_an_earlier_version_wrote_is_refused() {
+        let unit = |name: &str, inputs: &[&str]| json!({ "name": name, "inputs": inputs });
+        let documents = [
+            (
+                "2.0",
+                json!({
+                    "schema_version": { "major": 2, "minor": 0 },
+                    "shape": "chain",
+                    "units": [
+                        { "name": "a", "inputs": [], "action": "empty-output" },
+                        { "name": "b", "inputs": ["a"], "action": "empty-output" },
+                    ],
+                }),
+            ),
+            (
+                "2.1",
+                json!({
+                    "schema_version": { "major": 2, "minor": 1 },
+                    "shape": "chain",
+                    "action": { "filled-output": { "bytes": 4096 } },
+                    "units": [unit("a", &[]), unit("b", &["a"])],
+                }),
+            ),
+        ];
+        for (version, document) in documents {
+            let error = serde_json::from_value::<UnitGraph>(document)
+                .expect_err(version)
+                .to_string();
+            assert!(
+                error.contains(&format!("{version} is not the supported version")),
+                "{version}: {error}"
+            );
+        }
     }
 
     // a record names a graph by shape, unit count and digest, so the canonical bytes are pinned:
@@ -204,15 +331,15 @@ mod tests {
         let pinned = [
             (
                 Shape::Wide,
-                "fc1b4a79c5caa724a74148e3cb85671454385afcb3f971f1854da69f06b289f9",
+                "35cb90bc4d95fae746a2dac1448e116ace1d8157d86c72a71a5802c9ddc94fc2",
             ),
             (
                 Shape::Chain,
-                "d78e96b7309ebd691d66113cd8e5973df7f25ab3beb42e1012c9560368421803",
+                "e00d7a612b19b962c5f61a519a42c0f31e88717fff091293459704679ac22b6c",
             ),
         ];
         for (shape, digest) in pinned {
-            let graph = UnitGraph::generate(shape, nz(5));
+            let graph = UnitGraph::generate(shape, nz(5), None);
             let json = graph.to_canonical_json();
             let back: UnitGraph = serde_json::from_str(&json).unwrap();
             assert_eq!(back, graph);
@@ -227,9 +354,9 @@ mod tests {
 
     #[test]
     fn rejects_graphs_that_break_their_shape_or_order() {
-        let unit = |name: &str, inputs: &[&str]| json!({ "name": name, "inputs": inputs, "action": "empty-output" });
+        let unit = |name: &str, inputs: &[&str]| json!({ "name": name, "inputs": inputs });
         let graph = |shape: &str, units: Vec<serde_json::Value>| {
-            json!({ "schema_version": { "major": 2, "minor": 0 }, "shape": shape, "units": units })
+            json!({ "schema_version": { "major": 3, "minor": 0 }, "shape": shape, "action": "empty-output", "units": units })
                 .to_string()
         };
         let cases = [
@@ -243,8 +370,12 @@ mod tests {
                 vec![unit("a", &[]), unit("b", &["a"]), unit("c", &["a"])],
             ),
             graph("ring", vec![unit("a", &[])]),
+            graph(
+                "fan-in",
+                vec![unit("a", &[]), unit("b", &["a"]), unit("c", &["b"])],
+            ),
             json!({ "schema_version": 1, "shape": "wide", "units": [unit("a", &[])] }).to_string(),
-            json!({ "schema_version": { "major": 3, "minor": 0 }, "shape": "wide", "units": [unit("a", &[])] }).to_string(),
+            json!({ "schema_version": { "major": 3, "minor": 1 }, "shape": "wide", "units": [unit("a", &[])] }).to_string(),
         ];
         for case in cases {
             assert!(

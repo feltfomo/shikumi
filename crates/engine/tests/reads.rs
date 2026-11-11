@@ -151,6 +151,7 @@ impl World {
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice,
                 queued: shikumi_engine::QUEUED,
+                options: shikumi_transport::MemoryStore::OPTIONS,
                 sessions: None,
             },
         )
@@ -373,7 +374,7 @@ fn a_pair_whose_one_side_is_found_by_its_reads_runs_as_one() {
                 matches!(
                     second.units[unit].outcome,
                     Outcome::Ran {
-                        run: Run::OwnedSandbox { fused: true },
+                        run: Run::OwnedSandbox { fused: true, .. },
                         ..
                     }
                 ),

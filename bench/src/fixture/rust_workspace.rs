@@ -126,25 +126,11 @@ pub enum Edit {
     /// makes the hub's public `api` generic over `Into<u64>`. every caller still compiles, but the
     /// hub's interface changes, so everything that depends on it has to be checked again.
     PublicSignature,
-    /// adds a notes file to the hub's crate directory, which rustc never reads. a unit whose input
-    /// is the crate directory rebuilds and produces the same bytes, so early cutoff has to stop
-    /// the rebuild there. it's the only edit that can: rustc 1.99 hashes the raw bytes of every
-    /// source file it reads into the crate's metadata, so changing a read file, even a comment of
-    /// the same length, changes the rlib.
+    /// adds a notes file to the hub's crate directory, which rustc never reads, so no unit that
+    /// reads its package's source for what rustc read rebuilds. it's the only edit that can't
+    /// change an rlib: rustc 1.99 hashes the raw bytes of every source file it reads into the
+    /// crate's metadata, so changing a read file, even a comment of the same length, changes it.
     IdenticalOutput,
-}
-
-/// what makes a unit rebuild, which decides how many units an edit costs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tracking {
-    /// Cargo's rule: a crate rebuilds when a file rustc read for it changed, or when a crate it
-    /// depends on rebuilt. a file rustc never read isn't tracked.
-    ReadFiles,
-    /// a unit rebuilds when any file in its crate directory changed, or when the bytes of an
-    /// input's output changed. a dependent's bytes change whenever its dependency's metadata does,
-    /// since rustc records the dependency's crate hash in it, so only an unchanged output stops the
-    /// rebuild.
-    UnitOutputs,
 }
 
 /// the edits applied to a workspace so far. a set, so applying one twice or in another order can't
@@ -339,17 +325,15 @@ impl RustWorkspace {
         }
     }
 
-    /// how many units a build after `edit` must compile under `tracking`: the edited crate if the
-    /// edit reaches what it tracks, and every crate that reaches one whose output changed.
-    pub fn units_rebuilt_by(&self, edit: Edit, tracking: Tracking) -> u32 {
+    /// how many crates a build after `edit` must compile, whoever builds them: Cargo and both of
+    /// Shikumi's executors rebuild a crate when a file rustc read for it changed, or when a crate it
+    /// depends on rebuilt with other bytes, and never for a file rustc didn't read.
+    pub fn units_rebuilt_by(&self, edit: Edit) -> u32 {
         let target = self.target(edit);
-        match (edit, tracking) {
-            // Cargo never tracks a file rustc didn't read.
-            (Edit::IdenticalOutput, Tracking::ReadFiles) => return 0,
-            // the edited unit rebuilds, and its unchanged output stops the rebuild there.
-            (Edit::IdenticalOutput, Tracking::UnitOutputs) => return 1,
+        match edit {
+            Edit::IdenticalOutput => return 0,
             // the output changes, so every crate that reaches it rebuilds.
-            (Edit::OneFunction | Edit::PublicSignature, _) => {}
+            Edit::OneFunction | Edit::PublicSignature => {}
         }
         // dependencies always have lower indices, so one forward pass sees every crate's
         // dependencies before the crate itself.
@@ -680,19 +664,10 @@ mod tests {
     fn rebuild_counts_follow_the_dependency_model() {
         let ws = RustWorkspace::generate(3, small()).unwrap();
         // the large crate is a leaf, and every crate reaches the hub.
-        for tracking in [Tracking::ReadFiles, Tracking::UnitOutputs] {
-            assert_eq!(ws.units_rebuilt_by(Edit::OneFunction, tracking), 1);
-            assert_eq!(ws.units_rebuilt_by(Edit::PublicSignature, tracking), 7);
-        }
-        // the unread file: Cargo never sees it, a unit sees it and cuts off at the hub.
-        assert_eq!(
-            ws.units_rebuilt_by(Edit::IdenticalOutput, Tracking::ReadFiles),
-            0
-        );
-        assert_eq!(
-            ws.units_rebuilt_by(Edit::IdenticalOutput, Tracking::UnitOutputs),
-            1
-        );
+        assert_eq!(ws.units_rebuilt_by(Edit::OneFunction), 1);
+        assert_eq!(ws.units_rebuilt_by(Edit::PublicSignature), 7);
+        // the unread file rebuilds nothing.
+        assert_eq!(ws.units_rebuilt_by(Edit::IdenticalOutput), 0);
         let no_large = RustWorkspace::generate(
             3,
             RustWorkspaceParams {
@@ -701,14 +676,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            no_large.units_rebuilt_by(Edit::OneFunction, Tracking::UnitOutputs),
-            1
-        );
-        assert_eq!(
-            no_large.units_rebuilt_by(Edit::PublicSignature, Tracking::UnitOutputs),
-            6
-        );
+        assert_eq!(no_large.units_rebuilt_by(Edit::OneFunction), 1);
+        assert_eq!(no_large.units_rebuilt_by(Edit::PublicSignature), 6);
     }
 
     #[test]

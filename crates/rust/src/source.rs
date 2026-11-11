@@ -359,8 +359,9 @@ pub(crate) async fn prepare<T: StoreTransport>(
                 outputs: BTreeSet::from([shikumi_action::output().clone()]),
             })
             .collect();
+        // downloads, which use no cores; the daemon's `max-jobs` paces them.
         trace
-            .time_async(Step::Build, None, store.build(&targets))
+            .time_async(Step::Build, None, store.build(&targets, None))
             .await?;
     }
     for (id, drv) in fetched {

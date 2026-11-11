@@ -176,6 +176,7 @@ impl World {
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice: Choice::Edit,
                 queued: shikumi_engine::QUEUED,
+                options: shikumi_transport::MemoryStore::OPTIONS,
                 sessions,
             },
         )

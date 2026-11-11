@@ -52,6 +52,27 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
     };
     let hold = T::Hold::default();
     let asserted = asserted.clone();
+    // a confirmation's build runs beside whatever else runs on the engine, so it counts as a
+    // unit does: a build slot, and on an engine whose owned sandbox shares a pool of the
+    // machine's cores, the tokens for the cores the derivation is told, while it's told any.
+    let _slot = engine
+        .slots
+        .acquire()
+        .await
+        .expect("the build-slot semaphore is never closed");
+    let pool = match &engine.owned {
+        Some(owned) if engine.store.local() => Some(owned.pool()?),
+        _ => None,
+    };
+    let _tokens = match &pool {
+        Some(pool) => Some(pool.take_many(engine.cores.get() as usize).await.map_err(
+            |source| EngineError::Io {
+                path: pool.path().to_owned(),
+                source,
+            },
+        )?),
+        None => None,
+    };
     let (_, answer) = engine
         .run_derivation(
             crate::derive::Deriving {

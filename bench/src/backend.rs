@@ -25,7 +25,7 @@ use crate::fixture::rust_workspace::{RustWorkspace, RustWorkspaceParams};
 use crate::measure::machine_cpu;
 use crate::record::{
     Candidate, Cpu, CpuScope, Fixture, Identity, Machine, Mechanism, NixEnvironment, Outcome,
-    Record, RecordParts, RunIdentity, Scenario, Transport,
+    Record, RecordParts, RunIdentity, Scenario, Transport, Warm,
 };
 use crate::steps;
 
@@ -110,6 +110,14 @@ pub async fn measure(
         let trace_path = run_dir.join("trace.jsonl");
         let state = run_dir.join("state");
         let timed = build(backend, &root, backend.executor, &state, Some(&trace_path)).await?;
+        // counted before the reference build, which leaves sessions of its own when it's owned.
+        let work_products = tokio::task::spawn_blocking({
+            let sessions = shikumi_rust::sessions_dir(&root);
+            move || work_products(&sessions)
+        })
+        .await
+        .expect("counting files doesn't panic")
+        .map_err(|e| format!("counting the build's work products: {e}"))?;
         let reference_state = run_dir.join("reference-state");
         let other = match backend.executor {
             Executor::OwnedSandbox => Executor::Derivation,
@@ -129,11 +137,14 @@ pub async fn measure(
             .map(|(name, _)| name)
             .collect();
         let built = crates_built(&crates, &ran);
-        let (entries, reference) = tokio::task::spawn_blocking(move || {
-            Ok::<_, String>((outputs(&state)?, outputs(&reference_state)?))
+        let (entries, families, reference) = tokio::task::spawn_blocking(move || {
+            let entries = outputs(&state)?;
+            let families = families(&state, &entries)?;
+            Ok::<_, String>((entries, families, outputs(&reference_state)?))
         })
         .await
         .expect("reading a state database doesn't panic")?;
+        let warm = warm_state(&lines, &families, work_products);
         let produced: Vec<_> = entries.iter().map(|(_, output)| output.clone()).collect();
         let infos = store
             .query_path_info(&produced)
@@ -177,7 +188,7 @@ pub async fn measure(
             },
             scenario: Scenario::Cold,
             selection: Some(backend.selection),
-            incremental: Some(false),
+            incremental: Some(warm.is_some()),
             iteration,
             slots: Some(
                 NonZeroU32::new(u32::try_from(backend.slots.get()).unwrap_or(u32::MAX))
@@ -197,11 +208,11 @@ pub async fn measure(
                 expected_built: units,
                 source_bytes_sent: source_bytes,
                 output_bytes_sent: infos.iter().map(|info| info.nar_size).sum(),
-                identity: Some(Identity {
+                identity: Identity::Compared {
                     outputs: identity(&entries),
                     reference: identity(&reference),
-                }),
-                warm: None,
+                },
+                warm,
             },
             store_valid_paths: None,
         })
@@ -209,6 +220,88 @@ pub async fn measure(
         write(&record)?;
     }
     store.close().await.map_err(|e| e.to_string())
+}
+
+/// what a build's units started from, as the build recorded it: incremental when any output is
+/// in the incremental family, which only a unit with a session builds in, and seeded as many times
+/// as its trace says a unit started from an earlier session. none when no unit was incremental.
+fn warm_state(
+    lines: &[Line],
+    families: &[Option<shikumi_contract::Family>],
+    work_products: u32,
+) -> Option<Warm> {
+    let incremental = shikumi_rust::RustFamily::DevIncremental.as_str();
+    if !families
+        .iter()
+        .flatten()
+        .any(|family| family.as_str() == incremental)
+    {
+        return None;
+    }
+    let seeded = lines
+        .iter()
+        .filter(|line| {
+            matches!(
+                line,
+                Line::Unit(unit) if matches!(
+                    unit.outcome,
+                    UnitOutcome::Ran {
+                        run: Run::OwnedSandbox { seeded: true, .. },
+                        ..
+                    }
+                )
+            )
+        })
+        .count();
+    Some(Warm {
+        seeded: u32::try_from(seeded).unwrap_or(u32::MAX),
+        work_products,
+        reused: 0,
+    })
+}
+
+/// the output family each of `entries`' outputs was recorded in, in their order.
+fn families(
+    state: &Path,
+    entries: &[(shikumi_derivation::StorePath, shikumi_derivation::StorePath)],
+) -> Result<Vec<Option<shikumi_contract::Family>>, String> {
+    let database =
+        Database::open(&StateDir::in_state_home(state).database()).map_err(|e| e.to_string())?;
+    let records = database
+        .read(|read| read.outputs(entries.iter().map(|(_, output)| output)))
+        .map_err(|e| e.to_string())?;
+    Ok(entries
+        .iter()
+        .map(|(_, output)| {
+            records
+                .get(output)
+                .and_then(|record| record.facts.family.clone())
+        })
+        .collect())
+}
+
+/// the object files in the sessions a build kept under `sessions`, which rustc names `*.o`; none
+/// when it kept no sessions.
+fn work_products(sessions: &Path) -> std::io::Result<u32> {
+    let mut count = 0u32;
+    let mut pending = vec![sessions.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() && entry.path().extension().is_some_and(|e| e == "o") {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
 }
 
 /// writes the workspace's `Cargo.lock`, which planning reads with `--locked`, before any timer.
@@ -239,32 +332,19 @@ async fn build(
     trace: Option<&Path>,
 ) -> Result<Timed, String> {
     let mut command = tokio::process::Command::new(&backend.shikumi);
+    let invocation = shikumi_rust::cli::Invocation {
+        manifest_path: root.join("Cargo.toml"),
+        selection: backend.selection,
+        toolchain: backend.toolchain.clone(),
+        executor,
+        slots: backend.slots,
+        socket: backend.socket.clone(),
+        trace: trace.map(Path::to_owned),
+    };
     command
         .arg("build")
-        .arg("--manifest-path")
-        .arg(root.join("Cargo.toml"))
-        .args(match backend.selection {
-            Selection::Default => &[][..],
-            Selection::Tests => &["--tests"],
-            Selection::AllTargets => &["--all-targets"],
-        })
-        .args([
-            "--executor",
-            match executor {
-                Executor::OwnedSandbox => "owned-sandbox",
-                Executor::Derivation => "derivations",
-            },
-        ])
-        .arg("--slots")
-        .arg(backend.slots.to_string())
-        .arg("--socket")
-        .arg(&backend.socket)
-        .arg("--toolchain")
-        .arg(&backend.toolchain)
+        .args(invocation.args())
         .env("XDG_STATE_HOME", state);
-    if let Some(trace) = trace {
-        command.arg("--trace").arg(trace);
-    }
     let started_at_unix_ms = unix_ms();
     let (user_before, system_before) = machine_cpu().map_err(|e| e.to_string())?;
     let start_ns = monotonic_ns();
@@ -392,7 +472,7 @@ mod tests {
 
     fn lines(started_at_unix_ms: u64, run: &str) -> Vec<Line> {
         let text = format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":2,\"minor\":0}},\"started_at_unix_ms\":{started_at_unix_ms}}}\n\
+            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":3,\"minor\":0}},\"started_at_unix_ms\":{started_at_unix_ms}}}\n\
              {{\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100}}\n\
              {{\"kind\":\"span\",\"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\"start_ns\":200,\"end_ns\":900}}\n\
              {{\"kind\":\"unit\",\"unit\":\"c0001-0.1.0-codegen\",\"outcome\":{{\"kind\":\"ran\",\"run\":{run},\"provenance\":\"asserted\"}}}}\n"
@@ -400,7 +480,7 @@ mod tests {
         shikumi_trace::read(&text).unwrap()
     }
 
-    const OWNED: &str = r#"{"executor":"owned-sandbox","fused":false}"#;
+    const OWNED: &str = r#"{"executor":"owned-sandbox","fused":false,"seeded":false}"#;
 
     fn timed(started_at_unix_ms: u64, wall_time_ns: u64) -> Timed {
         Timed {
@@ -463,5 +543,43 @@ mod tests {
         ]
         .map(str::to_owned);
         assert_eq!(crates_built(&["c0001", "c0002", "c0010"], &ran), 1);
+    }
+
+    // what a row says of its units' warm state is what the build did: none when no output is in
+    // the incremental family, and as many seeded units as the trace says, whatever a cold build
+    // usually does.
+    #[test]
+    fn a_row_s_warm_state_is_what_its_build_recorded() {
+        let family = |name: &str| Some(shikumi_contract::Family::new(name).unwrap());
+        let ran = |name: &str, seeded: bool| {
+            Line::Unit(shikumi_trace::UnitLine {
+                unit: Text::new(name).unwrap(),
+                outcome: UnitOutcome::Ran {
+                    run: Run::OwnedSandbox {
+                        fused: false,
+                        seeded,
+                    },
+                    provenance: shikumi_trace::Provenance::Asserted,
+                },
+            })
+        };
+        let lines = [ran("a", true), ran("b", true), ran("c", false)];
+        assert_eq!(
+            warm_state(&lines, &[family("rust-dev"), None], 5),
+            None,
+            "no unit was incremental"
+        );
+        assert_eq!(
+            warm_state(
+                &lines,
+                &[family("rust-dev"), family("rust-dev-incremental")],
+                5
+            ),
+            Some(Warm {
+                seeded: 2,
+                work_products: 5,
+                reused: 0
+            })
+        );
     }
 }

@@ -175,7 +175,7 @@ pub(crate) async fn cancel<T: StoreTransport>(
         outputs: [OutputName::new("out")?].into(),
     }];
     let (builders, alive) = {
-        let build = store.build(&target);
+        let build = store.build(&target, None);
         tokio::pin!(build);
         let builders = tokio::select! {
             finished = &mut build => {

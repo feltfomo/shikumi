@@ -62,10 +62,13 @@ pub(crate) async fn realise<T: StoreTransport>(
 ) -> Result<StorePath, HarnessError> {
     store.add_derivations(&[drv]).await?;
     let built = store
-        .build(&[BuildTarget {
-            derivation: drv.path().clone(),
-            outputs: BTreeSet::from([OutputName::new("out")?]),
-        }])
+        .build(
+            &[BuildTarget {
+                derivation: drv.path().clone(),
+                outputs: BTreeSet::from([OutputName::new("out")?]),
+            }],
+            None,
+        )
         .await?;
     let mut built: BTreeMap<OutputName, StorePath> = built.into_iter().next().unwrap_or_default();
     built

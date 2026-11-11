@@ -18,7 +18,7 @@ pub use nar::{Hashing, Leaf, Nar, NarError, NarNode, dump, dump_into, dump_tree,
 pub use path::{
     HASH_PART_LEN, HASH_PART_PATTERN, PathError, StoreDir, StoreName, StorePath, is_hash_part,
 };
-pub use references::scan_references;
+pub use references::{ReferenceScanner, scan_references};
 
 /// Nix's name for the platform this was built for, such as `x86_64-linux`, which a derivation
 /// built here names as its `system`.

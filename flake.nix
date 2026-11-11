@@ -243,7 +243,14 @@
             inherit conformance shikumi;
           }
           // lib.optionalAttrs (lib.hasSuffix "-linux" system) (
-            import ./nix/measure.nix { inherit pkgs bench testBusybox; }
+            import ./nix/measure.nix {
+              inherit
+                pkgs
+                bench
+                shikumi
+                testBusybox
+                ;
+            }
           );
 
           devShells.default = pkgs.mkShell {

@@ -1,7 +1,8 @@
 //! the overhead measurement: the overhead fixture's units built by the engine, through either
-//! executor, one record per build. every unit's program does nothing but make its empty output, so
-//! a record's time is what the executor adds per unit, for a wide graph, or per level, for a
-//! chain. each build's units are new to the store, so every one of them runs.
+//! executor, one record per build. every unit's program does nothing but write its output, empty or
+//! of the graph's size, so a record's time is what the executor adds per unit for a wide graph, per
+//! level for a chain, and per unit against its reach for a fan-in graph, whose units declare every
+//! unit they reach. each build's units are new to the store, so every one of them runs.
 //!
 //! a record's buckets come from the build's own trace, and its timer covers everything a command
 //! pays: opening the store, the engine's sandbox probe, the build and rooting its outputs.
@@ -14,21 +15,21 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
 use shikumi_action::{Action, Family, Program, Template, Work};
 use shikumi_contract::{Identifier, Sha256, Text};
-use shikumi_derivation::{NarNode, StoreDir, StoreName, StorePath};
+use shikumi_derivation::{StoreDir, StoreName, StorePath};
 use shikumi_engine::{Choice, Config, Engine, Executor, Plan, Produced, Unit};
 use shikumi_outputs::Generations;
 use shikumi_state::Database;
 use shikumi_trace::{Outcome as UnitOutcome, Step, Trace, monotonic_ns, unix_ms};
 use shikumi_transport::{CliStore, Endpoint, PathInfo, StoreTransport, Trust, WorkerStore};
 
-use crate::fixture::overhead::{Shape, UnitGraph};
+use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::measure::machine_cpu;
 use crate::record::{
     Candidate, Cpu, CpuScope, Fixture, Identity, Machine, Mechanism, NixEnvironment, Outcome,
@@ -41,6 +42,8 @@ use crate::steps;
 pub struct Overhead {
     pub shape: Shape,
     pub units: NonZeroU32,
+    /// how long every unit's output is, or none for an empty one.
+    pub output_bytes: Option<NonZeroU64>,
     pub executor: Executor,
     pub iterations: u32,
     pub machine: Machine,
@@ -54,12 +57,16 @@ pub struct Overhead {
     pub run: RunIdentity,
 }
 
-/// the fixture's units as a plan: each one's action makes its empty output, named after the
-/// unit and the build, so no build finds another's outputs.
+/// the fixture's units as a plan: each one's action makes its output, named after the unit and
+/// the build, so no build finds another's outputs. a fan-in unit declares every unit it reaches as
+/// an input, as the Rust backend declares every library a crate reaches, so its action names, and
+/// its sandbox binds, as many paths as such a crate's.
 #[derive(Debug)]
 struct Units {
     units: Vec<Unit>,
     names: Vec<String>,
+    /// what every unit's program does.
+    action: overhead::Action,
     busybox: StorePath,
     system: String,
 }
@@ -72,17 +79,28 @@ impl Units {
             .enumerate()
             .map(|(i, unit)| (unit.name.as_str(), i))
             .collect();
+        let direct: Vec<Vec<usize>> = graph
+            .units()
+            .iter()
+            .map(|unit| {
+                unit.inputs
+                    .iter()
+                    .map(|input| index[input.as_str()])
+                    .collect()
+            })
+            .collect();
+        let inputs = match graph.shape() {
+            Shape::Wide | Shape::Chain => direct,
+            Shape::FanIn => reach(&direct),
+        };
         Self {
             units: graph
                 .units()
                 .iter()
-                .map(|unit| Unit {
+                .zip(inputs)
+                .map(|(unit, inputs)| Unit {
                     name: unit.name.as_str().to_owned(),
-                    inputs: unit
-                        .inputs
-                        .iter()
-                        .map(|input| index[input.as_str()])
-                        .collect(),
+                    inputs,
                 })
                 .collect(),
             names: graph
@@ -90,6 +108,7 @@ impl Units {
                 .iter()
                 .map(|unit| format!("{salt}-{}", unit.name))
                 .collect(),
+            action: graph.action(),
             busybox,
             system: shikumi_derivation::system(),
         }
@@ -131,7 +150,7 @@ impl Plan for Units {
     }
 
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
-        let mut action = Action::new(
+        let program = Action::new(
             StoreName::new(self.names[unit].clone()).map_err(|e| e.to_string())?,
             Family::new("overhead").map_err(|e| e.to_string())?,
             Work::Compile,
@@ -140,9 +159,8 @@ impl Plan for Units {
                 package: self.busybox.clone(),
                 path: "bin/busybox".to_owned(),
             },
-        )
-        .arg("touch")
-        .arg(Template::output());
+        );
+        let mut action = doing(program, self.action);
         // a chain's unit doesn't read its input, but takes it, so it can't start before it.
         for input in inputs {
             action = action.input(input.clone());
@@ -151,12 +169,65 @@ impl Plan for Units {
     }
 }
 
-/// the NAR hash of an empty regular file, which every unit's output is.
-fn empty_hash() -> shikumi_derivation::Sha256 {
-    NarNode::regular(false, Vec::new())
-        .to_nar()
-        .expect("an empty file serializes")
-        .hash
+/// every unit an input of each unit reaches, its inputs included, earliest first: what a unit
+/// that declares its reach takes. inputs name earlier units, so one pass in order sees each
+/// input's reach before the unit that takes it.
+fn reach(direct: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut reach: Vec<Vec<usize>> = Vec::with_capacity(direct.len());
+    let mut marked = vec![false; direct.len()];
+    for inputs in direct {
+        let mut reached = Vec::new();
+        for &input in inputs {
+            for &unit in reach[input].iter().chain(std::iter::once(&input)) {
+                if !marked[unit] {
+                    marked[unit] = true;
+                    reached.push(unit);
+                }
+            }
+        }
+        for &unit in &reached {
+            marked[unit] = false;
+        }
+        reached.sort_unstable();
+        reach.push(reached);
+    }
+    reach
+}
+
+/// `action` running the busybox applet that does what `does` says.
+fn doing(action: Action, does: overhead::Action) -> Action {
+    match does {
+        overhead::Action::EmptyOutput => action.arg("touch").arg(Template::output()),
+        // the file is sparse on disk, but its NAR holds every byte, which is what an executor
+        // hashes, scans and adds.
+        overhead::Action::FilledOutput { bytes } => action
+            .arg("truncate")
+            .arg("-s")
+            .arg(Template::text(bytes.to_string()))
+            .arg(Template::output()),
+    }
+}
+
+/// the NAR hash of the regular file every unit of a graph whose action is `action` writes, a file
+/// of that many zero bytes, made sparse in `work_dir` and streamed through the hash a buffer at a
+/// time.
+fn output_hash(
+    action: overhead::Action,
+    work_dir: &Path,
+) -> Result<shikumi_derivation::Sha256, String> {
+    std::fs::create_dir_all(work_dir)
+        .map_err(|e| format!("creating {}: {e}", work_dir.display()))?;
+    let path = work_dir.join(format!("reference-output-{}", std::process::id()));
+    let hashed = (|| {
+        std::fs::File::create(&path)?.set_len(action.output_bytes())?;
+        let mut hashing = shikumi_derivation::Hashing::new(std::io::sink());
+        shikumi_derivation::dump_into(&path, &mut hashing)?;
+        Ok::<_, std::io::Error>(hashing.finish().0)
+    })();
+    let removed = std::fs::remove_file(&path);
+    let hash = hashed.map_err(|e| format!("hashing {}: {e}", path.display()))?;
+    removed.map_err(|e| format!("removing {}: {e}", path.display()))?;
+    Ok(hash)
 }
 
 /// a digest over each unit's name and output NAR hash, in unit order.
@@ -208,7 +279,7 @@ impl Setup {
             Executor::Derivation => Choice::Derivations,
         };
         Ok(Self {
-            graph: UnitGraph::generate(overhead.shape, overhead.units),
+            graph: UnitGraph::generate(overhead.shape, overhead.units, overhead.output_bytes),
             dir,
             busybox,
             choice,
@@ -276,6 +347,9 @@ async fn command(
             slots: overhead.slots,
             choice: setup.choice,
             queued: shikumi_engine::QUEUED,
+            options: shikumi_transport::ClientOptions::read()
+                .await
+                .map_err(|e| format!("reading the client's Nix configuration: {e}"))?,
             sessions: None,
         },
     )
@@ -343,6 +417,7 @@ pub async fn measure(
     let fixture = Fixture::Overhead {
         shape: overhead.shape,
         units: overhead.units,
+        output_bytes: overhead.output_bytes,
         digest: setup.graph.digest(),
     };
     // what each executor is measured as: its mechanism and the candidate's name.
@@ -351,11 +426,8 @@ pub async fn measure(
         Executor::Derivation => (Mechanism::DerivationPerUnit, "shikumi-derivations"),
     };
     let candidate = Identifier::new(candidate).map_err(|e| e.to_string())?;
-    let empty = empty_hash();
-    let scenario = match overhead.shape {
-        Shape::Wide => Scenario::UnitOverhead,
-        Shape::Chain => Scenario::LatencyFloor,
-    };
+    let written = output_hash(setup.graph.action(), &overhead.work_dir)?;
+    let scenario = Scenario::do_nothing(overhead.shape);
     for iteration in 0..overhead.iterations {
         let salt = salt(iteration);
         let plan = Arc::new(Units::new(&setup.graph, &salt, setup.busybox.clone()));
@@ -369,7 +441,7 @@ pub async fn measure(
         let built = ran.ran();
         let steps = steps::of(ran.trace).map_err(|e| e.to_string())?;
         let hashes: Vec<_> = ran.infos.iter().map(|info| info.nar_hash).collect();
-        let reference = vec![empty; plan.names.len()];
+        let reference = vec![written; plan.names.len()];
         let record = Record::new(RecordParts {
             started_at_unix_ms: ran.started_at_unix_ms,
             machine: overhead.machine.clone(),
@@ -409,10 +481,10 @@ pub async fn measure(
                 expected_built: overhead.units.get(),
                 source_bytes_sent: 0,
                 output_bytes_sent: ran.units.iter().map(|unit| unit.sent).sum(),
-                identity: Some(Identity {
+                identity: Identity::Compared {
                     outputs: identity(&plan.names, &hashes),
                     reference: identity(&plan.names, &reference),
-                }),
+                },
                 warm: None,
             },
             store_valid_paths: None,
@@ -492,6 +564,20 @@ pub async fn again(
 mod tests {
     use super::*;
 
+    // a fan-in unit has to bind what a crate with the same reach binds, so its plan declares
+    // every unit it reaches, though the graph names only a few.
+    #[test]
+    fn a_fan_in_unit_declares_every_unit_it_reaches() {
+        let busybox =
+            StorePath::from_base_name("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-busybox").unwrap();
+        let graph = UnitGraph::generate(Shape::FanIn, NonZeroU32::new(40).unwrap(), None);
+        let units = Units::new(&graph, "s", busybox);
+        for (i, unit) in units.units().iter().enumerate() {
+            assert_eq!(unit.inputs, (0..i).collect::<Vec<_>>(), "unit {i}");
+        }
+        assert_eq!(reach(&[vec![], vec![0], vec![], vec![1, 2]])[3], [0, 1, 2]);
+    }
+
     // a timed second build stops the measurement unless it ran exactly what the edit made new,
     // so the count has to follow the graph and early cutoff: the leaf's dependents remake the
     // same empty outputs under the same names, so a chain's edit stops at its second unit.
@@ -503,8 +589,10 @@ mod tests {
             (Shape::Wide, 5, 1),
             (Shape::Chain, 1, 1),
             (Shape::Chain, 5, 2),
+            (Shape::FanIn, 1, 1),
+            (Shape::FanIn, 6, 6),
         ] {
-            let graph = UnitGraph::generate(shape, NonZeroU32::new(units).unwrap());
+            let graph = UnitGraph::generate(shape, NonZeroU32::new(units).unwrap(), None);
             let plain = Units::new(&graph, "s", busybox.clone());
             let edited = Units::new(&graph, "s", busybox.clone()).edited("s");
             assert_eq!(edited.run_by_edit(), expected, "{shape:?} {units}");

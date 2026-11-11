@@ -15,7 +15,7 @@ use shikumi_trace::Trace;
 use crate::fixture::rust_workspace::{Edits, RustWorkspace};
 use crate::measure::{Measurement, run_measured};
 use crate::record::{
-    Candidate, Cpu, CpuScope, Fixture, Machine, Mechanism, Outcome, Record, RecordParts,
+    Candidate, Cpu, CpuScope, Fixture, Identity, Machine, Mechanism, Outcome, Record, RecordParts,
     RunIdentity, Scenario, Selection, unmet,
 };
 use crate::steps::{self, Step};
@@ -297,7 +297,7 @@ pub fn run(
                     applied = applied.with(edit);
                 }
                 let expected = scenario
-                    .expected_built(Mechanism::Cargo, &model)
+                    .expected_built(&model)
                     .expect("every scenario in the sequence is a build");
                 let (measurement, compiled) = build(
                     &config.cargo,
@@ -395,7 +395,7 @@ impl Measured {
                 expected_built: expected,
                 source_bytes_sent: 0,
                 output_bytes_sent: 0,
-                identity: None,
+                identity: Identity::Unreferenced,
                 warm: None,
             },
             store_valid_paths: None,

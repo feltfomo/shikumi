@@ -611,9 +611,18 @@ Two executors run the same actions, and a language backend never knows which one
   `.rmeta` is written, while codegen goes on. From an empty start its output is the bytes a
   derivation stopped at the `.rmeta` gives; a seeded one is its own, as below. One derivation per
   unit runs the two apart, and a trace says which units ran fused.
-- **Jobserver.** Every program the owned sandbox runs holds a token of one pool, a token per core, and
-  rustc takes one more for each codegen thread beyond its own, so programs side by side don't
-  oversubscribe the machine.
+- **Jobserver.** Every program the owned sandbox runs holds a token of one pool its command
+  shares, a token per core, and rustc takes one more for each codegen thread beyond its own, so
+  programs side by side don't oversubscribe the machine. A derivation the local daemon builds is
+  told its share of the machine's cores, at least one, never through anything its hash covers, and
+  one confirming an output beside the owned sandbox holds that many of the pool's tokens. So
+  whatever one command runs side by side stays within the machine's cores, even on a daemon whose
+  `cores` is 0, unless the command is given more slots than the machine has cores. A derivation
+  built over `ssh-ng` is told nothing: that daemon's machine has cores of its own, and its own
+  settings decide. Telling a local build its cores tells the daemon every other setting that request
+  carries too, such as `max-silent-time` and `substitute`, so Shikumi tells it what the client's Nix
+  configuration says, as `nix build` does: a daemon whose own settings differ from the client's gets
+  the client's for Shikumi's derivation builds, as it does for `nix build`.
 - **Transport.** Both use the worker protocol over the local daemon's socket by default.
 
 The build graph's capabilities above hold whichever executor ran a unit. The conformance checks build
@@ -970,29 +979,38 @@ Every candidate's and every backend's speed claims are measured with the same fi
 - **A seeded Cargo workspace generator.** Crate count, depth, dependencies per crate, modules,
   functions and the share of generic functions are tunable, with an optional large crate. A seed gives
   the same bytes on every release, and generating prints the fixture's digest.
-- **An overhead fixture.** A graph of units whose builders do nothing, wide for throughput or a chain
-  for latency, so a measurement of it is the floor cost an executor adds per unit.
+- **An overhead fixture.** A graph of units whose builders do nothing but write their output, so a
+  measurement of it is the floor cost an executor adds per unit: wide for throughput, a chain for
+  latency, or fan-in, where each unit takes the units 1, 2, 4, 8 and so on before it and so reaches
+  every earlier one, for a unit's cost against its reach. Its outputs are empty or a given size,
+  such as a library's or a linked test's.
 - **The Cargo baseline.** Plain Cargo builds a generated workspace in place, each build reusing the
   session the previous one left, through five scenarios: cold, no-op, a private function edit, a
   public signature edit, and an edit to a file in the hub's crate directory that rustc never reads,
   whose rebuilt output is byte-identical. It runs with incremental compilation on and off, and builds
   the target selection it's given with the Cargo command `shikumi build` plans that selection from.
-- **The result record.** One JSON line per measured build, in a published schema at version 4.0, so
+- **The result record.** One JSON line per measured build, in a published schema at version 5.0, so
   comparing a candidate with the baseline is a join on the record's fields. Each record names the
   commit that measured it, which run of its campaign it came from and, for a candidate with build
   slots, how many; one without them is refused. A Rust build names its target selection, and rows
   compare only within one. It carries its wall and CPU time, a bucket per kind of step the build
   paid for, and the outcome its scenario claims: units built and skipped against the fixture's
-  model, bytes sent, and the outputs' identity against a reference. A Rust workspace's unit is a
-  crate, built when any of its units ran, and the backend's compiles and links, or its derivations,
-  number at least the crates built. Scenarios cover the Rust fixture, the overhead fixture's
-  per-unit overhead and latency floor, substitution, garbage collection and path registration.
+  model, bytes sent, and what its outputs are held to. An executor's outputs equal a reference built
+  from an empty start, unless a unit was seeded, which the record says rather than compare, since a
+  seeded output differs from an empty start's by design; Cargo's have no reference. A row whose
+  units compile incrementally says what they started from: how many were seeded, the work products
+  their sessions hold and how many of those rustc reused. Every candidate's model of an edit is the
+  same: a crate rebuilds when a file rustc read for it changed or a crate it depends on rebuilt,
+  never for a file rustc didn't read. A Rust workspace's unit is a crate, built when any of its
+  units ran, and the backend's compiles and links, or its derivations, number at least the crates
+  built. Scenarios cover the Rust fixture, the overhead fixture's per-unit overhead, latency floor
+  and cost against reach, substitution, garbage collection and path registration.
 - **The Rust backend through the product.** `shikumi-bench backend` times `shikumi build` on
-  generated workspaces with either executor, as the baseline times `cargo`, and appends a cold record
-  per build. Each build's workspace is new to the store and its state directory its own, so every
-  unit runs. Its buckets come from the command's trace, its outputs from its state database, and an
-  untimed build by the other executor, with its own state, is the reference its outputs are checked
-  against.
+  generated workspaces with either executor, as the baseline times `cargo`, and appends a cold
+  record per build. Each build's workspace is new to the store and its state directory its own, so
+  every unit runs and none is seeded. Its buckets come from the command's trace, its outputs from
+  its state database, and an untimed build by the other executor, with its own state, is the
+  reference its outputs are checked against.
 - **The engine's overhead.** `shikumi-bench overhead` builds the overhead fixture through the engine
   with either executor, every unit new to the store, and appends a record per build whose buckets
   come from the build's own trace. With `--again` it builds the fixture once untimed and syncs the

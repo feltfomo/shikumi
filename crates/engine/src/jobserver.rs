@@ -1,37 +1,44 @@
-//! the owned sandbox's jobserver: one pool of tokens per build, a token per core, which every program
-//! the build runs and their threads share. why it exists and what crosses into the sandbox is in
-//! docs/explanation/architecture.md, under Execution.
+//! the owned sandbox's jobserver: one pool of tokens, a token per core, which every program an
+//! engine runs, their threads, and the derivations it builds at the same time share. why it exists,
+//! how long a pool lasts and what crosses into the sandbox is in docs/explanation/architecture.md,
+//! under Execution.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe;
 
 /// where a program in the owned sandbox finds the pool.
 pub(crate) const IN_SANDBOX: &str = "/.shikumi-jobserver";
 
-/// a build's pool, a named FIFO holding a byte per token not taken. it goes with its build, so a
-/// token a killed program took with it is lost to that build alone.
+/// a pool, a named FIFO holding a byte per token not taken. it goes once nothing running on its
+/// engine holds it, so a token a killed program took with it is lost only to the work that ran
+/// beside that program, never to the next build.
 #[derive(Debug)]
 pub(crate) struct Jobserver {
     path: PathBuf,
     reader: tokio::sync::Mutex<pipe::Receiver>,
-    /// written only a byte at a time and never more than the pool holds, so a write never has to
-    /// wait and a dropped token can go back without an await.
-    writer: Mutex<pipe::Sender>,
+    /// never written more than the pool holds, a pipe buffer's worth at most, so a write never
+    /// has to wait and a dropped token goes back at once. it's a plain file, not Tokio's sender,
+    /// whose writes without an await are refused until its runtime has seen the pipe writable,
+    /// which would lose a token given back too soon.
+    writer: Mutex<std::fs::File>,
 }
 
-/// a token taken from the pool, which goes back when it's dropped: when its program has ended, or
-/// when the run waiting on that program is dropped with its build.
+/// tokens taken from the pool, which go back when they're dropped: when their program or
+/// derivation build has ended, or when what was waiting on it is dropped with its build.
 #[derive(Debug)]
-pub(crate) struct Token<'a> {
+pub(crate) struct Tokens<'a> {
     jobserver: &'a Jobserver,
+    count: usize,
 }
 
 impl Jobserver {
-    /// a pool of `tokens` at `path`, a FIFO made there.
-    pub(crate) async fn new(path: &Path, tokens: usize) -> std::io::Result<Self> {
+    /// a pool of `tokens` at `path`, a FIFO made there. it's made without waiting, so whoever
+    /// shares a pool can make it under a lock and nobody makes a second one beside it.
+    pub(crate) fn new(path: &Path, tokens: usize) -> std::io::Result<Self> {
         let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(std::io::Error::other)?;
         // SAFETY: mkfifo reads the null-terminated path, which lives for the call.
@@ -42,10 +49,11 @@ impl Jobserver {
         let reader = pipe::OpenOptions::new()
             .read_write(true)
             .open_receiver(path)?;
-        let mut writer = pipe::OpenOptions::new()
-            .read_write(true)
-            .open_sender(path)?;
-        writer.write_all(&vec![b'|'; tokens]).await?;
+        let mut writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        writer.write_all(&vec![b'|'; tokens])?;
         Ok(Self {
             path: path.to_owned(),
             reader: tokio::sync::Mutex::new(reader),
@@ -68,23 +76,39 @@ impl Jobserver {
     /// of Cargo's jobs does (Cargo 0.100.0 `src/compiler/job_queue/mod.rs`), and rustc takes one
     /// more for each codegen thread beyond its own (rustc 1.99.0
     /// `rustc_codegen_ssa/src/back/write.rs`).
-    pub(crate) async fn take(&self) -> std::io::Result<Token<'_>> {
+    pub(crate) async fn take(&self) -> std::io::Result<Tokens<'_>> {
+        self.take_many(1).await
+    }
+
+    /// waits for `count` tokens, for a derivation build told it may use that many cores. they're
+    /// taken under the reader's lock, so two takers each holding part of what they need never
+    /// wait on each other, and a byte at a time into what's returned, so a taker dropped part way
+    /// gives back what it had.
+    pub(crate) async fn take_many(&self, count: usize) -> std::io::Result<Tokens<'_>> {
+        let mut reader = self.reader.lock().await;
+        let mut tokens = Tokens {
+            jobserver: self,
+            count: 0,
+        };
         let mut byte = [0u8; 1];
-        self.reader.lock().await.read_exact(&mut byte).await?;
-        Ok(Token { jobserver: self })
+        while tokens.count < count {
+            reader.read_exact(&mut byte).await?;
+            tokens.count += 1;
+        }
+        Ok(tokens)
     }
 }
 
-impl Drop for Token<'_> {
+impl Drop for Tokens<'_> {
     fn drop(&mut self) {
         // the FIFO has room for every token, so this can't block; one that fails anyway costs the
-        // build a core's worth of parallelism, and nothing more.
+        // engine a core's worth of parallelism until its pool goes, and nothing more.
         let _ = self
             .jobserver
             .writer
             .lock()
             .expect("no panic holds the pool's writer")
-            .try_write(b"|");
+            .write_all(&vec![b'|'; self.count]);
     }
 }
 
@@ -103,9 +127,7 @@ mod tests {
     fn a_taker_waits_while_every_token_is_out() {
         let directory = tempfile::tempdir().unwrap();
         shikumi_testing::runtime().block_on(async {
-            let pool = Jobserver::new(&directory.path().join("jobs"), 2)
-                .await
-                .unwrap();
+            let pool = Jobserver::new(&directory.path().join("jobs"), 2).unwrap();
             let first = pool.take().await.unwrap();
             let _second = pool.take().await.unwrap();
             let third =
@@ -126,9 +148,7 @@ mod tests {
     fn a_token_dropped_with_its_run_goes_back_to_the_pool() {
         let directory = tempfile::tempdir().unwrap();
         shikumi_testing::runtime().block_on(async {
-            let pool = Jobserver::new(&directory.path().join("jobs"), 1)
-                .await
-                .unwrap();
+            let pool = Jobserver::new(&directory.path().join("jobs"), 1).unwrap();
             drop(pool.take().await.unwrap());
             tokio::time::timeout(std::time::Duration::from_secs(5), pool.take())
                 .await

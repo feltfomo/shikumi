@@ -174,8 +174,8 @@ struct Build<T: StoreTransport, P> {
     staging: Staging,
     /// a permit per byte of owned outputs the build may keep waiting for the store.
     room: Arc<Semaphore>,
-    /// the owned sandbox's pool of tokens for this build, made with it and gone with it.
-    jobserver: Option<Jobserver>,
+    /// the owned sandbox's pool of tokens, the engine's, which the build holds while it runs.
+    jobserver: Option<Arc<Jobserver>>,
     /// whether each unit is a pair's metadata unit, whose program run alone stops part way and
     /// leaves no warm state to keep.
     metadata: Arc<[bool]>,
@@ -344,10 +344,7 @@ where
     // small outputs wait at once.
     let (adds, pending) = mpsc::channel(ADDS);
     let jobserver = match &core.owned {
-        Some(owned) => Some(owned.pool().await.map_err(|source| EngineError::Io {
-            path: std::path::PathBuf::from("the owned sandbox's jobserver"),
-            source,
-        })?),
+        Some(owned) => Some(owned.pool()?),
         None => None,
     };
     let mut metadata = vec![false; units.len()];
@@ -1007,6 +1004,9 @@ where
                     None => None,
                 };
                 running.warm = warm.as_ref();
+                let seeded = warm
+                    .as_ref()
+                    .is_some_and(|warm| warm.seed != crate::warm::Seed::Empty);
                 let ran = core
                     .run_owned(
                         owned,
@@ -1046,7 +1046,7 @@ where
                 Ok(Produced {
                     output,
                     outcome: Outcome::Ran {
-                        run: Run::OwnedSandbox { fused },
+                        run: Run::OwnedSandbox { fused, seeded },
                         provenance: Provenance::Asserted,
                     },
                     sent: 0,
@@ -1197,7 +1197,10 @@ where
         Ok(Produced {
             output,
             outcome: Outcome::Ran {
-                run: Run::OwnedSandbox { fused: true },
+                run: Run::OwnedSandbox {
+                    fused: true,
+                    seeded: false,
+                },
                 provenance: Provenance::Asserted,
             },
             sent: 0,
@@ -1234,7 +1237,7 @@ where
     ) -> StorePath {
         let output = staged.address.path().clone();
         // an output larger than the whole room takes all of it, so it still goes alone.
-        let bytes = u32::try_from(staged.nar.bytes.len()).unwrap_or(u32::MAX);
+        let bytes = u32::try_from(staged.nar_size).unwrap_or(u32::MAX);
         let room = self
             .room
             .clone()
@@ -1277,7 +1280,7 @@ where
                 path: adding.staged.address.path().clone(),
                 facts: Facts {
                     provenance: Provenance::Asserted,
-                    nar_hash: adding.staged.nar.hash,
+                    nar_hash: adding.staged.nar_hash,
                     redistribution: Redistribution::Allowed,
                     family: Some(adding.family.clone()),
                 },
@@ -1331,10 +1334,15 @@ where
                 sent.entry(path).or_insert(0);
                 continue;
             }
-            sent.insert(path, adding.staged.nar.bytes.len() as u64);
+            sent.insert(path, adding.staged.nar_size);
+            // streamed from the run directory, which the staging keeps until the store has it; the
+            // daemon holds the bytes to the address they were hashed under.
+            let written = adding.staged.written;
             sources.push(SourceNar {
-                nar_size: adding.staged.nar.bytes.len() as u64,
-                nar: Box::new(std::io::Cursor::new(adding.staged.nar.bytes)),
+                nar_size: adding.staged.nar_size,
+                nar: shikumi_transport::produced(move |mut out| {
+                    shikumi_derivation::dump_into(&written, &mut out)
+                }),
                 address: adding.staged.address,
             });
         }

@@ -66,6 +66,14 @@ struct Args {
     /// the implementation the run must find, as `<family> <version>`, such as `Lix 2.95.4`.
     #[arg(long)]
     expect: Option<String>,
+    /// what the client's Nix configuration sets the options a derivation build tells the daemon
+    /// to, as `max-silent-time=<seconds> substitute=<true|false>`, which reading it has to find.
+    #[arg(long)]
+    expect_options: Option<String>,
+    /// the `cores` the daemon's configuration sets, which a derivation's builder sees when it's
+    /// told nothing. set apart from what the engine tells, it shows which one a builder saw.
+    #[arg(long)]
+    expect_daemon_cores: Option<u32>,
     /// alters every value computed for this case, to show the harness fails when a computation
     /// drifts.
     #[arg(long)]
@@ -262,6 +270,7 @@ async fn run_child(args: Args, mode: engine::Child) -> Result<(), HarnessError> 
         salt: &salt,
         tools: &tools,
         work_dir: &args.work_dir,
+        daemon_cores: args.expect_daemon_cores,
     };
     match args.transport {
         Transport::Cli => {
@@ -291,6 +300,7 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
         salt: &salt,
         tools: &tools,
         work_dir: &args.work_dir,
+        daemon_cores: args.expect_daemon_cores,
     };
     let cli = CliStore::connect(dir.clone(), &args.work_dir).await?;
     let found = cli.implementation();
@@ -303,6 +313,18 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             format!("{} {}", found.family, found.version),
         );
     }
+    if let Some(expected) = &args.expect_options {
+        let read = shikumi_transport::ClientOptions::read().await?;
+        report.push(
+            "client-options",
+            "the client configuration's options",
+            expected.clone(),
+            format!(
+                "max-silent-time={} substitute={}",
+                read.max_silent_time, read.substitute
+            ),
+        );
+    }
     let rooting = args.remove != Some(Step::Root);
     // more than one, so every pool in the transport holds several connections even in a VM with
     // one core.
@@ -311,7 +333,7 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
         Transport::Cli => {
             common(&cli, &dir, &salt, &args, report).await?;
             let store = Arc::new(CliStore::connect(dir.clone(), &args.work_dir).await?);
-            engine::run(store.clone(), &context, true, report).await?;
+            engine::run(store.clone(), &context, report).await?;
             rust::run(
                 store.clone(),
                 &context,
@@ -351,9 +373,8 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             // worker it left open would keep what it held.
             let engines =
                 Arc::new(WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?);
-            let local = args.transport == Transport::Socket;
-            engine::run(engines.clone(), &context, local, report).await?;
-            if local {
+            engine::run(engines.clone(), &context, report).await?;
+            if engines.local() {
                 let toolchain = rust_toolchain(&args, &dir)?;
                 rust::run(engines.clone(), &context, &toolchain, report).await?;
             }

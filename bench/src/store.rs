@@ -264,7 +264,8 @@ fn fixture(units: NonZeroU32) -> Fixture {
     Fixture::Overhead {
         shape: Shape::Wide,
         units,
-        digest: UnitGraph::generate(Shape::Wide, units).digest(),
+        output_bytes: None,
+        digest: UnitGraph::generate(Shape::Wide, units, None).digest(),
     }
 }
 

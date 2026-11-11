@@ -4,11 +4,12 @@
 //! command owns the process's one Tokio runtime and limits the data-parallel pool before anything
 //! uses it.
 
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use clap::{Args, ValueEnum};
+use clap::{Args, CommandFactory, ValueEnum};
 use shikumi_derivation::StoreDir;
 use shikumi_engine::{Choice, Executor};
 
@@ -77,6 +78,69 @@ enum Asked {
     OwnedSandbox,
     #[value(help = "A derivation per unit, the only executor whose outputs count as built")]
     Derivations,
+}
+
+/// a `shikumi build` command line, for a program that runs the command, such as the benchmark
+/// harness. it's written from the names the arguments above are parsed with, so the two can't
+/// drift apart, which a test holds by parsing it back.
+#[derive(Debug, Clone)]
+pub struct Invocation {
+    pub manifest_path: PathBuf,
+    pub selection: Selection,
+    pub toolchain: PathBuf,
+    pub executor: Executor,
+    pub slots: NonZeroUsize,
+    pub socket: PathBuf,
+    pub trace: Option<PathBuf>,
+}
+
+/// the arguments `build` takes, as clap holds them, which `--help` is written from too.
+#[derive(Debug, clap::Parser)]
+struct Parsed {
+    #[command(flatten)]
+    build: BuildArgs,
+}
+
+impl Invocation {
+    /// the arguments after the `build` subcommand.
+    pub fn args(&self) -> Vec<OsString> {
+        let command = Parsed::command();
+        let flag = |id: &str| -> OsString {
+            let long = command
+                .get_arguments()
+                .find(|arg| arg.get_id() == id)
+                .and_then(|arg| arg.get_long())
+                .expect("every argument written here is one `build` parses, which a test holds");
+            OsString::from(format!("--{long}"))
+        };
+        let mut args = vec![flag("manifest_path"), self.manifest_path.clone().into()];
+        match self.selection {
+            Selection::Default => {}
+            Selection::Tests => args.push(flag("tests")),
+            Selection::AllTargets => args.push(flag("all_targets")),
+        }
+        let asked = match self.executor {
+            Executor::OwnedSandbox => Asked::OwnedSandbox,
+            Executor::Derivation => Asked::Derivations,
+        };
+        let value = asked
+            .to_possible_value()
+            .expect("every executor a user can ask for has a name");
+        args.extend([
+            flag("toolchain"),
+            self.toolchain.clone().into(),
+            flag("executor"),
+            value.get_name().into(),
+            flag("slots"),
+            self.slots.to_string().into(),
+            flag("socket"),
+            self.socket.clone().into(),
+        ]);
+        if let Some(trace) = &self.trace {
+            args.extend([flag("trace"), trace.clone().into()]);
+        }
+        args
+    }
 }
 
 /// builds the workspace, printing each binary and test executable to `out` as
@@ -165,4 +229,52 @@ fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Resul
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::FromArgMatches;
+
+    use super::*;
+
+    // the benchmark harness runs `shikumi build` through this command line, so every selection
+    // and executor has to come back from the parser as it was written.
+    #[test]
+    fn an_invocation_parses_back_as_it_was_written() {
+        for selection in [Selection::Default, Selection::Tests, Selection::AllTargets] {
+            for executor in [Executor::OwnedSandbox, Executor::Derivation] {
+                let invocation = Invocation {
+                    manifest_path: PathBuf::from("/w/Cargo.toml"),
+                    selection,
+                    toolchain: PathBuf::from("/t"),
+                    executor,
+                    slots: NonZeroUsize::new(3).unwrap(),
+                    socket: PathBuf::from("/s"),
+                    trace: Some(PathBuf::from("/trace.jsonl")),
+                };
+                let matches = Parsed::command()
+                    .try_get_matches_from(
+                        std::iter::once(OsString::from("build")).chain(invocation.args()),
+                    )
+                    .unwrap();
+                let parsed = Parsed::from_arg_matches(&matches).unwrap().build;
+                assert_eq!(parsed.manifest_path, invocation.manifest_path);
+                assert_eq!(
+                    (parsed.tests, parsed.all_targets),
+                    (
+                        selection == Selection::Tests,
+                        selection == Selection::AllTargets
+                    )
+                );
+                assert_eq!(parsed.toolchain, invocation.toolchain);
+                assert_eq!(
+                    matches!(parsed.executor, Asked::OwnedSandbox),
+                    executor == Executor::OwnedSandbox
+                );
+                assert_eq!(parsed.slots, Some(invocation.slots));
+                assert_eq!(parsed.socket, invocation.socket);
+                assert_eq!(parsed.trace, invocation.trace);
+            }
+        }
+    }
 }

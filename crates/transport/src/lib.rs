@@ -21,6 +21,7 @@ mod links;
 #[cfg(feature = "memory")]
 mod memory;
 mod nar;
+mod options;
 mod worker;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,6 +38,7 @@ pub use links::{is_temporary, make_links};
 #[cfg(feature = "memory")]
 pub use memory::{MemoryHold, MemoryStore, Operation, Pause};
 pub use nar::produced;
+pub use options::{ClientOptions, Told};
 pub use shikumi_contract::Trust;
 pub use worker::{Endpoint, LOCAL_SOCKET, WorkerHold, WorkerStore};
 
@@ -103,6 +105,10 @@ pub trait StoreTransport {
 
     fn trust(&self) -> impl Future<Output = Result<Trust, TransportError>> + Send;
 
+    /// whether the daemon builds on this machine, whose cores are then the ones a build told its
+    /// cores runs on. a daemon reached over `ssh-ng` builds on a machine of its own.
+    fn local(&self) -> bool;
+
     /// writes each `.drv` and returns the path the daemon registered for it, in input order. a
     /// derivation's input derivations must be in the batch or already valid.
     fn add_derivations(
@@ -120,10 +126,15 @@ pub trait StoreTransport {
     ) -> impl Future<Output = Result<(), TransportError>> + Send;
 
     /// builds the outputs and returns each target's output paths as the daemon reports them, in
-    /// input order.
+    /// input order. told, every target builds at once, each told the cores it may use in its
+    /// `NIX_BUILD_CORES`, which the daemon sets and the derivation never names, so the caller, not
+    /// the daemon's own `cores` and `max-jobs`, bounds what its builds use together; every other
+    /// setting the daemon is told is the client configuration's, as [`ClientOptions`] says.
+    /// untold, the daemon's own settings decide, whatever an earlier build was told.
     fn build(
         &self,
         targets: &[BuildTarget],
+        told: Option<Told>,
     ) -> impl Future<Output = Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError>> + Send;
 
     /// adds `paths` to `hold`, then says which of them are valid. the order is what makes the

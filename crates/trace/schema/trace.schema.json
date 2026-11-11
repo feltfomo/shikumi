@@ -211,12 +211,17 @@
             "fused": {
               "description": "whether the unit's program ran as one process with its pair's: a metadata unit released\nwhen its codegen unit's process had written the metadata, or the codegen unit whose\nprocess that was. a pair that ran apart paid a second frontend pass.",
               "type": "boolean"
+            },
+            "seeded": {
+              "description": "whether the unit's program started from an incremental session an earlier build left.\na released metadata unit says no: its process is its codegen unit's, which says.",
+              "type": "boolean"
             }
           },
           "additionalProperties": false,
           "required": [
             "executor",
-            "fused"
+            "fused",
+            "seeded"
           ]
         }
       ]
@@ -233,6 +238,11 @@
           "description": "opening the executor's connections to the store, which every command pays again.",
           "type": "string",
           "const": "connect"
+        },
+        {
+          "description": "reading the client's Nix configuration, which every derivation build tells the daemon\nbeside its cores.",
+          "type": "string",
+          "const": "client-configuration"
         },
         {
           "description": "evaluating Nix expressions, where a build has any to evaluate.",
@@ -335,7 +345,7 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 2
+          "const": 3
         },
         "minor": {
           "const": 0

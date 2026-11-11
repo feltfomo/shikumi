@@ -4,6 +4,10 @@
   "description": "a validated unit graph: unique names, inputs that name earlier units, and a structure that\nmatches its declared shape.",
   "type": "object",
   "properties": {
+    "action": {
+      "description": "what every unit's builder does: one action for the graph, so a measurement's units all pay\nfor the same output.",
+      "$ref": "#/$defs/Action"
+    },
     "schema_version": {
       "$ref": "#/$defs/GraphVersion"
     },
@@ -22,16 +26,41 @@
   "required": [
     "schema_version",
     "shape",
+    "action",
     "units"
   ],
   "$defs": {
     "Action": {
-      "description": "what a unit's builder does.",
+      "description": "what a unit's builder does. an executor must not add a setup environment, such as nixpkgs'\nstdenv, whose own cost would hide the floor being measured.",
       "oneOf": [
         {
-          "description": "create an empty output and nothing else. an executor must not add a setup environment, such\nas nixpkgs' stdenv, whose own cost would hide the floor being measured.",
+          "description": "create an empty output and nothing else.",
           "type": "string",
           "const": "empty-output"
+        },
+        {
+          "description": "create an output file of `bytes` zero bytes and nothing else, for what an executor pays\nto hash, scan and add an output the size of a library or a linked test.",
+          "type": "object",
+          "properties": {
+            "filled-output": {
+              "type": "object",
+              "properties": {
+                "bytes": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "bytes"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "filled-output"
+          ]
         }
       ]
     },
@@ -39,7 +68,7 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 2
+          "const": 3
         },
         "minor": {
           "const": 0
@@ -67,15 +96,17 @@
           "description": "each unit takes the one before it as its only input, for latency.",
           "type": "string",
           "const": "chain"
+        },
+        {
+          "description": "each unit takes the units 1, 2, 4, 8 and so on before it, so it reaches every earlier\nunit through a few direct inputs, as a crate reaches the libraries below it: for a unit's\ncost against its reach.",
+          "type": "string",
+          "const": "fan-in"
         }
       ]
     },
     "Unit": {
       "type": "object",
       "properties": {
-        "action": {
-          "$ref": "#/$defs/Action"
-        },
         "inputs": {
           "description": "units whose outputs must exist before this one runs. each names an earlier unit.",
           "type": "array",
@@ -90,8 +121,7 @@
       "additionalProperties": false,
       "required": [
         "name",
-        "inputs",
-        "action"
+        "inputs"
       ]
     }
   }

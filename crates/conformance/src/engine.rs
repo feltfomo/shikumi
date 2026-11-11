@@ -1,7 +1,8 @@
 //! the engine against a live daemon: both executors run the same actions and have to give the
-//! same bytes, confirmation turns an asserted output built only in its own family and only for
-//! the same bytes, a process the kernel won't let sandbox falls back to derivations that give the
-//! same bytes, and Ctrl-C leaves no process and no temporary root behind.
+//! same bytes, a derivation's builder sees the cores the engine told it, confirmation turns an
+//! asserted output built only in its own family and only for the same bytes, a process the kernel
+//! won't let sandbox falls back to derivations that give the same bytes, and Ctrl-C leaves no
+//! process and no temporary root behind.
 //!
 //! the owned sandbox binds its inputs from this machine's store, so its cases run on the socket and
 //! the CLI, whose daemon is this machine's, and not over `ssh-ng`.
@@ -15,13 +16,13 @@ use std::time::Duration;
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use shikumi_action::{Action, Family, Piece, Program, Template, Work};
+use shikumi_action::{Action, Family, OUTPUT, Piece, Program, Template, Work, output};
 use shikumi_bench::fixture::rust_workspace::{Percent, RustWorkspace, RustWorkspaceParams};
 use shikumi_derivation::{NarNode, References, StoreDir, StoreName, StorePath};
 use shikumi_engine::{Built, Choice, Config, Confirmation, Engine, Executor, Plan, Unit};
 use shikumi_state::Database;
 use shikumi_trace::Trace;
-use shikumi_transport::{SourceNar, StoreTransport};
+use shikumi_transport::{BuildTarget, SourceNar, StoreTransport};
 
 use crate::report::Report;
 use crate::{HarnessError, Salt};
@@ -148,10 +149,12 @@ pub(crate) fn engine_error(error: impl std::fmt::Display) -> HarnessError {
     HarnessError::Usage(format!("the engine: {error}"))
 }
 
-/// what a builder sees, written to its output: everything but `NIX_BUILD_CORES` and the owned
-/// sandbox's jobserver in `CARGO_MAKEFLAGS`, which are each executor's own to choose, `out`, whose
-/// path in an output would make it refer to itself, and the supplementary groups, which an
-/// unprivileged sandbox can't drop (see `shikumi_action::builder`).
+/// what a builder sees, written to its output: everything but `NIX_BUILD_CORES`, `CARGO_MAKEFLAGS`,
+/// `out` and the supplementary groups. both executors are told the same cores, but a derivation
+/// over `ssh-ng` isn't told any, and its daemon's own setting is checked on its own, by
+/// [`build_cores`]. the owned sandbox alone names its jobserver in `CARGO_MAKEFLAGS`. `out`'s path
+/// in an output would make it refer to itself, and an unprivileged sandbox can't drop its caller's
+/// groups (see `shikumi_action::builder`).
 const ENVIRONMENT: &str = "{ {bb} env | {bb} grep -v -e '^NIX_BUILD_CORES=' -e '^CARGO_MAKEFLAGS=' -e '^out=' | {bb} sort; {bb} id -u; {bb} id -g; {bb} id -un; {bb} id -gn; {bb} pwd; {bb} hostname; \
      {bb} cat /etc/passwd /etc/group /etc/hosts; {bb} ls -a /build; } > $out";
 
@@ -261,6 +264,9 @@ pub(crate) async fn engine<T: StoreTransport + Send + Sync + 'static>(
             slots: NonZeroUsize::new(4).expect("four isn't zero"),
             choice,
             queued: shikumi_engine::QUEUED,
+            // the VM's own Nix configuration, read as `shikumi build` reads it, so every
+            // implementation's command and its output are exercised here.
+            options: shikumi_transport::ClientOptions::read().await?,
             sessions: None,
         },
     )
@@ -276,14 +282,14 @@ pub(crate) struct Context<'a> {
     pub(crate) salt: &'a Salt,
     pub(crate) tools: &'a Tools,
     pub(crate) work_dir: &'a Path,
+    /// the `cores` the daemon's own configuration sets, which a build it's told nothing sees.
+    pub(crate) daemon_cores: Option<u32>,
 }
 
-/// every case, through `store`. `local` says the store is this machine's, which the owned sandbox
-/// needs.
+/// every case, through `store`. the owned sandbox's need a store that's this machine's.
 pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     store: Arc<T>,
     context: &Context<'_>,
-    local: bool,
     report: &mut Report,
 ) -> Result<(), HarnessError> {
     let Context {
@@ -292,6 +298,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         salt,
         tools,
         work_dir,
+        ..
     } = *context;
     let work = work_dir.join(format!("engine-{}", salt.as_str()));
     let krate = fixture_crate(store.as_ref(), dir, salt).await?;
@@ -308,7 +315,8 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
             dir.display(&produced.output),
         );
     }
-    if !local {
+    build_cores(&store, context, &work, report).await?;
+    if !store.local() {
         return Ok(());
     }
     let (owned, fallback) = engine(&store, &work.join("owned"), Choice::Edit).await?;
@@ -358,6 +366,90 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     interrupt_child(Choice::Edit, salt, work_dir, report).await?;
     interrupt_child(Choice::Derivations, salt, work_dir, report).await?;
     Ok(())
+}
+
+/// the `NIX_BUILD_CORES` a derivation's builder sees. built by the engine, it's the cores the
+/// engine told it, where the daemon builds on this machine, and the daemon's own `cores` over
+/// `ssh-ng`, where it's told nothing. a build told nothing right after, on the same store, sees the
+/// daemon's own again: a daemon that kept what the last build on it was told would show it here.
+async fn build_cores<T: StoreTransport + Send + Sync + 'static>(
+    store: &Arc<T>,
+    context: &Context<'_>,
+    work: &Path,
+    report: &mut Report,
+) -> Result<(), HarnessError> {
+    const CASE: &str = "build-cores";
+    let Context {
+        dir,
+        system,
+        salt,
+        tools,
+        daemon_cores,
+        ..
+    } = *context;
+    let Some(daemon_cores) = daemon_cores else {
+        return Ok(());
+    };
+    let cases = |name: &str| Cases {
+        units: vec![Unit {
+            name: format!("{name}-{}", salt.as_str()),
+            inputs: vec![],
+        }],
+        kinds: vec![Kind::Shell("echo $NIX_BUILD_CORES > $out".to_owned())],
+        family: opt0(),
+        system: system.to_owned(),
+        tools: tools.clone(),
+    };
+    let (engine, _) = engine(store, &work.join("cores"), Choice::Derivations).await?;
+    let built = engine
+        .build(Arc::new(cases("cores-told")), &Arc::new(Trace::start()))
+        .await
+        .map_err(engine_error)?;
+    let (check, expected) = if store.local() {
+        ("a derivation the engine built", engine.cores().get())
+    } else {
+        ("a derivation the engine built over ssh-ng", daemon_cores)
+    };
+    let seen = cores_seen(store.as_ref(), &built.units[0].output, &work.join("told")).await?;
+    report.push(CASE, check, expected.to_string(), seen);
+    drop(built);
+    let action = cases("cores-untold").make(0, &[], opt0())?;
+    let drv = action.derivation(dir).map_err(engine_error)?;
+    store.add_derivations(&[&drv]).await?;
+    let target = BuildTarget {
+        derivation: drv.path().clone(),
+        outputs: std::collections::BTreeSet::from([output().clone()]),
+    };
+    let untold = store
+        .build(std::slice::from_ref(&target), None)
+        .await?
+        .pop()
+        .and_then(|mut outputs| outputs.remove(OUTPUT))
+        .ok_or_else(|| engine_error("the daemon reported no output for a build told nothing"))?;
+    let seen = cores_seen(store.as_ref(), &untold, &work.join("untold")).await?;
+    report.push(
+        CASE,
+        "a derivation told nothing, after one the engine built",
+        daemon_cores.to_string(),
+        seen,
+    );
+    Ok(())
+}
+
+/// the line a `cores` case's output holds, read through `store` and unpacked at `at`.
+async fn cores_seen<T: StoreTransport>(
+    store: &T,
+    path: &StorePath,
+    at: &Path,
+) -> Result<String, HarnessError> {
+    let info = store.query_path_info(std::slice::from_ref(path)).await?;
+    let mut nar = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut store.read_nar(&info[0]), &mut nar)
+        .await
+        .map_err(engine_error)?;
+    shikumi_derivation::restore(&mut std::io::Cursor::new(nar), at).map_err(engine_error)?;
+    let read = std::fs::read_to_string(at).map_err(engine_error)?;
+    Ok(read.trim().to_owned())
 }
 
 /// confirmation of what the owned sandbox asserted: the same bytes in the same family confirm,

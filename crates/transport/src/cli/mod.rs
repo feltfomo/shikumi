@@ -7,7 +7,7 @@
 mod derivation_json;
 mod hold;
 mod implementation;
-mod process;
+pub(crate) mod process;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroUsize;
@@ -21,7 +21,8 @@ use crate::binary_cache::{CacheEntry, Durability, FileCache};
 use crate::jobs::{run_all, run_graph};
 use crate::nar::{Lazy, Verified};
 use crate::{
-    BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, TransportError, Trust,
+    BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, Told, TransportError,
+    Trust,
 };
 
 pub use self::hold::CliHold;
@@ -122,6 +123,12 @@ impl CliStore {
 
 impl StoreTransport for CliStore {
     type Hold = CliHold;
+
+    // the CLI's store is the one its `nix-store` reaches from this machine, as its roots, links
+    // made here, already take it to be.
+    fn local(&self) -> bool {
+        true
+    }
 
     async fn trust(&self) -> Result<Trust, TransportError> {
         let args = self.nix_args(["store", "ping", "--json"]);
@@ -224,6 +231,7 @@ impl StoreTransport for CliStore {
     async fn build(
         &self,
         targets: &[BuildTarget],
+        told: Option<Told>,
     ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
         // `drv!output` makes `nix-store --realise` print exactly one line per argument, in
         // argument order, on every implementation, which is what lets the lines be matched back.
@@ -241,7 +249,19 @@ impl StoreTransport for CliStore {
         let jobs = batches
             .iter()
             .map(|batch| {
+                // the common options every implementation's `nix-store` takes; each invocation
+                // builds its batch at once, as the worker transport's request does. `nix-store` is
+                // itself the client, so it tells the daemon its own configuration for the rest.
+                let told = told.map(|told| {
+                    [
+                        "--cores".to_owned(),
+                        told.cores.to_string(),
+                        "--max-jobs".to_owned(),
+                        batch.len().to_string(),
+                    ]
+                });
                 let args: Vec<String> = std::iter::once("--realise".to_owned())
+                    .chain(told.into_iter().flatten())
                     .chain(batch.iter().map(|(_, _, arg)| arg.clone()))
                     .collect();
                 async move { run("nix-store", &args, None).await }

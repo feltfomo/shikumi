@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufWriter, Write};
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -74,6 +74,8 @@ enum Generate {
         shape: Shape,
         #[arg(long)]
         units: NonZeroU32,
+        #[arg(help = "How long each unit's output is; empty without it", long)]
+        output_bytes: Option<NonZeroU64>,
         #[arg(help = "File to write the unit graph to", long)]
         out: PathBuf,
     },
@@ -276,6 +278,8 @@ struct OverheadArgs {
     shape: Shape,
     #[arg(long)]
     units: NonZeroU32,
+    #[arg(help = "How long each unit's output is; empty without it", long)]
+    output_bytes: Option<NonZeroU64>,
     #[arg(
         help = "The executor, as a trace names it",
         long,
@@ -437,8 +441,13 @@ fn run(command: Command) -> Result<(), String> {
             println!("{}", tree.digest());
             Ok(())
         }
-        Command::Generate(Generate::Overhead { shape, units, out }) => {
-            let graph = UnitGraph::generate(shape, units);
+        Command::Generate(Generate::Overhead {
+            shape,
+            units,
+            output_bytes,
+            out,
+        }) => {
+            let graph = UnitGraph::generate(shape, units, output_bytes);
             fs::write(&out, graph.to_canonical_json())
                 .map_err(|e| format!("writing {}: {e}", out.display()))?;
             println!("{}", graph.digest());
@@ -581,6 +590,7 @@ fn overhead(args: OverheadArgs) -> Result<(), String> {
     let overhead = shikumi_bench::overhead::Overhead {
         shape: args.shape,
         units: args.units,
+        output_bytes: args.output_bytes,
         executor: args.executor,
         iterations: args.iterations,
         machine: measure::machine(name).map_err(|e| format!("describing this machine: {e}"))?,

@@ -459,9 +459,11 @@ every Rust unit, so it's built from its own files and libc alone, and a change e
 leaves every unit's identity as it was.
 
 - **Command.** `shikumi build` is `shikumi_rust::cli`: it limits the data-parallel pool before
-  anything uses it, runs the process's one current-thread runtime, connects to the local daemon,
-  plans, builds through the engine and roots what it built in the workspace's next generation before
-  the build's hold goes. Its trace runs from the command's start, so connecting, scanning and adding
+  anything uses it, runs the process's one current-thread runtime, connects to the local daemon
+  while it asks Cargo for the graph and reads the client's Nix configuration, since none needs
+  another, then adds the sources, builds
+  through the engine and roots what it built in the workspace's next generation before the build's
+  hold goes. Its trace runs from the command's start, so connecting, scanning and adding
   sources, and rooting are spans beside the units'; asking Cargo for the graph is the trace's
   uncovered time. The toolchain is a directory of links to store paths, one per name in
   `TOOLCHAIN_LINKS`, which the flake's `rust-toolchain` package makes and the `shikumi` package names.
@@ -849,10 +851,15 @@ action index keys on.
 in `crates/sandbox/`, and the scheduler, both executors and confirmation `shikumi-engine` in
 `crates/engine/`. An owned unit's dependents bind its output from where it was written while an adder
 beside the schedule records it and adds it to the store, so no unit waits for the store or the
-database's commit. A run's directory goes once its output is in the store and no running unit binds
-it, so a build's disk holds what its units in flight need. Each path's references are asked of the
-store once, by whichever unit needs them first, and kept; a unit's closure is walked over them from
-its inputs when it starts, with units walking side by side. Every build can record a
+database's commit. An output is hashed and scanned for references as it streams from its run
+directory through a buffer, and streamed from there again to the store, so no output is ever whole
+in memory. A run's directory goes once its output is in the store and every unit that reads it
+directly has started and let it go. The build's room for waiting outputs bounds the outputs not yet
+in the store, beside one written output per slot whose unit waits for room. It doesn't bound the
+directories kept after their outputs are in the store for readers that haven't started, so a wide
+fan-in keeps one for every output whose readers it hasn't finished. Each path's references are asked
+of the store once, by whichever unit needs them first, and kept; a unit's closure is walked over
+them from its inputs when it starts, with units walking side by side. Every build can record a
 [trace](#contracts) of where its time went.
 
 **Fused pairs.** A backend can pair a metadata unit with its codegen unit when the codegen unit's
@@ -869,9 +876,26 @@ per unit always runs the two apart, and an asserted metadata output is confirmed
 **One jobserver.** The owned sandbox's programs and their threads share one pool of tokens, a token
 per core, as Cargo and its rustc processes share theirs. Each program takes a token before it starts
 and rustc takes one for each codegen thread beyond its own. The pool is a named FIFO, GNU make's
-`fifo:` jobserver, bound into every run and named in `CARGO_MAKEFLAGS`. A daemon's builder isn't
-given it, and the Rust builder makes one from `NIX_BUILD_CORES` there instead, so a derivation's
-threads stay within the daemon's `cores`.
+`fifo:` jobserver, bound into every run and named in `CARGO_MAKEFLAGS`. It's the engine's: builds
+and confirmations running on it at once share one pool, which goes once none of them holds it, so a
+token a killed program took with it is lost only to the work that ran beside that program.
+
+A daemon's builder isn't given the pool, and the Rust builder makes one from `NIX_BUILD_CORES`
+there instead. The engine tells a daemon on this machine what that says with each build, the
+machine's cores split over the engine's slots as the owned sandbox splits them, and at least one,
+through the worker protocol's `SetOptions` or the CLI's `--cores`. The daemon puts it in the
+builder's environment and never in the derivation, so nothing machine-specific reaches a
+derivation's hash. A confirmation takes a build slot as a unit does and, on an engine with the owned
+sandbox, a token for each core its derivation is told, so whatever one engine runs side by side
+stays within the machine's cores, whichever executor runs it. A daemon left at `cores = 0`, which
+hands every build the whole machine, sees the same bound. More slots than cores are the one way past
+it: each unit is still told one core.
+
+`SetOptions` sets every field it carries, with nothing that keeps the daemon's own value, so its
+other fields are what the client's Nix configuration says, read through the host's `nix` as Nix's
+own client sends them. A daemon reached over `ssh-ng` builds on its own machine, whose cores this
+machine's count says nothing about, so its builds are told nothing, and its own `cores` and every
+other setting decide.
 
 The choice rests on the overhead fixture's numbers. The owned sandbox adds 0.64 to 0.90 ms per unit and
 1.2 to 1.8 ms per graph level, against 33 to 75 ms per level for one derivation per unit. The rest of
@@ -1073,10 +1097,10 @@ Its lifetime rules, each with a test that drives it:
 | Serialized declarations `shikumi.declarations` | JSON with a schema, `declarations.schema.json` version 1.0 | declaration layer | the checker |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 2.0 | core | benchmarks, profiling tools |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 3.0 | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 4.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
-| Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 2.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 5.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
+| Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 3.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement |
 
 A contract changes only through a reviewed design change, by a version bump its schema records. Seven
 contracts are current: the two benchmark contracts, with their schemas in `bench/schema/`; the build

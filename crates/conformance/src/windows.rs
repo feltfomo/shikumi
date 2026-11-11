@@ -95,6 +95,10 @@ impl<T: StoreTransport + Send + Sync + 'static> StoreTransport for Collecting<T>
         self.inner.trust()
     }
 
+    fn local(&self) -> bool {
+        self.inner.local()
+    }
+
     async fn add_derivations(
         &self,
         derivations: &[&StoreDerivation],
@@ -114,8 +118,9 @@ impl<T: StoreTransport + Send + Sync + 'static> StoreTransport for Collecting<T>
     async fn build(
         &self,
         targets: &[BuildTarget],
+        told: Option<shikumi_transport::Told>,
     ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
-        let built = self.inner.build(targets).await?;
+        let built = self.inner.build(targets, told).await?;
         let outputs: Vec<StorePath> = built
             .iter()
             .flat_map(|outputs| outputs.values().cloned())
@@ -209,6 +214,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         salt,
         tools,
         work_dir,
+        ..
     } = *context;
     let missing = dir.parse(&format!(
         "{}/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-missing-{}",

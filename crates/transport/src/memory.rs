@@ -17,7 +17,8 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, OnceCell};
 
 use crate::{
-    BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, TransportError, Trust,
+    BuildTarget, ClientOptions, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, Told,
+    TransportError, Trust,
 };
 
 #[derive(Debug, Default)]
@@ -35,6 +36,10 @@ pub struct MemoryStore {
     hooks: Mutex<HashMap<Operation, Hook>>,
     /// the derivations added so far, which a build reads its outputs from.
     derivations: Mutex<BTreeMap<StorePath, StoreDerivation>>,
+    /// what each build was told, as a daemon would apply it.
+    told: Mutex<BTreeSet<Option<Told>>>,
+    /// set by [`MemoryStore::elsewhere`].
+    elsewhere: AtomicBool,
 }
 
 /// an operation a test can count, slow down or stop part way, so it can force the interleaving it
@@ -145,6 +150,39 @@ impl MemoryStore {
             .lock()
             .expect("the store's lock is never poisoned")
             .len()
+    }
+
+    /// what an engine over a store held in memory tells its builds beside their cores: there's no
+    /// Nix configuration to read, so these are Nix's defaults.
+    pub const OPTIONS: ClientOptions = ClientOptions {
+        keep_failed: false,
+        keep_going: false,
+        fallback: false,
+        max_silent_time: 0,
+        substitute: true,
+    };
+
+    /// makes the store answer as a daemon on another machine does, one reached over `ssh-ng`.
+    pub fn elsewhere(&self) {
+        self.elsewhere.store(true, Ordering::Relaxed);
+    }
+
+    /// what builds were told, each once.
+    pub fn told(&self) -> BTreeSet<Option<Told>> {
+        self.told
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .clone()
+    }
+
+    /// the paths of every derivation added so far.
+    pub fn derivation_paths(&self) -> BTreeSet<StorePath> {
+        self.derivations
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// how many times `operation` has been called.
@@ -306,6 +344,10 @@ impl StoreTransport for MemoryStore {
         Ok(Trust::Untrusted)
     }
 
+    fn local(&self) -> bool {
+        !self.elsewhere.load(Ordering::Relaxed)
+    }
+
     async fn add_derivations(
         &self,
         derivations: &[&StoreDerivation],
@@ -374,8 +416,13 @@ impl StoreTransport for MemoryStore {
     async fn build(
         &self,
         targets: &[BuildTarget],
+        told: Option<Told>,
     ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
         self.called(Operation::Build).await;
+        self.told
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .insert(told);
         let mut built = Vec::with_capacity(targets.len());
         for target in targets {
             // a daemon builds a derivation only while its `.drv` is valid, so one collected since

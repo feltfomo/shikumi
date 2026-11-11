@@ -23,8 +23,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use super::wire::{
     Decoder, Encoder, MAGIC_ACCESS_DENIED, MAGIC_CLIENT, MAGIC_DAEMON, MINIMUM_MINOR,
     OFFERED_MINOR, RESULT_BUILD_LOG_LINE, STDERR_ERROR, STDERR_LAST, STDERR_NEXT, STDERR_READ,
-    STDERR_RESULT, STDERR_START_ACTIVITY, STDERR_STOP_ACTIVITY, STDERR_WRITE, version_word,
+    STDERR_RESULT, STDERR_START_ACTIVITY, STDERR_STOP_ACTIVITY, STDERR_WRITE, op, version_word,
 };
+use crate::options::{SetOptions, Told};
 use crate::{TransportError, Trust};
 
 /// how many of the daemon's last log lines an error carries.
@@ -220,6 +221,9 @@ pub(crate) struct Connection {
     /// the ssh process for an `ssh-ng` connection. it's killed if the connection is dropped.
     child: Option<Child>,
     pub(crate) minor: u8,
+    /// what this connection last told its daemon, which keeps it for the connection's daemon
+    /// process until it's told otherwise.
+    pub(crate) told: Option<SetOptions>,
 }
 
 impl fmt::Debug for Connection {
@@ -292,10 +296,28 @@ impl Connection {
             },
             child,
             minor: 0,
+            told: None,
         };
         let hello = connection.handshake().await?;
         connection.minor = hello.minor;
         Ok((connection, hello))
+    }
+
+    /// tells the daemon what a request building `jobs` targets at once is told, unless it was last
+    /// told the same, see [`SetOptions`].
+    pub(crate) async fn build_with(&mut self, told: Told, jobs: u64) -> Result<(), TransportError> {
+        let options = SetOptions::of(told, jobs);
+        if self.told == Some(options) {
+            return Ok(());
+        }
+        self.writer.message.u64(op::SET_OPTIONS);
+        for word in options.words() {
+            self.writer.message.u64(word);
+        }
+        self.writer.flush().await?;
+        self.reader.finish_work("set options").await?;
+        self.told = Some(options);
+        Ok(())
     }
 
     /// the version exchange and the daemon's account of itself, as `BasicClientConnection`'s

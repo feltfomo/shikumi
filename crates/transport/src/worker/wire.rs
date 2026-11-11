@@ -45,6 +45,7 @@ pub(crate) const RESULT_BUILD_LOG_LINE: u64 = 101;
 pub(crate) mod op {
     pub(crate) const ADD_TEMP_ROOT: u64 = 11;
     pub(crate) const ADD_INDIRECT_ROOT: u64 = 12;
+    pub(crate) const SET_OPTIONS: u64 = 19;
     pub(crate) const QUERY_ALL_VALID_PATHS: u64 = 23;
     pub(crate) const QUERY_PATH_INFO: u64 = 26;
     pub(crate) const QUERY_VALID_PATHS: u64 = 31;

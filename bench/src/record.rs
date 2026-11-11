@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use schemars::{JsonSchema, Schema};
@@ -18,10 +18,10 @@ use shikumi_contract::{ContractError, Identifier, Sha256, Text, Trust, contract_
 pub use shikumi_rust::Selection;
 
 use crate::fixture::overhead::{Shape, UnitGraph};
-use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams, Tracking};
+use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 use crate::steps::{Bucket, Step};
 
-contract_version!(RecordVersion, 4, 0);
+contract_version!(RecordVersion, 5, 0);
 
 /// one measured build whose buckets, outcome and fixture agree with each other. it holds the
 /// record as written, checked, so writing it out never regenerates or re-checks anything.
@@ -414,6 +414,17 @@ impl Mechanism {
         // every unit found in the index under the build's one hold: nothing runs or is queried
         // apart from it.
         const BACKEND_NO_OP: &[Step] = &[State, Connect, SourceScan, Hold, DrvSynthesis, Rooting];
+        // the same after an edit to a file no unit read: the changed source is added, and every
+        // unit is found by what it read.
+        const BACKEND_UNREAD: &[Step] = &[
+            State,
+            Connect,
+            SourceScan,
+            SourceAdd,
+            Hold,
+            DrvSynthesis,
+            Rooting,
+        ];
         // the engine's: its action index read, its build's hold, and each unit's derivation.
         const DAEMON_DO_NOTHING: &[Step] = &[
             Connect,
@@ -445,6 +456,10 @@ impl Mechanism {
                 None
             }
             (Self::DerivationPerUnit | Self::OwnedSandbox, K::RustNoOp) => Some(BACKEND_NO_OP),
+            (
+                Self::DerivationPerUnit | Self::OwnedSandbox,
+                K::RustBuild(Some(Edit::IdenticalOutput)),
+            ) => Some(BACKEND_UNREAD),
             (Self::DerivationPerUnit, K::RustBuild(_)) => Some(BACKEND_DERIVATIONS),
             (Self::DerivationPerUnit, K::DoNothing(_)) => Some(DAEMON_DO_NOTHING),
             (Self::DerivationPerUnit, K::Substitution) => {
@@ -459,14 +474,6 @@ impl Mechanism {
             (Self::Store, K::RustBuild(_) | K::RustNoOp | K::DoNothing(_) | K::Substitution) => {
                 None
             }
-        }
-    }
-
-    /// what makes one of its units rebuild.
-    fn tracking(self) -> Tracking {
-        match self {
-            Self::Cargo => Tracking::ReadFiles,
-            Self::DerivationPerUnit | Self::OwnedSandbox | Self::Store => Tracking::UnitOutputs,
         }
     }
 }
@@ -516,6 +523,9 @@ pub enum Fixture {
     Overhead {
         shape: Shape,
         units: NonZeroU32,
+        /// how long every unit's output is; null for an empty one.
+        #[serde(deserialize_with = "Option::deserialize")]
+        output_bytes: Option<NonZeroU64>,
         /// the digest of the unit graph's canonical JSON.
         digest: Sha256,
     },
@@ -548,8 +558,8 @@ impl FixtureModel {
             .digest
             .get_or_init(|| match (&self.workspace, &self.key) {
                 (Some(workspace), _) => workspace.render().digest(),
-                (None, FixtureKey::Overhead(shape, units)) => {
-                    UnitGraph::generate(*shape, *units).digest()
+                (None, FixtureKey::Overhead(shape, units, output_bytes)) => {
+                    UnitGraph::generate(*shape, *units, *output_bytes).digest()
                 }
                 (None, FixtureKey::RustWorkspace(..)) => {
                     unreachable!("a workspace's model holds its workspace")
@@ -566,7 +576,7 @@ static MODELS: LazyLock<Mutex<HashMap<FixtureKey, Arc<FixtureModel>>>> =
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum FixtureKey {
     RustWorkspace(u64, RustWorkspaceParams),
-    Overhead(Shape, NonZeroU32),
+    Overhead(Shape, NonZeroU32, Option<NonZeroU64>),
 }
 
 impl Fixture {
@@ -627,7 +637,12 @@ impl Fixture {
             Self::RustWorkspace {
                 seed, parameters, ..
             } => FixtureKey::RustWorkspace(*seed, parameters.clone()),
-            Self::Overhead { shape, units, .. } => FixtureKey::Overhead(*shape, *units),
+            Self::Overhead {
+                shape,
+                units,
+                output_bytes,
+                ..
+            } => FixtureKey::Overhead(*shape, *units, *output_bytes),
         }
     }
 
@@ -657,6 +672,10 @@ pub enum Scenario {
     /// a chain of do-nothing units, every one built in turn: the latency an executor adds per
     /// level of depth.
     LatencyFloor,
+    /// a fan-in graph of do-nothing units, each reaching every earlier unit and declaring them all
+    /// as its inputs, as a crate does the libraries it reaches, every one built: what an executor
+    /// adds per unit as its reach grows.
+    ReachOverhead,
     /// fetching every unit's sources and outputs, through their root manifest, from a local
     /// binary cache into a store that has none of them.
     Substitution,
@@ -685,7 +704,24 @@ enum Kind {
     Registration,
 }
 
+/// which scenario measures a do-nothing graph of which shape: the one definition both directions
+/// read, so a shape added without its scenario fails a test.
+const DO_NOTHING: [(Shape, Scenario); 3] = [
+    (Shape::Wide, Scenario::UnitOverhead),
+    (Shape::Chain, Scenario::LatencyFloor),
+    (Shape::FanIn, Scenario::ReachOverhead),
+];
+
 impl Scenario {
+    /// the scenario a build of every unit of a do-nothing graph of `shape` measures.
+    pub fn do_nothing(shape: Shape) -> Self {
+        DO_NOTHING
+            .iter()
+            .find(|(of, _)| *of == shape)
+            .map(|(_, scenario)| *scenario)
+            .expect("every shape has its scenario, which a test holds")
+    }
+
     fn kind(self) -> Kind {
         match self {
             Self::Cold => Kind::RustBuild(None),
@@ -693,8 +729,13 @@ impl Scenario {
             Self::OneFunctionEdit => Kind::RustBuild(Some(Edit::OneFunction)),
             Self::PublicSignatureEdit => Kind::RustBuild(Some(Edit::PublicSignature)),
             Self::IdenticalOutputEdit => Kind::RustBuild(Some(Edit::IdenticalOutput)),
-            Self::UnitOverhead => Kind::DoNothing(Shape::Wide),
-            Self::LatencyFloor => Kind::DoNothing(Shape::Chain),
+            Self::UnitOverhead | Self::LatencyFloor | Self::ReachOverhead => Kind::DoNothing(
+                DO_NOTHING
+                    .iter()
+                    .find(|(_, scenario)| *scenario == self)
+                    .map(|(shape, _)| *shape)
+                    .expect("a do-nothing scenario has its shape in the table"),
+            ),
             Self::Substitution => Kind::Substitution,
             Self::GarbageCollection | Self::CandidateDeletion => Kind::Collection,
             Self::PathRegistration => Kind::Registration,
@@ -746,16 +787,11 @@ impl Scenario {
 
     /// how many units a build in this scenario must compile, by the fixture's model; `None` when
     /// the scenario isn't a build.
-    pub fn expected_built(self, mechanism: Mechanism, model: &FixtureModel) -> Option<u32> {
+    pub fn expected_built(self, model: &FixtureModel) -> Option<u32> {
         match self.kind() {
             Kind::RustBuild(None) | Kind::DoNothing(_) => Some(model.graph.units),
             Kind::RustNoOp => Some(0),
-            Kind::RustBuild(Some(edit)) => Some(
-                model
-                    .workspace
-                    .as_ref()?
-                    .units_rebuilt_by(edit, mechanism.tracking()),
-            ),
+            Kind::RustBuild(Some(edit)) => Some(model.workspace.as_ref()?.units_rebuilt_by(edit)),
             Kind::Substitution | Kind::Collection | Kind::Registration => None,
         }
     }
@@ -777,10 +813,8 @@ pub enum Outcome {
         source_bytes_sent: u64,
         /// NAR bytes of unit outputs sent to the store, by re-addressing or adding them.
         output_bytes_sent: u64,
-        /// the identity of every unit's output after the build, against a reference; null where
-        /// no reference exists, as for Cargo, whose outputs no other candidate produces.
-        #[serde(deserialize_with = "Option::deserialize")]
-        identity: Option<Identity>,
+        /// what every unit's output after the build is held to.
+        identity: Identity,
         /// what an executor's incremental units started from; null when its units compile
         /// without incremental state, and for Cargo, whose session is its own target directory.
         #[serde(deserialize_with = "Option::deserialize")]
@@ -803,10 +837,8 @@ pub enum Outcome {
         /// for a candidate deletion, the rooted paths it was named as candidates that are still
         /// valid after it, which is every one of them: a still-rooted candidate is skipped, not
         /// an error. its `deleted` and `expected_deleted` count the unrooted unit paths it was
-        /// named. a full collection names nothing, so it leaves this out; records written before
-        /// the field existed don't have it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[schemars(extend("default" = null))]
+        /// named. null for a full collection, which names nothing.
+        #[serde(deserialize_with = "Option::deserialize")]
         kept_named: Option<u32>,
     },
     Registration {
@@ -828,13 +860,18 @@ pub struct Warm {
     pub reused: u32,
 }
 
-/// a digest over each unit's name and output NAR hash, in unit order, beside the digest a
-/// reference build of the same fixture state gave.
+/// what a build's outputs are held to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Identity {
-    pub outputs: Sha256,
-    pub reference: Sha256,
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Identity {
+    /// a digest over each unit's name and output NAR hash, in unit order, beside the digest a
+    /// build of the same fixture state from an empty start gave, which it has to equal.
+    Compared { outputs: Sha256, reference: Sha256 },
+    /// some built units started from an earlier build's session, so their outputs are asserted
+    /// and differ from an empty start's by design: there's nothing they have to equal.
+    Seeded,
+    /// no other candidate produces these outputs, as with Cargo's.
+    Unreferenced,
 }
 
 impl Outcome {
@@ -852,7 +889,7 @@ impl Outcome {
                 identity,
                 warm,
             } => {
-                let Some(expected) = scenario.expected_built(raw.candidate.mechanism, model) else {
+                let Some(expected) = scenario.expected_built(model) else {
                     return fail("its outcome is of another kind".to_owned());
                 };
                 if *expected_built != expected {
@@ -868,12 +905,11 @@ impl Outcome {
                         "{built} built and {skipped} skipped don't make the fixture's {units} units"
                     ));
                 }
-                if let Some(identity) = identity
-                    && identity.outputs != identity.reference
+                if let Identity::Compared { outputs, reference } = identity
+                    && outputs != reference
                 {
                     return fail(format!(
-                        "its outputs digest {} differs from the reference {}",
-                        identity.outputs, identity.reference
+                        "its outputs digest {outputs} differs from the reference {reference}"
                     ));
                 }
                 let mechanism = raw.candidate.mechanism;
@@ -900,22 +936,39 @@ impl Outcome {
                     ));
                 }
                 if !executor {
-                    return match warm {
-                        None => Ok(()),
-                        Some(_) => fail(
+                    return match (warm, identity) {
+                        (Some(_), _) => fail(
                             "Cargo's session is its target directory, not warm state".to_owned(),
+                        ),
+                        (None, Identity::Unreferenced) => Ok(()),
+                        (None, _) => fail(
+                            "Cargo's outputs have no reference, so they're unreferenced".to_owned(),
                         ),
                     };
                 }
-                // the backend's units compile without incremental state, which the row's context
-                // already holds it to, so they carry no warm state either.
-                if warm.is_some() {
-                    return fail("a row without incremental units has warm state".to_owned());
+                // an executor's incremental units say what they started from, and only they do.
+                if warm.is_some() != (raw.incremental == Some(true)) {
+                    return fail(
+                        "it has warm state exactly when its units are incremental".to_owned(),
+                    );
                 }
-                // an executor's outputs always have a reference, so a missing identity is a
-                // check that was skipped.
-                if identity.is_none() {
-                    return fail("it has no output identity".to_owned());
+                // an executor's outputs are held to a build from an empty start unless a unit was
+                // seeded, which is the one reason they can't be: a skipped check isn't a reason.
+                let seeded = warm.is_some_and(|warm| warm.seeded > 0);
+                match (seeded, identity) {
+                    (true, Identity::Seeded) | (false, Identity::Compared { .. }) => {}
+                    (true, _) => {
+                        return fail(
+                            "its units were seeded, so its identity says so rather than compare"
+                                .to_owned(),
+                        );
+                    }
+                    (false, _) => {
+                        return fail(
+                            "no unit was seeded, so its outputs are compared with a reference"
+                                .to_owned(),
+                        );
+                    }
                 }
                 // a mechanism that adds sources changed one in every Rust build, cold or edited.
                 let adds_sources = mechanism
@@ -1051,11 +1104,6 @@ fn check_context(raw: &RawRecord) -> Result<(), ContractError> {
             }
             if raw.incremental.is_some() != raw.scenario.compiles() {
                 return fail("says whether its units are incremental exactly when it compiles");
-            }
-            if raw.incremental == Some(true) {
-                return fail(
-                    "says its units are incremental, and the backend's compile without incremental state",
-                );
             }
         }
         Mechanism::Store => {
@@ -1236,7 +1284,7 @@ mod tests {
     fn valid() -> Value {
         let digest = workspace().render().digest().to_string();
         json!({
-            "schema_version": { "major": 4, "minor": 0 },
+            "schema_version": { "major": 5, "minor": 0 },
             "started_at_unix_ms": 1_790_000_000_000u64,
             "machine": {
                 "name": "bench-host",
@@ -1276,7 +1324,7 @@ mod tests {
                 "expected_built": 1,
                 "source_bytes_sent": 0,
                 "output_bytes_sent": 0,
-                "identity": null,
+                "identity": { "kind": "unreferenced" },
                 "warm": null
             },
             "store_valid_paths": null
@@ -1331,6 +1379,7 @@ mod tests {
             "kind": "overhead",
             "shape": "chain",
             "units": 12,
+            "output_bytes": null,
             "digest": "0".repeat(64)
         });
         value["scenario"] = json!("latency-floor");
@@ -1347,7 +1396,7 @@ mod tests {
             "expected_built": 12,
             "source_bytes_sent": 0,
             "output_bytes_sent": 1_200,
-            "identity": { "outputs": "1".repeat(64), "reference": "1".repeat(64) },
+            "identity": { "kind": "compared", "outputs": "1".repeat(64), "reference": "1".repeat(64) },
             "warm": null
         });
         value
@@ -1373,7 +1422,7 @@ mod tests {
         rejects_from(valid(), mutate, expected);
     }
 
-    /// a full collection's record as the GC campaign wrote them, before `kept_named` existed.
+    /// a full collection's record, which names no candidates.
     fn collection() -> Value {
         let mut value = with_nix();
         value["candidate"] = json!({
@@ -1386,6 +1435,7 @@ mod tests {
             "kind": "overhead",
             "shape": "wide",
             "units": 20000,
+            "output_bytes": null,
             "digest": "0".repeat(64)
         });
         value["scenario"] = json!("garbage-collection");
@@ -1398,7 +1448,8 @@ mod tests {
             "kept": 12500,
             "expected_kept": 12500,
             "deleted": 7500,
-            "expected_deleted": 7500
+            "expected_deleted": 7500,
+            "kept_named": null
         });
         value["store_valid_paths"] = json!(20711);
         value
@@ -1412,10 +1463,8 @@ mod tests {
         value
     }
 
-    // the field is additive: every record the GC campaign wrote, which has no kept_named, still
-    // validates and round-trips without gaining one.
     #[test]
-    fn a_collection_record_from_before_kept_named_still_validates() {
+    fn a_full_collection_names_no_candidates() {
         let value = collection();
         let record = parse(&value).unwrap();
         let line = record.to_json_line();
@@ -1442,9 +1491,7 @@ mod tests {
 
         rejects_from(
             candidate_deletion(),
-            |v| {
-                v["outcome"].as_object_mut().unwrap().remove("kept_named");
-            },
+            |v| v["outcome"]["kept_named"] = json!(null),
             "without kept_named",
         );
         rejects_from(
@@ -1509,9 +1556,15 @@ mod tests {
             "predates the identity fields",
         );
         rejects(|v| v["schema_version"] = json!(4), "is a bare number");
+        // a version 4 record held executor rows to a model of rebuilds the product left behind,
+        // and the one reader is 5.0's.
         rejects(
-            |v| v["schema_version"] = json!({ "major": 4, "minor": 1 }),
-            "not the supported version 4.0",
+            |v| v["schema_version"] = json!({ "major": 4, "minor": 0 }),
+            "not the supported version 5.0",
+        );
+        rejects(
+            |v| v["schema_version"] = json!({ "major": 5, "minor": 1 }),
+            "not the supported version 5.0",
         );
     }
 
@@ -1572,7 +1625,7 @@ mod tests {
         rejects(|v| v["wall_time_s"] = json!(1.5), "unknown field");
         rejects(
             |v| v["schema_version"] = json!(1),
-            r#"written {"major": 4, "minor": 0}"#,
+            r#"written {"major": 5, "minor": 0}"#,
         );
         rejects(|v| v["scenario"] = json!("warm"), "unknown variant");
         rejects(
@@ -1694,12 +1747,12 @@ mod tests {
         cutoff["selection"] = json!("default");
         cutoff["buckets"] = required(Mechanism::OwnedSandbox, Scenario::IdenticalOutputEdit);
         cutoff["incremental"] = json!(false);
-        bucket_of(&mut cutoff, Step::Compile)["count"] = json!(1);
-        cutoff["outcome"]["built"] = json!(1);
-        cutoff["outcome"]["skipped"] = json!(3);
-        cutoff["outcome"]["expected_built"] = json!(1);
+        cutoff["outcome"]["built"] = json!(0);
+        cutoff["outcome"]["skipped"] = json!(4);
+        cutoff["outcome"]["expected_built"] = json!(0);
         cutoff["outcome"]["output_bytes_sent"] = json!(0);
-        // the edited file is in the crate's directory, so its source is sent again.
+        // the edited file is in the crate's package, so its source is sent again, and no unit read
+        // it, so nothing compiles.
         cutoff["outcome"]["source_bytes_sent"] = json!(100);
         parse(&cutoff).unwrap();
         rejects_from(
@@ -1735,8 +1788,13 @@ mod tests {
         let latency = with_nix();
         rejects_from(
             latency.clone(),
+            |v| v["outcome"]["identity"] = json!({ "kind": "unreferenced" }),
+            "compared with a reference",
+        );
+        rejects_from(
+            latency.clone(),
             |v| v["outcome"]["identity"] = json!(null),
-            "no output identity",
+            "invalid type",
         );
         rejects_from(
             latency.clone(),
@@ -1796,7 +1854,7 @@ mod tests {
             "expected_built": 4,
             "source_bytes_sent": 100,
             "output_bytes_sent": 1_200,
-            "identity": { "outputs": "1".repeat(64), "reference": "1".repeat(64) },
+            "identity": { "kind": "compared", "outputs": "1".repeat(64), "reference": "1".repeat(64) },
             "warm": null
         });
         value
@@ -1895,15 +1953,36 @@ mod tests {
         }
     }
 
-    // the backend's units compile without incremental state, so a row that says otherwise
-    // describes an executor that doesn't exist.
+    // an executor's incremental units say what they started from, and a seeded one can't be held
+    // to a build from an empty start, so it says why rather than compare: a row that skipped
+    // either is refused.
     #[test]
-    fn an_executor_s_rust_build_has_no_incremental_units() {
+    fn an_executor_s_incremental_row_says_what_it_started_from() {
+        let mut cold = owned_row();
+        cold["incremental"] = json!(true);
+        cold["outcome"]["warm"] = json!({ "seeded": 0, "work_products": 8, "reused": 0 });
+        parse(&cold).unwrap();
+        rejects_from(
+            cold.clone(),
+            |v| v["outcome"]["warm"] = json!(null),
+            "warm state exactly when its units are incremental",
+        );
         rejects_from(
             owned_row(),
-            |v| v["incremental"] = json!(true),
-            "without incremental state",
+            |v| v["outcome"]["warm"] = json!({ "seeded": 0, "work_products": 8, "reused": 0 }),
+            "warm state exactly when its units are incremental",
         );
+        rejects_from(
+            cold.clone(),
+            |v| v["outcome"]["identity"] = json!({ "kind": "seeded" }),
+            "compared with a reference",
+        );
+        let mut seeded = cold;
+        seeded["outcome"]["warm"] = json!({ "seeded": 4, "work_products": 8, "reused": 6 });
+        // a comparison that happens to match is still not what a seeded row can claim.
+        rejects_from(seeded.clone(), |_| {}, "its units were seeded");
+        seeded["outcome"]["identity"] = json!({ "kind": "seeded" });
+        parse(&seeded).unwrap();
         rejects_from(
             derivations_row(),
             |v| v["mechanism"] = json!("batched-derivations"),
@@ -1979,6 +2058,17 @@ mod tests {
         }
     }
 
+    // each shape is measured by one scenario and each such scenario names one shape, so a shape
+    // added without its scenario, or a scenario pointing at another's shape, fails here.
+    #[test]
+    fn every_shape_round_trips_through_its_scenario() {
+        use clap::ValueEnum;
+        for shape in Shape::value_variants() {
+            let scenario = Scenario::do_nothing(*shape);
+            assert_eq!(scenario.kind(), Kind::DoNothing(*shape), "{shape:?}");
+        }
+    }
+
     #[test]
     fn a_fixture_whose_digest_does_not_regenerate_is_refused() {
         let good = parse(&valid()).unwrap();
@@ -1995,13 +2085,30 @@ mod tests {
         overhead["fixture"]["digest"] = json!(
             crate::fixture::overhead::UnitGraph::generate(
                 Shape::Chain,
-                NonZeroU32::new(12).unwrap()
+                NonZeroU32::new(12).unwrap(),
+                None
             )
             .digest()
             .to_string()
         );
         parse(&overhead).unwrap().check_fixture().unwrap();
         assert!(parse(&with_nix()).unwrap().check_fixture().is_err());
+        // a graph's output size is part of its bytes, so a record naming one regenerates with it,
+        // and a digest of the graph without it doesn't stand for the sized one.
+        let bytes = NonZeroU64::new(1 << 20).unwrap();
+        let mut sized = overhead.clone();
+        sized["fixture"]["output_bytes"] = json!(bytes.get());
+        assert!(parse(&sized).unwrap().check_fixture().is_err());
+        sized["fixture"]["digest"] = json!(
+            crate::fixture::overhead::UnitGraph::generate(
+                Shape::Chain,
+                NonZeroU32::new(12).unwrap(),
+                Some(bytes)
+            )
+            .digest()
+            .to_string()
+        );
+        parse(&sized).unwrap().check_fixture().unwrap();
     }
 
     #[test]

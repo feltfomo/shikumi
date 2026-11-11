@@ -3,10 +3,11 @@
 //! record. a unit starts as soon as its own inputs have outputs, never by graph level.
 //!
 //! the engine owns a build's concurrency and cancellation. one build-slot semaphore bounds how
-//! many units run at once, whichever executor runs them, and every task belongs to the build that
-//! started it, so dropping a build's future stops everything it was doing; [`interruptible`] ties
-//! that to Ctrl-C. what a drop ends, in the sandbox and in the daemon, is in
-//! docs/explanation/architecture.md, under Execution and Store transport.
+//! many units and confirmations run at once, across every build on the engine, whichever executor
+//! runs them, and every task belongs to the build that started it, so dropping a build's future
+//! stops everything it was doing; [`interruptible`] ties that to Ctrl-C. what a drop ends, in the
+//! sandbox and in the daemon, is in docs/explanation/architecture.md, under Execution and Store
+//! transport.
 //!
 //! every check whose answer decides what's reused or named holds what it found, in one hold for
 //! the whole build, which [`Built`] hands to the caller to keep until it has rooted the outputs.
@@ -22,7 +23,7 @@ mod warm;
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -33,7 +34,7 @@ use shikumi_sandbox::{Availability, Cause, Sandbox, SandboxError};
 use shikumi_state::{Database, StateError};
 pub use shikumi_trace::Executor;
 use shikumi_trace::{Outcome, Trace};
-use shikumi_transport::{StoreTransport, TransportError};
+use shikumi_transport::{ClientOptions, StoreTransport, TransportError};
 use tokio::sync::Semaphore;
 
 pub use plan::{Pair, Plan, Unit, Warm};
@@ -64,8 +65,14 @@ pub struct Config {
     pub choice: Choice,
     /// the most bytes of owned outputs a build keeps waiting for the store, by their NARs' sizes.
     /// a unit whose output doesn't fit waits, holding its slot, until the store has taken earlier
-    /// ones, so a slow store slows the build instead of filling memory. [`QUEUED`] suits a build.
+    /// ones, so a slow store slows the build rather than piling up outputs it hasn't taken; an
+    /// output waits on disk, never in memory. it bounds the outputs not yet in the store, beside
+    /// the one each waiting unit has written, not the run directories kept after their outputs are
+    /// in the store for readers that haven't started. [`QUEUED`] suits a build.
     pub queued: NonZeroUsize,
+    /// what the client's Nix configuration says, which every derivation build tells the daemon
+    /// beside its cores.
+    pub options: ClientOptions,
     /// the worktree's directory for its own warm sessions, one per key, which the owned sandbox
     /// seeds from first and keeps each finished run's in. without one, a run seeds only from a
     /// store snapshot and keeps nothing locally.
@@ -244,11 +251,16 @@ pub(crate) struct Core<T> {
     pub(crate) dir: StoreDir,
     pub(crate) database: Database,
     pub(crate) owned: Option<Owned>,
-    /// one permit per unit allowed to run at once, whichever executor runs it.
+    /// one permit per unit or confirmation allowed to run at once, whichever executor runs it.
     pub(crate) slots: Arc<Semaphore>,
-    /// what a unit's `NIX_BUILD_CORES` says in the owned sandbox: the cores the process may use,
-    /// split over the slots, as a daemon's `cores` splits a machine over its jobs.
-    pub(crate) cores: u32,
+    /// what a unit's `NIX_BUILD_CORES` says, whichever executor runs it: the cores the process
+    /// may use split over the slots, and at least one, so the units running at once use the
+    /// machine's cores together, never each. a derivation is told it through the transport, never
+    /// through anything its hash covers, and only when its daemon builds on this machine: one
+    /// elsewhere has cores of its own, which its own setting gives.
+    pub(crate) cores: NonZeroU32,
+    /// [`Config::options`].
+    pub(crate) options: ClientOptions,
     pub(crate) closures: Closures,
     /// [`Config::queued`], in the permits a build's room for waiting outputs starts with.
     pub(crate) queued: u32,
@@ -280,6 +292,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
                 path: root.clone(),
                 source,
             })?;
+        let available = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
         let (owned, fallback) = match config.choice {
             Choice::Derivations => (None, None),
             Choice::Edit => {
@@ -290,6 +303,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
                             sandbox,
                             config.work_dir.join("staging"),
                             warm::WarmStore::new(config.sessions, config.work_dir.join("warm")),
+                            available,
                         )),
                         None,
                     ),
@@ -297,8 +311,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
                 }
             }
         };
-        let available = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        let cores = u32::try_from((available / config.slots.get()).max(1)).unwrap_or(1);
+        let cores =
+            NonZeroU32::new(u32::try_from(available / config.slots.get()).unwrap_or(u32::MAX))
+                .unwrap_or(NonZeroU32::MIN);
         let core = Core {
             store,
             dir: config.dir,
@@ -306,6 +321,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
             owned,
             slots: Arc::new(Semaphore::new(config.slots.get())),
             cores,
+            options: config.options,
             closures: Closures::default(),
             // a semaphore hands out at most u32 permits at once, which is 4 GiB here.
             queued: u32::try_from(config.queued.get()).unwrap_or(u32::MAX),
@@ -321,6 +337,12 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
     /// the executor this engine runs units with.
     pub fn executor(&self) -> Executor {
         self.core.executor()
+    }
+
+    /// the cores each unit is told it may use, in the owned sandbox and in a derivation built on
+    /// this machine.
+    pub fn cores(&self) -> NonZeroU32 {
+        self.core.cores
     }
 
     /// builds `plan`, recording where its time went in `trace`. dropping the future stops the

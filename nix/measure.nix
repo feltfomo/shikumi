@@ -1,7 +1,9 @@
 # the store measurement VMs, one per Nix implementation, from the same definitions the conformance
 # checks use. each is a NixOS test driver run by hand, never a check: it fills its store to millions
-# of paths and collects garbage in it, or builds the overhead fixture through the engine with
-# `shikumi-bench overhead`, whose units run the busybox the flake defines for tests.
+# of paths and collects garbage in it, builds the overhead fixture through the engine with
+# `shikumi-bench overhead`, whose units run the busybox the flake defines for tests, or builds a
+# generated workspace with `shikumi build`. its daemon keeps NixOS's default `cores` of 0, which
+# gives a build the whole machine unless its client says otherwise.
 #
 # the driver keeps its VM's state under `$XDG_RUNTIME_DIR` and shares `$XDG_RUNTIME_DIR/shared-xchg`
 # with it, which the VM sees at /tmp/shared. it runs `plan.sh` from there as the untrusted user
@@ -12,6 +14,8 @@
 {
   pkgs,
   bench,
+  # the CLI, with the Rust toolchain it builds with by default.
+  shikumi,
   # the static busybox the overhead fixture's units run, which `plan.sh` finds in
   # SHIKUMI_TEST_BUSYBOX.
   testBusybox,
@@ -86,7 +90,10 @@ let
         users.users.alice.isNormalUser = true;
         environment = {
           etc."shikumi/disposable-store".text = "this VM's store is collected and filled by measurements\n";
-          systemPackages = [ bench ];
+          systemPackages = [
+            shikumi
+            bench
+          ];
           variables.SHIKUMI_TEST_BUSYBOX = lib.getExe' testBusybox "busybox";
         };
         systemd.services.shikumi-sync = {
@@ -102,6 +109,7 @@ let
         # collections run inside, and the measurement's own tools are rooted only by this.
         system.extraDependencies = [
           testBusybox
+          shikumi
           bench
         ];
       };

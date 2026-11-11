@@ -25,7 +25,8 @@ use self::wire::{BuildResult, Encoder, op};
 use crate::jobs::{Graph, join_all};
 use crate::nar::{Lazy, Verified};
 use crate::{
-    BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, TransportError, Trust,
+    BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, Told, TransportError,
+    Trust,
 };
 
 pub use self::connection::{Endpoint, LOCAL_SOCKET};
@@ -222,6 +223,13 @@ impl StoreTransport for WorkerStore {
         Ok(self.hello.trust)
     }
 
+    fn local(&self) -> bool {
+        match self.endpoint() {
+            Endpoint::Socket(_) => true,
+            Endpoint::Ssh(_) => false,
+        }
+    }
+
     async fn add_derivations(
         &self,
         derivations: &[&StoreDerivation],
@@ -247,6 +255,7 @@ impl StoreTransport for WorkerStore {
     async fn build(
         &self,
         targets: &[BuildTarget],
+        told: Option<Told>,
     ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
         if targets.is_empty() {
             return Ok(Vec::new());
@@ -261,6 +270,18 @@ impl StoreTransport for WorkerStore {
             })
             .collect();
         let mut connection = self.operations.acquire().await?;
+        match told {
+            Some(told) => connection.build_with(told, keys.len() as u64).await?,
+            // a daemon keeps what a connection told it for as long as the connection lasts, so an
+            // untold build closes any told connection it's handed and takes another, a new one
+            // once the told ones are gone.
+            None => {
+                while connection.told.is_some() {
+                    drop(connection);
+                    connection = self.operations.acquire().await?;
+                }
+            }
+        }
         connection
             .writer
             .message
@@ -729,7 +750,10 @@ impl AsyncRead for ConnectionNar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU32;
     use std::time::Duration;
+
+    use crate::ClientOptions;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{UnixListener, UnixStream};
@@ -1208,6 +1232,139 @@ mod tests {
         });
     }
 
+    /// tells a fake daemon's connection how a build was told, if it was, and returns the operations
+    /// it read with their fields: a SetOptions's thirteen words, then the build's code. the daemon
+    /// hangs up once it has the build, so the build fails at once.
+    fn told_to_daemon(told: Option<Told>) -> Vec<(u64, Vec<u64>)> {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let listener = UnixListener::bind(&socket).unwrap();
+            let daemon = tokio::spawn(async move {
+                let (mut stream, mut op, _others) = first_operation(&listener).await;
+                let mut seen = Vec::new();
+                while op == op::SET_OPTIONS {
+                    let mut fields = Vec::new();
+                    for _ in 0..13 {
+                        fields.push(read_op(&mut stream).await);
+                    }
+                    let mut reply = Encoder::default();
+                    reply.u64(STDERR_LAST);
+                    stream.write_all(&reply.bytes).await.unwrap();
+                    seen.push((op, fields));
+                    op = read_op(&mut stream).await;
+                }
+                seen.push((op, Vec::new()));
+                seen
+            });
+            let store = WorkerStore::connect(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::MIN,
+            )
+            .await
+            .unwrap();
+            let built = store.build(&[target()], told).await;
+            assert!(built.is_err(), "the fake daemon never answers the build");
+            daemon.await.unwrap()
+        })
+    }
+
+    // a told build sets every field SetOptions carries, so each one but its cores and jobs has to
+    // be what the client's configuration says, never a constant of Shikumi's: a daemon's
+    // max-silent-time watchdog or `substitute = false` would otherwise be switched off.
+    #[test]
+    fn a_told_build_tells_the_daemon_the_client_configuration() {
+        let options = ClientOptions {
+            keep_failed: true,
+            keep_going: true,
+            fallback: true,
+            max_silent_time: 4321,
+            substitute: false,
+        };
+        let told = Told {
+            cores: NonZeroU32::new(3).unwrap(),
+            options,
+        };
+        let seen = told_to_daemon(Some(told));
+        // keepFailed, keepGoing, tryFallback, verbosity, maxBuildJobs, maxSilentTime,
+        // useBuildHook, verboseBuild, logType, printBuildTrace, buildCores, useSubstitutes, and
+        // no overrides.
+        assert_eq!(
+            seen,
+            [
+                (
+                    op::SET_OPTIONS,
+                    vec![1, 1, 1, 0, 1, 4321, 1, 0, 0, 0, 3, 0, 0]
+                ),
+                (op::BUILD_PATHS_WITH_RESULTS, Vec::new()),
+            ]
+        );
+        let untold = told_to_daemon(None);
+        assert_eq!(untold, [(op::BUILD_PATHS_WITH_RESULTS, Vec::new())]);
+    }
+
+    // a daemon keeps what a connection told it for as long as the connection lasts, so a build
+    // told nothing that ran on a told connection would build under the told settings, not the
+    // daemon's own: an untold build has to close a told connection rather than use it.
+    #[test]
+    fn an_untold_build_never_runs_on_a_told_connection() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        let told = Told {
+            cores: NonZeroU32::new(2).unwrap(),
+            options: ClientOptions {
+                keep_failed: false,
+                keep_going: false,
+                fallback: false,
+                max_silent_time: 0,
+                substitute: true,
+            },
+        };
+        runtime().block_on(async {
+            let listener = UnixListener::bind(&socket).unwrap();
+            let daemon = tokio::spawn(async move {
+                let (mut stream, op, others) = first_operation(&listener).await;
+                assert_eq!(op, op::SET_OPTIONS);
+                for _ in 0..13 {
+                    read_op(&mut stream).await;
+                }
+                let mut reply = Encoder::default();
+                reply.u64(STDERR_LAST);
+                stream.write_all(&reply.bytes).await.unwrap();
+                assert_eq!(read_op(&mut stream).await, op::BUILD_PATHS_WITH_RESULTS);
+                for _ in 0..read_op(&mut stream).await {
+                    let length = read_op(&mut stream).await;
+                    let mut text = vec![0; length.div_ceil(8) as usize * 8];
+                    stream.read_exact(&mut text).await.unwrap();
+                }
+                read_op(&mut stream).await;
+                // no results, so the build fails and its connection goes back to the pool.
+                let mut reply = Encoder::default();
+                reply.u64(STDERR_LAST).u64(0);
+                stream.write_all(&reply.bytes).await.unwrap();
+                // the next thing on the told connection is its end, or the untold build.
+                let mut next = [0; 8];
+                let read = stream.read(&mut next).await.unwrap();
+                drop(others);
+                read
+            });
+            let store = WorkerStore::connect(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::MIN,
+            )
+            .await
+            .unwrap();
+            assert!(store.build(&[target()], Some(told)).await.is_err());
+            let untold =
+                tokio::time::timeout(Duration::from_secs(10), store.build(&[target()], None)).await;
+            assert!(!matches!(untold, Ok(Ok(_))), "the fake daemon never builds");
+            let read = daemon.await.unwrap();
+            assert_eq!(read, 0, "the untold build was sent on the told connection");
+        });
+    }
+
     // a build whose future is dropped, as a cancelled command's would be, must hang up on the
     // daemon: that hangup is what makes the daemon stop the build.
     #[test]
@@ -1231,7 +1388,8 @@ mod tests {
             .await
             .unwrap();
             let building =
-                tokio::time::timeout(Duration::from_millis(100), store.build(&[target()])).await;
+                tokio::time::timeout(Duration::from_millis(100), store.build(&[target()], None))
+                    .await;
             assert!(building.is_err(), "the build can't have finished");
             let op = tokio::time::timeout(Duration::from_secs(10), daemon)
                 .await

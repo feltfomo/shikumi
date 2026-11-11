@@ -11,7 +11,7 @@ use shikumi_engine::{Choice, Config, Engine, Executor, Fallback, Plan};
 use shikumi_outputs::{Generation, Generations};
 use shikumi_state::{Database, StateDir};
 use shikumi_trace::{Outcome, Step, Trace};
-use shikumi_transport::{Endpoint, StoreTransport, WorkerStore};
+use shikumi_transport::{ClientOptions, Endpoint, StoreTransport, WorkerStore};
 
 use crate::{RustError, Selection, Toolchain};
 
@@ -106,35 +106,52 @@ pub struct Built {
     pub directory: PathBuf,
 }
 
+/// where the worktree at `root` keeps its incremental sessions: beside its root generations, so a
+/// deleted worktree's sessions go with its roots.
+pub fn sessions_dir(root: &Path) -> PathBuf {
+    Generations::for_worktree(root, NonZeroUsize::MIN)
+        .dir()
+        .join("sessions")
+}
+
 /// builds the workspace `request` names. dropping the future stops the build, as
 /// [`Engine::build`] says.
 pub async fn build(request: Request) -> Result<Report, RustError> {
     let dir = StoreDir::default();
     // from the command's start, so the trace covers connecting and planning as well as the units.
     let trace = Arc::new(Trace::start());
-    // a running unit's queries take one connection each, so there's one per slot.
-    let store = Arc::new(
+    // a running unit's queries take one connection each, so there's one per slot. connecting
+    // needs nothing Cargo says, and asking Cargo needs no store, so each waits on its own while
+    // the other does, and the build pays the longer of the two.
+    let connecting = async {
         trace
             .time_async(
                 Step::Connect,
                 None,
                 WorkerStore::connect(Endpoint::Socket(request.socket), dir.clone(), request.slots),
             )
-            .await?,
+            .await
+            .map_err(RustError::from)
+    };
+    let asking = crate::ask(
+        &dir,
+        &request.toolchain,
+        &request.manifest,
+        request.selection,
     );
+    // the client's Nix configuration, which the daemon is told with every derivation build, is
+    // read beside both.
+    let reading = async {
+        trace
+            .time_async(Step::ClientConfiguration, None, ClientOptions::read())
+            .await
+            .map_err(RustError::from)
+    };
+    let (store, asked, options) = tokio::try_join!(connecting, asking, reading)?;
+    let store = Arc::new(store);
     let hold = <WorkerStore as StoreTransport>::Hold::default();
-    let plan = Arc::new(
-        crate::plan(
-            &store,
-            &dir,
-            &request.toolchain,
-            &request.manifest,
-            request.selection,
-            &hold,
-            &trace,
-        )
-        .await?,
-    );
+    let plan =
+        Arc::new(crate::prepare(&store, &dir, &request.toolchain, asked, &hold, &trace).await?);
     let state = StateDir::for_user().map_err(RustError::State)?;
     let database = Database::open(&state.database()).map_err(RustError::State)?;
     let (engine, fallback) = Engine::new(
@@ -146,13 +163,8 @@ pub async fn build(request: Request) -> Result<Report, RustError> {
             slots: request.slots,
             choice: request.choice,
             queued: shikumi_engine::QUEUED,
-            // beside the worktree's root generations, so a deleted worktree's sessions go with
-            // its roots.
-            sessions: Some(
-                Generations::for_worktree(plan.root(), request.keep)
-                    .dir()
-                    .join("sessions"),
-            ),
+            options,
+            sessions: Some(sessions_dir(plan.root())),
         },
     )
     .await
