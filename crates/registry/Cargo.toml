@@ -19,10 +19,12 @@ serde_json.workspace = true
 sha2.workspace = true
 shikumi-derivation.workspace = true
 shikumi-lock.workspace = true
+shikumi-stat.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
 fancy-regex.workspace = true
+shikumi-testing.workspace = true
 tempfile.workspace = true
 
 [lints]

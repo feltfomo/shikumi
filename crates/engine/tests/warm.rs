@@ -517,7 +517,7 @@ impl Paired {
                 metadata: 0,
                 codegen: 1,
                 line: "metadata written".to_owned(),
-                file: "lib.rmeta".to_owned(),
+                files: vec!["lib.rmeta".to_owned()],
             }],
             tag: tag.to_owned(),
             package: dir

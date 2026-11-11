@@ -13,8 +13,8 @@ mod references;
 
 pub use address::{ContentAddress, FixedHash, Ingestion, References, SelfReference, SourceAddress};
 pub use derivation::{Derivation, DerivationError, OutputName, Outputs, StoreDerivation};
-pub use hash::{HashParseError, Sha256};
-pub use nar::{Hashing, Nar, NarError, NarNode, dump, dump_into, restore};
+pub use hash::{HashParseError, Labelled, Sha256};
+pub use nar::{Hashing, Leaf, Nar, NarError, NarNode, dump, dump_into, dump_tree, restore};
 pub use path::{
     HASH_PART_LEN, HASH_PART_PATTERN, PathError, StoreDir, StoreName, StorePath, is_hash_part,
 };

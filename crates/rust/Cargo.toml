@@ -20,12 +20,14 @@ shikumi-engine.workspace = true
 shikumi-outputs.workspace = true
 shikumi-parallel.workspace = true
 shikumi-rust-builder.workspace = true
+shikumi-stat.workspace = true
 shikumi-state.workspace = true
 shikumi-trace.workspace = true
 shikumi-transport.workspace = true
 tokio = { workspace = true, features = ["process", "rt"] }
 
 [dev-dependencies]
+libc.workspace = true
 shikumi-testing.workspace = true
 shikumi-transport = { workspace = true, features = ["memory"] }
 tempfile.workspace = true

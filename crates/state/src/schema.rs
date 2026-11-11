@@ -46,6 +46,17 @@ const MIGRATIONS: &[&str] = &[
         reads TEXT NOT NULL,
         shareable INTEGER NOT NULL CHECK (shareable IN (0, 1))
     ) STRICT, WITHOUT ROWID;",
+    // the source-reads index: per key, what each run of it read, with what it gave and when it was
+    // recorded or last reused, which bounds how long a set is kept.
+    "CREATE TABLE source_reads (
+        key BLOB NOT NULL CHECK (length(key) = 32),
+        digest BLOB NOT NULL CHECK (length(digest) = 32),
+        reads TEXT NOT NULL,
+        output TEXT NOT NULL,
+        recorded_ms INTEGER NOT NULL,
+        PRIMARY KEY (key, digest)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX source_reads_by_age ON source_reads (recorded_ms);",
 ];
 
 /// the schema version this build of Shikumi writes.
@@ -106,6 +117,8 @@ fn version(connection: &Connection, path: &Path) -> Result<i64, StateError> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use shikumi_derivation::{Sha256, StorePath};
 
     use super::*;
@@ -137,7 +150,6 @@ mod tests {
         let copy = directory.path().join("state.sqlite");
         std::fs::copy(V1, &copy).unwrap();
         // a copy keeps the fixture's mode, which a source tree in the store has made read-only.
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
         let database = Database::open(&copy).unwrap();
 
@@ -213,7 +225,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let copy = directory.path().join("state.sqlite");
         std::fs::copy(V3, &copy).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
         let database = Database::open(&copy).unwrap();
         let asserted = path("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-asserted");
@@ -249,6 +260,60 @@ mod tests {
         );
         let connection = Connection::open(&copy).unwrap();
         assert_eq!(version(&connection, &copy).unwrap(), VERSION);
+    }
+
+    /// a database at schema version 4, as migrations 1 to 4 wrote it, with a row in each of their
+    /// tables. tracked, never regenerated.
+    const V4: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/v4.sqlite");
+
+    #[test]
+    fn a_version_four_database_opens_migrated_with_its_rows_and_takes_source_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let copy = directory.path().join("state.sqlite");
+        std::fs::copy(V4, &copy).unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let database = Database::open(&copy).unwrap();
+        let asserted = path("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-asserted");
+        let drv = path("2mdqa9w1p6cmli6976v4wi0sw9r4p5pr-unit.drv");
+        let key = Sha256::from_bytes([3; 32]);
+        let (outputs, actions, snapshot) = database
+            .read(|read| {
+                Ok((
+                    read.outputs(std::slice::from_ref(&asserted))?,
+                    read.actions(std::slice::from_ref(&drv))?,
+                    read.snapshot(&key)?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(outputs[&asserted].facts.provenance, Provenance::Asserted);
+        assert_eq!(actions[&drv], asserted);
+        assert!(snapshot.is_some());
+        let record = crate::SourceReads {
+            reads: "file\ta.rs\n".to_owned(),
+            output: asserted.clone(),
+        };
+        database
+            .write({
+                let record = record.clone();
+                move |write| write.record_source_reads(&[(key, record)], 1)
+            })
+            .unwrap();
+        let found = database.read(|read| read.source_reads(&[key])).unwrap();
+        assert_eq!(found[&key], vec![record]);
+        let connection = Connection::open(&copy).unwrap();
+        assert_eq!(version(&connection, &copy).unwrap(), VERSION);
+    }
+
+    #[test]
+    fn the_first_four_migrations_still_make_the_version_four_schema() {
+        let directory = tempfile::tempdir().unwrap();
+        let fresh = directory.path().join("fresh.sqlite");
+        let mut connection = Connection::open(&fresh).unwrap();
+        migrate_to(&mut connection, &fresh, 4).unwrap();
+        let fixture =
+            Connection::open_with_flags(V4, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(schema_of(&connection), schema_of(&fixture));
+        assert_eq!(version(&fixture, Path::new(V4)).unwrap(), 4);
     }
 
     // like the first, migrations 2 and 3 are released: the version 3 fixture is what they made.

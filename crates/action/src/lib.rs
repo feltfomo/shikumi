@@ -17,8 +17,8 @@ use std::fmt;
 use std::sync::LazyLock;
 
 use shikumi_derivation::{
-    Derivation, DerivationError, OutputName, Outputs, StoreDerivation, StoreDir, StoreName,
-    StorePath,
+    Derivation, DerivationError, Labelled, OutputName, Outputs, Sha256, StoreDerivation, StoreDir,
+    StoreName, StorePath,
 };
 use shikumi_trace::Step;
 
@@ -178,6 +178,11 @@ impl Action {
         Ok(self)
     }
 
+    /// whether [`Action::env`] takes a variable named `name`.
+    pub fn can_set(name: &str) -> bool {
+        !builder::reserved(name) && name != BOOTSTRAP
+    }
+
     /// declares an input: a store path the program may read, with everything it refers to.
     pub fn input(mut self, path: StorePath) -> Self {
         self.inputs.insert(path);
@@ -247,6 +252,48 @@ impl Action {
         env
     }
 
+    /// the action's identity with `exposed`, one of its inputs, stood in for by a fixed name,
+    /// wherever it's an input or its path is written: two actions that differ only in which store
+    /// path they're given there have one key. every field is in it, so a field added to an action
+    /// fails to build here until it's keyed.
+    pub fn key_standing_in(&self, dir: &StoreDir, exposed: &StorePath) -> Sha256 {
+        let Self {
+            name,
+            family,
+            work,
+            system,
+            program,
+            args,
+            env,
+            inputs,
+        } = self;
+        let path = dir.display(exposed);
+        let named = |text: &str| text.replace(&path, "<exposed>");
+        let mut key = Labelled::default();
+        key.field("name", name.as_str());
+        key.field("family", family.as_str());
+        key.field(
+            "work",
+            match work {
+                Work::Compile => "compile",
+                Work::Link => "link",
+            },
+        );
+        key.field("system", system);
+        key.field("program", &named(&program.absolute(dir)));
+        for arg in args {
+            key.field("arg", &named(&arg.render("/out")));
+        }
+        for (variable, value) in env {
+            key.field("env", variable);
+            key.field("value", &named(&value.render("/out")));
+        }
+        for input in inputs.iter().filter(|input| *input != exposed) {
+            key.field("input", &dir.display(input));
+        }
+        key.finish()
+    }
+
     /// the environment the program runs with, as a daemon's Linux sandbox builds it for the
     /// action's derivation: `output` is the derivation's real output path, and `cores` what
     /// `NIX_BUILD_CORES` says.
@@ -304,6 +351,46 @@ impl From<DerivationError> for ActionError {
 
 #[cfg(test)]
 mod tests {
+
+    // the key stands for every field but the one input stood in for: changing that input, which
+    // the action's arguments name, leaves it, and changing anything else moves it.
+    #[test]
+    fn an_action_s_key_holds_across_its_exposed_input_and_nothing_else() {
+        let dir = StoreDir::default();
+        let path = |hash: char, name: &str| {
+            StorePath::from_base_name(&format!("{}-{name}", hash.to_string().repeat(32))).unwrap()
+        };
+        let program = Program {
+            package: path('0', "tool"),
+            path: "bin/tool".to_owned(),
+        };
+        let action = |source: &StorePath, extra: &str| {
+            Action::new(
+                StoreName::new("unit").unwrap(),
+                Family::new("test").unwrap(),
+                Work::Compile,
+                "x86_64-linux",
+                program.clone(),
+            )
+            .arg(Template::text(format!(
+                "{}/src/lib.rs",
+                dir.display(source)
+            )))
+            .arg(extra)
+            .env("MANIFEST", Template::text(dir.display(source)))
+            .unwrap()
+            .input(source.clone())
+        };
+        let (one, two) = (path('1', "source"), path('2', "source"));
+        let key = |action: &Action, exposed: &StorePath| action.key_standing_in(&dir, exposed);
+        assert_eq!(key(&action(&one, "a"), &one), key(&action(&two, "a"), &two));
+        assert_ne!(key(&action(&one, "a"), &one), key(&action(&one, "b"), &one));
+        assert_ne!(
+            key(&action(&one, "a").input(path('3', "dep")), &one),
+            key(&action(&one, "a"), &one)
+        );
+    }
+
     use super::*;
 
     fn path(name: &str) -> StorePath {

@@ -1,5 +1,9 @@
 //! the `shikumi` command. it parses arguments and names each subcommand; the work and its errors
 //! belong to the crate that owns the subcommand's concern.
+//!
+//! a subcommand writes to the process's stdout and stderr through handles that lock them for
+//! each write alone, never for its whole run: any thread of it printing, a worker's panic message
+//! among them, would otherwise wait for the run to end, which may be waiting on that thread.
 
 use std::process::ExitCode;
 
@@ -33,20 +37,17 @@ enum Command {
 
 fn run(command: Command) -> Result<(), String> {
     match command {
-        Command::Registry(args) => shikumi_registry::view::run(
-            &args,
-            &mut std::io::stdout().lock(),
-            &mut std::io::stderr().lock(),
-        )
-        .map_err(|error| error.to_string()),
-        Command::Lock(args) => shikumi_lock::cli::run(&args, &mut std::io::stdout().lock())
-            .map_err(|error| error.to_string()),
-        Command::Build(args) => shikumi_rust::cli::run(
-            args,
-            &mut std::io::stdout().lock(),
-            &mut std::io::stderr().lock(),
-        )
-        .map_err(|error| error.to_string()),
+        Command::Registry(args) => {
+            shikumi_registry::view::run(&args, &mut std::io::stdout(), &mut std::io::stderr())
+                .map_err(|error| error.to_string())
+        }
+        Command::Lock(args) => {
+            shikumi_lock::cli::run(&args, &mut std::io::stdout()).map_err(|error| error.to_string())
+        }
+        Command::Build(args) => {
+            shikumi_rust::cli::run(args, &mut std::io::stdout(), &mut std::io::stderr())
+                .map_err(|error| error.to_string())
+        }
     }
 }
 
@@ -110,5 +111,70 @@ mod tests {
         ] {
             Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         }
+    }
+
+    // a thread writing to stderr while `shikumi build` runs, as a worker's panic message does,
+    // finishes while the build is still waiting on its daemon: here a socket that takes the
+    // build's connections and never answers them, which keeps the build at its handshake.
+    #[test]
+    fn a_thread_writing_to_stderr_mid_build_never_waits_for_the_build() {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let toolchain = std::env::var_os("SHIKUMI_RUST_TOOLCHAIN")
+            .expect("SHIKUMI_RUST_TOOLCHAIN isn't set; run the tests in `nix develop`");
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("daemon.socket");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (connected, accepting) = mpsc::channel();
+        // holds every connection the build makes, unanswered, until the listener goes.
+        let daemon = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                held.push(stream);
+                if connected.send(()).is_err() {
+                    break;
+                }
+            }
+            held
+        });
+        let command = Cli::try_parse_from([
+            "shikumi".into(),
+            "build".into(),
+            "--toolchain".into(),
+            toolchain,
+            "--socket".into(),
+            socket.clone().into_os_string(),
+            "--manifest-path".into(),
+            directory.path().join("Cargo.toml").into_os_string(),
+        ])
+        .unwrap()
+        .command;
+        let build = std::thread::spawn(move || run(command));
+        accepting
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the build never connected to its daemon");
+        let (written, said) = mpsc::channel();
+        std::thread::spawn(move || {
+            writeln!(std::io::stderr(), "a worker's line, mid-build").unwrap();
+            let _ = written.send(());
+        });
+        let wrote = said.recv_timeout(Duration::from_secs(10)).is_ok();
+        // the build ends once its connections do: the daemon's thread is released by a
+        // connection of its own to the socket, which it takes and stops after.
+        drop(accepting);
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
+        drop(daemon.join().unwrap());
+        assert!(
+            build.join().unwrap().is_err(),
+            "a build whose daemon never answered succeeded"
+        );
+        assert!(
+            wrote,
+            "a thread writing to stderr waited for the build, which holds stderr's lock"
+        );
     }
 }

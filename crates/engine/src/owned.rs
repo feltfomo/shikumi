@@ -67,25 +67,25 @@ pub(crate) struct Running<'a> {
 /// what a fused pair's codegen unit hands its metadata unit.
 #[derive(Debug)]
 pub(crate) enum Handoff {
-    /// the released file, alone in a run directory of the metadata unit's own, under
+    /// the released files, alone in a run directory of the metadata unit's own, under
     /// [`RELEASED`].
     Released { number: u64, dir: PathBuf },
-    /// the file couldn't be copied out.
+    /// a file couldn't be copied out.
     Failed(String),
     /// the codegen unit runs, or was reused, without the metadata unit.
     Alone,
 }
 
-/// where in a released run directory the file waits, until the metadata unit names it after its
+/// where in a released run directory the files wait, until the metadata unit names them after its
 /// own output.
 const RELEASED: &str = "released";
 
-/// a running codegen unit's promise to its metadata unit: when its program writes `line`, `file`
-/// inside its output is complete and stays as it is.
+/// a running codegen unit's promise to its metadata unit: when its program writes `line`, `files`
+/// inside its output are complete and stay as they are.
 #[derive(Debug)]
 pub(crate) struct Release {
     pub(crate) line: String,
-    pub(crate) file: String,
+    pub(crate) files: Vec<String>,
     pub(crate) to: oneshot::Sender<Handoff>,
 }
 
@@ -367,29 +367,34 @@ impl Owned {
         Jobserver::new(&path, tokens).await
     }
 
-    /// copies `file` out of a running unit's output at `written` into a new run directory, for
+    /// copies `files` out of a running unit's output at `written` into a new run directory, for
     /// its metadata unit. the process goes on while the copy runs; what keeps the copy whole is the
-    /// program's promise, a pair's, never to write the file again once it has said its line, which
-    /// the Rust builder keeps (its `copy_outputs`).
-    async fn hand(&self, staging: &Staging, written: &std::path::Path, file: &str) -> Handoff {
+    /// program's promise, a pair's, never to write the files again once it has said its line,
+    /// which the Rust builder keeps (its `copy_outputs`).
+    async fn hand(
+        &self,
+        staging: &Staging,
+        written: &std::path::Path,
+        files: &[String],
+    ) -> Handoff {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         let dir = self
             .staging
             .join(format!("{}-{number}", std::process::id()));
         staging.begin(number, dir.clone());
-        let (from, to) = (written.join(file), dir.join(RELEASED).join(file));
-        let copied = async {
-            let parent = to.parent().expect("a released file is under its directory");
-            tokio::fs::create_dir_all(parent).await?;
-            tokio::fs::copy(&from, &to).await
-        };
-        match copied.await {
-            Ok(_) => Handoff::Released { number, dir },
-            Err(error) => {
+        for file in files {
+            let (from, to) = (written.join(file), dir.join(RELEASED).join(file));
+            let copied = async {
+                let parent = to.parent().expect("a released file is under its directory");
+                tokio::fs::create_dir_all(parent).await?;
+                tokio::fs::copy(&from, &to).await
+            };
+            if let Err(error) = copied.await {
                 retire(staging.abandon(number)).await;
-                Handoff::Failed(format!("copying {}: {error}", from.display()))
+                return Handoff::Failed(format!("copying {}: {error}", from.display()));
             }
         }
+        Handoff::Released { number, dir }
     }
 }
 
@@ -490,7 +495,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         })?;
         let ran = match release {
             None => owned.sandbox.run(spec, None).await,
-            Some(Release { line, file, to }) => {
+            Some(Release { line, files, to }) => {
                 let (seen, said) = oneshot::channel();
                 let watch = Watch {
                     line: line.into_bytes(),
@@ -501,7 +506,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                     // a program that ends without its line drops the watch; the release is kept
                     // to say why, once the run's end says it.
                     if said.await.is_ok() {
-                        let _ = to.send(owned.hand(staging, from, &file).await);
+                        let _ = to.send(owned.hand(staging, from, &files).await);
                         None
                     } else {
                         Some(to)
@@ -582,7 +587,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         env
     }
 
-    /// takes a released run directory as `running`'s output: the released file, alone in a
+    /// takes a released run directory as `running`'s output: the released files, alone in a
     /// directory at the unit's own output path, addressed and staged as if the unit had run.
     pub(crate) async fn adopt(
         &self,

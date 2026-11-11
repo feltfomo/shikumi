@@ -9,14 +9,15 @@ The tree holds three things. The repository's own tooling: a dev shell, the gate
 harness in `bench/` and the gate's checks in `tools/repo-check/`. The first crates of the core in
 `crates/`: derivation synthesis, the store transport over the worker protocol and the CLI,
 re-addressing, root generations and the warm manifest for built outputs, the per-user state database
-with its provenance records, the push path, the data-parallel pool their CPU-bound batches share, the
-engine with its executors, the Rust backend and the builder program its units run, and the
-conformance harness that checks them against every supported Nix. And the declaration layer: `shikumi.lib` in `nix/declarations/` with its nix-unit
-tests; the registry document's crate in `crates/registry/`, which holds the checker, the producer
-and the context cache it evaluates through; the lock's crate in `crates/lock/`; and the `shikumi`
-command in `crates/cli/`, whose subcommands are the registry viewer and the lock's writer. The rest
-of Shikumi is designed and not built; [the capability page](reference/capabilities.md) gives each
-part's status.
+with its provenance records, the push path, the data-parallel pool their CPU-bound batches share,
+the stat cache the registry and the Rust backend hash files through, the engine with its executors,
+the Rust backend and the builder program its units run, and the conformance harness that checks them
+against every supported Nix. And the declaration layer: `shikumi.lib` in `nix/declarations/` with
+its nix-unit tests; the registry document's crate in `crates/registry/`, which holds the checker,
+the producer and the context cache it evaluates through; the lock's crate in `crates/lock/`; and the
+`shikumi` command in `crates/cli/`, whose subcommands are the registry viewer, the lock's writer and
+the build. The rest of Shikumi is designed and not built; [the capability
+page](reference/capabilities.md) gives each part's status.
 
 ## The shell
 

@@ -1,10 +1,13 @@
 //! the Rust backend's units under both executors: a small generated workspace, planned as `shikumi
 //! build --tests` plans one, built as one derivation per unit and in the owned sandbox, has to give
 //! the same bytes for every unit from an empty start, canonical rlibs, wild's links and incremental
-//! sessions included, and each test harness, linked against those rlibs, has to run. a second
-//! owned build after an edit seeds each crate from the session the first one kept, and its test
-//! harnesses have to run too. like the engine's other cases, the owned sandbox needs this
-//! machine's store, so this runs on the socket and the CLI.
+//! sessions included, and each test harness, linked against those rlibs, has to run. a second owned
+//! build after an edit seeds each crate from the session the first one kept, and its test harnesses
+//! have to run too; one crate's integration test reads a file of its package at run time through
+//! `CARGO_MANIFEST_DIR`, which the seeding has to survive, and the edit adds a module. a third
+//! build after an edit to a file no compile reads, and a fourth after one to a source a build
+//! script declares it doesn't read, run nothing the edit didn't reach. like the engine's other
+//! cases, the owned sandbox needs this machine's store, so this runs on the socket and the CLI.
 
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -69,6 +72,14 @@ async fn workspace(root: &Path, salt: &str, toolchain: &Toolchain) -> Result<(),
     tokio::fs::write(&lib, format!("{text}\n{FROM_SCRIPT}"))
         .await
         .map_err(io(&lib))?;
+    let runtime = scripted.join("tests/runtime.rs");
+    let parent = runtime.parent().expect("a file is in a directory");
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(io(parent))?;
+    tokio::fs::write(&runtime, AT_RUN_TIME)
+        .await
+        .map_err(io(&runtime))?;
     let status = tokio::process::Command::new(&toolchain.cargo)
         .args(["generate-lockfile", "--offline"])
         .current_dir(root)
@@ -220,6 +231,13 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         )
         .map_err(io(&path))?;
     }
+    // a module the edit adds, which the compile has to find in its source.
+    let scripted = root.join("crates").join(first_crate(&root)?);
+    let lib = scripted.join("src/lib.rs");
+    let text = std::fs::read_to_string(&lib).map_err(io(&lib))?;
+    std::fs::write(&lib, format!("{text}\npub mod added;\n")).map_err(io(&lib))?;
+    let added = scripted.join("src/added.rs");
+    std::fs::write(&added, "pub fn added() -> u64 { 8 }\n").map_err(io(&added))?;
     drop(plan);
     let edited = self::plan(&store, context, toolchain, &root, &hold).await?;
     let seeded = owned
@@ -288,20 +306,104 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         .map(|unit| unit.output.clone())
         .collect();
     run_tests(&edited, &outputs, context, "rust-seeded-runs", report).await?;
+    drop(edited);
+    // a file no compile and no build script reads, beside the scripted crate's sources: it's in
+    // the package's source, so every action of the package changes, and each unit is found
+    // again by what it read. the one exception is the harness whose binary names its source,
+    // which runs again for any change to it, and has to find the new file at run time.
+    let notes = scripted.join("NOTES.md");
+    std::fs::write(&notes, "unread\n").map_err(io(&notes))?;
+    let unread = self::plan(&store, context, toolchain, &root, &hold).await?;
+    let again = owned
+        .build(unread.clone(), &Arc::new(Trace::start()))
+        .await
+        .map_err(engine_error)?;
+    report.push(
+        "rust-reads",
+        "units an edit to a file nothing reads ran, besides the harness naming its source",
+        "none",
+        ran(&unread, &again, |name| !name.ends_with("-test-runtime")),
+    );
+    let outputs: Vec<_> = again.units.iter().map(|unit| unit.output.clone()).collect();
+    run_tests(&unread, &outputs, context, "rust-reads-runs", report).await?;
+    drop(unread);
+    // the scripted crate's source edited again: its compiles run, and its build script, which
+    // declares it reads only `build.rs`, doesn't.
+    let text = std::fs::read_to_string(&lib).map_err(io(&lib))?;
+    std::fs::write(
+        &lib,
+        format!("{text}\npub fn declared_edit() -> u64 {{ 9 }}\n"),
+    )
+    .map_err(io(&lib))?;
+    let declared = self::plan(&store, context, toolchain, &root, &hold).await?;
+    let rerun = owned
+        .build(declared.clone(), &Arc::new(Trace::start()))
+        .await
+        .map_err(engine_error)?;
+    report.push(
+        "rust-reads",
+        "build script runs an edit to a source the script doesn't declare ran",
+        "none",
+        ran(&declared, &rerun, |name| name.ends_with("-build-run")),
+    );
+    report.push(
+        "rust-reads",
+        "units the edit to the scripted crate's source ran",
+        "more than none",
+        if ran(&declared, &rerun, |_| true) == "none" {
+            "none".to_owned()
+        } else {
+            "more than none".to_owned()
+        },
+    );
     Ok(())
 }
 
-/// a build script that writes code into `OUT_DIR` and gives rustc a variable.
+/// the units `built` ran whose names `wanted` takes, by name, or `none`.
+fn ran<H>(
+    plan: &RustPlan,
+    built: &shikumi_engine::Built<H>,
+    wanted: impl Fn(&str) -> bool,
+) -> String {
+    let ran: Vec<&str> = plan
+        .units()
+        .iter()
+        .zip(&built.units)
+        .filter(|(unit, produced)| {
+            wanted(&unit.name) && matches!(produced.outcome, shikumi_trace::Outcome::Ran { .. })
+        })
+        .map(|(unit, _)| unit.name.as_str())
+        .collect();
+    if ran.is_empty() {
+        "none".to_owned()
+    } else {
+        ran.join(", ")
+    }
+}
+
+/// a build script that writes code into `OUT_DIR` and gives rustc a variable, and says it reads
+/// only itself.
 const BUILD_SCRIPT: &str = r#"fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
     std::fs::write(format!("{out}/generated.rs"), "pub const GENERATED: u32 = 7;\n").unwrap();
     println!("cargo::rustc-env=SHIKUMI_CONFORMANCE_VALUE=from the build script");
+    println!("cargo::rerun-if-changed=build.rs");
 }
 "#;
 
 /// what the build script's crate reads from it: the generated code and the variable.
 const FROM_SCRIPT: &str = r#"include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 pub const FROM_SCRIPT: &str = env!("SHIKUMI_CONFORMANCE_VALUE");
+"#;
+
+/// an integration test that reads a file of its package at run time through the directory
+/// `env!` builds in, as a test reading its fixtures does: its compile reads `CARGO_MANIFEST_DIR`,
+/// which its session has to survive, and its run has to find the file.
+const AT_RUN_TIME: &str = r#"#[test]
+fn reads_its_package_at_run_time() {
+    let salt = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/salt")).unwrap();
+    assert!(!salt.is_empty());
+}
 "#;
 
 /// the name of the workspace's first crate, in name order.

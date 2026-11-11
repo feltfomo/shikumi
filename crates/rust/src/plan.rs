@@ -4,18 +4,19 @@
 //! docs/explanation/architecture.md, under Language backends.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use shikumi_action::{Action, Family, Piece, Program, Template, Work, builder::BUILD_DIR};
-use shikumi_derivation::{Sha256, StoreDir, StoreName, StorePath};
+use shikumi_derivation::{Labelled, Sha256, StoreDir, StoreName, StorePath};
 use shikumi_engine::{Pair, Plan, Unit, Warm};
 use shikumi_rust_builder::{
-    Command, Compile, Kind, RELEASED, RunBuildScript, SEPARATOR, SOURCE, Stage,
+    Command, Compile, Directive, Kind, RELEASED, RunBuildScript, SEPARATOR, SOURCE, SOURCE_READS,
+    Stage,
 };
 
 use crate::metadata::{Metadata, Package};
-use crate::source::Source;
+use crate::source::{Files, Source, Sources};
 use crate::unit_graph::{GraphUnit, Mode, Profile, TargetKind, UnitGraph};
 use crate::{BUILDER, Host, RustError, Toolchain};
 
@@ -55,6 +56,31 @@ pub struct RustPlan {
     /// whether units read their sources through a link at a fixed path and may keep incremental
     /// state: on Linux, where both executors run a unit in `/build`.
     fixed_paths: bool,
+    /// the names of the sources added by content, whose store paths a value can carry.
+    source_names: HashSet<String>,
+}
+
+/// a variable a build script declared with `rerun-if-env-changed` that the caller's environment
+/// sets and nothing gives the script's run. Shikumi never passes the caller's environment to a
+/// unit, so the run didn't see it, and the build says so.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HostVariable {
+    pub variable: String,
+    /// the package whose build script declared it.
+    pub package: String,
+}
+
+impl std::fmt::Display for HostVariable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "`{}` is set here and {}'s build script reads it, but Shikumi doesn't pass the \
+             caller's environment to builds, so the script ran without it; a variable a build \
+             needs is declared under `env` on the project or toolchain that builds it, which \
+             unit builds don't receive yet",
+            self.variable, self.package
+        )
+    }
 }
 
 /// a package as the plan builds it.
@@ -83,6 +109,8 @@ pub(crate) enum PkgSource {
     Store {
         path: StorePath,
         rel: String,
+        /// what the source holds, which a unit's recorded reads are checked against.
+        files: Arc<Files>,
     },
     /// a registry crate, which this unit unpacks.
     Unit(usize),
@@ -359,6 +387,8 @@ struct Making<'a> {
     /// each library graph unit's crate in `crates`.
     crate_of: HashMap<usize, usize>,
     names: HashSet<String>,
+    /// whether units read their sources through the fixed link.
+    fixed_paths: bool,
 }
 
 impl Making<'_> {
@@ -558,11 +588,11 @@ impl Making<'_> {
                     }
                 }
                 self.source_input(&mut inputs, pkg);
+                let name = self.name(g, "build-run");
                 let what = What::RunBuildScript {
                     features: features.clone(),
                     profile: profile.clone(),
                 };
-                let name = self.name(g, "build-run");
                 Made::Run(self.push(name, pkg, what, inputs))
             }
             Shape::Library { proc_macro } => {
@@ -590,11 +620,18 @@ impl Making<'_> {
                     let metadata = self.push(name, pkg, stopped, inputs);
                     let name = self.name(g, "codegen");
                     let codegen = self.push(name, pkg, full, again);
+                    // where units read their source through the fixed link, the builder records
+                    // what they read beside the metadata, which the metadata unit's output holds
+                    // too.
+                    let mut files = vec![library_file(&target.crate_name, LibraryKind::Metadata)];
+                    if self.fixed_paths {
+                        files.push(SOURCE_READS.to_owned());
+                    }
                     self.pairs.push(Pair {
                         metadata,
                         codegen,
                         line: RELEASED.to_owned(),
-                        file: library_file(&target.crate_name, LibraryKind::Metadata),
+                        files,
                     });
                     (Some(metadata), codegen)
                 };
@@ -682,9 +719,12 @@ impl RustPlan {
         host: Host,
         metadata: &Metadata,
         graph: &UnitGraph,
-        mut sources: HashMap<String, Source>,
-        source_bytes: u64,
+        sources: Sources,
     ) -> Result<Self, RustError> {
+        let Sources {
+            by_id: mut sources,
+            sent: source_bytes,
+        } = sources;
         let members: BTreeSet<&str> = metadata
             .workspace_members
             .iter()
@@ -713,6 +753,7 @@ impl RustPlan {
             crates: Vec::new(),
             crate_of: HashMap::new(),
             names: HashSet::new(),
+            fixed_paths,
         };
         for unit in &graph.units {
             let id = unit.pkg_id.as_str();
@@ -727,7 +768,7 @@ impl RustPlan {
             })?;
             let p = making.packages.len();
             let source = match sources.remove(id) {
-                Some(Source::Store { path, rel }) => PkgSource::Store { path, rel },
+                Some(Source::Store { path, rel, files }) => PkgSource::Store { path, rel, files },
                 Some(Source::Crate { file }) => {
                     let name = format!("{}-{}-src", package.name, package.version);
                     making.names.insert(name.clone());
@@ -793,6 +834,13 @@ impl RustPlan {
             crates,
             ..
         } = making;
+        let source_names = packages
+            .iter()
+            .filter_map(|pkg| match &pkg.source {
+                PkgSource::Store { path, .. } => Some(path.store_name().as_str().to_owned()),
+                PkgSource::Unit(_) => None,
+            })
+            .collect();
         Ok(Self {
             units,
             pairs,
@@ -805,7 +853,58 @@ impl RustPlan {
             root: metadata.workspace_root.clone(),
             source_bytes,
             fixed_paths,
+            source_names,
         })
+    }
+
+    /// every variable a build script run of this build declared that `set` says the caller's
+    /// environment has and the run wasn't given, once each, sorted: from each run's directives in
+    /// its output, where `on_disk` says it is, with `outputs` each unit's output in plan order.
+    /// only names are asked of `set`, so no value is read, and none can reach what this returns.
+    // TODO: waits on the variables projects and toolchains declare reaching unit builds, which the
+    // shells own; once they do, a declared one is given to the run rather than named here.
+    pub fn host_variables(
+        &self,
+        outputs: &[StorePath],
+        on_disk: impl Fn(&StorePath) -> PathBuf,
+        set: impl Fn(&str) -> bool,
+    ) -> Vec<HostVariable> {
+        let mut found = BTreeSet::new();
+        for (unit, recipe) in self.recipes.iter().enumerate() {
+            if !matches!(recipe.what, What::RunBuildScript { .. }) {
+                continue;
+            }
+            let Some(directives) = directives(&on_disk(&outputs[unit])) else {
+                continue;
+            };
+            let inputs: Vec<StorePath> = self.units[unit]
+                .inputs
+                .iter()
+                .map(|&input| outputs[input].clone())
+                .collect();
+            let Ok(action) = self.make(unit, &inputs) else {
+                continue;
+            };
+            let given = action.environment(&self.dir, "/out", 1);
+            for directive in directives {
+                let Directive::RerunIfEnvChanged(variable) = directive else {
+                    continue;
+                };
+                // the builder gives a run `OUT_DIR` and its `links` dependencies' `DEP_`
+                // variables, and an executor sets its own: none of them comes from the caller.
+                let given = given.contains_key(&variable)
+                    || variable == "OUT_DIR"
+                    || variable.starts_with("DEP_")
+                    || !Action::can_set(&variable);
+                if !given && set(&variable) {
+                    found.insert(HostVariable {
+                        variable,
+                        package: self.packages[recipe.pkg].name.clone(),
+                    });
+                }
+            }
+        }
+        found.into_iter().collect()
     }
 
     pub(crate) fn dir(&self) -> &StoreDir {
@@ -907,12 +1006,71 @@ impl Plan for RustPlan {
         })
     }
 
+    // a session's reads name the source's store path when the crate read CARGO_MANIFEST_DIR, and
+    // an edit moves that path; the value names the package's source either way, and rustc expands
+    // `env!` afresh in every session, so the two are compared with each source's path as its name.
     fn suits(&self, env: &BTreeMap<String, String>, reads: &str) -> Result<(), String> {
-        match shikumi_rust_builder::unsuited(reads, |name| env.get(name).map(String::as_str)) {
+        let env: BTreeMap<&str, String> = env
+            .iter()
+            .map(|(name, value)| (name.as_str(), self.sourceless(value)))
+            .collect();
+        let reads = self.sourceless(reads);
+        match shikumi_rust_builder::unsuited(&reads, |name| env.get(name).map(String::as_str)) {
             None => Ok(()),
             Some(name) => Err(format!("`{name}` isn't what the session's compile read")),
         }
     }
+
+    // a package's source holds more than any one of its units reads, so a compile or a build
+    // script run is keyed without it and found again by what it read.
+    fn source_reads_key(&self, unit: usize, _: &[StorePath], action: &Action) -> Option<Sha256> {
+        let recipe = &self.recipes[unit];
+        let (PkgSource::Store { path, .. }, What::Compile(_) | What::RunBuildScript { .. }) =
+            (&self.packages[recipe.pkg].source, &recipe.what)
+        else {
+            return None;
+        };
+        Some(action.key_standing_in(&self.dir, path))
+    }
+
+    fn source_reads_hold(&self, unit: usize, reads: &str) -> bool {
+        match &self.packages[self.recipes[unit].pkg].source {
+            PkgSource::Store { files, .. } => crate::reads::hold(reads, files),
+            PkgSource::Unit(_) => false,
+        }
+    }
+
+    fn source_reads_of(
+        &self,
+        unit: usize,
+        _: &Action,
+        output: &Path,
+        references: &BTreeSet<StorePath>,
+    ) -> Option<String> {
+        let recipe = &self.recipes[unit];
+        let PkgSource::Store { path, rel, files } = &self.packages[recipe.pkg].source else {
+            return None;
+        };
+        // an output that names its source holds what that source held, not only what it read,
+        // so it can't stand for a unit whose source holds other files.
+        if references.contains(path) {
+            return None;
+        }
+        let reads = match &recipe.what {
+            What::Compile(_) => {
+                let text = std::fs::read_to_string(output.join(SOURCE_READS)).ok()?;
+                crate::reads::compiled(&text, files)?
+            }
+            What::RunBuildScript { .. } => crate::reads::ran(&directives(output)?, rel, files),
+            What::Unpack { .. } => return None,
+        };
+        crate::reads::render(&reads)
+    }
+}
+
+/// the directives a build script run at `output` on disk recorded.
+fn directives(output: &Path) -> Option<Vec<Directive>> {
+    shikumi_rust_builder::recorded_from(output, output).ok()
 }
 
 /// what makes one incremental session unusable for another compile: rustc 1.99.0 drops a session
@@ -955,29 +1113,26 @@ impl SessionKey {
             cfgs,
             env,
         } = self;
-        let mut text = String::new();
-        let mut field = |label: &str, value: &str| {
-            writeln!(text, "{label} {} {value}", value.len()).expect("writing to a String");
-        };
-        field("family", family.as_str());
+        let mut key = Labelled::default();
+        key.field("family", family.as_str());
         for tool in toolchain {
-            field("tool", tool);
+            key.field("tool", tool);
         }
-        field("target", target);
+        key.field("target", target);
         for flag in flags {
-            field("flag", flag);
+            key.field("flag", flag);
         }
         for feature in features {
-            field("feature", feature);
+            key.field("feature", feature);
         }
         if let Some(cfgs) = cfgs {
-            field("cfgs", cfgs);
+            key.field("cfgs", cfgs);
         }
         for (name, value) in env {
-            field("env", name);
-            field("value", value);
+            key.field("env", name);
+            key.field("value", value);
         }
-        Sha256::digest(text.as_bytes())
+        key.finish()
     }
 }
 
@@ -1075,18 +1230,39 @@ impl RustPlan {
     /// `text` with every store path whose hash `names` holds written as that name, in one pass:
     /// the path's whole base name goes, so a unit's new output reads as the old one did.
     fn named(&self, text: &str, names: &HashMap<&str, String>) -> String {
+        self.rewrite_paths(text, |hash, _| names.get(hash).cloned())
+    }
+
+    /// `text` with every source's store path written as its name alone, whatever its hash: one
+    /// package's source before and after an edit reads the same.
+    fn sourceless(&self, text: &str) -> String {
+        self.rewrite_paths(text, |_, name| {
+            self.source_names
+                .contains(name)
+                .then(|| format!("{}/{name}", self.dir.as_str()))
+        })
+    }
+
+    /// `text` with each store path, by its hash and its name, written as `rewrite` says, where it
+    /// says anything, in one pass.
+    fn rewrite_paths(&self, text: &str, rewrite: impl Fn(&str, &str) -> Option<String>) -> String {
         let prefix = format!("{}/", self.dir.as_str());
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
         while let Some(at) = rest.find(&prefix) {
             let after = &rest[at + prefix.len()..];
-            match after.get(..32).and_then(|hash| names.get(hash)) {
-                Some(name) => {
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || "+-._?=".contains(c)))
+                .unwrap_or(after.len());
+            let rewritten = after
+                .get(..end)
+                .and_then(|base| base.split_once('-'))
+                .filter(|(hash, _)| hash.len() == 32)
+                .and_then(|(hash, name)| rewrite(hash, name));
+            match rewritten {
+                Some(rewritten) => {
                     out.push_str(&rest[..at]);
-                    out.push_str(name);
-                    let end = after
-                        .find(|c: char| !(c.is_ascii_alphanumeric() || "+-._?=".contains(c)))
-                        .unwrap_or(after.len());
+                    out.push_str(&rewritten);
                     rest = &after[end..];
                 }
                 None => {
@@ -1102,8 +1278,8 @@ impl RustPlan {
     /// the package's directory in the store, given the unit's inputs.
     fn source_dir(&self, recipe: &Recipe, inputs: &[StorePath]) -> String {
         match &self.packages[recipe.pkg].source {
-            PkgSource::Store { path, rel } if rel.is_empty() => self.display(path),
-            PkgSource::Store { path, rel } => format!("{}/{rel}", self.display(path)),
+            PkgSource::Store { path, rel, .. } if rel.is_empty() => self.display(path),
+            PkgSource::Store { path, rel, .. } => format!("{}/{rel}", self.display(path)),
             PkgSource::Unit(_) => {
                 let at = recipe
                     .roles
@@ -1119,7 +1295,7 @@ impl RustPlan {
     /// its directory is above it, and the package's place inside it.
     fn source_root(&self, recipe: &Recipe, inputs: &[StorePath]) -> (String, String) {
         match &self.packages[recipe.pkg].source {
-            PkgSource::Store { path, rel } => (self.display(path), rel.clone()),
+            PkgSource::Store { path, rel, .. } => (self.display(path), rel.clone()),
             PkgSource::Unit(_) => (self.source_dir(recipe, inputs), String::new()),
         }
     }
@@ -1129,7 +1305,7 @@ impl RustPlan {
     fn remap(&self, recipe: &Recipe, inputs: &[StorePath]) -> (String, String) {
         let pkg = &self.packages[recipe.pkg];
         match &pkg.source {
-            PkgSource::Store { path, rel } => {
+            PkgSource::Store { path, rel, .. } => {
                 let up = if rel.is_empty() {
                     0
                 } else {
@@ -1221,7 +1397,8 @@ impl RustPlan {
                     "{}/build_script_build",
                     self.display(script)
                 )));
-                for (variable, value) in self.build_script_env(recipe, inputs, features, profile) {
+                let env = self.build_script_env(recipe, inputs, features, profile);
+                for (variable, value) in env {
                     action = action.env(variable, Template::text(value))?;
                 }
                 action

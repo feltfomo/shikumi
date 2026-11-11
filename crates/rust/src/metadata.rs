@@ -37,6 +37,14 @@ pub(crate) struct Package {
     pub(crate) license_file: Option<String>,
     pub(crate) rust_version: Option<String>,
     pub(crate) readme: Option<String>,
+    /// every target of the package's, its build script among them, whichever a build selects.
+    pub(crate) targets: Vec<Target>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Target {
+    /// the target's crate root.
+    pub(crate) src_path: PathBuf,
 }
 
 /// asks `cargo` about the workspace at `manifest`'s packages, with the lockfile as it is: a

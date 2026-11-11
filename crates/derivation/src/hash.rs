@@ -9,6 +9,43 @@ use crate::base32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Sha256([u8; 32]);
 
+/// a digest in a file Shikumi keeps is its SRI form, the one Nix's own JSON uses, so one that
+/// doesn't parse is refused when the file is read rather than when the digest is used.
+impl serde::Serialize for Sha256 {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_sri())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Sha256 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        Self::parse_sri(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+/// a digest of labelled fields, each written as its label, its value's length and the value, so
+/// no two lists of fields write the same bytes, however a value is shaped.
+#[derive(Debug, Clone)]
+pub struct Labelled(sha2::Sha256);
+
+impl Default for Labelled {
+    fn default() -> Self {
+        Self(sha2::Sha256::new())
+    }
+}
+
+impl Labelled {
+    pub fn field(&mut self, label: &str, value: &str) {
+        self.0
+            .update(format!("{label} {} {value}\n", value.len()).as_bytes());
+    }
+
+    pub fn finish(self) -> Sha256 {
+        Sha256(self.0.finalize().into())
+    }
+}
+
 impl Sha256 {
     pub fn digest(bytes: &[u8]) -> Self {
         Self(sha2::Sha256::digest(bytes).into())
@@ -139,6 +176,35 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    // a digest reads back from the file it was written to, and one that isn't a digest is refused
+    // when the file is read.
+    #[test]
+    fn a_digest_round_trips_through_serde_and_a_bad_one_is_refused() {
+        let digest = Sha256::digest(b"x");
+        let text = serde_json::to_string(&digest).unwrap();
+        assert_eq!(text, format!("\"{}\"", digest.to_sri()));
+        assert_eq!(serde_json::from_str::<Sha256>(&text).unwrap(), digest);
+        assert!(serde_json::from_str::<Sha256>("\"sha256-short=\"").is_err());
+    }
+
+    // fields are written as their lengths say, so values that join the same way don't collide.
+    #[test]
+    fn labelled_fields_never_collide_by_where_one_value_ends() {
+        let digest = |fields: &[(&str, &str)]| {
+            let mut labelled = Labelled::default();
+            for (label, value) in fields {
+                labelled.field(label, value);
+            }
+            labelled.finish()
+        };
+        assert_ne!(
+            digest(&[("a", "b c"), ("d", "")]),
+            digest(&[("a", "b"), ("c", " d")])
+        );
+        assert_eq!(digest(&[("a", "1")]), digest(&[("a", "1")]));
+    }
+
     use super::*;
 
     // sha256("") in each form, as `nix hash convert` prints it on Lix 2.95.4. a change here moves

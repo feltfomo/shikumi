@@ -30,8 +30,8 @@ pub fn rust_project(
         let pkg = &plan.packages[krate.pkg];
         let root = match &pkg.source {
             _ if pkg.member => pkg.disk.to_string_lossy().into_owned(),
-            PkgSource::Store { path, rel } if rel.is_empty() => dir.display(path),
-            PkgSource::Store { path, rel } => format!("{}/{rel}", dir.display(path)),
+            PkgSource::Store { path, rel, .. } if rel.is_empty() => dir.display(path),
+            PkgSource::Store { path, rel, .. } => format!("{}/{rel}", dir.display(path)),
             PkgSource::Unit(unit) => dir.display(&outputs[*unit]),
         };
         let mut cfg: Vec<String> = krate

@@ -57,7 +57,7 @@ impl Shells {
             metadata,
             codegen,
             line: RELEASED.to_owned(),
-            file: "lib.rmeta".to_owned(),
+            files: vec!["lib.rmeta".to_owned()],
         });
         self
     }

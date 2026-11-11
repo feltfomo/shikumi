@@ -1,8 +1,9 @@
 //! what a backend gives the engine: its units, which units each one reads the output of, a way to
-//! make a unit's action once those outputs are known, the pairs of units the owned sandbox may
-//! run as one process, and the warm state a unit's program keeps between runs. a unit's inputs
-//! are content addressed, so its action, and with it its derivation and identity, exist only once
-//! every input has finished; that's what makes the schedule dataflow.
+//! make a unit's action once those outputs are known, the pairs of units the owned sandbox may run
+//! as one process, the warm state a unit's program keeps between runs, and what a unit's runs read
+//! of a source its action exposes more of than that. a unit's inputs are content addressed, so its
+//! action, and with it its derivation and identity, exist only once every input has finished;
+//! that's what makes the schedule dataflow.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -25,17 +26,19 @@ pub struct Unit {
 /// way through, exactly the output the metadata unit's program would have, so the metadata unit is
 /// done when that's written and the process goes on to finish the codegen unit. it's a promise
 /// about the two actions the backend makes: each executor gives the metadata unit the same bytes.
-/// the derivation executor always runs the two apart.
+/// the derivation executor always runs the two apart. a pair is found through its source reads
+/// only as one, with the metadata unit's files the same in both outputs, so the two outputs always
+/// come from one run of the program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pair {
     pub metadata: usize,
     pub codegen: usize,
-    /// the line the codegen unit's program writes, whole, once the file is complete. the program
-    /// never writes the file again after it, since the file is copied out while it runs on.
+    /// the line the codegen unit's program writes, whole, once the files are complete. the
+    /// program never writes them again after it, since they're copied out while it runs on.
     pub line: String,
-    /// the file, by its path inside the codegen unit's output, that the metadata unit's output
-    /// holds alone, at the same path inside it.
-    pub file: String,
+    /// the files, by their paths inside the codegen unit's output, that the metadata unit's
+    /// output holds and nothing else, at the same paths inside it.
+    pub files: Vec<String>,
 }
 
 /// a directory a unit's program keeps between runs, such as rustc's incremental session, which
@@ -91,6 +94,39 @@ pub trait Plan: Send + Sync + 'static {
     /// the variable whose value changed, for the warning that says it.
     fn suits(&self, _env: &BTreeMap<String, String>, _reads: &str) -> Result<(), String> {
         Ok(())
+    }
+
+    /// for a unit whose action exposes more source than its program reads, such as a package's
+    /// whole source to one compile of it: the key its runs record what they read under, which
+    /// names everything in `action` but the source. a build that finds a run under this key whose
+    /// reads [`Plan::source_reads_hold`] says still hold takes that run's output, as it would an
+    /// index entry for the action itself. none for a unit whose action is all it reads.
+    fn source_reads_key(
+        &self,
+        _unit: usize,
+        _inputs: &[StorePath],
+        _action: &Action,
+    ) -> Option<Sha256> {
+        None
+    }
+
+    /// whether a run of `unit` that recorded `reads` read exactly what this build gives it.
+    fn source_reads_hold(&self, _unit: usize, _reads: &str) -> bool {
+        false
+    }
+
+    /// what a run of `unit` read of its source, in the backend's words, from its output at
+    /// `output` on disk and the store paths the output refers to; none when that can't be said,
+    /// or when the output depends on more than it read, so it can't stand for another action with
+    /// the same reads. the engine calls it off the runtime's threads.
+    fn source_reads_of(
+        &self,
+        _unit: usize,
+        _action: &Action,
+        _output: &std::path::Path,
+        _references: &std::collections::BTreeSet<StorePath>,
+    ) -> Option<String> {
+        None
     }
 }
 
@@ -223,7 +259,7 @@ mod tests {
             metadata,
             codegen,
             line: "released".to_owned(),
-            file: "lib.rmeta".to_owned(),
+            files: vec!["lib.rmeta".to_owned()],
         }
     }
 

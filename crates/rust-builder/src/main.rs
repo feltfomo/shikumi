@@ -8,8 +8,9 @@
 //!   [`shikumi_rust_builder::RELEASED`] once the `.rmeta` is in the output, which is when the owned
 //!   sandbox hands a fused pair's metadata unit its output. every rlib it copies is canonical
 //!   ([`shikumi_rust_builder::canonicalize`]). with `--source` it reads the package's source
-//!   through a link at a fixed path, and with `--incremental` it leaves rustc's session where the
-//!   engine can keep it ([`shikumi_rust_builder::keep_newest`]).
+//!   through a link at a fixed path and records, beside the `.rmeta`, what rustc read of it
+//!   ([`shikumi_rust_builder::SOURCE_READS`]), and with `--incremental` it leaves rustc's session
+//!   where the engine can keep it ([`shikumi_rust_builder::keep_newest`]).
 //! - `run-build-script` runs a compiled build script with `OUT_DIR` inside the output and records
 //!   the directives it printed.
 
@@ -24,8 +25,8 @@ use shikumi_rust_builder::Command as Builder;
 
 use shikumi_rust_builder::{
     AS_RUSTC, Compile, DIRECTIVES, Directive, Kind, LinkTarget, OUT_DIR, OUT_TOKEN, RELEASED,
-    RunBuildScript, SEPARATOR, SOURCE, Stage, canonicalize_file, compile_env, envify, keep_newest,
-    last_string, parse, recorded, render,
+    RunBuildScript, SEPARATOR, SOURCE, SOURCE_READS, Stage, canonicalize_file, compile_env, envify,
+    keep_newest, last_string, parse, recorded, relative_within, render, source_reads,
 };
 
 /// where rustc writes, under the working directory, before the builder copies its output.
@@ -137,7 +138,10 @@ fn compile(compile: &Compile, program: &Path, args: &[OsString]) -> Result<ExitC
                         command.arg(format!("-Clink-arg={value}"));
                     }
                 }
-                Directive::Metadata(..) => {}
+                // a dependent's, and the backend's for deciding when the run is done again.
+                Directive::Metadata(..)
+                | Directive::RerunIfChanged(..)
+                | Directive::RerunIfEnvChanged(..) => {}
             }
         }
     }
@@ -178,6 +182,8 @@ fn compile(compile: &Compile, program: &Path, args: &[OsString]) -> Result<ExitC
             fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
             fs::copy(&artifact, out.join(name))
                 .map_err(|e| format!("copying {}: {e}", artifact.display()))?;
+            // rustc wrote its dep-info, whole, before it began the metadata.
+            write_reads(compile, &cwd, &work, &out)?;
             released = true;
             match compile.stage {
                 // the rest of the run would only be codegen, which this stage doesn't give.
@@ -208,6 +214,9 @@ fn compile(compile: &Compile, program: &Path, args: &[OsString]) -> Result<ExitC
         return Ok(exit_code(status));
     }
     copy_outputs(&work, &out, released)?;
+    if !released {
+        write_reads(compile, &cwd, &work, &out)?;
+    }
     if let Some(dir) = &compile.incremental {
         keep_newest(Path::new(dir), &dep_info(&work)?)
             .map_err(|e| format!("keeping the session in {dir}: {e}"))?;
@@ -225,6 +234,24 @@ fn dep_info(work: &Path) -> Result<String, String> {
         }
     }
     Err(format!("rustc wrote no dep-info in {}", work.display()))
+}
+
+/// writes [`SOURCE_READS`] into the output: what rustc's dep-info says it read of the source the
+/// link in `cwd` leads to. a compile without a source link, as on macOS, writes none, and the
+/// backend then knows nothing of what it read.
+fn write_reads(compile: &Compile, cwd: &Path, work: &Path, out: &Path) -> Result<(), String> {
+    let Some(source) = &compile.source else {
+        return Ok(());
+    };
+    let store = out.parent().ok_or("an output that isn't in a store")?;
+    let reads = source_reads(
+        &dep_info(work)?,
+        &cwd.join(SOURCE),
+        Path::new(source),
+        store,
+    );
+    let file = out.join(SOURCE_READS);
+    fs::write(&file, reads).map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// copies what rustc wrote in `work` into the output `out`, once it has finished, each rlib made
@@ -303,8 +330,23 @@ fn run_build_script(
         }
         return Ok(ExitCode::FAILURE);
     }
+    // a declared path inside the package's source, which a script often prints whole, is kept
+    // relative to the package, so the record doesn't name the source's store path and a run
+    // that depends only on its declared files doesn't refer to the rest of the source.
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    let store = out.parent().ok_or("an output that isn't in a store")?;
+    let directives: Vec<Directive> = parsed
+        .directives
+        .into_iter()
+        .map(|directive| match (directive, &manifest) {
+            (Directive::RerunIfChanged(path), Some(manifest)) => Directive::RerunIfChanged(
+                relative_within(Path::new(&path), manifest, store).unwrap_or(path),
+            ),
+            (directive, _) => directive,
+        })
+        .collect();
     let path = out.to_str().ok_or("an output path that isn't UTF-8")?;
-    let recorded = render(&parsed.directives).replace(path, OUT_TOKEN);
+    let recorded = render(&directives).replace(path, OUT_TOKEN);
     fs::write(out.join(DIRECTIVES), recorded).map_err(|e| e.to_string())?;
     Ok(ExitCode::SUCCESS)
 }

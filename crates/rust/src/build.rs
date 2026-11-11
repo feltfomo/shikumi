@@ -56,6 +56,9 @@ pub struct Report {
     pub seeding: Seeding,
     /// what went wrong with warm state, which cost speed and failed nothing.
     pub warnings: Vec<String>,
+    /// each variable a build script read that's set in the caller's environment and that the
+    /// build didn't pass it, which the build names, once each.
+    pub host_variables: Vec<crate::HostVariable>,
     /// what the units that ran were seeded from.
     pub seeds: shikumi_engine::Seeds,
     /// each binary and test executable, at its path in the store.
@@ -208,6 +211,20 @@ pub async fn build(request: Request) -> Result<Report, RustError> {
             .await
             .map_err(RustError::io(path))?;
     }
+    // the plan reads each run's directives off disk, small files read one at a time; the caller's
+    // environment is asked only whether a name is set, so a value that isn't UTF-8 is no error.
+    let host_variables = tokio::task::spawn_blocking({
+        let (plan, outputs, dir) = (plan.clone(), outputs.clone(), dir.clone());
+        move || {
+            plan.host_variables(
+                &outputs,
+                |path| PathBuf::from(dir.display(path)),
+                |name| std::env::var_os(name).is_some(),
+            )
+        }
+    })
+    .await
+    .expect("naming the caller's variables doesn't panic");
     let executables = plan
         .executables()
         .map(|executable| Built {
@@ -228,6 +245,7 @@ pub async fn build(request: Request) -> Result<Report, RustError> {
     Ok(Report {
         seeding,
         warnings: built.warnings.clone(),
+        host_variables,
         seeds: built.seeds,
         fallback,
         executor: engine.executor(),

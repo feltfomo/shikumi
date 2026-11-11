@@ -641,8 +641,9 @@ The cut points are the ones known so far.
   aren't built. A test that uses its checkout at run time through the manifest path baked in at
   compile time, by writing beside its sources, updating snapshots or reading files outside its
   package, doesn't behave as it does under Cargo: its `CARGO_MANIFEST_DIR` is its package's source
-  in the store, which is read-only and holds only the package's own files and those it includes by a
-  literal path. With `--tests` or `--all-targets`, a test or bench that reads `CARGO_TARGET_TMPDIR`
+  in the store, which is read-only and holds the package's files Git tracks and those its sources
+  name, so a test that only reads its package's own files finds them. With `--tests` or
+  `--all-targets`, a test or bench that reads `CARGO_TARGET_TMPDIR`
   at compile time fails the build with rustc's "not defined at compile time" error; `shikumi build`
   without those flags is unaffected.
 - **Kotlin and Java.** Pinned downloads and binary patches are derivations. Until native JVM support
@@ -664,6 +665,57 @@ the `shikumi` package ships, or the one `--toolchain` names. `--trace` writes th
 
 Running the tests it built belongs to the `test` verb, under [steps, verbs and
 tasks](#steps-verbs-and-tasks).
+
+### What a unit is built from
+
+| Capability                                                                 | Status          |
+| -------------------------------------------------------------------------- | --------------- |
+| A package's source: the files Git tracks, and any file its sources name     | Current         |
+| A compile built again only when a file it read changes                      | Current, Linux  |
+| A build script run again as Cargo runs it again, by its `rerun-if` lines    | Current, Linux  |
+| A source's files hashed only when their stat changes                        | Current         |
+| Variables projects and toolchains declare, given to a unit's build          | Limited, waits on declared variables reaching builds |
+
+- **The source.** A path package's source holds its files Git tracks, less `target`, hidden entries
+  and nested packages, and every existing file rustc can reach from the package's crate roots: a
+  module declared without a body, where rustc looks for it from the file that declares it,
+  `#[path]` ones included, and an `include!`, `include_str!` or `include_bytes!` of a literal path
+  or of `concat!(env!("CARGO_MANIFEST_DIR"), ...)`. So an untracked editor backup, credential or
+  scratch file beside a module's real place never reaches the store, and a new module, included
+  file or crate root is built before Git knows it. A module declared in a file only an `include!`
+  pulls in reaches the compile once Git tracks it. A file only a macro or a proc macro names otherwise reaches the compile once Git tracks it,
+  and before then the compile fails naming the file. A symlink is held as itself, never with what it
+  points at. A package outside a Git repository holds every file in its directory, less the same
+  entries; Git failing inside a repository for any other reason stops the build with Git's message.
+- **Rebuilt for what it read.** A README or a file under `tests/` is in the package's source, and
+  an edit to one rebuilds only the units that read it, as Cargo does: an integration test reads its
+  own file, and a library its modules and includes. A unit is found again by what rustc's dep-info
+  says it read, by whichever path rustc opened it. A unit whose output names its source's store
+  path, a test that builds in `CARGO_MANIFEST_DIR` to read its files at run time say, or one whose
+  code reads `CARGO_MANIFEST_DIR` itself through `env!`, is built again for any change to the
+  source, so it reads the source as it is. A library's metadata and codegen are found this way only
+  together, so nothing ever compiles against one crate hash and links against another. Whatever a
+  build runs on a unit found this way is asserted, local only, until it's built from the unit's
+  own action.
+- **Build scripts.** A run that printed `rerun-if-changed` or `rerun-if-env-changed` lines runs
+  again when a declared file, or a file under a declared directory, changes, or a declared variable
+  does; one that declared a missing path runs on every build, as Cargo runs it. A run that printed
+  none runs again when any of its package's files changes. A declared variable a script reads is
+  one its action gives it, or one the build's executor sets itself, such as `HOME`. A declared path
+  outside the package's source, such as a system header, decides
+  nothing. A script reads only what its package's source holds, so a file it reads without declaring
+  it, outside the package or untracked inside it, isn't there for it.
+- **Variables.** A unit's build never sees `shikumi build`'s own environment. Variables projects
+  and toolchains declare under `env` don't reach a unit's build yet: that waits on declared
+  variables reaching builds, which [shells](#shells) owns. Until then, a build script sees none of
+  the caller's variables, and the build names each one a script declared that the caller has set,
+  once, with the crate whose script declared it and never its value. When declared variables reach
+  builds, this reopens.
+- **macOS.** A compile there doesn't say what it read, so any change to its package's source
+  builds it again.
+- **Hashing.** A file is hashed only when its stat changes, under a racily clean rule stricter than
+  Git's, and a source's NAR only when its files do. Neither a file nor a source's NAR is ever whole
+  in memory.
 
 ## Rust below the crate
 

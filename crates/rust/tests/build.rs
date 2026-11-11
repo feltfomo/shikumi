@@ -7,9 +7,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use shikumi_derivation::{StoreDir, StorePath};
+use shikumi_derivation::{Sha256, StoreDir, StorePath};
 use shikumi_engine::Plan;
 use shikumi_rust::{RustPlan, Selection, Toolchain};
+use shikumi_rust_builder::SOURCE_READS;
 use shikumi_testing::runtime;
 use shikumi_trace::Trace;
 use shikumi_transport::{MemoryHold, MemoryStore};
@@ -427,5 +428,288 @@ fn rust_project_json_carries_each_crate_s_build_facts() {
             .count(),
         2,
         "the member's library and its binary"
+    );
+}
+
+/// the unit named `name` in `plan`.
+fn unit(plan: &RustPlan, name: &str) -> usize {
+    plan.units()
+        .iter()
+        .position(|unit| unit.name == name)
+        .unwrap_or_else(|| panic!("no unit {name}"))
+}
+
+/// a unit's reads key and the record a run of it that read `reads` would leave, from an output
+/// written for it with the builder's file of what it read, or the run's directives.
+fn recorded(plan: &RustPlan, unit: usize, file: &str, reads: &str) -> (Option<Sha256>, String) {
+    let inputs = built(plan, unit);
+    let action = plan.action(unit, &inputs).unwrap();
+    let output = tempfile::tempdir().unwrap();
+    std::fs::write(output.path().join(file), reads).unwrap();
+    let key = plan.source_reads_key(unit, &inputs, &action);
+    let record = plan
+        .source_reads_of(unit, &action, output.path(), &BTreeSet::new())
+        .unwrap_or_else(|| panic!("{} said nothing of its reads", plan.units()[unit].name));
+    (key, record)
+}
+
+fn key(plan: &RustPlan, unit: usize) -> Option<Sha256> {
+    let inputs = built(plan, unit);
+    let action = plan.action(unit, &inputs).unwrap();
+    plan.source_reads_key(unit, &inputs, &action)
+}
+
+// a package's source holds its README and its tests, so an edit to either moves the source and
+// every unit's action; a unit is found again by what it read, which for the library is neither,
+// and for the integration test is its own file, as Cargo rebuilds only the test.
+#[test]
+fn a_readme_or_tests_edit_leaves_the_library_found_by_what_it_read() {
+    let world = World::new();
+    let hold = MemoryHold::default();
+    let ws = world.directory.path().join("ws");
+    // a README that's there from the start: one that appears is the package's `readme`, which
+    // Cargo gives every compile as `CARGO_PKG_README`.
+    std::fs::write(ws.join("app/README.md"), "# app\n").unwrap();
+    let plan = runtime().block_on(world.plan(&hold));
+    let (lib, test) = (
+        unit(&plan, "app-0.1.0-codegen"),
+        unit(&plan, "app-0.1.0-test-run"),
+    );
+    let (lib_key, lib_reads) = recorded(&plan, lib, SOURCE_READS, "app/src/lib.rs\n");
+    let (test_key, test_reads) = recorded(&plan, test, SOURCE_READS, "app/tests/run.rs\n");
+    assert!(lib_key.is_some() && test_key.is_some());
+
+    std::fs::write(ws.join("app/README.md"), "# app, edited\n").unwrap();
+    let readme = runtime().block_on(world.plan(&hold));
+    assert_ne!(
+        readme.action(lib, &built(&readme, lib)).unwrap().inputs(),
+        plan.action(lib, &built(&plan, lib)).unwrap().inputs(),
+        "the README isn't in the package's source, so this test shows nothing"
+    );
+    assert_eq!(key(&readme, lib), lib_key);
+    assert!(
+        readme.source_reads_hold(lib, &lib_reads),
+        "a README edit rebuilt the library"
+    );
+    assert!(readme.source_reads_hold(test, &test_reads));
+
+    std::fs::write(
+        ws.join("app/tests/run.rs"),
+        "#[test]\nfn the_binary_is_named() {}\n",
+    )
+    .unwrap();
+    let tests = runtime().block_on(world.plan(&hold));
+    assert!(
+        tests.source_reads_hold(lib, &lib_reads),
+        "a tests/ edit rebuilt the library"
+    );
+    assert!(
+        !tests.source_reads_hold(test, &test_reads),
+        "a tests/ edit didn't rebuild its test"
+    );
+}
+
+/// the directives a run's output records, written where a test's output stands for it.
+fn ran_with(directives: &str) -> tempfile::TempDir {
+    let output = tempfile::tempdir().unwrap();
+    std::fs::write(output.path().join("directives"), directives).unwrap();
+    output
+}
+
+// a build script that declares its inputs reruns on them and on nothing else, and one that
+// declares nothing reruns on any file of its package, as Cargo runs them (Cargo 0.100.0,
+// `custom_build.rs`). the script's run is a prost-shaped one: it reads a proto file it declares.
+#[test]
+fn a_build_script_reruns_on_what_it_declared() {
+    let world = World::new();
+    let hold = MemoryHold::default();
+    let ws = world.directory.path().join("ws");
+    std::fs::create_dir_all(ws.join("core/proto")).unwrap();
+    std::fs::write(ws.join("core/proto/x.proto"), "message X {}\n").unwrap();
+    let plan = runtime().block_on(world.plan(&hold));
+    let run = unit(&plan, "core-lib-0.1.0-build-run");
+    let declared = "rerun-if-changed\tbuild.rs\nrerun-if-changed\tproto\n";
+    let (_, declared_reads) = recorded(&plan, run, "directives", declared);
+    let (_, everything) = recorded(&plan, run, "directives", "cfg\tgenerated\n");
+
+    std::fs::write(
+        ws.join("core/src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/answer.rs\"));\n\n#[cfg(generated)]\npub fn answer() -> u32 {\n    ANSWER + 0\n}\n",
+    )
+    .unwrap();
+    let edited = runtime().block_on(world.plan(&hold));
+    assert!(
+        edited.source_reads_hold(run, &declared_reads),
+        "an edit to src/lib.rs reran a script that declared its inputs"
+    );
+    assert!(
+        !edited.source_reads_hold(run, &everything),
+        "an edit to the package didn't rerun a script that declared nothing"
+    );
+    std::fs::write(
+        ws.join("core/proto/x.proto"),
+        "message X { int32 y = 1; }\n",
+    )
+    .unwrap();
+    let proto = runtime().block_on(world.plan(&hold));
+    assert!(
+        !proto.source_reads_hold(run, &declared_reads),
+        "an edit to a declared file didn't rerun the script"
+    );
+}
+
+/// a variable the child process of
+/// [`the_caller_s_environment_never_reaches_a_build_and_its_variables_are_named`] is given, as a
+/// caller's environment would hold it.
+const HOST_VARIABLE: &str = "SHIKUMI_TEST_HOST_VARIABLE";
+
+/// a variable that child is given whose value isn't UTF-8, which `std::env::vars` panics on.
+const NOT_UTF8: &str = "SHIKUMI_TEST_NOT_UTF8";
+
+// the caller's environment never reaches a unit: a build script that declares a variable the
+// caller has set runs without it, so neither its derivation nor its source-reads key holds the
+// value, and the build names the variable once, by the crate whose script asked for it, never
+// its value. a caller whose environment holds a value that isn't UTF-8 plans, and is told the
+// same. the check runs in a child process of this test binary, with the environment it sets.
+#[test]
+fn the_caller_s_environment_never_reaches_a_build_and_its_variables_are_named() {
+    use std::os::unix::ffi::OsStrExt;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_build_in_the_environment_its_parent_set",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(HOST_VARIABLE, "shikumi-host-value-7d1f")
+        .env(NOT_UTF8, std::ffi::OsStr::from_bytes(b"\xff\xfe"))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("1 passed"),
+        "the check didn't run: {stdout}"
+    );
+}
+
+#[test]
+#[ignore = "run by the_caller_s_environment_never_reaches_a_build_and_its_variables_are_named"]
+fn a_build_in_the_environment_its_parent_set() {
+    let value = std::env::var(HOST_VARIABLE).expect("its parent test sets the variable");
+    let world = World::new();
+    let hold = MemoryHold::default();
+    let plan = runtime().block_on(world.plan(&hold));
+    let run = unit(&plan, "core-lib-0.1.0-build-run");
+    let inputs = built(&plan, run);
+    let before = plan.action(run, &inputs).unwrap();
+    let output = ran_with(&format!(
+        "rerun-if-env-changed\t{HOST_VARIABLE}\nrerun-if-env-changed\t{NOT_UTF8}\n\
+         rerun-if-env-changed\tSHIKUMI_UNSET_IN_TESTS\nrerun-if-env-changed\tTARGET\n\
+         rerun-if-env-changed\tOUT_DIR\n"
+    ));
+    // what a build does with a run's output: says what it read, and names the variables.
+    plan.source_reads_of(run, &before, output.path(), &BTreeSet::new());
+    let outputs: Vec<StorePath> = (0..plan.units().len())
+        .map(|unit| {
+            StorePath::from_base_name(&format!("{unit:0>32}-{}", plan.units()[unit].name)).unwrap()
+        })
+        .collect();
+    let named = plan.host_variables(
+        &outputs,
+        |path| {
+            if *path == outputs[run] {
+                output.path().to_owned()
+            } else {
+                PathBuf::from("/nonexistent")
+            }
+        },
+        |name| std::env::var_os(name).is_some(),
+    );
+    let names: Vec<(&str, &str)> = named
+        .iter()
+        .map(|named| (named.variable.as_str(), named.package.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [(HOST_VARIABLE, "core-lib"), (NOT_UTF8, "core-lib")],
+        "a variable the caller set, and only one Shikumi doesn't give the run, is named"
+    );
+    for named in &named {
+        assert!(
+            !named.to_string().contains(&value),
+            "the notice printed the value: {named}"
+        );
+    }
+    let after = plan.action(run, &inputs).unwrap();
+    let derivation = after.derivation(&StoreDir::default()).unwrap();
+    assert_eq!(
+        derivation.path(),
+        before.derivation(&StoreDir::default()).unwrap().path(),
+        "the run's output changed its action"
+    );
+    assert!(
+        !derivation.aterm().contains(&value),
+        "the caller's value reached the run's derivation"
+    );
+    assert!(
+        !after
+            .environment(&StoreDir::default(), "/out", 1)
+            .contains_key(HOST_VARIABLE),
+        "the caller's variable reached the run's action, which its source-reads key names"
+    );
+}
+
+// a compile's `CARGO_MANIFEST_DIR` is its package's source in the store, which holds the package's
+// tracked files, so a test that reads a file of its package at run time through it finds it, as
+// it does under Cargo; and a session that read it through `env!` suits the next edit's compile,
+// whose source has another store path.
+#[test]
+fn the_manifest_dir_holds_the_package_and_a_session_that_read_it_suits_the_next_edit() {
+    let world = World::new();
+    let hold = MemoryHold::default();
+    let ws = world.directory.path().join("ws");
+    std::fs::create_dir_all(ws.join("app/tests")).unwrap();
+    std::fs::write(ws.join("app/tests/data.json"), "{}").unwrap();
+    let plan = runtime().block_on(world.plan(&hold));
+    let test = unit(&plan, "app-0.1.0-test-run");
+    let env = |plan: &RustPlan, unit: usize| {
+        plan.action(unit, &built(plan, unit))
+            .unwrap()
+            .environment(&StoreDir::default(), "/out", 1)
+    };
+    let before = env(&plan, test)["CARGO_MANIFEST_DIR"].clone();
+    let (source, package) = before
+        .rsplit_once('/')
+        .expect("CARGO_MANIFEST_DIR names a directory in the source");
+    assert!(
+        source.starts_with(StoreDir::default().as_str()) && source.ends_with("-app-0.1.0-source"),
+        "CARGO_MANIFEST_DIR is {before}, not the package's source in the store"
+    );
+    assert_eq!(package, "app");
+    assert!(
+        plan.source_reads_hold(
+            test,
+            &format!(
+                "file\tapp/tests/data.json\t{}\n",
+                shikumi_derivation::Sha256::digest(b"{}").to_hex()
+            )
+        ),
+        "the source CARGO_MANIFEST_DIR names doesn't hold the test's data"
+    );
+    let reads = format!("CARGO_MANIFEST_DIR={before}\n");
+    std::fs::write(ws.join("app/src/main.rs"), "fn main() {}\n").unwrap();
+    let edited = runtime().block_on(world.plan(&hold));
+    let after = env(&edited, test);
+    assert_ne!(
+        after["CARGO_MANIFEST_DIR"], before,
+        "the edit didn't move the source"
+    );
+    assert!(
+        edited.suits(&after, &reads).is_ok(),
+        "a session that read CARGO_MANIFEST_DIR wasn't seeded after an edit"
     );
 }

@@ -1,7 +1,7 @@
 //! one derivation per unit as an executor: the action's derivation is added and built by the
 //! daemon in its sandbox, and its output re-addressed by content. the output is built unless one
-//! of the unit's inputs is asserted, since a build from unconfirmed bytes is only as good as they
-//! are.
+//! of the unit's inputs is asserted, or the build found one through the source-reads index, since
+//! a build from unconfirmed bytes is only as good as they are.
 //!
 //! everything a unit's build records goes in one write, after one path-info query: its output's
 //! record, its address's, and the action index's entry for its derivation.
@@ -25,20 +25,35 @@ pub(crate) struct Derived {
     pub(crate) readdressed: Readdressed,
 }
 
+/// what one derivation build is of: a unit's action and its derivation, and whether an input
+/// rests on an output a source-reads hit gave the build, which stands for an action no sandbox
+/// ran and so makes the output asserted whatever the inputs' records say.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Deriving<'a> {
+    pub(crate) unit: &'a UnitName,
+    pub(crate) action: &'a Action,
+    pub(crate) drv: &'a StoreDerivation,
+    pub(crate) rests: bool,
+}
+
 impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
-    /// builds `drv`, the derivation of `action`, records its output and the action's entry, and
-    /// re-addresses it into `hold`. `within` runs in the same write, after the output's record and
-    /// before the address carries one, as confirmation needs to compare what was asserted with
-    /// what was built; what it returns comes back beside the build.
+    /// builds `deriving`'s derivation, records its output and the action's entry, and
+    /// re-addresses it into `hold`. `within` runs in the same write, after the output's record
+    /// and before the address carries one, as confirmation needs to compare what was asserted
+    /// with what was built; what it returns comes back beside the build.
     pub(crate) async fn run_derivation<R: Send + 'static>(
         &self,
-        unit: &UnitName,
-        action: &Action,
-        drv: &StoreDerivation,
+        deriving: Deriving<'_>,
         hold: &T::Hold,
         trace: &Trace,
         within: impl FnOnce(&Write<'_>, &OutputRecord) -> Result<R, StateError> + Send + 'static,
     ) -> Result<(Derived, R), EngineError> {
+        let Deriving {
+            unit,
+            action,
+            drv,
+            rests,
+        } = deriving;
         let name = Some(unit);
         // held before they exist: the `.drv` between its add and its build, and the output between
         // its build and the read below, may each be on a connection or in a process that has
@@ -90,7 +105,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                     infos,
                     hold,
                     move |write, addresses| {
-                        let built = record_built(write, output, nar_hash, family, &inputs)?;
+                        let built = record_built(write, output, nar_hash, family, &inputs, rests)?;
                         let within = within(write, &built)?;
                         write.record_actions(&[(derivation, addresses[0].path().clone())])?;
                         Ok((built, within))
@@ -110,19 +125,21 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
 }
 
 /// records a derivation's output as its producer does: built in the action's family, unless an
-/// input is asserted. an input with no record, such as a toolchain, was never Shikumi's to vouch
-/// for and doesn't make it asserted.
+/// input is asserted or `rests` on a source-reads hit. an input with no record, such as a
+/// toolchain, was never Shikumi's to vouch for and doesn't make it asserted.
 fn record_built(
     write: &Write<'_>,
     output: StorePath,
     nar_hash: shikumi_derivation::Sha256,
     family: shikumi_state::Family,
     inputs: &[StorePath],
+    rests: bool,
 ) -> Result<OutputRecord, StateError> {
-    let asserted = write
-        .outputs(inputs)?
-        .values()
-        .any(|input| input.facts.provenance == Provenance::Asserted);
+    let asserted = rests
+        || write
+            .outputs(inputs)?
+            .values()
+            .any(|input| input.facts.provenance == Provenance::Asserted);
     let record = OutputRecord {
         path: output,
         facts: Facts {

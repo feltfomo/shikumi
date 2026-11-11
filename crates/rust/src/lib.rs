@@ -15,6 +15,8 @@ mod lock;
 mod metadata;
 mod plan;
 mod project;
+mod reads;
+mod scan;
 mod source;
 mod unit_graph;
 
@@ -27,7 +29,7 @@ use shikumi_trace::Trace;
 use shikumi_transport::{StoreTransport, TransportError};
 
 pub use build::{Built, Report, Request, Seeding, Unseeded, build};
-pub use plan::{Executable, RustPlan};
+pub use plan::{Executable, HostVariable, RustPlan};
 pub use project::rust_project;
 pub use source::source_bytes;
 
@@ -344,17 +346,8 @@ pub async fn plan<T: StoreTransport + Send + Sync + 'static>(
         hold,
         trace,
     };
-    let (sources, source_bytes) =
-        source::prepare(&context, toolchain, &metadata, &wanted, &lock).await?;
-    RustPlan::new(
-        dir,
-        toolchain.clone(),
-        host,
-        &metadata,
-        &graph,
-        sources,
-        source_bytes,
-    )
+    let sources = source::prepare(&context, toolchain, &metadata, &wanted, &lock).await?;
+    RustPlan::new(dir, toolchain.clone(), host, &metadata, &graph, sources)
 }
 
 #[cfg(test)]

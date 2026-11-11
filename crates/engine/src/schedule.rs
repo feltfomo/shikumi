@@ -1,25 +1,26 @@
 //! the dataflow schedule of one build.
 //!
 //! it has three parts. the walk finds what a build can reuse without running anything, a wave of
-//! units whose inputs the action index already knows at a time, and reuses every unit whose output
-//! is still valid and whose inputs are reused too. the run starts every other unit as a task of
-//! its own once its own inputs have outputs, never by graph level: a unit the walk made from the
-//! inputs it now has takes the walk's lookup, and any other looks itself up, since an input it
-//! waited for may have given the bytes it had before. the adder takes the owned sandbox's outputs
-//! to the store beside the run, within the build's room for waiting outputs, and what a finished
-//! run left warm is kept and published beside both, so no unit waits for it. what each part costs
-//! is in docs/explanation/architecture.md, under Scale.
-//! a pair's two units in the owned sandbox are a case of the run, described with the executors in
-//! docs/explanation/architecture.md, under Execution.
+//! units whose inputs the index already knows at a time, and reuses every unit whose output is
+//! still valid and whose inputs are reused too. the run starts every other unit as a task of its
+//! own once its own inputs have outputs, never by graph level: a unit the walk made from the inputs
+//! it now has takes the walk's lookup, and any other looks itself up, since an input it waited for
+//! may have given the bytes it had before. the adder takes the owned sandbox's outputs to the store
+//! beside the run, within the build's room for waiting outputs, and what a finished run left warm
+//! is kept and published beside both, so no unit waits for it. where a lookup looks, and why a
+//! pair is found through its reads only as one, is in docs/explanation/architecture.md, under
+//! Early cutoff, why what's built on such a hit is asserted under Provenance, and what each part
+//! costs under Scale. a pair's two units in the owned sandbox are a case of the run, described
+//! with the executors under Execution.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use shikumi_action::{Action, Family};
-use shikumi_derivation::{StoreDerivation, StoreDir, StoreName, StorePath};
+use shikumi_derivation::{Sha256, StoreDerivation, StoreDir, StoreName, StorePath};
 use shikumi_parallel::rayon::prelude::*;
-use shikumi_state::{Facts, OutputRecord, Provenance, Redistribution};
+use shikumi_state::{Facts, OutputRecord, Provenance, Redistribution, SourceReads};
 use shikumi_trace::{Outcome, Run, Step, Trace, UnitName, monotonic_ns};
 use shikumi_transport::{SourceNar, StoreTransport};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -27,7 +28,7 @@ use tokio::task::JoinSet;
 
 use crate::jobserver::Jobserver;
 use crate::owned::{Handoff, Release, Running, Staged, Staging, retire};
-use crate::plan::Graph;
+use crate::plan::{Graph, Pair};
 use crate::{Built, Core, EngineError, Plan, Produced, Seeds};
 
 /// an owned unit's output on its way to the store.
@@ -35,6 +36,9 @@ struct Adding {
     derivation: StorePath,
     family: Family,
     staged: Staged,
+    /// what the run read of its source, under its unit's source-reads key, to record beside the
+    /// output.
+    reads: Option<(Sha256, String)>,
     /// the output's share of the build's room, given back once the store has it.
     room: OwnedSemaphorePermit,
 }
@@ -45,7 +49,99 @@ struct Walked {
     inputs: Vec<StorePath>,
     action: Action,
     drv: StoreDerivation,
-    indexed: Option<StorePath>,
+    /// the unit's source-reads key, if its action exposes more than it reads.
+    key: Option<Sha256>,
+    found: Option<Found>,
+}
+
+/// a unit made into its action and derivation, with its source-reads key if it has one.
+#[derive(Clone, Copy)]
+struct Made<'a> {
+    unit: usize,
+    action: &'a Action,
+    drv: &'a StoreDerivation,
+    key: Option<Sha256>,
+}
+
+/// an output a lookup found for a unit, and where.
+#[derive(Debug, Clone)]
+enum Found {
+    /// the action index's entry for the unit's derivation.
+    Action(StorePath),
+    /// a run under the unit's source-reads key whose reads still hold.
+    SourceReads { key: Sha256, output: StorePath },
+}
+
+impl Found {
+    fn output(&self) -> &StorePath {
+        match self {
+            Self::Action(output) | Self::SourceReads { output, .. } => output,
+        }
+    }
+}
+
+/// the output the action index names for `drv`, taken from `actions`, or else the newest run under
+/// `key` whose reads `plan` says still hold.
+fn find<P: Plan>(
+    plan: &P,
+    unit: usize,
+    drv: &StoreDerivation,
+    key: Option<&Sha256>,
+    actions: &mut HashMap<StorePath, StorePath>,
+    reads: &HashMap<Sha256, Vec<SourceReads>>,
+) -> Option<Found> {
+    if let Some(output) = actions.remove(drv.path()) {
+        return Some(Found::Action(output));
+    }
+    let key = key?;
+    let record = reads
+        .get(key)?
+        .iter()
+        .find(|record| plan.source_reads_hold(unit, &record.reads))?;
+    Some(Found::SourceReads {
+        key: *key,
+        output: record.output.clone(),
+    })
+}
+
+/// looks up each derivation in the action index and, for each that's missing with a source-reads
+/// key, that key's runs, in one read.
+async fn look_up<T: StoreTransport>(
+    core: &Core<T>,
+    wanted: Vec<(StorePath, Option<Sha256>)>,
+) -> Result<
+    (
+        HashMap<StorePath, StorePath>,
+        HashMap<Sha256, Vec<SourceReads>>,
+    ),
+    EngineError,
+> {
+    Ok(core
+        .database
+        .read_blocking(move |read| {
+            let actions = read.actions(wanted.iter().map(|(drv, _)| drv))?;
+            let keys: Vec<Sha256> = wanted
+                .iter()
+                .filter(|(drv, _)| !actions.contains_key(drv))
+                .filter_map(|(_, key)| *key)
+                .collect();
+            let reads = if keys.is_empty() {
+                HashMap::new()
+            } else {
+                read.source_reads(&keys)?
+            };
+            Ok((actions, reads))
+        })
+        .await?)
+}
+
+/// the time now, as the source-reads index records it.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 /// a unit's end of a pair that runs as one process, which its task alone holds. each side holds
@@ -61,7 +157,7 @@ enum End {
         wanted: oneshot::Receiver<bool>,
         handoff: oneshot::Sender<Handoff>,
         line: String,
-        file: String,
+        files: Vec<String>,
     },
 }
 
@@ -83,6 +179,9 @@ struct Build<T: StoreTransport, P> {
     /// whether each unit is a pair's metadata unit, whose program run alone stops part way and
     /// leaves no warm state to keep.
     metadata: Arc<[bool]>,
+    /// each paired unit's partner. a paired unit's own lookup takes only the action index: the
+    /// walk decides a pair's source-reads hits for both units at once.
+    partner: Arc<[Option<usize>]>,
     /// keeping and publishing what finished runs left warm, beside the rest of the build and
     /// joined before it returns, so no unit waits for it. it holds a task per unit that ran with
     /// warm state at most, and each waits for the warm store's room to publish.
@@ -93,6 +192,14 @@ struct Build<T: StoreTransport, P> {
     leftovers: Arc<crate::warm::Leftovers>,
     /// what the build's runs were seeded from, and what they reused.
     counts: crate::warm::Counts,
+}
+
+/// a unit's output, and whether it rests on an output a lookup found through the source-reads
+/// index in this build: such an output stands for an action no sandbox ran, so whatever is built
+/// on it is asserted until a derivation of that action confirms it.
+struct Done {
+    produced: Produced,
+    rests: bool,
 }
 
 /// the most owned outputs waiting for the adder at once, however small.
@@ -116,10 +223,21 @@ where
                 .map_err(|error| EngineError::Plan(format!("a unit's name: {error}")))
         })
         .collect::<Result<_, _>>()?;
-    let walked = walk(core, &plan, &names, &graph, trace).await?;
+    let mut partner = vec![None; units.len()];
+    for pair in plan.pairs() {
+        partner[pair.metadata] = Some(pair.codegen);
+        partner[pair.codegen] = Some(pair.metadata);
+    }
+    let partner: Arc<[Option<usize>]> = partner.into();
+    let mut walked = walk(core, &plan, &names, &graph, trace).await?;
     let found: Vec<Option<StorePath>> = walked
         .iter()
-        .map(|walked| walked.as_ref().and_then(|walked| walked.indexed.clone()))
+        .map(|walked| {
+            walked
+                .as_ref()
+                .and_then(|walked| walked.found.as_ref())
+                .map(|found| found.output().clone())
+        })
         .collect();
     let hold = Arc::new(T::Hold::default());
     let named: Vec<StorePath> = {
@@ -131,22 +249,76 @@ where
     let valid = trace
         .time_async(Step::Hold, None, core.store.hold(&hold, &named))
         .await?;
-    let mut done: Vec<Option<Produced>> = vec![None; units.len()];
-    for &unit in &graph.order {
-        if let Some(output) = &found[unit]
-            && valid.contains(output)
-            && units[unit]
-                .inputs
-                .iter()
-                .all(|&input| done[input].is_some())
+    let mut usable: Vec<bool> = found
+        .iter()
+        .map(|found| found.as_ref().is_some_and(|output| valid.contains(output)))
+        .collect();
+    // a pair's source-reads hit is reused only beside its partner's output, which the walk
+    // checked it agrees with: without it, the partner runs from this build's action while the
+    // hit stands for another one's.
+    for (unit, partner) in partner.iter().enumerate() {
+        if let Some(partner) = *partner
+            && !usable[partner]
+            && let Some(Found::SourceReads { .. }) =
+                walked[unit].as_ref().and_then(|w| w.found.as_ref())
         {
-            trace.unit(&names[unit], Outcome::Reused);
-            done[unit] = Some(Produced {
-                output: output.clone(),
+            usable[unit] = false;
+        }
+    }
+    let mut done: Vec<Option<Done>> = (0..units.len()).map(|_| None).collect();
+    let mut refreshed = Vec::new();
+    for &unit in &graph.order {
+        let inputs = &units[unit].inputs;
+        if !usable[unit] || !inputs.iter().all(|&input| done[input].is_some()) {
+            continue;
+        }
+        let output = found[unit].clone().expect("a usable unit was found");
+        let by_reads = match walked[unit]
+            .as_ref()
+            .and_then(|walked| walked.found.as_ref())
+        {
+            Some(Found::SourceReads { key, .. }) => {
+                refreshed.push((*key, output.clone()));
+                true
+            }
+            _ => false,
+        };
+        trace.unit(&names[unit], Outcome::Reused);
+        done[unit] = Some(Done {
+            produced: Produced {
+                output,
                 outcome: Outcome::Reused,
                 sent: 0,
-            });
+            },
+            rests: by_reads
+                || inputs
+                    .iter()
+                    .any(|&input| done[input].as_ref().is_some_and(|done| done.rests)),
+        });
+    }
+    // a paired unit not reused here never takes a source-reads hit later; one whose output the
+    // store has lost is forgotten, as a unit's own lookup forgets it.
+    let mut gone = Vec::new();
+    for (unit, walked) in walked.iter_mut().enumerate() {
+        if partner[unit].is_some()
+            && done[unit].is_none()
+            && let Some(walked) = walked
+            && let Some(Found::SourceReads { key, output }) = &walked.found
+        {
+            if !valid.contains(output) {
+                gone.push((*key, output.clone()));
+            }
+            walked.found = None;
         }
+    }
+    if !refreshed.is_empty() || !gone.is_empty() {
+        let now = now_ms();
+        core.database
+            .write_blocking(move |write| {
+                write.refresh_source_reads(&refreshed, now)?;
+                write.forget_source_reads(&gone)
+            })
+            .await?;
     }
     // only the owned sandbox runs a pair as one process, and only when neither unit was reused.
     let mut ends: Vec<Option<End>> = (0..units.len()).map(|_| None).collect();
@@ -163,7 +335,7 @@ where
                     wanted: told,
                     handoff,
                     line: pair.line.clone(),
-                    file: pair.file.clone(),
+                    files: pair.files.clone(),
                 });
             }
         }
@@ -185,6 +357,7 @@ where
     let shared = Arc::new(Build {
         core: core.clone(),
         metadata: metadata.into(),
+        partner,
         warming: Mutex::new(JoinSet::new()),
         warnings: Mutex::new(Vec::new()),
         leftovers: match &core.owned {
@@ -272,6 +445,113 @@ where
     })
 }
 
+/// one wave's lookups, each with the unit it's for and what it was made from.
+type Hit = (
+    usize,
+    Vec<StorePath>,
+    Action,
+    StoreDerivation,
+    Option<Sha256>,
+    Option<Found>,
+);
+
+/// keeps a pair's source-reads hit only where its partner has a hit too, in this wave or an
+/// earlier one, and the files the metadata unit's output holds are the same in the codegen
+/// unit's: then the two outputs came from one compile and name one crate hash. any other
+/// source-reads hit of a pair is dropped, so the pair runs, as one, from this build's actions;
+/// an index hit stays, since it's for this build's own action.
+async fn paired_hits<T, P>(
+    core: &Core<T>,
+    plan: &Arc<P>,
+    walked: &[Option<Walked>],
+    hits: &mut [Hit],
+) where
+    T: StoreTransport + Send + Sync + 'static,
+    P: Plan,
+{
+    let here: HashMap<usize, usize> = hits
+        .iter()
+        .enumerate()
+        .map(|(at, hit)| (hit.0, at))
+        .collect();
+    let found = |unit: usize| -> Option<&Found> {
+        match here.get(&unit) {
+            Some(&at) => hits[at].5.as_ref(),
+            None => walked[unit]
+                .as_ref()
+                .and_then(|walked| walked.found.as_ref()),
+        }
+    };
+    let pairs = plan.pairs();
+    // each pair once, with the outputs to compare, when either side's hit is through its reads.
+    let mut checks = Vec::new();
+    let mut dropped = Vec::new();
+    for pair in pairs {
+        let (metadata, codegen) = (found(pair.metadata), found(pair.codegen));
+        let by_reads = |found: Option<&Found>| matches!(found, Some(Found::SourceReads { .. }));
+        if !(here.contains_key(&pair.metadata) || here.contains_key(&pair.codegen))
+            || !(by_reads(metadata) || by_reads(codegen))
+        {
+            continue;
+        }
+        match (metadata, codegen) {
+            (Some(metadata), Some(codegen)) => checks.push((
+                pair.clone(),
+                PathBuf::from(core.dir.display(metadata.output())),
+                PathBuf::from(core.dir.display(codegen.output())),
+            )),
+            _ => dropped.push(pair.clone()),
+        }
+    }
+    let disagree: Vec<Pair> = shikumi_parallel::run(move || {
+        checks
+            .into_par_iter()
+            .filter(|(pair, metadata, codegen)| {
+                !pair
+                    .files
+                    .iter()
+                    .all(|file| same_file(&metadata.join(file), &codegen.join(file)))
+            })
+            .map(|(pair, _, _)| pair)
+            .collect()
+    })
+    .await;
+    for pair in dropped.into_iter().chain(disagree) {
+        for unit in [pair.metadata, pair.codegen] {
+            if let Some(&at) = here.get(&unit)
+                && matches!(hits[at].5, Some(Found::SourceReads { .. }))
+            {
+                hits[at].5 = None;
+            }
+        }
+    }
+}
+
+/// whether the files at `a` and `b` hold the same bytes, read through a fixed buffer each; a file
+/// that can't be read is no match.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut a), Ok(mut b)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    match (a.metadata(), b.metadata()) {
+        (Ok(x), Ok(y)) if x.len() == y.len() => {}
+        _ => return false,
+    }
+    let (mut left, mut right) = (vec![0; 64 << 10], vec![0; 64 << 10]);
+    loop {
+        let Ok(read) = a.read(&mut left) else {
+            return false;
+        };
+        if read == 0 {
+            return b.read(&mut right).is_ok_and(|more| more == 0);
+        }
+        if b.read_exact(&mut right[..read]).is_err() || left[..read] != right[..read] {
+            return false;
+        }
+    }
+}
+
 /// each unit whose inputs the index knows, made into its action and derivation and looked up, a
 /// wave at a time: the units whose inputs the last wave found in the index, made side by side on
 /// the data-parallel pool and looked up together.
@@ -303,7 +583,8 @@ where
                     .map(|&input| {
                         walked[input]
                             .as_ref()
-                            .and_then(|walked| walked.indexed.clone())
+                            .and_then(|walked| walked.found.as_ref())
+                            .map(|found| found.output().clone())
                             .expect("a unit joins a wave once every input has an indexed output")
                     })
                     .collect();
@@ -319,26 +600,31 @@ where
                     .map(|(unit, inputs)| {
                         let (action, drv) =
                             derive(&*plan, &names[unit], &dir, unit, &inputs, &trace)?;
-                        Ok((unit, inputs, action, drv))
+                        let key = plan.source_reads_key(unit, &inputs, &action);
+                        Ok((unit, inputs, action, drv, key))
                     })
                     .collect::<Result<Vec<_>, EngineError>>()
             })
             .await?
         };
-        let drvs: Vec<StorePath> = made
+        let wanted = made
             .iter()
-            .map(|(_, _, _, drv)| drv.path().clone())
+            .map(|(_, _, _, drv, key)| (drv.path().clone(), *key))
             .collect();
         let start = monotonic_ns();
-        let mut indexed = core
-            .database
-            .read_blocking(move |read| read.actions(&drvs))
-            .await?;
+        let (mut actions, reads) = look_up(core, wanted).await?;
         trace.record(Step::State, None, start, monotonic_ns());
+        let mut hits: Vec<_> = made
+            .into_iter()
+            .map(|(unit, inputs, action, drv, key)| {
+                let hit = find(&**plan, unit, &drv, key.as_ref(), &mut actions, &reads);
+                (unit, inputs, action, drv, key, hit)
+            })
+            .collect();
+        paired_hits(core, plan, &walked, &mut hits).await;
         wave.clear();
-        for (unit, inputs, action, drv) in made {
-            let output = indexed.remove(drv.path());
-            if output.is_some() {
+        for (unit, inputs, action, drv, key, hit) in hits {
+            if hit.is_some() {
                 for &dependent in &graph.dependents[unit] {
                     found[dependent] += 1;
                     if found[dependent] == units[dependent].inputs.len() {
@@ -350,7 +636,8 @@ where
                 inputs,
                 action,
                 drv,
-                indexed: output,
+                key,
+                found: hit,
             });
         }
     }
@@ -382,7 +669,7 @@ fn derive<P: Plan>(
 async fn run<T, P>(
     shared: &Arc<Build<T, P>>,
     graph: &Graph,
-    mut done: Vec<Option<Produced>>,
+    mut done: Vec<Option<Done>>,
     mut walked: Vec<Option<Walked>>,
     mut ends: Vec<Option<End>>,
     adds: mpsc::Sender<Adding>,
@@ -398,26 +685,32 @@ where
         .collect();
     let mut tasks = JoinSet::new();
     let start = |unit: usize,
-                 done: &[Option<Produced>],
+                 done: &[Option<Done>],
                  walked: &mut [Option<Walked>],
                  ends: &mut [Option<End>],
                  tasks: &mut JoinSet<_>| {
+        let mut rests = false;
         let inputs: Vec<StorePath> = units[unit]
             .inputs
             .iter()
             .map(|&input| {
-                done[input]
+                let done = done[input]
                     .as_ref()
-                    .expect("a unit starts once its inputs are done")
-                    .output
-                    .clone()
+                    .expect("a unit starts once its inputs are done");
+                rests |= done.rests;
+                done.produced.output.clone()
             })
             .collect();
         // an input that gave other bytes than the index named makes this a different action.
         let walked = walked[unit].take().filter(|walked| walked.inputs == inputs);
         let (shared, adds) = (shared.clone(), adds.clone());
         let end = ends[unit].take();
-        tasks.spawn(async move { (unit, shared.unit(unit, inputs, walked, end, adds).await) });
+        tasks.spawn(async move {
+            (
+                unit,
+                shared.unit(unit, inputs, rests, walked, end, adds).await,
+            )
+        });
     };
     for unit in 0..units.len() {
         if done[unit].is_none() && waiting[unit] == 0 {
@@ -432,8 +725,8 @@ where
                 unreachable!("a build's tasks are aborted only when it's dropped: {error}")
             }
         };
-        let produced = match result {
-            Ok(produced) => produced,
+        let finished = match result {
+            Ok(finished) => finished,
             Err(error) => {
                 // every other unit is stopped and waited for, so what each held, warm state
                 // included, is back with the build before the failure returns.
@@ -448,8 +741,10 @@ where
                 return Err(error);
             }
         };
-        shared.trace.unit(&shared.names[unit], produced.outcome);
-        done[unit] = Some(produced);
+        shared
+            .trace
+            .unit(&shared.names[unit], finished.produced.outcome);
+        done[unit] = Some(finished);
         for &dependent in &graph.dependents[unit] {
             waiting[dependent] -= 1;
             if waiting[dependent] == 0 && done[dependent].is_none() {
@@ -460,7 +755,7 @@ where
     drop(adds);
     Ok(done
         .into_iter()
-        .map(|produced| produced.expect("every unit of a checked plan runs"))
+        .map(|done| done.expect("every unit of a checked plan runs").produced)
         .collect())
 }
 
@@ -469,54 +764,67 @@ where
     T: StoreTransport + Send + Sync + 'static,
     P: Plan,
 {
-    /// one unit: its action and derivation, then the output the index names for it if the store
+    /// one unit: its action and derivation, then the output a lookup finds for it if the store
     /// still has it, and otherwise a run in the build's executor. `walked` is the walk's lookup
-    /// of the unit from these same inputs, if it made one.
+    /// of the unit from these same inputs, if it made one, and `rests` says whether an input rests
+    /// on a source-reads hit.
     async fn unit(
         self: Arc<Self>,
         unit: usize,
         inputs: Vec<StorePath>,
+        rests: bool,
         walked: Option<Walked>,
         end: Option<End>,
         adds: mpsc::Sender<Adding>,
-    ) -> Result<Produced, EngineError> {
+    ) -> Result<Done, EngineError> {
         // the inputs' run directories stay while this unit may bind them, whatever it does.
         let inputs_held = self.staging.start(&inputs);
-        let produced = self.clone().decide(unit, inputs, walked, end, adds).await;
+        let done = self
+            .clone()
+            .decide(unit, &inputs, rests, walked, end, &adds)
+            .await;
         retire(self.staging.release(inputs_held)).await;
-        produced
+        done
     }
 
-    /// the unit's output, reused or run.
+    /// the unit's output, reused or run. a paired unit's lookup here takes only the action index,
+    /// since the walk alone sees both units of a pair at once.
     async fn decide(
         self: Arc<Self>,
         unit: usize,
-        inputs: Vec<StorePath>,
+        inputs: &[StorePath],
+        rests: bool,
         walked: Option<Walked>,
         end: Option<End>,
-        adds: mpsc::Sender<Adding>,
-    ) -> Result<Produced, EngineError> {
+        adds: &mpsc::Sender<Adding>,
+    ) -> Result<Done, EngineError> {
         let core = &self.core;
         let name = &self.names[unit];
-        let (action, drv, indexed) = match walked {
-            Some(walked) => (walked.action, walked.drv, walked.indexed),
+        let (action, drv, key, found) = match walked {
+            Some(walked) => (walked.action, walked.drv, walked.key, walked.found),
             None => {
                 let (action, drv) =
-                    derive(&*self.plan, name, &core.dir, unit, &inputs, &self.trace)?;
+                    derive(&*self.plan, name, &core.dir, unit, inputs, &self.trace)?;
+                let key = self.plan.source_reads_key(unit, inputs, &action);
+                let looked = key.filter(|_| self.partner[unit].is_none());
                 let start = monotonic_ns();
-                let path = drv.path().clone();
-                let indexed = core
-                    .database
-                    .read_blocking(move |read| {
-                        Ok(read.actions(std::slice::from_ref(&path))?.remove(&path))
-                    })
-                    .await?;
+                let (mut actions, reads) =
+                    look_up(core, vec![(drv.path().clone(), looked)]).await?;
                 self.trace
                     .record(Step::State, Some(name), start, monotonic_ns());
-                (action, drv, indexed)
+                let found = find(
+                    &*self.plan,
+                    unit,
+                    &drv,
+                    looked.as_ref(),
+                    &mut actions,
+                    &reads,
+                );
+                (action, drv, key, found)
             }
         };
-        if let Some(output) = indexed {
+        if let Some(found) = found {
+            let output = found.output().clone();
             // units that find hits at once grow the build's hold together, as one request.
             let valid = self
                 .trace
@@ -533,18 +841,38 @@ where
                     Some(End::Codegen { handoff, .. }) => drop(handoff.send(Handoff::Alone)),
                     None => {}
                 }
-                return Ok(Produced {
-                    output,
-                    outcome: Outcome::Reused,
-                    sent: 0,
+                let by_reads = match found {
+                    Found::SourceReads { key, output } => {
+                        let now = now_ms();
+                        core.database
+                            .write_blocking(move |write| {
+                                write.refresh_source_reads(&[(key, output)], now)
+                            })
+                            .await?;
+                        true
+                    }
+                    Found::Action(_) => false,
+                };
+                return Ok(Done {
+                    produced: Produced {
+                        output,
+                        outcome: Outcome::Reused,
+                        sent: 0,
+                    },
+                    rests: rests || by_reads,
                 });
             }
             // the entry names an output the store has lost, so it says nothing about what the
             // unit gives now; forgotten, it leaves room for whatever this run records, which an
             // output recorded as built would otherwise keep from it.
-            let lost = (drv.path().clone(), output);
+            let derivation = drv.path().clone();
             core.database
-                .write_blocking(move |write| write.forget_actions(&[lost]))
+                .write_blocking(move |write| match found {
+                    Found::Action(output) => write.forget_actions(&[(derivation, output)]),
+                    Found::SourceReads { key, output } => {
+                        write.forget_source_reads(&[(key, output)])
+                    }
+                })
                 .await?;
         }
         let mut release = None;
@@ -554,7 +882,13 @@ where
                 let _ = wanted.send(true);
                 match handoff.await {
                     Ok(Handoff::Released { number, dir }) => {
-                        let adopted = self.adopt(unit, &action, &drv, number, dir, &adds).await;
+                        let made = Made {
+                            unit,
+                            action: &action,
+                            drv: &drv,
+                            key,
+                        };
+                        let adopted = self.adopt(made, number, dir, adds).await;
                         if adopted.is_err() {
                             self.trace.unit(
                                 name,
@@ -563,7 +897,7 @@ where
                                 },
                             );
                         }
-                        return adopted;
+                        return adopted.map(|produced| Done { produced, rests });
                     }
                     Ok(Handoff::Alone) => {}
                     Ok(Handoff::Failed(why)) => {
@@ -587,13 +921,13 @@ where
                 wanted,
                 handoff,
                 line,
-                file,
+                files,
             }) => {
                 // a metadata unit that ended before saying, failing, runs nothing to fuse with.
                 if wanted.await == Ok(true) {
                     release = Some(Release {
                         line,
-                        file,
+                        files,
                         to: handoff,
                     });
                 }
@@ -606,9 +940,13 @@ where
             .acquire()
             .await
             .expect("the build-slot semaphore is never closed");
-        let ran = self
-            .execute(unit, &inputs, &action, &drv, &adds, release)
-            .await;
+        let made = Made {
+            unit,
+            action: &action,
+            drv: &drv,
+            key,
+        };
+        let ran = self.execute(made, inputs, rests, adds, release).await;
         if ran.is_err() {
             self.trace.unit(
                 name,
@@ -617,19 +955,23 @@ where
                 },
             );
         }
-        ran
+        ran.map(|produced| Done { produced, rests })
     }
 
     /// runs the unit in the build's executor; with `release`, as a fused pair's codegen unit.
+    /// with a source-reads key, what the run read is recorded beside its output. a derivation
+    /// whose inputs `rests` on a source-reads hit gives an asserted output.
     async fn execute(
         self: &Arc<Self>,
-        unit: usize,
+        made: Made<'_>,
         inputs: &[StorePath],
-        action: &Action,
-        drv: &StoreDerivation,
+        rests: bool,
         adds: &mpsc::Sender<Adding>,
         release: Option<Release>,
     ) -> Result<Produced, EngineError> {
+        let Made {
+            unit, action, drv, ..
+        } = made;
         let core = &self.core;
         let name = &self.names[unit];
         match &core.owned {
@@ -692,7 +1034,15 @@ where
                         return Err(error);
                     }
                 };
-                let output = self.queue(staged, action, drv, adds).await;
+                let path = staged.address.path().clone();
+                let on_disk = self
+                    .staging
+                    .located(std::slice::from_ref(&path))
+                    .remove(&path);
+                let reads = self
+                    .reads(made, on_disk, staged.address.references().clone())
+                    .await;
+                let output = self.queue(staged, action, drv, reads, adds).await;
                 Ok(Produced {
                     output,
                     outcome: Outcome::Ran {
@@ -704,9 +1054,40 @@ where
             }
             None => {
                 let (derived, ()) = core
-                    .run_derivation(name, action, drv, &self.hold, &self.trace, |_, _| Ok(()))
+                    .run_derivation(
+                        crate::derive::Deriving {
+                            unit: name,
+                            action,
+                            drv,
+                            rests,
+                        },
+                        &self.hold,
+                        &self.trace,
+                        |_, _| Ok(()),
+                    )
                     .await?;
                 let output = derived.readdressed.address.path().clone();
+                // a store reached over ssh-ng isn't on this machine's disk, and its outputs say
+                // nothing here.
+                let on_disk = Some(PathBuf::from(core.dir.display(&output)));
+                let reads = self
+                    .reads(
+                        made,
+                        on_disk,
+                        derived.readdressed.address.references().clone(),
+                    )
+                    .await;
+                if let Some((key, reads)) = reads {
+                    let record = SourceReads {
+                        reads,
+                        output: output.clone(),
+                    };
+                    core.database
+                        .write_blocking(move |write| {
+                            write.record_source_reads(&[(key, record)], now_ms())
+                        })
+                        .await?;
+                }
                 Ok(Produced {
                     output,
                     outcome: Outcome::Ran {
@@ -786,13 +1167,14 @@ where
     /// a fused pair's metadata unit, taking what its codegen unit's process released.
     async fn adopt(
         &self,
-        unit: usize,
-        action: &Action,
-        drv: &StoreDerivation,
+        made: Made<'_>,
         number: u64,
         dir: PathBuf,
         adds: &mpsc::Sender<Adding>,
     ) -> Result<Produced, EngineError> {
+        let Made {
+            unit, action, drv, ..
+        } = made;
         let staged = self
             .core
             .adopt(
@@ -803,7 +1185,15 @@ where
                 &self.trace,
             )
             .await?;
-        let output = self.queue(staged, action, drv, adds).await;
+        let path = staged.address.path().clone();
+        let on_disk = self
+            .staging
+            .located(std::slice::from_ref(&path))
+            .remove(&path);
+        let reads = self
+            .reads(made, on_disk, staged.address.references().clone())
+            .await;
+        let output = self.queue(staged, action, drv, reads, adds).await;
         Ok(Produced {
             output,
             outcome: Outcome::Ran {
@@ -814,6 +1204,24 @@ where
         })
     }
 
+    /// what a run of the unit read of its source, under its key, from its output where it is on
+    /// disk, if it's there.
+    async fn reads(
+        &self,
+        made: Made<'_>,
+        on_disk: Option<PathBuf>,
+        references: std::collections::BTreeSet<StorePath>,
+    ) -> Option<(Sha256, String)> {
+        let (on_disk, key) = (on_disk?, made.key?);
+        let (plan, action, unit) = (self.plan.clone(), made.action.clone(), made.unit);
+        tokio::task::spawn_blocking(move || {
+            plan.source_reads_of(unit, &action, &on_disk, &references)
+                .map(|reads| (key, reads))
+        })
+        .await
+        .expect("a backend saying what a run read doesn't panic")
+    }
+
     /// sends an owned output to the adder once the build's room has space for it, and returns
     /// its address.
     async fn queue(
@@ -821,6 +1229,7 @@ where
         staged: Staged,
         action: &Action,
         drv: &StoreDerivation,
+        reads: Option<(Sha256, String)>,
         adds: &mpsc::Sender<Adding>,
     ) -> StorePath {
         let output = staged.address.path().clone();
@@ -838,6 +1247,7 @@ where
                 derivation: drv.path().clone(),
                 family: action.family().clone(),
                 staged,
+                reads,
                 room,
             })
             .await;
@@ -882,11 +1292,25 @@ where
                 )
             })
             .collect();
+        let read: Vec<(Sha256, SourceReads)> = batch
+            .iter_mut()
+            .filter_map(|adding| {
+                let (key, reads) = adding.reads.take()?;
+                Some((
+                    key,
+                    SourceReads {
+                        reads,
+                        output: adding.staged.address.path().clone(),
+                    },
+                ))
+            })
+            .collect();
         let start = monotonic_ns();
         core.database
             .write_blocking(move |write| {
                 write.record_outputs(&records)?;
-                write.record_actions(&entries)
+                write.record_actions(&entries)?;
+                write.record_source_reads(&read, now_ms())
             })
             .await?;
         trace.record(Step::State, None, start, monotonic_ns());

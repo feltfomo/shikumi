@@ -53,11 +53,21 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
     let hold = T::Hold::default();
     let asserted = asserted.clone();
     let (_, answer) = engine
-        .run_derivation(&unit, action, &drv, &hold, trace, move |write, built| {
-            Ok(write
-                .confirm(&family, &[(asserted, built.facts.nar_hash)])?
-                .remove(0))
-        })
+        .run_derivation(
+            crate::derive::Deriving {
+                unit: &unit,
+                action,
+                drv: &drv,
+                rests: false,
+            },
+            &hold,
+            trace,
+            move |write, built| {
+                Ok(write
+                    .confirm(&family, &[(asserted, built.facts.nar_hash)])?
+                    .remove(0))
+            },
+        )
         .await?;
     Ok((answer, hold))
 }

@@ -1,6 +1,6 @@
-//! NAR serialization of a file tree, held in memory or on disk, and its recursive sha256: the
-//! bytes a content-addressed source is hashed and sent as. a NAR read back from a store is
-//! restored to disk by [`restore`].
+//! NAR serialization of a file tree, held in memory, on disk, or chosen file by file from disk,
+//! and its recursive sha256: the bytes a content-addressed source is hashed and sent as. a NAR
+//! read back from a store is restored to disk by [`restore`].
 //!
 //! the format follows `dumpPath` in CppNix 2.35.3 `src/libutil/archive.cc`: length-prefixed
 //! strings padded to eight bytes, and directory entries in byte order of their names.
@@ -156,6 +156,85 @@ pub fn dump_into(path: &Path, out: &mut impl Write) -> io::Result<()> {
     writer.path(path)
 }
 
+/// one entry of a tree [`dump_tree`] writes: a regular file whose contents are read from disk, or a
+/// symlink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leaf<'a> {
+    File {
+        /// where its contents are read from, which needn't be where the tree puts it.
+        path: &'a Path,
+        executable: bool,
+        /// the sha256 its contents had when the caller hashed them, if it did: contents that
+        /// read otherwise are refused as changed, so the NAR is the one the digests describe.
+        digest: Option<Sha256>,
+    },
+    Symlink {
+        target: &'a [u8],
+    },
+}
+
+/// the NAR of a directory holding exactly `leaves`, each at its slash-separated path inside it,
+/// with the directories between made as they're needed, written into `out` as it's read: a
+/// file's contents stream from disk through a buffer, so neither a file nor the NAR is ever whole
+/// in memory. a path given twice, a path that's both a file and a directory, or a name or target
+/// no filesystem holds is refused before anything is written.
+pub fn dump_tree<'a>(
+    leaves: impl IntoIterator<Item = (&'a str, Leaf<'a>)>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let tree = Tree::of(leaves)?;
+    let mut writer = NarWriter { out };
+    writer.string(MAGIC)?;
+    writer.tree(&tree)
+}
+
+/// the names of a tree [`dump_tree`] writes, in byte order of their names as a NAR lists them.
+enum Tree<'a> {
+    Directory(BTreeMap<&'a [u8], Tree<'a>>),
+    Leaf(Leaf<'a>),
+}
+
+impl<'a> Tree<'a> {
+    fn of(leaves: impl IntoIterator<Item = (&'a str, Leaf<'a>)>) -> io::Result<Self> {
+        let mut root = BTreeMap::new();
+        for (path, leaf) in leaves {
+            if let Leaf::Symlink { target } = leaf
+                && !symlink_target_ok(target)
+            {
+                return Err(invalid(format!(
+                    "{path} is a symlink to {:?}, which no filesystem holds",
+                    String::from_utf8_lossy(target)
+                )));
+            }
+            let mut names = path.split('/').map(str::as_bytes).peekable();
+            let mut at = &mut root;
+            while let Some(name) = names.next() {
+                if !entry_name_ok(name) {
+                    return Err(invalid(format!(
+                        "{path} has an entry no directory can hold"
+                    )));
+                }
+                if names.peek().is_none() {
+                    if at.insert(name, Tree::Leaf(leaf)).is_some() {
+                        return Err(invalid(format!("{path} is in the tree twice")));
+                    }
+                    break;
+                }
+                match at
+                    .entry(name)
+                    .or_insert_with(|| Tree::Directory(BTreeMap::new()))
+                {
+                    Tree::Directory(inner) => at = inner,
+                    Tree::Leaf(_) => {
+                        return Err(invalid(format!("{path} is inside a file of the tree")));
+                    }
+                }
+            }
+        }
+        Ok(Self::Directory(root))
+    }
+}
+
 /// a writer passing everything to `inner` and hashing it on the way, so a NAR streamed to a file
 /// has its hash and size when it's written, in the one pass.
 #[derive(Debug)]
@@ -244,7 +323,7 @@ impl<W: Write> NarWriter<W> {
                 self.string(b"")?;
             }
             self.string(CONTENTS)?;
-            self.file(path, meta.len())?;
+            self.file(path, meta.len(), None)?;
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -258,10 +337,25 @@ impl<W: Write> NarWriter<W> {
         Ok(())
     }
 
-    /// a file's contents as a NAR string, copied from the file to `out` through a buffer.
-    fn file(&mut self, path: &Path, len: u64) -> io::Result<()> {
+    /// a file's contents as a NAR string, copied from the file to `out` through a buffer, and held
+    /// to `digest` when there is one.
+    fn file(&mut self, path: &Path, len: u64, digest: Option<&Sha256>) -> io::Result<()> {
         self.raw(&len.to_le_bytes())?;
-        let read = io::copy(&mut std::fs::File::open(path)?.take(len + 1), &mut self.out)?;
+        let mut source = std::fs::File::open(path)?.take(len + 1);
+        let read = match digest {
+            None => io::copy(&mut source, &mut self.out)?,
+            Some(digest) => {
+                let mut hashing = Hashing::new(&mut self.out);
+                let read = io::copy(&mut source, &mut hashing)?;
+                if hashing.finish().0 != *digest {
+                    return Err(invalid(format!(
+                        "{} changed while it was read",
+                        path.display()
+                    )));
+                }
+                read
+            }
+        };
         if read != len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -272,6 +366,45 @@ impl<W: Write> NarWriter<W> {
             ));
         }
         self.raw(&[0u8; 8][..padding(read)])
+    }
+
+    fn tree(&mut self, tree: &Tree<'_>) -> io::Result<()> {
+        self.string(OPEN)?;
+        self.string(TYPE)?;
+        match tree {
+            Tree::Leaf(Leaf::File {
+                path,
+                executable,
+                digest,
+            }) => {
+                self.string(REGULAR)?;
+                if *executable {
+                    self.string(EXECUTABLE)?;
+                    self.string(b"")?;
+                }
+                self.string(CONTENTS)?;
+                let len = std::fs::metadata(path)?.len();
+                self.file(path, len, digest.as_ref())?;
+            }
+            Tree::Leaf(Leaf::Symlink { target }) => {
+                self.string(SYMLINK)?;
+                self.string(TARGET)?;
+                self.string(target)?;
+            }
+            Tree::Directory(entries) => {
+                self.string(DIRECTORY)?;
+                for (name, child) in entries {
+                    self.string(ENTRY)?;
+                    self.string(OPEN)?;
+                    self.string(NAME)?;
+                    self.string(name)?;
+                    self.string(NODE)?;
+                    self.tree(child)?;
+                    self.string(CLOSE)?;
+                }
+            }
+        }
+        self.string(CLOSE)
     }
 
     fn node(&mut self, node: &NarNode) -> io::Result<()> {
@@ -578,6 +711,95 @@ mod tests {
         .to_nar()
         .unwrap();
         assert_eq!(Nar::of(dump(&out).unwrap()), expected);
+    }
+
+    // a file set written from files elsewhere on disk, in any order, is the NAR of the directory
+    // that would hold exactly those files at their places: what a source's address is computed
+    // from without the directory ever being made.
+    #[test]
+    fn a_file_set_dumps_as_the_directory_holding_only_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let (elsewhere, tree) = (directory.path().join("x"), directory.path().join("t"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(tree.join("a/b")).unwrap();
+        for (name, contents) in [("one", "1"), ("two", "nine bytes")] {
+            std::fs::write(elsewhere.join(name), contents).unwrap();
+        }
+        std::fs::write(tree.join("a/b/one"), "1").unwrap();
+        std::fs::write(tree.join("a.rs"), "nine bytes").unwrap();
+        std::fs::set_permissions(tree.join("a.rs"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::os::unix::fs::symlink("a.rs", tree.join("z")).unwrap();
+        let mut streamed = Vec::new();
+        dump_tree(
+            [
+                (
+                    "z",
+                    Leaf::Symlink {
+                        target: b"a.rs".as_slice(),
+                    },
+                ),
+                (
+                    "a/b/one",
+                    Leaf::File {
+                        path: &elsewhere.join("one"),
+                        executable: false,
+                        digest: Some(Sha256::digest(b"1")),
+                    },
+                ),
+                (
+                    "a.rs",
+                    Leaf::File {
+                        path: &elsewhere.join("two"),
+                        executable: true,
+                        digest: None,
+                    },
+                ),
+            ],
+            &mut streamed,
+        )
+        .unwrap();
+        assert_eq!(streamed, dump(&tree).unwrap());
+    }
+
+    // a file whose contents aren't what its caller hashed changed between the two reads, so the
+    // NAR would describe neither; it's refused rather than hashed or sent.
+    #[test]
+    fn a_file_that_changed_since_it_was_hashed_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("a.rs");
+        std::fs::write(&file, "now").unwrap();
+        let leaf = Leaf::File {
+            path: &file,
+            executable: false,
+            digest: Some(Sha256::digest(b"before")),
+        };
+        let error = dump_tree([("a.rs", leaf)], &mut Vec::new()).unwrap_err();
+        assert!(
+            error.to_string().contains("changed while it was read"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_file_set_that_cant_be_a_tree_is_refused() {
+        let file = Leaf::Symlink {
+            target: b"x".as_slice(),
+        };
+        let refused = |leaves: &[(&str, Leaf<'_>)]| {
+            dump_tree(leaves.iter().copied(), &mut Vec::new()).is_err()
+        };
+        assert!(refused(&[("a", file), ("a", file)]));
+        assert!(refused(&[("a", file), ("a/b", file)]));
+        assert!(refused(&[("a/../b", file)]));
+        assert!(refused(&[("a//b", file)]));
+        assert!(refused(&[(
+            "a",
+            Leaf::Symlink {
+                target: b"".as_slice()
+            }
+        )]));
+        assert!(!refused(&[("a/b", file), ("a/c", file)]));
     }
 
     // `nix-hash --type sha256 --base32` (recursive by default) of a file holding "hello\n" on Lix

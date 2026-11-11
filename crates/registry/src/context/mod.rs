@@ -554,7 +554,7 @@ impl Cache {
     /// keeps `value` under `key`. a failed write costs only the next run's evaluation.
     pub(crate) fn put<T: Serialize>(&self, key: &Sha256, value: &T) {
         let bytes = serde_json::to_vec(value).expect("an entry serializes");
-        let _ = replace(&self.entry(key), &bytes);
+        let _ = shikumi_stat::replace(&self.entry(key), &bytes);
     }
 
     fn entry(&self, key: &Sha256) -> PathBuf {
@@ -817,16 +817,6 @@ fn evict(directory: &Path, over: impl Fn(usize, u64) -> bool, used: impl Fn(&Pat
             bytes -= size;
         }
     }
-}
-
-/// writes `bytes` to `path` whole: to a file of this process's beside it, then renamed over it, so a
-/// reader in another process sees the old file or the new one and never part of either.
-pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = path.with_file_name(owned(".tmp"));
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
-    })
 }
 
 #[derive(Debug)]
@@ -1263,8 +1253,8 @@ mod tests {
         std::fs::create_dir_all(tmp.join(format!("stage-{dead}-0/sub"))).unwrap();
         std::os::unix::fs::symlink("/nix/store/x", runs.join(format!("root-{dead}-0"))).unwrap();
         let half_written = [
-            dir.join(ENTRIES).join(format!(".tmp-{dead}-0")),
-            dir.join(STATS).join(format!(".tmp-{dead}-1")),
+            dir.join(ENTRIES).join(format!("0a1b.json.tmp-{dead}-0")),
+            dir.join(STATS).join(format!("0a1b.json.tmp-{dead}-1")),
             opened.state().join(PINS).join(format!(".pin-{dead}-2")),
             opened.store().join(format!(".state-dir-{dead}-3")),
         ];

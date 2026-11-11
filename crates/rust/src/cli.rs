@@ -126,6 +126,9 @@ fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Resul
     for warning in &report.warnings {
         writeln!(err, "warm state: {warning}")?;
     }
+    for variable in &report.host_variables {
+        writeln!(err, "{variable}")?;
+    }
     if report.seeding == crate::Seeding::Supported {
         let seeds = report.seeds;
         writeln!(

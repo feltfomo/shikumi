@@ -257,6 +257,7 @@
               statix
               cargo
               rustc
+              git
             ];
           };
 
@@ -324,7 +325,12 @@
               };
               nextest = cargoCheck {
                 name = "nextest";
-                tools = [ pkgs.cargo-nextest ];
+                # the Rust backend's sources are what Git tracks, which its tests make repositories
+                # to show.
+                tools = [
+                  pkgs.cargo-nextest
+                  pkgs.git
+                ];
                 command = "cargo nextest run --offline --workspace --no-tests fail";
                 env = testEnv;
               };

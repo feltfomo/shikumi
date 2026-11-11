@@ -36,6 +36,7 @@ pub use error::TransportError;
 pub use links::{is_temporary, make_links};
 #[cfg(feature = "memory")]
 pub use memory::{MemoryHold, MemoryStore, Operation, Pause};
+pub use nar::produced;
 pub use shikumi_contract::Trust;
 pub use worker::{Endpoint, LOCAL_SOCKET, WorkerHold, WorkerStore};
 

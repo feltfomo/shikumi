@@ -1,7 +1,8 @@
 //! what the Rust builder program and the backend that writes its command lines share: the
 //! builder's command line, the line it writes when a fused pair's metadata is ready, the
 //! directives a build script's run records, the token its recorded output uses for its own path,
-//! the canonical rlib, and the warm directory an incremental compile leaves.
+//! what a unit read of its package's source, the canonical rlib, and the warm directory an
+//! incremental compile leaves.
 //!
 //! the builder is an input of every Rust unit's action, so its bytes are part of every unit's
 //! identity: it depends on nothing of Shikumi's but this file, and changes only when what it does
@@ -9,11 +10,15 @@
 
 mod command;
 mod directive;
+mod reads;
 mod rlib;
 mod session;
 
 pub use command::{Command, Compile, Kind, RunBuildScript, SEPARATOR, SOURCE, Stage};
 pub use directive::{Directive, DirectiveError, LinkTarget, Parsed, parse, read, render};
+pub use reads::{
+    SOURCE_READS, normalize, read_source_reads, relative, relative_within, source_reads,
+};
 pub use rlib::{RlibError, canonicalize, canonicalize_file};
 pub use session::{READS, env_reads, keep_newest, unsuited};
 

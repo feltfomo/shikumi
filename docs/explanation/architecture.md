@@ -320,13 +320,26 @@ how it evaluates. A hit skips the evaluator.
   catalog file, which is what it tests for; the catalog's is its directory; the projects' is the
   manifest and every project's and the catalog's directory. Editing a declaration misses the plan
   and the projects and keeps the catalog's read, the slowest evaluation of a run.
-- **Cheap hits.** A stat cache per checkout keeps each keyed file's size, mtime, ctime, inode, device
-  and mode beside its digest, so a run rehashes only files whose stat changed. As in Git's index, an
-  entry whose mtime or ctime isn't strictly older than the stat cache's own file is racily clean and
-  is hashed again, so an edit made in the tick the cache was written can't hide behind an unchanged
-  stat. A hit costs one `git ls-files`, a stat per keyed file and a read of each part's entry;
-  finding the keyed files is a lookup of each tracked `.nix` file's ancestors among the keyed
-  directories, linear in the tracked files and their depth.
+- **Cheap hits.** A stat cache per checkout keeps each keyed file's size, mtime, ctime, inode,
+  device and mode beside its digest, so a run rehashes only files whose stat changed. The stat cache
+  is `shikumi-stat`'s, which the Rust backend's sources use too. An entry whose mtime or ctime isn't
+  strictly older than when the run that hashed its file began is racily clean and is hashed again:
+  every write after that moment either changes the stat or leaves it in that run's tick, so an edit
+  can't hide behind an unchanged stat, even one made between the run's read of a file and its write
+  of the cache. That moment stays with the entry, whichever run writes the cache next, so a command
+  that sees only part of the keyed set and keeps the rest never vouches for an entry it didn't hash.
+  It's the time the marker beside the cache took when that run's load wrote it, and the marker may
+  be on another file system than the checkout: the rule rests on both taking their times from one
+  clock, the kernel's, as local file systems do, and a network file system that stamps files from
+  its server's clock can break it. Git judges an entry against when its index was
+  written instead, and compares whole seconds and mtime alone unless built with `USE_NSEC` (Git
+  2.56.1 `read-cache.c`, `is_racy_timestamp`), so a same-size rewrite in the tick Git read the file,
+  with the index written a tick later, keeps a stale digest there; it can't here. A cache also holds
+  the name of what derived its entries' extra values, the Rust backend's scan of a source, and one
+  written by another reader, or another version of it, is read as empty. A hit costs one `git
+  ls-files`, a stat per keyed file and a read of each part's entry; finding the keyed files is a
+  lookup of each tracked `.nix` file's ancestors among the keyed directories, linear in the tracked
+  files and their depth.
 - **Where it lives.** Under `$XDG_CACHE_HOME/shikumi`, or `~/.cache/shikumi`, never in the checkout.
   Entries are keyed by content, so worktrees of one commit share them; a stat cache is one per
   checkout; a private store is one per evaluator, since each implementation keeps its own store
@@ -465,10 +478,47 @@ leaves every unit's identity as it was.
   the builder standing in for it without the variable, so the cfg Cargo resolves target-specific
   dependencies against is the one a stable build sees.
 - **Sources.** A crates.io crate is a fixed-output derivation that downloads its `.crate` by its
-  checksum, unpacked by a unit. Any other package is read from disk and added by content, laid out from
-  the workspace's root with only its own files and those it includes from outside its directory by a
-  literal path. A checkout's location never reaches a unit, and a test's `CARGO_MANIFEST_DIR/../..`
-  lands where it does in the checkout.
+  checksum, unpacked by a unit. Any other package is read from disk and added by content, laid out
+  from the workspace's root, so a test's `CARGO_MANIFEST_DIR/../..` lands where it does in the
+  checkout, and a checkout's location never reaches a unit. Its source holds what its units may
+  read and nothing else Git doesn't track: the package's files Git tracks, less `target`, hidden
+  entries and nested packages, and every existing file one of its Rust sources names, wherever it
+  is. A scan of each source finds those, followed from the package's crate roots the way rustc
+  reads them. A module declared without a body is looked for where rustc's rules put it from the
+  file that declares it, read the way rustc reached that file: a crate root, a `mod.rs` or a
+  `#[path]` file has its modules beside it, and any other `foo.rs` under `foo/` (rustc 1.99.0
+  `rustc_expand/src/module.rs`). An `include!`, `include_str!` or `include_bytes!` of a literal
+  path or of `concat!(env!("CARGO_MANIFEST_DIR"), ...)` names its file. The scan ignores `#[cfg]`,
+  so it can name a module rustc skips, and keeps only files that exist; a file rustc can't reach,
+  such as a scratch file beside a module's real place, stays out unless Git tracks it. A symlink is
+  held as itself, and what it points at only if something else puts it there, so a tracked link to
+  a file outside the package never brings the file. A package Git doesn't know holds every file in
+  its directory, under the same rule for what a package leaves out; Git failing for any other
+  reason inside a repository, a checkout it won't read for its owner or a corrupt index, stops the
+  plan with Git's message rather than listing the directory.
+- **What a unit is built from.** One source per package is cheaper to hash, add and bind than one
+  per unit, but it holds more than any one unit reads, so a unit is reused for what it read rather
+  than for its whole source. The builder writes, into a compile's output, the source files rustc's
+  dep-info says it read, by whichever path rustc opened them: through the link, through the store
+  path `CARGO_MANIFEST_DIR` names, or with `..` in either. A compile that read something its source
+  can't name, a file outside the store or the source's own path through a variable whose value
+  names it, as `env!("CARGO_MANIFEST_DIR")` does, depends on more than its files, so it records no
+  reads and is found only by its own action. The backend gives the engine a
+  [source-reads key](#early-cutoff) for each compile and build script run: everything its action
+  names except the source. A README or
+  `tests/` edit moves the source and every unit's action, and the library is found again by its
+  reads; the integration test, whose reads include the edited file, builds, as under Cargo. A file a
+  proc macro reads with plain file access isn't in dep-info, so, as under Cargo, a change to it
+  alone doesn't rebuild the unit. A unit whose output names its source's store path, such as a test
+  that builds in `CARGO_MANIFEST_DIR` to read its package's files when it runs, holds the whole
+  source and is built again for any change to it, so what it finds at run time is the source as it
+  is. macOS compiles read their source from the store, not through a link, so they record no reads
+  and build again for any change to their package's source.
+- **Hashing sources.** A source's files are hashed, and Rust sources scanned, only when their stat
+  changes, through the [stat cache](#context-cache) in `.shikumi/sources/` under the workspace's
+  root, and a source's NAR hash is kept by the digests of its files, so an unchanged source costs a
+  stat per file. Every file streams from disk through a buffer, into its digest, the NAR's hash and
+  the add, which holds each file to the digest it was keyed by and refuses one that changed since.
 - **Units.** A library is a metadata unit and a codegen unit running the same rustc command, which
   the builder stops at the `.rmeta` for the metadata unit, so both give one crate hash. A library
   compiles against the metadata of every library it reaches; whatever links reads rlibs. A proc
@@ -477,7 +527,12 @@ leaves every unit's identity as it was.
 - **Flags.** `-C metadata` is a hash of the package's name, version, origin, features, compiler and
   its dependencies' hashes. On Linux rustc reads a package's source through a link the builder makes
   at `/build/source`, the same path under either executor and after every edit, since rustc hashes
-  a source's path into its incremental session through the remapping. That path is remapped to the
+  a source's path into its incremental session through the remapping. A unit's `CARGO_MANIFEST_DIR`
+  is the package's directory in its source's store path, which is the same in every checkout of the
+  same files and holds what a test reads of its package at run time, as the checkout does under
+  Cargo. An edit moves it, so a session that read it through `env!` is checked against the next
+  compile's environment with each source's store path compared by its name: rustc expands `env!`
+  afresh in every session, so the new value reaches the compile. The link's path is remapped to the
   source's place relative to the workspace's root, with `--remap-path-scope=all`. Every link on
   Linux uses wild, on one thread: wild 0.11.0 on several gives a test binary's merged `.rodata` a
   different entry size from run to run.
@@ -489,7 +544,19 @@ leaves every unit's identity as it was.
   output under either executor.
 - **Build scripts** run under the builder, which records what they printed with their own output's
   path as a token, since a re-addressed output can't name its own path, and hands each dependent's
-  script the `DEP_` variables Cargo would.
+  script the `DEP_` variables Cargo would. A run is done again as Cargo does one again (Cargo
+  0.100.0, `src/compiler/fingerprint/mod.rs`): when it printed `rerun-if` lines, its reads are the
+  declared files, the files under a declared directory and the declared variables, and a declared
+  path that's missing never holds, so it runs on every build; when it printed none, its reads are
+  every file of its package's source. No run sees `shikumi build`'s own environment: a script's
+  declared variables are what its action gives it, and what an executor sets itself, such as
+  `HOME`. A declared variable the caller has set that nothing gives the run is named once in the
+  build's output, by the crate whose script declared it, and never with its value. Variables
+  projects and toolchains declare don't reach unit builds yet, a limit
+  [the capability page](../reference/capabilities.md#what-a-unit-is-built-from) states. A run
+  whose output names its source's store path, such as one handing
+  dependents a header directory, holds the whole source, so it has no reads and runs again for any
+  change to it.
 - **rust-project.json** comes from a finished build: a member's crate roots are its files on disk,
   every other crate's are in the store, and each build script's `OUT_DIR`, cfgs and variables and
   each proc macro's library come from the build's outputs.
@@ -661,6 +728,28 @@ steps:
    itself up again first, since an input it waited for may have given the bytes it had before, which
    is early cutoff, and takes a build slot only to run.
 
+Every lookup has a second place to look. A unit whose action exposes more source than its program
+reads, as a compile is given its package's whole source, has a source-reads key from its backend:
+everything the action names but the source. Each run of it records what it read, in the backend's
+words, in the state database's source-reads index under that key, beside its output. A lookup the
+action index misses takes the newest record under the key whose reads the backend says still hold,
+and its output is held and reused like an index hit, though it stands for an action no sandbox ran,
+so what the build runs on it is asserted, as [provenance](#provenance) says. The record stands for
+any action with the same key and the same reads, which is sound while the program's output depends
+only on what it read, so a backend records none for a run whose output depends on more: one that
+refers to the source it was given, or that read something its backend can't name in the source. An
+asserted output never replaces a built one for the same reads, as in the action index. Reusing a
+record refreshes it, so a record goes when it's been neither recorded nor reused for the expiry, or
+when a build finds its output gone; a key keeps only its newest few sets of reads.
+
+A pair's two units are found through their reads only together. Their outputs have to come from
+one compile, since whatever reads the metadata unit's output and whatever links the codegen unit's
+must see one crate hash, and a record for one unit says nothing of the other. So the walk takes a
+source-reads hit for either only when the other has a hit too and the files the metadata unit's
+output holds are the same in the codegen unit's, and the hold reuses it only beside its partner;
+otherwise both run from this build's actions, fused in the owned sandbox. A paired unit's own
+lookup, once it's a task, takes only the action index, which names this build's own action.
+
 ### Provenance
 
 Some mechanisms put an output in front of a consumer without a Nix sandbox having produced it from the
@@ -681,6 +770,15 @@ a developer machine, asserted outputs are bounded by a periodic cold rebuild of 
 An output a sandbox built from an asserted input rests on unconfirmed bytes, so it's recorded asserted
 too. Whoever produces an output records it before registering it in the store, since a valid output
 without a record is one the push path can't vouch for.
+
+Reuse through the [source-reads index](#early-cutoff) is reuse through a fingerprint memo: the
+output found stands for the unit's action without a sandbox having run that action. A build treats
+such a hit as asserted for that use, whichever executor runs it: every unit it builds on the hit,
+directly or through other units, is recorded asserted, so the push path refuses it, since a cold
+build of the same inputs could give the unit, and so its dependents, other bytes. The found
+output's own record stays what its own action earned, and the use isn't kept past the build: the
+next build that takes the same hit treats it the same way, and one that finds the unit by its own
+action, which a derivation of that action records, needs no hit at all.
 
 **Current:** the records and the refusal.
 
@@ -907,8 +1005,8 @@ instead of failing silently:
   written by atomic rename under a per-worktree lock. The database's schema is versioned, with
   migrations, as [Contracts](#contracts) explains. **Current:** `shikumi-state` owns the file,
   `state.sqlite` under `$XDG_STATE_HOME/shikumi`, and is the only code that opens it. It holds
-  provenance records, the local action index, the warm manifest's times and the store snapshots
-  of incremental sessions.
+  provenance records, the local action index and source-reads index, the warm manifest's times and
+  the store snapshots of incremental sessions.
   - It's SQLite in WAL mode, so reads run beside a write. Every write transaction starts with
     `BEGIN IMMEDIATE`, taking the write lock before it reads, so two commands can't both read a
     value and lose one's update. A transaction that finds another command holding the lock waits
@@ -1007,10 +1105,10 @@ Shikumi is designed for repositories of 100k source files, a few thousand crates
 - **Edit loop:** O(affected units) `.drv` writes and builds, plus one batched validity query. The
   evaluator isn't in it. Each unit the edit reaches costs an index lookup and, when its output can
   be reused, one more round trip on the build's hold.
-- **No-op build:** one read of the action index per wave of the walk and one hold over what it
-  names, which is one batched validity query. Synthesizing every unit's derivation for the lookup is
-  linear in the plan, spread across the data-parallel pool a wave at a time.
-  Target 300 ms or less.
+- **No-op build:** a stat of each file of every path package's source, one read of the action index
+  per wave of the walk and one hold over what it names, which is one batched validity query.
+  Synthesizing every unit's derivation for the lookup is linear in the plan, spread across the
+  data-parallel pool a wave at a time. Target 300 ms or less.
 - **Shell entry on a cache hit:** a stat per keyed Nix file, rehashing only changed ones, and a read of
   the kept document. Target 0.2 s or less. Producing the registry document on a hit measures 89 ms
   at 3000 projects and 6002 tracked `.nix` files and 281 ms at 10000 projects and 20002 files, on 16
@@ -1026,9 +1124,14 @@ Shikumi is designed for repositories of 100k source files, a few thousand crates
   data-parallel pool and keeping only their addresses in memory. A hold is a temporary root per
   path, so it's linear in what it holds. A worktree registers one root, so a collection walks its
   kept generations' union once.
-- **State database:** a provenance row per output, an action row per unit's derivation, a warm row
-  per recently hit output and a snapshot row per session key, each looked up or written by its
-  indexed path, so a batch costs what it touches. A unit's build records itself in one write, and
+- **State database:** a provenance row per output, an action row per unit's derivation, a
+  source-reads row per run of a unit with a source-reads key, a warm row per recently hit output
+  and a snapshot row per session key, each looked up or written by its indexed path, so a batch
+  costs what it touches. Source-reads rows are a few at most per key, but keys aren't bounded: a key
+  names every input but the source, so each change upstream gives every dependent a new one. Time
+  bounds them instead: a row stays only while a run records it or a build reuses it within the
+  expiry, or until a build finds its output gone, so the index holds the units of the commits built
+  or reused in that window, a few sets each. A unit's build records itself in one write, and
   writes queued together share one commit, so the fsyncs a build pays grow with how far its units'
   finishes are spread, not with their count. Expiring the warm set costs what it removes. Refreshing
   its manifest reads the whole warm set and the whole action index, holds their outputs in one

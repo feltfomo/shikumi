@@ -18,8 +18,9 @@ pub enum LinkTarget {
     Examples,
 }
 
-/// one instruction that reaches a compile, a link or a dependent's build script. a `rerun-if`
-/// line has nothing to do here: a unit reruns exactly when its declared inputs change.
+/// one instruction that reaches a compile, a link or a dependent's build script, or that says
+/// what decides whether the run is done again: the backend reads a run's `rerun-if` lines back to
+/// know what the run depends on, as Cargo does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Directive {
     Cfg(String),
@@ -30,6 +31,10 @@ pub enum Directive {
     LinkArg(LinkTarget, String),
     /// a key a dependent's build script reads as `DEP_<LINKS>_<KEY>`.
     Metadata(String, String),
+    /// a file or directory, relative to the package's directory, whose change reruns the script.
+    RerunIfChanged(String),
+    /// an environment variable whose change reruns the script.
+    RerunIfEnvChanged(String),
 }
 
 /// a line a build script printed that Cargo would have failed on.
@@ -69,7 +74,8 @@ enum Shape {
     Metadata,
     Warning,
     Error,
-    Ignored,
+    RerunIfChanged,
+    RerunIfEnvChanged,
 }
 
 /// the targets a link-argument key names, without a binary's name.
@@ -183,12 +189,12 @@ const KEYS: [Key; 19] = [
     Key {
         name: "rerun-if-changed",
         old_syntax: true,
-        shape: Shape::Ignored,
+        shape: Shape::RerunIfChanged,
     },
     Key {
         name: "rerun-if-env-changed",
         old_syntax: true,
-        shape: Shape::Ignored,
+        shape: Shape::RerunIfEnvChanged,
     },
     Key {
         name: "metadata",
@@ -212,9 +218,11 @@ enum Recorded {
     LinkSearch,
     LinkArg,
     Metadata,
+    RerunIfChanged,
+    RerunIfEnvChanged,
 }
 
-const RECORDED: [(Recorded, &str); 7] = [
+const RECORDED: [(Recorded, &str); 9] = [
     (Recorded::Cfg, "cfg"),
     (Recorded::CheckCfg, "check-cfg"),
     (Recorded::Env, "env"),
@@ -222,6 +230,8 @@ const RECORDED: [(Recorded, &str); 7] = [
     (Recorded::LinkSearch, "link-search"),
     (Recorded::LinkArg, "link-arg"),
     (Recorded::Metadata, "metadata"),
+    (Recorded::RerunIfChanged, "rerun-if-changed"),
+    (Recorded::RerunIfEnvChanged, "rerun-if-env-changed"),
 ];
 
 /// what a link target is called in the recorded file; a binary's is `bin:` and its name.
@@ -313,7 +323,8 @@ pub fn parse(stdout: &str) -> Result<Parsed, DirectiveError> {
                 parsed.errors.push(value.to_owned());
                 continue;
             }
-            Shape::Ignored => continue,
+            Shape::RerunIfChanged => Directive::RerunIfChanged(value.to_owned()),
+            Shape::RerunIfEnvChanged => Directive::RerunIfEnvChanged(value.to_owned()),
         };
         parsed.directives.push(directive);
     }
@@ -368,6 +379,8 @@ impl Directive {
                 (Recorded::LinkArg, format!("{target}\t{value}"))
             }
             Self::Metadata(name, value) => (Recorded::Metadata, format!("{name}={value}")),
+            Self::RerunIfChanged(path) => (Recorded::RerunIfChanged, path.clone()),
+            Self::RerunIfEnvChanged(name) => (Recorded::RerunIfEnvChanged, name.clone()),
         }
     }
 }
@@ -413,6 +426,8 @@ pub fn read(text: &str, out: &str) -> Result<Vec<Directive>, DirectiveError> {
                     Directive::Env(name, value)
                 }
                 Recorded::LinkLib => Directive::LinkLib(value.to_owned()),
+                Recorded::RerunIfChanged => Directive::RerunIfChanged(value.to_owned()),
+                Recorded::RerunIfEnvChanged => Directive::RerunIfEnvChanged(value.to_owned()),
                 Recorded::LinkSearch => Directive::LinkSearch(value.to_owned()),
                 Recorded::Metadata => {
                     let (name, value) = named()?;
@@ -469,7 +484,15 @@ mod tests {
                 "k=v",
                 Some(Directive::Metadata("k".to_owned(), "v".to_owned())),
             ),
-            Shape::Warning | Shape::Error | Shape::Ignored => ("note", None),
+            Shape::RerunIfChanged => (
+                "build.rs",
+                Some(Directive::RerunIfChanged("build.rs".to_owned())),
+            ),
+            Shape::RerunIfEnvChanged => (
+                "PROTOC",
+                Some(Directive::RerunIfEnvChanged("PROTOC".to_owned())),
+            ),
+            Shape::Warning | Shape::Error => ("note", None),
         }
     }
 

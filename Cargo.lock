@@ -627,6 +627,7 @@ dependencies = [
  "shikumi-lock",
  "shikumi-registry",
  "shikumi-rust",
+ "tempfile",
 ]
 
 [[package]]
@@ -696,6 +697,8 @@ dependencies = [
 name = "shikumi-derivation"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "sha2",
  "tempfile",
 ]
@@ -778,6 +781,8 @@ dependencies = [
  "shikumi-contract",
  "shikumi-derivation",
  "shikumi-lock",
+ "shikumi-stat",
+ "shikumi-testing",
  "tempfile",
  "unicode-width",
 ]
@@ -787,6 +792,7 @@ name = "shikumi-rust"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "schemars",
  "serde",
  "serde_json",
@@ -797,6 +803,7 @@ dependencies = [
  "shikumi-outputs",
  "shikumi-parallel",
  "shikumi-rust-builder",
+ "shikumi-stat",
  "shikumi-state",
  "shikumi-testing",
  "shikumi-trace",
@@ -824,6 +831,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "shikumi-stat"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rayon",
+ "serde",
+ "serde_json",
+ "shikumi-derivation",
+ "shikumi-testing",
+ "tempfile",
+]
+
+[[package]]
 name = "shikumi-state"
 version = "0.1.0"
 dependencies = [
@@ -838,6 +858,7 @@ dependencies = [
 name = "shikumi-testing"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "tokio",
 ]
 

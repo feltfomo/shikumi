@@ -1,5 +1,6 @@
 //! what Shikumi's tests share, and only its tests: the static program that sandboxed units run, a
-//! runtime to drive async code with, and a way to tell that every process a test started is gone.
+//! runtime to drive async code with, a way to tell that every process a test started is gone, the
+//! process's peak memory, and a file's mtime set by hand.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -73,6 +74,60 @@ pub fn assert_all_gone(marker: &str) {
         "processes outlived their owner: {:?}",
         running(marker)
     );
+}
+
+/// the most memory this process has held at once, in bytes. it says something about one test only
+/// where each test is a process of its own, as under nextest; tests sharing a process share it.
+pub fn peak_rss() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: getrusage fills the rusage it's given, which is zeroed and as large as it needs.
+    let read = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    assert_eq!(
+        read,
+        0,
+        "getrusage failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: getrusage returned 0, so it filled the struct.
+    let usage = unsafe { usage.assume_init() };
+    // getrusage reports kilobytes on Linux.
+    u64::try_from(usage.ru_maxrss).expect("a peak is never negative") * 1024
+}
+
+/// sets the mtime of the file at `path` to `at`. its ctime becomes now, which no test can set.
+pub fn set_mtime(path: &Path, at: std::time::SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(at))
+        .unwrap_or_else(|error| panic!("setting {}'s mtime: {error}", path.display()));
+}
+
+/// returns once a file written now in `directory` would take a time after both of `path`'s, its
+/// mtime and its ctime: a file system stamps from a clock that ticks coarsely, so a write right
+/// after another can take the same time, and a test that needs a later run to begin strictly
+/// after a change waits for the clock instead of hoping it moved.
+pub fn after(path: &Path, directory: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let times = |path: &Path| {
+        let metadata = std::fs::symlink_metadata(path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        (
+            (metadata.mtime(), metadata.mtime_nsec()),
+            (metadata.ctime(), metadata.ctime_nsec()),
+        )
+    };
+    let (mtime, ctime) = times(path);
+    let probe = directory.join(format!(".shikumi-clock-{}", std::process::id()));
+    loop {
+        std::fs::write(&probe, []).unwrap_or_else(|error| panic!("{}: {error}", probe.display()));
+        let (now, _) = times(&probe);
+        if now > mtime && now > ctime {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    let _ = std::fs::remove_file(&probe);
 }
 
 #[cfg(test)]

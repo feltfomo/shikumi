@@ -4,51 +4,101 @@
 //! checked out, is read from disk and added by content, so two checkouts of the same files give
 //! the same path whatever directory they're in.
 //!
-//! a package's files are its directory's, less `target`, hidden entries and nested packages, plus
-//! any file outside it that one of its sources names in `include_str!`, `include_bytes!` or
-//! `include!` with a literal path, at the same place relative to it. a unit sees only its declared
-//! inputs, so a file the scan misses fails the compile that reads it, naming the file.
+//! a package's source holds what its compiles and build scripts may read, and nothing else Git
+//! doesn't track: the package's files Git tracks, less `target`, hidden entries and nested
+//! packages, and every existing file rustc can reach from the package's crate roots, wherever it
+//! is (see [`crate::scan`]), so a new module, included file or crate root is built before it's
+//! tracked. a directory Git doesn't know is
+//! listed whole, by the same rule. which of these files a unit actually read decides when it's
+//! built again, not the source's store path; how, and what hashing a source costs, is in
+//! docs/explanation/architecture.md, under Language backends.
 //!
 //! a package inside the workspace is laid out from the workspace's root, holding only its own
 //! files at their places there, so a path a crate builds from `CARGO_MANIFEST_DIR`, such as a
 //! test's `../..`, lands where it does in the checkout rather than above the store path.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Component, Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use shikumi_derivation::{
-    Derivation, FixedHash, Ingestion, Nar, NarNode, Outputs, References, Sha256, SourceAddress,
-    StoreDir, StoreName, StorePath,
+    Derivation, FixedHash, Hashing, Ingestion, Leaf, Outputs, References, Sha256, SourceAddress,
+    StoreDir, StoreName, StorePath, dump_tree,
 };
 use shikumi_parallel::rayon::prelude::*;
+use shikumi_rust_builder::{normalize, relative};
+use shikumi_stat::{Fresh, Seen, StatCache};
 use shikumi_trace::{Step, Trace, monotonic_ns};
 use shikumi_transport::{BuildTarget, SourceNar, StoreTransport};
 
 use crate::lock::{Key, Lock};
 use crate::metadata::Metadata;
+use crate::scan::{Name, Scanner};
 use crate::{RustError, Toolchain};
 
 /// where a package's source is.
 #[derive(Debug, Clone)]
 pub(crate) enum Source {
-    /// added by content: the package's directory is `rel` inside `path`.
-    Store { path: StorePath, rel: String },
+    /// added by content: the package's directory is `rel` inside `path`, whose files are `files`.
+    Store {
+        path: StorePath,
+        rel: String,
+        files: Arc<Files>,
+    },
     /// a registry crate's `.crate` file, which a unit of the plan unpacks.
     Crate { file: StorePath },
 }
 
-/// a package read from disk, with the address its files give it.
-struct OnDisk {
-    id: String,
-    address: SourceAddress,
-    rel: String,
-    package_dir: PathBuf,
-    root: Option<PathBuf>,
+/// what one file of a source is, as its units' reads are checked against it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Entry {
+    File { digest: Sha256, executable: bool },
+    Symlink { target: String },
+}
+
+/// a source's files, by their paths from its root.
+#[derive(Debug, Default)]
+pub(crate) struct Files(BTreeMap<String, Entry>);
+
+impl FromIterator<(String, Entry)> for Files {
+    fn from_iter<I: IntoIterator<Item = (String, Entry)>>(entries: I) -> Self {
+        Self(entries.into_iter().collect())
+    }
+}
+
+impl Files {
+    pub(crate) fn get(&self, path: &str) -> Option<&Entry> {
+        self.0.get(path)
+    }
+
+    /// every file under the directory `prefix`, which is the root when empty.
+    pub(crate) fn under<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a Entry)> {
+        // `/` sorts right after `.` and before every other character a path holds past it, so
+        // `prefix/` starts the range of the directory's files and `prefix0` ends it.
+        let range = if prefix.is_empty() {
+            self.0.range::<str, _>(..)
+        } else {
+            let (from, to) = (format!("{prefix}/"), format!("{prefix}0"));
+            self.0.range::<str, _>((
+                std::ops::Bound::Included(from.as_str()),
+                std::ops::Bound::Excluded(to.as_str()),
+            ))
+        };
+        range.map(|(path, entry)| (path.as_str(), entry))
+    }
 }
 
 /// how crates.io's crates are recorded in `Cargo.lock`, whatever protocol fetched them (Cargo
 /// 0.100.0 `CRATES_IO_INDEX`, `src/sources/registry/mod.rs`).
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+/// where under a workspace's root its sources' caches live: the stat cache and the NAR hashes.
+const CACHES: &str = ".shikumi/sources";
 
 /// the store a plan's sources go into, the hold that keeps them valid, and the trace that times
 /// each step of getting them there.
@@ -59,15 +109,111 @@ pub(crate) struct Context<'a, T: StoreTransport> {
     pub(crate) trace: &'a Trace,
 }
 
-/// every package in `wanted`, by id, with its source in the store and held, and the NAR bytes
-/// sent to put the ones the store lacked there.
+/// a package to read from disk.
+struct Wanted {
+    id: String,
+    name: String,
+    package: PathBuf,
+    /// where its source is laid out from, before anything it names outside it widens that: the
+    /// workspace's root for a package inside it, its own directory otherwise.
+    base: PathBuf,
+    /// the package's files, by their paths from the workspace's root.
+    listed: Vec<String>,
+    /// its targets' crate roots, by their paths from the workspace's root, where rustc starts
+    /// reading its modules.
+    roots: Vec<String>,
+}
+
+/// one file of a source as it's laid out.
+struct Placed {
+    /// its path from the source's root.
+    path: String,
+    /// its path from the workspace's root, as the stat cache keys it.
+    key: String,
+    disk: PathBuf,
+    entry: Entry,
+}
+
+/// a package's source, laid out.
+struct Laid {
+    id: String,
+    name: String,
+    rel: String,
+    files: Vec<Placed>,
+}
+
+impl Laid {
+    /// what the source holds, which its NAR hash is a function of.
+    fn manifest(&self) -> Sha256 {
+        let mut text = String::new();
+        for file in &self.files {
+            text.push_str(&file.path);
+            match &file.entry {
+                Entry::File { digest, executable } => {
+                    text.push_str(if *executable { "\0x\0" } else { "\0f\0" });
+                    text.push_str(&digest.to_hex());
+                }
+                Entry::Symlink { target } => {
+                    text.push_str("\0l\0");
+                    text.push_str(target);
+                }
+            }
+            text.push('\n');
+        }
+        Sha256::digest(text.as_bytes())
+    }
+
+    fn leaves(&self) -> impl Iterator<Item = (&str, Leaf<'_>)> {
+        self.files.iter().map(|file| {
+            let leaf = match &file.entry {
+                Entry::File { digest, executable } => Leaf::File {
+                    path: &file.disk,
+                    executable: *executable,
+                    digest: Some(*digest),
+                },
+                Entry::Symlink { target } => Leaf::Symlink {
+                    target: target.as_bytes(),
+                },
+            };
+            (file.path.as_str(), leaf)
+        })
+    }
+
+    /// the source's NAR hash and size, streamed from disk.
+    fn nar(&self) -> Result<Nar, RustError> {
+        let mut hashing = Hashing::new(io::sink());
+        dump_tree(self.leaves(), &mut hashing)
+            .map_err(|error| RustError::Workspace(format!("{}'s source: {error}", self.name)))?;
+        let (hash, size, _) = hashing.finish();
+        Ok(Nar { hash, size })
+    }
+}
+
+/// a NAR's hash and size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Nar {
+    hash: Sha256,
+    size: u64,
+}
+
+/// a plan's sources, in the store and held.
+#[derive(Debug)]
+pub(crate) struct Sources {
+    /// each package's, by id.
+    pub(crate) by_id: HashMap<String, Source>,
+    /// the NAR bytes sent to put the ones the store lacked there.
+    pub(crate) sent: u64,
+}
+
+/// every package in `wanted` with its source in the store and held.
 pub(crate) async fn prepare<T: StoreTransport>(
     context: &Context<'_, T>,
     toolchain: &Toolchain,
     metadata: &Metadata,
     wanted: &BTreeSet<&str>,
     lock: &Lock,
-) -> Result<(HashMap<String, Source>, u64), RustError> {
+) -> Result<Sources, RustError> {
     let Context {
         store,
         dir,
@@ -103,62 +249,60 @@ pub(crate) async fn prepare<T: StoreTransport>(
                 let drv = download(dir, toolchain, &package.name, &package.version, checksum)?;
                 fetched.push((package.id.clone(), drv));
             }
-            _ => {
-                let package_dir = package
+            _ => on_disk.push(OnDisk {
+                id: package.id.clone(),
+                name: format!("{}-{}-source", package.name, package.version),
+                package: package
                     .manifest_path
                     .parent()
                     .expect("a manifest is in a directory")
-                    .to_owned();
-                // a git checkout or a path outside the workspace has no place in it.
-                let root = package_dir
-                    .starts_with(&metadata.workspace_root)
-                    .then(|| metadata.workspace_root.clone());
-                on_disk.push((
-                    package.id.clone(),
-                    format!("{}-{}-source", package.name, package.version),
-                    package_dir,
-                    root,
-                ));
-            }
+                    .to_owned(),
+                roots: package
+                    .targets
+                    .iter()
+                    .map(|target| target.src_path.clone())
+                    .collect(),
+            }),
         }
     }
-    // each package's address first, keeping no NAR: most are in the store already, and only those
-    // that aren't are read again to be sent.
-    let addressed: Vec<OnDisk> = {
-        let dir = dir.clone();
-        trace
-            .time_async(
-                Step::SourceScan,
-                None,
-                shikumi_parallel::run(move || {
-                    on_disk
-                        .into_par_iter()
-                        .map(|(id, name, package_dir, root)| {
-                            let (rel, nar) = package_nar(&package_dir, root.as_deref())?;
-                            let name = StoreName::new(name)
-                                .map_err(|e| RustError::Store(e.to_string()))?;
-                            let address = dir
-                                .source_address(&name, nar.hash, References::default())
-                                .map_err(|e| RustError::Store(e.to_string()))?;
-                            Ok(OnDisk {
-                                id,
-                                address,
-                                rel,
-                                package_dir,
-                                root,
-                            })
-                        })
-                        .collect::<Result<Vec<_>, RustError>>()
-                }),
-            )
-            .await?
-    };
+    let root = metadata.workspace_root.clone();
+    let scan_from = monotonic_ns();
+    let listings = listings(&root, &on_disk).await?;
+    let caches = root.join(CACHES);
+    let (laid, nars) = shikumi_parallel::run(move || {
+        let wanted = wanted_of(&root, on_disk, &listings)?;
+        let _ = std::fs::create_dir_all(&caches);
+        let cache = StatCache::<Scanner>::load(caches.join("stat.json"), &root.to_string_lossy());
+        let (laid, fresh) = lay_out(&root, &cache, wanted)?;
+        let kept: HashSet<&str> = laid
+            .iter()
+            .flat_map(|source| source.files.iter())
+            .map(|file| file.key.as_str())
+            .collect();
+        cache.save(|file| kept.contains(file), fresh);
+        let nars = hash_all(&caches.join("nars.json"), &laid)?;
+        Ok::<_, RustError>((laid, nars))
+    })
+    .await?;
+    trace.record(Step::SourceScan, None, scan_from, monotonic_ns());
+    let addressed: Vec<(Laid, Nar, SourceAddress)> = laid
+        .into_iter()
+        .zip(nars)
+        .map(|(laid, nar)| {
+            let name =
+                StoreName::new(laid.name.clone()).map_err(|e| RustError::Store(e.to_string()))?;
+            let address = dir
+                .source_address(&name, nar.hash, References::default())
+                .map_err(|e| RustError::Store(e.to_string()))?;
+            Ok((laid, nar, address))
+        })
+        .collect::<Result<_, RustError>>()?;
     let mut sources = HashMap::new();
     // held before anything is added or built, so each stays held whichever connection or
     // process produces it.
     let mut held: Vec<StorePath> = addressed
         .iter()
-        .map(|package| package.address.path().clone())
+        .map(|(_, _, address)| address.path().clone())
         .collect();
     for (_, drv) in &fetched {
         held.push(drv.path().clone());
@@ -167,55 +311,37 @@ pub(crate) async fn prepare<T: StoreTransport>(
     let valid = trace
         .time_async(Step::Hold, None, store.hold(hold, &held))
         .await?;
-    let (present, absent): (Vec<OnDisk>, Vec<OnDisk>) = addressed
-        .into_iter()
-        .partition(|package| valid.contains(package.address.path()));
     let added_from = monotonic_ns();
-    let read_again = shikumi_parallel::run(move || {
-        absent
-            .into_par_iter()
-            .map(|package| {
-                let (_, nar) = package_nar(&package.package_dir, package.root.as_deref())?;
-                if nar.hash != *package.address.nar_hash() {
-                    return Err(RustError::Workspace(format!(
-                        "{} changed while it was being added to the store",
-                        package.package_dir.display()
-                    )));
-                }
-                Ok((package, nar))
-            })
-            .collect::<Result<Vec<_>, RustError>>()
-    })
-    .await?;
-    let mut adds = Vec::with_capacity(read_again.len());
+    let mut adds = Vec::new();
     let mut sent = 0;
-    for (package, nar) in read_again {
+    for (laid, nar, address) in addressed {
+        let files: Files = laid
+            .files
+            .iter()
+            .map(|file| (file.path.clone(), file.entry.clone()))
+            .collect();
         sources.insert(
-            package.id,
+            laid.id.clone(),
             Source::Store {
-                path: package.address.path().clone(),
-                rel: package.rel,
+                path: address.path().clone(),
+                rel: laid.rel.clone(),
+                files: Arc::new(files),
             },
         );
-        sent += nar.bytes.len() as u64;
-        adds.push(SourceNar {
-            nar_size: nar.bytes.len() as u64,
-            nar: Box::new(std::io::Cursor::new(nar.bytes)),
-            address: package.address,
-        });
+        if !valid.contains(address.path()) {
+            sent += nar.size;
+            // each file is held to the digest its address was computed from, so one changed
+            // since is refused rather than sent under the wrong address.
+            adds.push(SourceNar {
+                nar_size: nar.size,
+                nar: shikumi_transport::produced(move |mut out| dump_tree(laid.leaves(), &mut out)),
+                address,
+            });
+        }
     }
     if !adds.is_empty() {
         store.add_sources(adds).await?;
         trace.record(Step::SourceAdd, None, added_from, monotonic_ns());
-    }
-    for package in present {
-        sources.insert(
-            package.id,
-            Source::Store {
-                path: package.address.path().clone(),
-                rel: package.rel,
-            },
-        );
     }
     let missing: Vec<&shikumi_derivation::StoreDerivation> = fetched
         .iter()
@@ -245,7 +371,481 @@ pub(crate) async fn prepare<T: StoreTransport>(
             },
         );
     }
-    Ok((sources, sent))
+    Ok(Sources {
+        by_id: sources,
+        sent,
+    })
+}
+
+/// a package read from disk, by its id, the name its source's store path takes, its directory and
+/// its targets' crate roots.
+struct OnDisk {
+    id: String,
+    name: String,
+    package: PathBuf,
+    roots: Vec<PathBuf>,
+}
+
+/// a directory's files, relative to it and sorted: what Git tracks there, or, where Git doesn't
+/// know the directory, every file under it.
+#[derive(Debug)]
+struct Listing(Vec<String>);
+
+/// the workspace's root and each package outside it, each with its listing.
+type Listings = HashMap<PathBuf, Listing>;
+
+/// lists the workspace's root and each package outside it, side by side.
+async fn listings(root: &Path, on_disk: &[OnDisk]) -> Result<Listings, RustError> {
+    let mut directories: BTreeSet<PathBuf> = BTreeSet::from([root.to_owned()]);
+    directories.extend(
+        on_disk
+            .iter()
+            .map(|package| &package.package)
+            .filter(|package| !package.starts_with(root))
+            .cloned(),
+    );
+    let mut listing = tokio::task::JoinSet::new();
+    for directory in directories {
+        listing.spawn(async move {
+            let tracked = tracked(&directory).await;
+            (directory, tracked)
+        });
+    }
+    let mut listings = HashMap::new();
+    while let Some(listed) = listing.join_next().await {
+        let (directory, tracked) = listed.expect("listing a directory doesn't panic");
+        let files = match tracked? {
+            Some(files) => files,
+            None => {
+                let directory = directory.clone();
+                tokio::task::spawn_blocking(move || walk(&directory))
+                    .await
+                    .expect("walking a directory doesn't panic")?
+            }
+        };
+        listings.insert(directory, Listing(files));
+    }
+    Ok(listings)
+}
+
+/// what Git says when a directory isn't in a repository, the one failure that means "list it
+/// whole" rather than an error: Git's own wording, with its messages kept in English.
+const NOT_A_REPOSITORY: &str = "not a git repository";
+
+/// every file Git tracks under `directory`, submodules' included, relative to it and sorted;
+/// none when `directory` isn't in a Git repository. any other failure of Git's, such as a
+/// repository it won't read for its owner or a corrupt index, is an error naming what Git said,
+/// since listing the directory instead would take files Git doesn't track.
+async fn tracked(directory: &Path) -> Result<Option<Vec<String>>, RustError> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(["ls-files", "-z", "--cached", "--recurse-submodules"])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await;
+    let failed = |detail: String| RustError::Tool {
+        tool: "git ls-files".to_owned(),
+        detail: format!("in {}: {detail}", directory.display()),
+    };
+    match output {
+        Ok(output) if output.status.success() => {
+            from_listing(&output.stdout).map(Some).map_err(failed)
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains(NOT_A_REPOSITORY) {
+                Ok(None)
+            } else {
+                Err(failed(stderr.trim().to_owned()))
+            }
+        }
+        Err(error) if directory.ancestors().any(|dir| dir.join(".git").exists()) => Err(failed(
+            format!("{error}, and a package in a Git repository is what Git tracks"),
+        )),
+        Err(_) => Ok(None),
+    }
+}
+
+/// reads `git ls-files -z` output, sorted. a tracked file whose name isn't UTF-8 is an error, not
+/// a skip: a source left without a file it holds on disk would fail its compile for a reason no
+/// message names.
+fn from_listing(listing: &[u8]) -> Result<Vec<String>, String> {
+    let mut files = listing
+        .split(|&b| b == 0)
+        .filter(|file| !file.is_empty())
+        .map(|file| {
+            std::str::from_utf8(file).map(str::to_owned).map_err(|_| {
+                format!(
+                    "Git tracks {}, whose name isn't UTF-8, which no source can hold",
+                    String::from_utf8_lossy(file)
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    files.sort_unstable();
+    Ok(files)
+}
+
+/// every file under `directory`, relative to it and sorted, for a directory Git doesn't know. a
+/// hidden directory or one named `target` is never a source's, so neither is walked.
+fn walk(directory: &Path) -> Result<Vec<String>, RustError> {
+    fn walk_into(base: &Path, dir: &Path, files: &mut Vec<String>) -> Result<(), RustError> {
+        for entry in std::fs::read_dir(dir).map_err(RustError::io(dir))? {
+            let entry = entry.map_err(RustError::io(dir))?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(RustError::io(&path))?;
+            let name = entry.file_name();
+            if kind.is_dir() {
+                if name.to_string_lossy().starts_with('.') || name == "target" {
+                    continue;
+                }
+                walk_into(base, &path, files)?;
+            } else {
+                files.push(relative(base, &path).to_string_lossy().into_owned());
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk_into(directory, directory, &mut files)?;
+    files.sort_unstable();
+    Ok(files)
+}
+
+/// each package's own files from the listing its directory is in, by their paths from the
+/// workspace's root. a listing is sorted, so a package's files are one range of it, found by a
+/// binary search: the whole is linear in the listings and the packages.
+fn wanted_of(
+    root: &Path,
+    on_disk: Vec<OnDisk>,
+    listings: &Listings,
+) -> Result<Vec<Wanted>, RustError> {
+    on_disk
+        .into_iter()
+        .map(
+            |OnDisk {
+                 id,
+                 name,
+                 package,
+                 roots,
+             }| {
+                let (from, base) = if package.starts_with(root) {
+                    (root, root.to_owned())
+                } else {
+                    (package.as_path(), package.clone())
+                };
+                let listing = listings
+                    .get(from)
+                    .expect("every package's directory or the workspace's root was listed");
+                let inside = relative(from, &package).to_string_lossy().into_owned();
+                let listed = owned(&listing.0, &inside)
+                    .map(|file| {
+                        relative(root, &package.join(file))
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect();
+                let roots = roots
+                    .iter()
+                    .map(|path| relative(root, path).to_string_lossy().into_owned())
+                    .collect();
+                Ok(Wanted {
+                    id,
+                    name,
+                    package,
+                    base,
+                    listed,
+                    roots,
+                })
+            },
+        )
+        .collect()
+}
+
+/// the files of `listing` that belong to the package at `inside`, a directory relative to the
+/// listing's: those under it, less what Cargo leaves out of a package (Cargo 0.100.0
+/// `list_files`, `src/sources/path.rs`), its top-level `target` and every directory under it
+/// holding a `Cargo.toml` of its own, a package nested inside it; and less hidden entries, which
+/// Cargo keeps when Git tracks them, since they hold tools' state rather than what a compile reads.
+fn owned<'a>(listing: &'a [String], inside: &str) -> impl Iterator<Item = &'a str> {
+    let prefix = if inside.is_empty() {
+        String::new()
+    } else {
+        format!("{inside}/")
+    };
+    let start = listing.partition_point(|file| file.as_str() < prefix.as_str());
+    let files: Vec<&str> = listing[start..]
+        .iter()
+        .map(String::as_str)
+        .take_while(|file| file.starts_with(&prefix))
+        .map(|file| &file[prefix.len()..])
+        .collect();
+    let nested: HashSet<&str> = files
+        .iter()
+        .filter_map(|file| file.strip_suffix("/Cargo.toml"))
+        .collect();
+    files.into_iter().filter(move |file| {
+        !(file.starts_with("target/")
+            || file.split('/').any(|part| part.starts_with('.'))
+            || file
+                .match_indices('/')
+                .any(|(at, _)| nested.contains(&file[..at])))
+    })
+}
+
+/// what a file is, as a source holds it, from how the stat cache saw it.
+fn entry(seen: &Seen<crate::scan::Named>) -> Option<Entry> {
+    match seen {
+        Seen::File {
+            digest, executable, ..
+        } => Some(Entry::File {
+            digest: *digest,
+            executable: *executable,
+        }),
+        Seen::Symlink { target } => Some(Entry::Symlink {
+            target: target.clone(),
+        }),
+        Seen::Absent => None,
+    }
+}
+
+/// how rustc reads a file it reached, which says where the modules it declares are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Reading {
+    /// a crate root, a `mod.rs` or a `#[path]` file: its modules are beside it.
+    Owns,
+    /// any other `foo.rs` a module declaration reached: its modules are under `foo/`.
+    Under,
+    /// a file only an include reached. the modules it declares are resolved from the file that
+    /// includes it, which its own reading can't say, so they're followed only once Git tracks
+    /// them.
+    Included,
+}
+
+/// each package's source: its listed files and, round by round, every existing file rustc can
+/// reach from the package's crate roots: the modules each reached file declares, read the way
+/// rustc reached it, and the files each includes, all seen through the stat cache, which hashes
+/// and scans only files whose stat changed. a file rustc can't reach, a scratch `src/tls.rs`
+/// beside the `src/net/tls.rs` that `src/net.rs` declares, say, stays out unless Git tracks it.
+/// a symlink is held as itself, and what it points at only if something else puts it there: a
+/// tracked link to a file outside the package, a secret say, never brings the file with it.
+/// returns what the cache should keep fresh.
+fn lay_out(
+    root: &Path,
+    cache: &StatCache<Scanner>,
+    wanted: Vec<Wanted>,
+) -> Result<(Vec<Laid>, Fresh<crate::scan::Named>), RustError> {
+    let mut seen: HashMap<String, Seen<crate::scan::Named>> = HashMap::new();
+    let mut fresh = Fresh::default();
+    let mut see = |keys: Vec<String>, seen: &mut HashMap<String, Seen<crate::scan::Named>>| {
+        let keys: Vec<String> = keys
+            .into_iter()
+            .filter(|key| !seen.contains_key(key))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let (views, more) = cache
+            .see(root, &keys, Scanner::for_file)
+            .map_err(RustError::io(root))?;
+        fresh.extend(more);
+        seen.extend(keys.into_iter().zip(views));
+        Ok::<_, RustError>(())
+    };
+    see(
+        wanted
+            .iter()
+            .flat_map(|w| w.listed.iter().chain(&w.roots).cloned())
+            .collect(),
+        &mut seen,
+    )?;
+    // a crate root Git doesn't track yet, a new binary's say, is read like any file it reaches.
+    let mut members: Vec<BTreeSet<String>> = wanted
+        .iter()
+        .map(|w| {
+            w.listed
+                .iter()
+                .chain(&w.roots)
+                .filter(|key| entry(&seen[*key]).is_some())
+                .cloned()
+                .collect()
+        })
+        .collect();
+    let mut frontier: Vec<Vec<(String, Reading)>> = wanted
+        .iter()
+        .map(|w| {
+            w.roots
+                .iter()
+                .filter(|key| entry(&seen[*key]).is_some())
+                .map(|key| (key.clone(), Reading::Owns))
+                .collect()
+        })
+        .collect();
+    let mut followed: Vec<HashSet<(String, Reading)>> = frontier
+        .iter()
+        .map(|reached| reached.iter().cloned().collect())
+        .collect();
+    while frontier.iter().any(|reached| !reached.is_empty()) {
+        let named: Vec<Vec<(String, Reading)>> = wanted
+            .iter()
+            .zip(&frontier)
+            .map(|(w, reached)| {
+                reached
+                    .iter()
+                    .flat_map(|(key, reading)| names(root, &w.package, key, &seen[key], *reading))
+                    .collect()
+            })
+            .collect();
+        see(
+            named.iter().flatten().map(|(key, _)| key.clone()).collect(),
+            &mut seen,
+        )?;
+        for (((member, next), followed), named) in members
+            .iter_mut()
+            .zip(&mut frontier)
+            .zip(&mut followed)
+            .zip(named)
+        {
+            next.clear();
+            for (key, reading) in named {
+                if entry(&seen[&key]).is_none() {
+                    continue;
+                }
+                member.insert(key.clone());
+                if followed.insert((key.clone(), reading)) {
+                    next.push((key, reading));
+                }
+            }
+        }
+    }
+    let laid = wanted
+        .into_iter()
+        .zip(members)
+        .map(|(w, member)| {
+            let disk: Vec<(String, PathBuf, Entry)> = member
+                .into_iter()
+                .map(|key| {
+                    let entry = entry(&seen[&key]).expect("a member is a file or a symlink");
+                    let disk = normalize(&root.join(&key));
+                    (key, disk, entry)
+                })
+                .collect();
+            let mut base = w.base.clone();
+            for path in disk.iter().map(|(_, path, _)| path).chain([&w.package]) {
+                while !path.starts_with(&base) {
+                    base = base
+                        .parent()
+                        .ok_or_else(|| {
+                            RustError::Workspace(format!(
+                                "{} shares no directory with its package",
+                                path.display()
+                            ))
+                        })?
+                        .to_owned();
+                }
+            }
+            let mut files: Vec<Placed> = disk
+                .into_iter()
+                .map(|(key, disk, entry)| Placed {
+                    path: disk
+                        .strip_prefix(&base)
+                        .expect("every file is under the root")
+                        .to_string_lossy()
+                        .into_owned(),
+                    key,
+                    disk,
+                    entry,
+                })
+                .collect();
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            let rel = w
+                .package
+                .strip_prefix(&base)
+                .expect("the package is under the root")
+                .to_string_lossy()
+                .into_owned();
+            Ok(Laid {
+                id: w.id,
+                name: w.name,
+                rel,
+                files,
+            })
+        })
+        .collect::<Result<Vec<_>, RustError>>()?;
+    Ok((laid, fresh))
+}
+
+/// what the file at `key`, read as `reading`, names, by their paths from the workspace's root,
+/// each with how rustc reads it: none for anything but a Rust source.
+fn names(
+    root: &Path,
+    package: &Path,
+    key: &str,
+    seen: &Seen<crate::scan::Named>,
+    reading: Reading,
+) -> Vec<(String, Reading)> {
+    let Seen::File { derived, .. } = seen else {
+        return Vec::new();
+    };
+    let path = root.join(key);
+    let directory = path.parent().expect("a file is in a directory");
+    let stem = path.file_stem().unwrap_or_default();
+    derived
+        .0
+        .iter()
+        .filter_map(|name| {
+            let (named, reached) = match name {
+                Name::Beside(name) => (directory.join(name), Reading::Included),
+                Name::Manifest(name) => (package.join(name), Reading::Included),
+                Name::Module {
+                    stem: behind,
+                    path,
+                    owns,
+                } => {
+                    let base = match reading {
+                        Reading::Included => return None,
+                        Reading::Under if *behind => directory.join(stem),
+                        Reading::Owns | Reading::Under => directory.to_owned(),
+                    };
+                    let reached = if *owns { Reading::Owns } else { Reading::Under };
+                    (base.join(path), reached)
+                }
+            };
+            Some((
+                relative(root, &named).to_string_lossy().into_owned(),
+                reached,
+            ))
+        })
+        .collect()
+}
+
+/// each source's NAR hash and size: from the workspace's cache of them by what each source holds,
+/// or streamed from disk, side by side, for a source that changed. the cache keeps only the
+/// sources this plan has, and is written into place as the stat cache is.
+fn hash_all(path: &Path, laid: &[Laid]) -> Result<Vec<Nar>, RustError> {
+    shikumi_stat::sweep(path);
+    let cached: HashMap<Sha256, Nar> = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<(Sha256, Nar)>>(&bytes).ok())
+        .map(|entries| entries.into_iter().collect())
+        .unwrap_or_default();
+    let manifests: Vec<Sha256> = laid.iter().map(Laid::manifest).collect();
+    let nars: Vec<Nar> = laid
+        .par_iter()
+        .zip(&manifests)
+        .map(|(laid, manifest)| match cached.get(manifest) {
+            Some(nar) => Ok(*nar),
+            None => laid.nar(),
+        })
+        .collect::<Result<_, _>>()?;
+    let kept: BTreeMap<&Sha256, &Nar> = manifests.iter().zip(&nars).collect();
+    if kept.len() != cached.len() || kept.keys().any(|manifest| !cached.contains_key(*manifest)) {
+        let bytes = serde_json::to_vec(&kept.into_iter().collect::<Vec<_>>())
+            .expect("NAR hashes serialize");
+        let _ = shikumi_stat::replace(path, &bytes);
+    }
+    Ok(nars)
 }
 
 fn output(drv: &shikumi_derivation::StoreDerivation) -> &StorePath {
@@ -301,203 +901,455 @@ fn download(
         .map_err(|e| RustError::Store(format!("{name} {version}'s download: {e}")))
 }
 
-/// a package directory's files as a NAR, rooted where `root`, if any, the package and every file
-/// it includes from outside it meet, with the package's place inside it.
 /// the NAR bytes planning sends to add a workspace package's source the store doesn't have: its
-/// files, laid out under the workspace's root as planning adds them.
+/// files, laid out under the workspace's root as planning lays them out, with nothing cached.
 pub fn source_bytes(package: &Path, workspace_root: &Path) -> Result<u64, RustError> {
-    Ok(package_nar(package, Some(workspace_root))?.1.bytes.len() as u64)
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .map_err(|error| RustError::Start(error.to_string()))?;
+    let on_disk = vec![OnDisk {
+        id: String::new(),
+        name: "source".to_owned(),
+        package: package.to_owned(),
+        roots: default_roots(package),
+    }];
+    let listings = runtime.block_on(listings(workspace_root, &on_disk))?;
+    let wanted = wanted_of(workspace_root, on_disk, &listings)?;
+    // a cache that was never written: everything is hashed, and nothing is kept.
+    let cache =
+        StatCache::<Scanner>::load(nowhere(workspace_root), &workspace_root.to_string_lossy());
+    let (laid, _) = lay_out(workspace_root, &cache, wanted)?;
+    Ok(laid[0].nar()?.size)
 }
 
-fn package_nar(package: &Path, root: Option<&Path>) -> Result<(String, Nar), RustError> {
-    let mut files = Vec::new();
-    list(package, package, &mut files)?;
-    // each file read once: its node is what the NAR holds, and a source file's text is scanned for
-    // what it includes from outside the package.
-    let mut nodes = Vec::with_capacity(files.len());
-    let mut extra = BTreeSet::new();
-    for file in files {
-        let node = node(&file)?;
-        if file.extension().is_some_and(|e| e == "rs")
-            && let NarNode::Regular { contents, .. } = &node
-        {
-            for named in included(&String::from_utf8_lossy(contents)) {
-                let target =
-                    normalize(&file.parent().expect("a file is in a directory").join(named));
-                if !target.starts_with(package) && target.is_file() {
-                    extra.insert(target);
-                }
-            }
-        }
-        nodes.push((file, node));
-    }
-    let mut root = root.unwrap_or(package).to_owned();
-    for file in extra.iter().map(PathBuf::as_path).chain([package]) {
-        while !file.starts_with(&root) {
-            root = root
-                .parent()
-                .ok_or_else(|| {
-                    RustError::Workspace(format!(
-                        "{} shares no directory with its package",
-                        file.display()
-                    ))
-                })?
-                .to_owned();
-        }
-    }
-    for file in extra {
-        let node = node(&file)?;
-        nodes.push((file, node));
-    }
-    let mut tree = BTreeMap::new();
-    for (file, node) in nodes {
-        let rel = file
-            .strip_prefix(&root)
-            .expect("every file is under the root");
-        insert(&mut tree, rel, node);
-    }
-    let nar = NarNode::Directory(tree)
-        .to_nar()
-        .map_err(|e| RustError::Store(e.to_string()))?;
-    let rel = package
-        .strip_prefix(&root)
-        .expect("the package is under the root")
-        .to_string_lossy()
-        .into_owned();
-    Ok((rel, nar))
-}
-
-/// the files under `dir` that belong to the package at `package`, in no particular order.
-fn list(package: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), RustError> {
-    for entry in std::fs::read_dir(dir).map_err(RustError::io(dir))? {
-        let entry = entry.map_err(RustError::io(dir))?;
-        let name = entry.file_name();
-        let path = entry.path();
-        if name.to_string_lossy().starts_with('.') || (dir == package && name == "target") {
-            continue;
-        }
-        let kind = entry.file_type().map_err(RustError::io(&path))?;
-        if kind.is_dir() {
-            // another package nested inside this one is its own source.
-            if path.join("Cargo.toml").is_file() {
-                continue;
-            }
-            list(package, &path, files)?;
-        } else {
-            files.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn node(path: &Path) -> Result<NarNode, RustError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(RustError::io(path))?;
-    if metadata.file_type().is_symlink() {
-        let target = std::fs::read_link(path).map_err(RustError::io(path))?;
-        return Ok(NarNode::Symlink {
-            target: target.to_string_lossy().into_owned(),
-        });
-    }
-    use std::os::unix::fs::PermissionsExt;
-    let contents = std::fs::read(path).map_err(RustError::io(path))?;
-    Ok(NarNode::regular(
-        metadata.permissions().mode() & 0o111 != 0,
-        contents,
-    ))
-}
-
-fn insert(tree: &mut BTreeMap<String, NarNode>, rel: &Path, leaf: NarNode) {
-    let mut parts: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+/// the crate roots a package has in Cargo's documented default layout, where they exist: its
+/// library, its binary, its build script and each file of its `src/bin`, `tests`, `examples` and
+/// `benches`. it's for a package read without Cargo's metadata, which would name them.
+fn default_roots(package: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = ["src/lib.rs", "src/main.rs", "build.rs"]
+        .iter()
+        .map(|file| package.join(file))
         .collect();
-    let last = parts.pop().expect("a file has a name");
-    let mut at = tree;
-    for part in parts {
-        let entry = at
-            .entry(part)
-            .or_insert_with(|| NarNode::Directory(BTreeMap::new()));
-        let NarNode::Directory(inner) = entry else {
-            unreachable!("a directory and a file never share a path on disk");
-        };
-        at = inner;
-    }
-    at.insert(last, leaf);
-}
-
-/// `path` with `.` and `..` taken out, without touching the disk.
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other),
+    for directory in ["src/bin", "tests", "examples", "benches"] {
+        if let Ok(entries) = std::fs::read_dir(package.join(directory)) {
+            roots.extend(entries.filter_map(Result::ok).map(|entry| entry.path()));
         }
     }
-    out
+    roots.retain(|path| path.extension().is_some_and(|ext| ext == "rs") && path.is_file());
+    roots.sort();
+    roots
 }
 
-/// the literal paths a source file names in `include_str!`, `include_bytes!` and `include!`.
-fn included(text: &str) -> Vec<&str> {
-    let mut found = Vec::new();
-    for marker in ["include_str!(", "include_bytes!(", "include!("] {
-        let mut rest = text;
-        while let Some(at) = rest.find(marker) {
-            rest = &rest[at + marker.len()..];
-            let argument = rest.trim_start();
-            if let Some(quoted) = argument.strip_prefix('"')
-                && let Some(end) = quoted.find('"')
-                && !quoted[..end].contains('\\')
-            {
-                found.push(&quoted[..end]);
-            }
-        }
-    }
-    found
+/// a path no stat cache is at, so loading one there starts empty; loading marks it used beside
+/// it, which goes nowhere for a directory that doesn't exist.
+fn nowhere(root: &Path) -> PathBuf {
+    root.join(CACHES).join("none").join("stat.json")
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use shikumi_testing::peak_rss;
+
     use super::*;
+
+    fn write(root: &Path, files: &[(&str, &str)]) {
+        for (path, contents) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "git {args:?} failed in {}",
+            root.display()
+        );
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap()
+    }
+
+    /// the package at `package` laid out as planning lays it out, with the workspace's stat cache,
+    /// and how many files it hashed afresh.
+    fn try_lay(root: &Path, package: &Path) -> Result<(Laid, usize), RustError> {
+        let on_disk = vec![OnDisk {
+            id: String::new(),
+            name: "p-0.1.0-source".to_owned(),
+            package: package.to_owned(),
+            roots: default_roots(package),
+        }];
+        let listings = runtime().block_on(listings(root, &on_disk))?;
+        let wanted = wanted_of(root, on_disk, &listings)?;
+        let caches = root.join(CACHES);
+        std::fs::create_dir_all(&caches).unwrap();
+        let cache = StatCache::<Scanner>::load(caches.join("stat.json"), &root.to_string_lossy());
+        let (mut laid, fresh) = lay_out(root, &cache, wanted)?;
+        let hashed = fresh.len();
+        cache.save(|_| true, fresh);
+        Ok((laid.remove(0), hashed))
+    }
+
+    fn lay(root: &Path, package: &Path) -> (Laid, usize) {
+        try_lay(root, package).unwrap()
+    }
+
+    fn paths(laid: &Laid) -> Vec<&str> {
+        laid.files.iter().map(|file| file.path.as_str()).collect()
+    }
+
+    // a file Git doesn't track and no source names, such as an editor's backup or a credential,
+    // never enters the source, so its address is what it would be without them; a file Git
+    // doesn't track that a source does name, a new module or an included file, is in it, so the
+    // compile that reads it finds it, as under Cargo.
+    #[test]
+    fn untracked_files_enter_the_source_only_when_a_source_names_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            root,
+            &[
+                ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
+                ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+                ("a/src/lib.rs", "pub fn f() {}\n"),
+                ("a/README.md", "# a\n"),
+            ],
+        );
+        git(root, &["init", "-q"]);
+        git(root, &["add", "."]);
+        let package = root.join("a");
+        let (before, _) = lay(root, &package);
+        write(
+            root,
+            &[
+                ("a/src/lib.rs~", "pub fn f() {}\n"),
+                ("a/credentials.json", "{\"key\": \"secret\"}\n"),
+                ("a/core", "\0\0dumped\0"),
+            ],
+        );
+        let (with_untracked, _) = lay(root, &package);
+        assert_eq!(paths(&with_untracked), paths(&before));
+        assert_eq!(
+            with_untracked.nar().unwrap(),
+            before.nar().unwrap(),
+            "a file nothing reads changed the source's address"
+        );
+        write(
+            root,
+            &[
+                (
+                    "a/src/lib.rs",
+                    "mod new;\npub const D: &str = include_str!(\"../data/d.txt\");\n",
+                ),
+                ("a/src/new.rs", "pub fn g() {}\n"),
+                ("a/data/d.txt", "d"),
+            ],
+        );
+        let (named, _) = lay(root, &package);
+        assert_eq!(
+            paths(&named),
+            [
+                "Cargo.toml",
+                "README.md",
+                "data/d.txt",
+                "src/lib.rs",
+                "src/new.rs",
+            ]
+            .map(|path| format!("a/{path}"))
+        );
+        assert_eq!(named.rel, "a");
+    }
+
+    // a module is in the source where rustc would look for it from the file that declares it,
+    // read the way rustc reached that file: `src/net.rs` is a `foo.rs`, so its `mod tls;` is
+    // `src/net/tls.rs`, and a scratch `src/tls.rs` beside it stays out; an integration test is a
+    // crate root, so its `mod common;` is `tests/common.rs`, never `tests/it/common.rs`.
+    #[test]
+    fn a_module_is_in_the_source_only_where_rustc_would_look_for_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            root,
+            &[
+                ("a/Cargo.toml", "[package]\n"),
+                ("a/src/lib.rs", "mod net;\n"),
+                ("a/src/net.rs", "mod tls;\n"),
+                ("a/src/net/tls.rs", "pub fn t() {}\n"),
+                ("a/tests/it.rs", "mod common;\n"),
+            ],
+        );
+        git(root, &["init", "-q"]);
+        git(root, &["add", "."]);
+        write(
+            root,
+            &[
+                ("a/src/tls.rs", "// scratch\n"),
+                ("a/tests/common.rs", "pub fn c() {}\n"),
+                ("a/tests/it/common.rs", "// scratch\n"),
+                ("a/src/net/new.rs", "pub fn n() {}\n"),
+            ],
+        );
+        write(root, &[("a/src/net.rs", "mod tls;\nmod new;\n")]);
+        let (laid, _) = lay(root, &root.join("a"));
+        assert_eq!(
+            paths(&laid),
+            [
+                "Cargo.toml",
+                "src/lib.rs",
+                "src/net.rs",
+                "src/net/new.rs",
+                "src/net/tls.rs",
+                "tests/common.rs",
+                "tests/it.rs",
+            ]
+            .map(|path| format!("a/{path}"))
+        );
+    }
+
+    // a tracked symlink is held as itself and never brings what it points at: a link to a secret
+    // outside the package doesn't put the secret in the store, nor widen the source to hold it. a
+    // file Git tracks under a directory since replaced by a symlink, itself a symlink here, is no
+    // file of the package's at all.
+    #[test]
+    fn a_tracked_symlink_never_brings_its_target_into_the_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(outside.path().join("secret"), "not for the store").unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", outside.path().join("inner")).unwrap();
+        write(
+            root,
+            &[
+                ("a/Cargo.toml", "[package]\n"),
+                ("a/src/lib.rs", "pub fn f() {}\n"),
+                ("a/sub/inner", "tracked here"),
+            ],
+        );
+        std::os::unix::fs::symlink(outside.path().join("secret"), root.join("a/config")).unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "."]);
+        std::fs::remove_dir_all(root.join("a/sub")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("a/sub")).unwrap();
+        let (laid, _) = lay(root, &root.join("a"));
+        assert_eq!(laid.rel, "a", "a symlink's target widened the source");
+        assert_eq!(paths(&laid), ["a/Cargo.toml", "a/config", "a/src/lib.rs"]);
+        assert!(matches!(laid.files[1].entry, Entry::Symlink { .. }));
+    }
+
+    // one rule for what a package leaves out, whether Git lists its files or a walk does: a
+    // directory under it with a `Cargo.toml` is a package of its own, whatever `cargo metadata`
+    // says of it, as Cargo lists a package.
+    #[test]
+    fn a_nested_package_is_left_out_alike_by_git_and_by_a_walk() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let files = [
+            ("a/Cargo.toml", "[package]\n"),
+            ("a/src/lib.rs", "pub fn f() {}\n"),
+            ("a/examples/standalone/Cargo.toml", "[package]\n"),
+            ("a/examples/standalone/src/main.rs", "fn main() {}\n"),
+            ("a/target/debug/junk", "x"),
+            ("a/.hidden/x", "x"),
+        ];
+        write(root, &files);
+        let (walked, _) = lay(root, &root.join("a"));
+        git(root, &["init", "-q"]);
+        git(root, &["add", "-f", "."]);
+        let (listed, _) = lay(root, &root.join("a"));
+        assert_eq!(paths(&walked), ["a/Cargo.toml", "a/src/lib.rs"]);
+        assert_eq!(paths(&listed), paths(&walked));
+    }
+
+    // only "not a git repository" means the directory is listed whole. any other failure of Git's
+    // inside a repository, a corrupt index here, is an error that says what Git said, never a
+    // listing that takes every file.
+    #[test]
+    fn a_failing_git_inside_a_repository_is_an_error_not_a_listing() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(root, &[("a/Cargo.toml", "[package]\n"), ("a/secret", "x")]);
+        git(root, &["init", "-q"]);
+        std::fs::write(root.join(".git/index"), "not an index").unwrap();
+        let error = try_lay(root, &root.join("a"))
+            .err()
+            .expect("a corrupt index was listed");
+        assert!(error.to_string().contains("git ls-files"), "{error}");
+        assert!(error.to_string().contains("index"), "{error}");
+    }
+
+    // a tracked file whose name isn't UTF-8 can't be held, so planning stops naming it rather than
+    // leave it out of the source.
+    #[test]
+    fn a_tracked_name_that_isn_t_utf8_is_an_error() {
+        use std::os::unix::ffi::OsStrExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(root, &[("a/Cargo.toml", "[package]\n")]);
+        let odd = root
+            .join("a")
+            .join(std::ffi::OsStr::from_bytes(b"odd\xff.txt"));
+        std::fs::write(odd, "x").unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "."]);
+        let error = try_lay(root, &root.join("a"))
+            .err()
+            .expect("a name that isn't UTF-8 was listed");
+        assert!(error.to_string().contains("isn't UTF-8"), "{error}");
+    }
 
     // a package can name a file outside its directory, as one that embeds its workspace's schemas
     // does; the source holds that file at the same place relative to the package, so the include
-    // resolves inside the store as it does on disk.
+    // resolves inside the store as it does on disk. a directory Git doesn't know is listed whole,
+    // less `target`, hidden entries and nested packages.
     #[test]
     fn a_file_included_from_outside_the_package_is_in_its_source_at_the_same_place() {
-        let root = tempfile::tempdir().unwrap();
-        let package = root.path().join("tools/app");
-        std::fs::create_dir_all(package.join("src")).unwrap();
-        std::fs::create_dir_all(root.path().join("schemas")).unwrap();
-        std::fs::create_dir_all(package.join("target/debug")).unwrap();
-        std::fs::create_dir_all(package.join("nested/src")).unwrap();
-        std::fs::write(package.join("Cargo.toml"), "[package]\n").unwrap();
-        std::fs::write(
-            package.join("src/lib.rs"),
-            "pub const S: &str = include_str!(\"../../../schemas/a.json\");\n",
-        )
-        .unwrap();
-        std::fs::write(root.path().join("schemas/a.json"), "{}").unwrap();
-        std::fs::write(package.join("target/debug/junk"), "x").unwrap();
-        std::fs::write(package.join("nested/Cargo.toml"), "[package]\n").unwrap();
-        let (rel, nar) = package_nar(&package, Some(&root.path().join("tools"))).unwrap();
-        assert_eq!(rel, "tools/app");
-        let expected = NarNode::directory_of([
-            ("tools/app/Cargo.toml", b"[package]\n".to_vec()),
-            (
-                "tools/app/src/lib.rs",
-                b"pub const S: &str = include_str!(\"../../../schemas/a.json\");\n".to_vec(),
-            ),
-            ("schemas/a.json", b"{}".to_vec()),
-        ])
-        .to_nar()
-        .unwrap();
-        assert_eq!(
-            nar.hash, expected.hash,
-            "the source isn't exactly the package and its include"
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            root,
+            &[
+                ("tools/app/Cargo.toml", "[package]\n"),
+                (
+                    "tools/app/src/lib.rs",
+                    "pub const S: &str = include_str!(\"../../../schemas/a.json\");\n",
+                ),
+                ("schemas/a.json", "{}"),
+                ("tools/app/target/debug/junk", "x"),
+                ("tools/app/.hidden", "x"),
+                ("tools/app/nested/Cargo.toml", "[package]\n"),
+            ],
         );
+        let workspace = root.join("tools");
+        let (laid, _) = lay(&workspace, &workspace.join("app"));
+        assert_eq!(laid.rel, "tools/app");
+        assert_eq!(
+            paths(&laid),
+            [
+                "schemas/a.json",
+                "tools/app/Cargo.toml",
+                "tools/app/src/lib.rs"
+            ]
+        );
+    }
+
+    /// rewrites the workspace's stat cache as if the run that hashed its files began a second from
+    /// now, so every file the test wrote is older than it: a test can't set a file's ctime.
+    fn aged(root: &Path) {
+        let path = root.join(CACHES).join("stat.json");
+        let mut cache: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let later = SystemTime::now() + Duration::from_secs(1);
+        let nanos = later
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for entry in cache["files"].as_object_mut().unwrap().values_mut() {
+            entry["hashed"] = serde_json::Value::from(u64::try_from(nanos).unwrap());
+        }
+        std::fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    }
+
+    // a plan rehashes only what changed: an unchanged file is trusted by its stat, and a changed
+    // one is always hashed again, whatever its source shares with others.
+    #[test]
+    fn a_plan_rehashes_only_the_files_that_changed() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            root,
+            &[
+                ("a/Cargo.toml", "[package]\n"),
+                ("a/src/lib.rs", "mod m;\n"),
+                ("a/src/m.rs", "pub fn m() {}\n"),
+            ],
+        );
+        let package = root.join("a");
+        let (first, hashed) = lay(root, &package);
+        assert_eq!(hashed, 3);
+        aged(root);
+        let (again, hashed) = lay(root, &package);
+        assert_eq!(hashed, 0, "an unchanged file was hashed again");
+        assert_eq!(again.manifest(), first.manifest());
+        write(root, &[("a/src/m.rs", "pub fn m() { }\n")]);
+        let (edited, hashed) = lay(root, &package);
+        assert_eq!(hashed, 1);
+        assert_ne!(edited.manifest(), first.manifest());
+    }
+
+    // a source far larger than any buffer is hashed and sent without being held in memory: its
+    // file is stat'ed and hashed, its NAR hashed, and the NAR read through the reader a store's
+    // add takes, and the process's peak grows by nowhere near its size. the file is sparse, so
+    // writing it costs no disk.
+    #[test]
+    fn a_large_source_is_hashed_and_sent_without_being_held_in_memory() {
+        const SIZE: u64 = 64 << 20;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            root,
+            &[
+                ("a/Cargo.toml", "[package]\n"),
+                ("a/src/lib.rs", "pub fn f() {}\n"),
+            ],
+        );
+        std::fs::File::create(root.join("a/data.bin"))
+            .unwrap()
+            .set_len(SIZE)
+            .unwrap();
+        let before = peak_rss();
+        let (laid, _) = lay(root, &root.join("a"));
+        let nar = laid.nar().unwrap();
+        let read = runtime().block_on(async move {
+            use tokio::io::AsyncReadExt;
+            let mut reader =
+                shikumi_transport::produced(move |mut out| dump_tree(laid.leaves(), &mut out));
+            let mut buffer = vec![0; 1 << 16];
+            let mut read = 0u64;
+            loop {
+                let n = reader.read(&mut buffer).await.unwrap();
+                if n == 0 {
+                    break read;
+                }
+                read += n as u64;
+            }
+        });
+        let grown = peak_rss().saturating_sub(before);
+        assert_eq!(read, nar.size);
+        assert!(nar.size > SIZE);
+        assert!(
+            grown < SIZE / 8,
+            "a {SIZE}-byte source raised the peak by {grown} bytes"
+        );
+    }
+
+    // a temporary NAR cache a killed build left beside the workspace's goes at the next plan.
+    #[test]
+    fn a_dead_build_s_temporary_nar_cache_is_swept() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(root, &[("a/Cargo.toml", "[package]\n")]);
+        let caches = root.join(CACHES);
+        std::fs::create_dir_all(&caches).unwrap();
+        // 2^22 + 1 is above Linux's largest pid, so no process has it.
+        let dead = caches.join(format!("nars.json.tmp-{}-0", (1 << 22) + 1));
+        std::fs::write(&dead, "x").unwrap();
+        let (laid, _) = lay(root, &root.join("a"));
+        hash_all(&caches.join("nars.json"), &[laid]).unwrap();
+        assert!(!dead.exists(), "a dead build's temporary file was left");
     }
 }

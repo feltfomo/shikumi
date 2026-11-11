@@ -747,58 +747,57 @@ impl<'p> Session<'p> {
         Ok(Copied { path, nar })
     }
 
-    /// stages `part`'s files, each as the key hashed it, and the root marker, and hashes the tree
-    /// from the bytes in hand.
+    /// stages `part`'s files, each as the key hashed it, and the root marker, and hashes the
+    /// staged tree. each file streams through a buffer into its copy and its digest, so none is
+    /// ever whole in memory.
     fn stage(&self, part: &[(String, Seen)]) -> Result<(Scratch, Nar), ProduceError> {
         let scratch = self.cache.scratch("stage")?;
-        let mut files: Vec<(&str, bool, Vec<u8>)> = part
-            .par_iter()
+        part.par_iter()
             .filter_map(|(file, seen)| match seen {
                 Seen::File { digest, executable } => Some((file, digest, *executable)),
                 Seen::Absent => None,
             })
-            .map(|(file, digest, executable)| {
+            .try_for_each(|(file, digest, executable)| {
                 let path = self.root.join(file);
-                let bytes = std::fs::read(&path).map_err(|error| ProduceError::Read {
+                let mut from = std::fs::File::open(&path).map_err(|error| ProduceError::Read {
                     path: path.clone(),
                     error,
                 })?;
-                if Sha256::digest(&bytes) != *digest {
+                let copied =
+                    self.write_staged(&scratch.path().join(file), executable, &mut from)?;
+                if copied != *digest {
                     return Err(ProduceError::Changed(file.clone()));
                 }
-                self.write_staged(&scratch.path().join(file), executable, &bytes)?;
-                Ok((file.as_str(), executable, bytes))
-            })
-            .collect::<Result<_, _>>()?;
-        let marker = b"./.\n".to_vec();
+                Ok(())
+            })?;
         self.write_staged(
             &scratch.path().join(STORE_NAMES.root_marker),
             false,
-            &marker,
+            &mut b"./.\n".as_slice(),
         )?;
-        files.push((STORE_NAMES.root_marker, false, marker));
-        let nar = tree::files(
-            files
-                .iter()
-                .map(|(file, executable, bytes)| (*file, *executable, bytes.as_slice())),
-        )
-        .map_err(self.writing("staging", scratch.path()))?;
+        let nar =
+            tree::directory(scratch.path()).map_err(self.writing("staging", scratch.path()))?;
         Ok((scratch, nar))
     }
 
+    /// writes what `from` reads to `path`, and returns its digest.
     fn write_staged(
         &self,
         path: &Path,
         executable: bool,
-        bytes: &[u8],
-    ) -> Result<(), ProduceError> {
+        from: &mut impl io::Read,
+    ) -> Result<Sha256, ProduceError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(self.writing("staging", parent))?;
         }
-        std::fs::write(path, bytes).map_err(self.writing("staging", path))?;
+        let file = std::fs::File::create(path).map_err(self.writing("staging", path))?;
+        let mut hashing = shikumi_derivation::Hashing::new(file);
+        io::copy(from, &mut hashing).map_err(self.writing("staging", path))?;
+        let (digest, _, _) = hashing.finish();
         let mode = if executable { 0o755 } else { 0o644 };
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
-            .map_err(self.writing("staging", path))
+            .map_err(self.writing("staging", path))?;
+        Ok(digest)
     }
 
     /// runs the copying evaluation over `wanted`, which may read only their sources, and checks
