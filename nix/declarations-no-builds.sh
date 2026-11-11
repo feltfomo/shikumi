@@ -3,9 +3,9 @@
 #
 # usage: declarations-no-builds.sh LAYER NIXPKGS FIXTURES PLANTED REFERENCES REPOSITORY NIXPKGS_HASH OUT [STEP...]
 #
-# the check is a set of steps that share nothing but the fixture repositories they read, so they run
-# side by side, each with its output in OUT/<step>.log, printed in the order below once all have
-# ended. given STEPs, only those run, which is how one is run on its own while working. every
+# the check is a set of steps that share nothing but the fixture repositories they read, each with
+# its output in OUT/<step>.log, printed in the order below once all have ended. given STEPs, only
+# those run, which is how one is run on its own while working. every
 # fixture and planted case is first made a Git repository with a lock by REPOSITORY's `repository`,
 # since the producer reads only what Git tracks, under a lock.
 #
@@ -60,6 +60,12 @@
 # `window`, `placed` and `unregistered` hold the private store's copies, each in a cache of its own;
 # each says what it holds where it's defined.
 #
+# the steps run side by side, but for those in `alone`, which run one after another beside the
+# rest. every private store holds its own byte copy of nixpkgs, and the check's space is a budget
+# (declarations-checks.nix sets it, and says what it covers), so the steps that need a cache of
+# their own keep everything under TMPDIR/<step>, which goes when the step ends, and at most one of
+# them holds a store at a time.
+#
 # `jq` reads the JSON and `taskset` limits a run to one core.
 #
 # under pipefail no reader that stops early, such as `grep -q` or `head`, reads from a pipe: the
@@ -79,6 +85,7 @@ out=$8
 shift 8
 steps=("$@")
 [ "${#steps[@]}" -gt 0 ] || steps=(fixtures window placed unregistered failures planted)
+alone=(window placed unregistered)
 
 [ -x /bin/sh ] || {
   echo "the sandbox has no /bin/sh for the control builds" >&2
@@ -177,8 +184,8 @@ step_fixtures() {
 # out of the window, so no attempt gets the lock and the basic fixture comes out as its reference
 # has it.
 step_window() {
-  local attempts=$TMPDIR/window-attempts
-  wrapped "$TMPDIR/window-bin" <<WRAPPER
+  local attempts=$TMPDIR/window/attempts
+  wrapped "$TMPDIR/window/bin" <<WRAPPER
 #!/bin/sh
 store=
 copying=
@@ -204,7 +211,7 @@ if [ -n "\$copying" ]; then
   fi
 fi
 WRAPPER
-  reference_run window env XDG_CACHE_HOME="$TMPDIR/window-cache" PATH="$TMPDIR/window-bin:$PATH" || {
+  reference_run window env XDG_CACHE_HOME="$TMPDIR/window/cache" PATH="$TMPDIR/window/bin:$PATH" || {
     cat "$attempts" >&2
     return 1
   }
@@ -224,8 +231,8 @@ WRAPPER
 # no copying run may read a staged keyed tree; the layer and nixpkgs are what one copies, once a
 # store.
 step_placed() {
-  local sources=$TMPDIR/placed-sources repo=$TMPDIR/placed-repo pass
-  wrapped "$TMPDIR/placed-bin" <<WRAPPER
+  local sources=$TMPDIR/placed/sources repo=$TMPDIR/placed/repo pass
+  wrapped "$TMPDIR/placed/bin" <<WRAPPER
 #!/bin/sh
 copying=
 for argument in "\$@"; do
@@ -247,7 +254,7 @@ WRAPPER
       printf '# edited\n' >> "$repo/apps/web/project.nix"
       repository_git "$repo" commit -qam edited
     fi
-    XDG_CACHE_HOME=$TMPDIR/placed-cache PATH=$TMPDIR/placed-bin:$PATH shikumi registry declarations \
+    XDG_CACHE_HOME=$TMPDIR/placed/cache PATH=$TMPDIR/placed/bin:$PATH shikumi registry declarations \
       --root "$repo" > "$out/placed.$pass.raw" 2> "$out/placed.$pass.stderr" || {
       echo "a run whose evaluator writes down its copies failed:" >&2
       cat "$out/placed.$pass.stderr" >&2
@@ -269,10 +276,11 @@ WRAPPER
 # a keyed copy's path that's on disk but not valid in the private store's database, as an
 # interrupted collection or a cleaned state directory leaves it, holding a tree other than the
 # copy's. the copies' paths come from a run in a cache of its own; in a second cache, each is
-# planted before anything runs there, every file of it a throw. the producer has to write the copy
-# again rather than trust what's there, so the basic fixture comes out as its reference has it.
+# planted before anything runs there, every file of it a throw, and the first cache goes before the
+# second is used. the producer has to write the copy again rather than trust what's there, so the
+# basic fixture comes out as its reference has it.
 step_unregistered() {
-  local first=$TMPDIR/unregistered-first second=$TMPDIR/unregistered-cache copy file planted_copy
+  local first=$TMPDIR/unregistered/first second=$TMPDIR/unregistered/cache copy file planted_copy
   local count=0
   reference_run unregistered.first env XDG_CACHE_HOME="$first"
   for copy in "$first"/shikumi/*/stores/*/nix/store/*-"$keyed"; do
@@ -288,6 +296,7 @@ step_unregistered() {
     echo "the first run left no keyed copy to plant" >&2
     return 1
   }
+  removed "$first"
   reference_run unregistered env XDG_CACHE_HOME="$second"
   echo "$count unregistered trees at keyed copies' paths, none trusted: the tracked serialized declarations"
 }
@@ -605,21 +614,70 @@ step_planted() {
   return "$failed"
 }
 
-# every step is waited for and reported, in the order given, with how long it took, before a
-# failure fails the check. a step is called on its own, not in a condition, so `set -e` holds inside
-# it.
-pids=()
-for step in "${steps[@]}"; do
+# runs one step, its output in OUT/<step>.log, ending with how long it took. a step is called on its
+# own, not in a condition, so `set -e` holds inside it. a step in `alone` has its directory removed
+# when it ends, failing or not, since its logs are in OUT.
+run_step() {
+  local step=$1 status=0
   (
     started=$SECONDS
     trap 'echo "$step: $((SECONDS - started)) s, exit $?"' EXIT
     "step_$step"
-  ) > "$out/$step.log" 2>&1 &
-  pids+=($!)
+  ) > "$out/$step.log" 2>&1 || status=$?
+  if [[ " ${alone[*]} " == *" $step "* ]]; then
+    removed "$TMPDIR/$step"
+  fi
+  return "$status"
+}
+
+# a directory under TMPDIR this check made, with the read-only directories a store copy has.
+removed() {
+  case $1 in
+    "$TMPDIR"/?*) ;;
+    *)
+      echo "refusing to remove $1, outside the check's own directory" >&2
+      return 1
+      ;;
+  esac
+  if [ -e "$1" ]; then
+    chmod -R u+w "$1"
+    rm -rf "$1"
+  fi
+}
+
+# every step is waited for and reported, in the order given, before a failure fails the check. the
+# steps in `alone` run in turn in one background job, which keeps going past a failure so each is
+# reported, and fails if any of them did.
+declare -A pids
+together=()
+for step in "${steps[@]}"; do
+  if [[ " ${alone[*]} " == *" $step "* ]]; then
+    together+=("$step")
+  else
+    run_step "$step" &
+    pids[$step]=$!
+  fi
 done
+if [ "${#together[@]}" -gt 0 ]; then
+  (
+    failed=0
+    for step in "${together[@]}"; do
+      run_step "$step" || failed=1
+    done
+    exit "$failed"
+  ) &
+  turns=$!
+fi
 failed=0
-for index in "${!steps[@]}"; do
-  wait "${pids[$index]}" || failed=1
-  cat "$out/${steps[$index]}.log"
+for step in "${steps[@]}"; do
+  if [ -n "${pids[$step]-}" ]; then
+    wait "${pids[$step]}" || failed=1
+  fi
+done
+if [ -n "${turns-}" ]; then
+  wait "$turns" || failed=1
+fi
+for step in "${steps[@]}"; do
+  cat "$out/$step.log"
 done
 exit "$failed"

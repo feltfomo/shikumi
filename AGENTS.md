@@ -91,7 +91,8 @@ output for the current system:
   basic fixture also comes out as its reference has it with a collection trying to start between
   a run's roots and its copies landing, with keyed copies placed rather than copied by an
   evaluator, and with an unregistered tree planted at each keyed copy's path. These steps run side
-  by side. The findings as that
+  by side, apart from those three, which each need a cache of their own and take turns. The findings
+  as that
   implementation renders them are kept in the result, and fail the check if they name Shikumi's own
   files or a store path. The document and the rendered findings those declarations give are held by
   the registry crate's tests. Defined, with the next two, in `nix/declarations-checks.nix`, and run
@@ -122,7 +123,9 @@ run's stderr, and the build log prints them too.
 
 The declaration checks build alone the same way, such as `nix build .#checks.x86_64-linux.declarations`.
 The `registry-no-builds-*`, `registry-cli` and `registry-worktrees` checks keep each run's output and
-stderr in their result.
+stderr in their result. On Linux each runs on a tmpfs of its own, sized by the budget beside it in
+`nix/declarations-checks.nix`, so it needs a build sandbox that lets a build make a user namespace;
+one that outgrows its budget fails with ENOSPC and names the budget.
 
 A full gate run is a long run. It goes through the maintainer's run queue, as the standing instructions
 say.

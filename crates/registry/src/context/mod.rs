@@ -450,26 +450,9 @@ impl Cache {
     /// process has queried the path and missed (lix 2.95.4 libstore/store-api.cc:629-638 and
     /// 726-745, local-store.cc:1302-1313; 2.96.0 store-api.cc:628-637 and 692-705,
     /// local-store.cc:1312-1323). then two runs adding one path at once each write it, and the
-    /// second deletes the tree the first is reading. a path's lock is one of a fixed set, taken in
-    /// order, so the files never gather and two runs can't each hold one the other waits for.
+    /// second deletes the tree the first is reading.
     pub(crate) fn copying(&self, paths: &[&str]) -> Result<Vec<File>, CacheError> {
-        let stripes: BTreeSet<String> = paths
-            .iter()
-            .map(|path| Sha256::digest(path.as_bytes()).to_hex()[..2].to_owned())
-            .collect();
-        stripes
-            .into_iter()
-            .map(|stripe| {
-                let path = self.store.join(COPYING).join(stripe);
-                let lock = File::options()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .map_err(io_at("opening", &path))?;
-                flock(&lock, libc::LOCK_EX).map_err(io_at("locking", &path))?;
-                Ok(lock)
-            })
-            .collect()
+        striped(&self.store.join(COPYING), paths)
     }
 
     /// roots `path` in the private store until the root is dropped.
@@ -664,6 +647,29 @@ fn store_url(root: &Path, state: Option<&Path>) -> OsString {
         url.push(state.join("log"));
     }
     url
+}
+
+/// holds, until what it returns is dropped, the lock in `directory` of every store path in `paths`.
+/// a path's lock is one of a fixed set, taken in order, so the files never gather and two runs
+/// can't each hold one the other waits for.
+fn striped(directory: &Path, paths: &[&str]) -> Result<Vec<File>, CacheError> {
+    let stripes: BTreeSet<String> = paths
+        .iter()
+        .map(|path| Sha256::digest(path.as_bytes()).to_hex()[..2].to_owned())
+        .collect();
+    stripes
+        .into_iter()
+        .map(|stripe| {
+            let path = directory.join(stripe);
+            let lock = File::options()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(io_at("opening", &path))?;
+            flock(&lock, libc::LOCK_EX).map_err(io_at("locking", &path))?;
+            Ok(lock)
+        })
+        .collect()
 }
 
 /// takes `operation` on `file` with `flock`, and takes it again when a signal interrupts the wait.

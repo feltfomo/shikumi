@@ -49,6 +49,53 @@ let
     export XDG_CACHE_HOME="$TMPDIR/cache"
   '';
 
+  # the space each check that runs the producer may take, on a tmpfs of its own over its build
+  # directory, which `tests/space.sh` mounts and says why. the space is memory, not the build space
+  # the rest of the gate shares, so these checks neither fill it nor depend on what else is in it.
+  # what fills theirs is the private stores, each with its own byte copy of nixpkgs, and on Lix a
+  # twin of it, whose hard links take an inode each. a budget covers every store the check can hold
+  # at once, whatever order its steps finish in, with room for nixpkgs to grow; a check that outgrows
+  # its budget fails with ENOSPC and says so. on Darwin, whose build sandbox has no namespaces, the
+  # same steps run without the bound, and the Linux checks hold their budget.
+  space = {
+    # three stores at once: the shared cache, the `caches` cases' second one, and one of the steps
+    # in `alone`, beside a control store per planted case that holds no nixpkgs.
+    registry-no-builds = {
+      bytes = "1792m";
+      inodes = "768k";
+    };
+    # one store.
+    registry-cli = {
+      bytes = "512m";
+      inodes = "128k";
+    };
+    # one store, beside two worktrees of each fixture.
+    registry-worktrees = {
+      bytes = "512m";
+      inodes = "128k";
+    };
+  };
+
+  # a check named `name` that runs `command` within `budget`.
+  bounded =
+    name: budget: attributes: command:
+    pkgs.runCommand name
+      (
+        attributes
+        // {
+          nativeBuildInputs = attributes.nativeBuildInputs ++ [ pkgs.util-linux ];
+        }
+      )
+      (
+        if pkgs.stdenv.hostPlatform.isLinux then
+          ''
+            bash ${./declarations/tests/space.sh} ${budget.bytes} ${budget.inodes} \
+              bash ${pkgs.writeText "${name}-body" command}
+          ''
+        else
+          command
+      );
+
   # the harness that makes a repository of a fixture, for checks that run the producer: `nixpkgs`
   # for the lock, the planted cases' `built.nix`, and a directory outside every repository.
   repositories = ''
@@ -97,7 +144,7 @@ in
   # implementations, and the `registry-no-builds-*` checks hold those on each. this holds the exit
   # codes, where each output goes, and the rendered findings as a person sees them.
   registry-cli =
-    pkgs.runCommand "registry-cli"
+    bounded "registry-cli" space.registry-cli
       {
         nativeBuildInputs = [
           implementations.cppnix-2-35
@@ -201,7 +248,7 @@ in
   # itself, without the copy, and has to give the two different answers, so the plant does reach
   # the location and the listing.
   registry-worktrees =
-    pkgs.runCommand "registry-worktrees"
+    bounded "registry-worktrees" space.registry-worktrees
       {
         nativeBuildInputs = [
           implementations.cppnix-2-35
@@ -339,7 +386,7 @@ in
   # no builds during evaluation, on each implementation as its own check, so they build side by side
   # and a failure names its implementation. `declarations-no-builds.sh` holds what each one runs.
   lib.nameValuePair "registry-no-builds-${name}" (
-    pkgs.runCommand "registry-no-builds-${name}"
+    bounded "registry-no-builds-${name}" space.registry-no-builds
       {
         nativeBuildInputs = [
           implementation

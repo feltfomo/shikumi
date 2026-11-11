@@ -12,6 +12,7 @@
 //! shares its file's filesystem, so the twin lies in the cache beside the store, at a path of
 //! another depth and length.
 
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -23,17 +24,22 @@ use super::{CacheError, io_at, store_directory};
 #[derive(Debug, Clone)]
 pub(crate) struct Twin {
     root: PathBuf,
+    /// the locks a copy is mirrored under, beside the root so the store's listing holds none.
+    mirroring: PathBuf,
 }
 
 /// the twin's root under its directory, a level below it so the root's path differs in depth from
 /// the store's as well as in length.
 const LOCATED: &str = "located";
 
+const MIRRORING: &str = "mirroring";
+
 impl Twin {
     /// the twin kept in `directory`, which the cache names for the store it mirrors.
     pub(crate) fn at(directory: PathBuf) -> Self {
         Self {
             root: directory.join(LOCATED),
+            mirroring: directory.join(MIRRORING),
         }
     }
 
@@ -44,15 +50,19 @@ impl Twin {
 
     /// mirrors each of `paths`, store paths whose copies lie under `store`, into the twin, unless
     /// it's there already. a copy is mirrored under a name of this process's and renamed into place,
-    /// so a run that finds it there finds it whole.
+    /// so a run that finds it there finds it whole. it's mirrored in turn, under its lock, so runs
+    /// that start together don't each stage a whole tree of it, an inode per file, beside the others
+    /// for all but one to throw away: the next finds it there.
     pub(crate) fn mirror(&self, store: &Path, paths: &[&str]) -> Result<(), CacheError> {
         let directory = store_directory(&self.root);
         std::fs::create_dir_all(&directory).map_err(io_at("making", &directory))?;
+        std::fs::create_dir_all(&self.mirroring).map_err(io_at("making", &self.mirroring))?;
         for path in paths {
             let name = Path::new(path).file_name().ok_or_else(|| {
                 io_at("mirroring", Path::new(path))(io::Error::other("it isn't a store path"))
             })?;
             let target = directory.join(name);
+            let _turn = self.turn(path)?;
             if std::fs::symlink_metadata(&target).is_ok() {
                 continue;
             }
@@ -74,6 +84,11 @@ impl Twin {
             mirrored?;
         }
         Ok(())
+    }
+
+    /// holds, until what it returns is dropped, the turn to mirror `path`.
+    fn turn(&self, path: &str) -> Result<Vec<File>, CacheError> {
+        super::striped(&self.mirroring, &[path])
     }
 
     /// removes every mirrored copy whose original `store` doesn't hold, and what a run that died
@@ -205,6 +220,46 @@ mod tests {
         );
         // a second mirror of the same copy finds it there.
         twin.mirror(&store, &[&path]).unwrap();
+    }
+
+    // a run that finds another mirroring a copy waits for it to land and then finds it there,
+    // rather than staging its own tree beside it.
+    #[test]
+    fn mirrors_of_one_copy_take_turns() {
+        let cache = tempfile::tempdir().unwrap();
+        let store = cache.path().join("stores/0123456789abcdef");
+        let (path, copy) = keyed(&store, "aaaa");
+        tree(&copy);
+        let twin = Twin::at(cache.path().join("twins/0123456789abcdef"));
+        std::fs::create_dir_all(&twin.mirroring).unwrap();
+        let held = twin.turn(&path).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let waiting = {
+            let (twin, store, path) = (twin.clone(), store.clone(), path.clone());
+            std::thread::spawn(move || {
+                twin.mirror(&store, &[&path]).unwrap();
+                let _ = done.send(());
+            })
+        };
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_millis(500))
+                .is_err(),
+            "a second run mirrored the copy while another held its turn"
+        );
+        assert_eq!(
+            std::fs::read_dir(store_directory(twin.root()))
+                .unwrap()
+                .count(),
+            0,
+            "a run waiting for its turn staged a tree"
+        );
+        drop(held);
+        finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        waiting.join().unwrap();
+        assert!(keyed(twin.root(), "aaaa").1.join("d.nix").exists());
     }
 
     // a copy the store has let go goes from the twin with the next maintenance; one a live run is

@@ -403,7 +403,9 @@ how it evaluates. A hit skips the evaluator.
   differs fails for its system. Lix refuses a store under a symlink and resolves a symlinked store
   path to where it points, which pure mode then refuses, so the twin, `<cache>/twins/<id>/located`,
   is real directories of hard links to the store's files: a directory entry per file, once per copy,
-  on the same filesystem. Maintenance prunes each mirrored copy the store has let go.
+  on the same filesystem. A copy is mirrored by one run at a time, under a lock of its own, so runs
+  that start together don't each stage a tree of it; the next finds it there. Maintenance prunes
+  each mirrored copy the store has let go.
 - **A full disk is the disk's.** A write into the cache that finds no space, the copying
   evaluation's or the staging's, is reported as the cache's disk being full, naming the cache
   directory.
