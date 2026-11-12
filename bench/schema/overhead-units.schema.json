@@ -31,7 +31,7 @@
   ],
   "$defs": {
     "Action": {
-      "description": "what a unit's builder does. an executor must not add a setup environment, such as nixpkgs'\nstdenv, whose own cost would hide the floor being measured.",
+      "description": "what a unit's builder does, which is also how its output's bytes are made. an executor must not\nadd a setup environment, such as nixpkgs' stdenv, whose own cost would hide the floor being\nmeasured.",
       "oneOf": [
         {
           "description": "create an empty output and nothing else.",
@@ -39,10 +39,10 @@
           "const": "empty-output"
         },
         {
-          "description": "create an output file of `bytes` zero bytes and nothing else, for what an executor pays\nto hash, scan and add an output the size of a library or a linked test.",
+          "description": "create an output file of `bytes` bytes: the unit's own program, a static binary, copied end\nto end as often as it takes and cut there. it's for what an executor pays to hash, scan and\nadd an output the size of a library or a linked test, so the bytes are a real binary's:\nzeros are the reference scanner's cheapest input and a sparse file on disk. the program\nnames its own store path, so each output refers to one path its unit declares, as a linked\nbinary refers to its libraries.",
           "type": "object",
           "properties": {
-            "filled-output": {
+            "repeated-program": {
               "type": "object",
               "properties": {
                 "bytes": {
@@ -59,7 +59,7 @@
           },
           "additionalProperties": false,
           "required": [
-            "filled-output"
+            "repeated-program"
           ]
         }
       ]
@@ -68,7 +68,7 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 3
+          "const": 4
         },
         "minor": {
           "const": 0

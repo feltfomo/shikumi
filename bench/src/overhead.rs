@@ -1,8 +1,9 @@
 //! the overhead measurement: the overhead fixture's units built by the engine, through either
 //! executor, one record per build. every unit's program does nothing but write its output, empty or
-//! of the graph's size, so a record's time is what the executor adds per unit for a wide graph, per
-//! level for a chain, and per unit against its reach for a fan-in graph, whose units declare every
-//! unit they reach. each build's units are new to the store, so every one of them runs.
+//! of the graph's size made of the program's own bytes, so a record's time is what the executor
+//! adds per unit for a wide graph, per level for a chain, and per unit against its reach for a
+//! fan-in graph, whose units declare every unit they reach. each build's units are new to the
+//! store, so every one of them runs.
 //!
 //! a record's buckets come from the build's own trace, and its timer covers everything a command
 //! pays: opening the store, the engine's sandbox probe, the build and rooting its outputs.
@@ -67,12 +68,68 @@ struct Units {
     names: Vec<String>,
     /// what every unit's program does.
     action: overhead::Action,
-    busybox: StorePath,
+    busybox: Busybox,
     system: String,
 }
 
+/// the static busybox every unit runs, which a sized output is also made of.
+#[derive(Debug, Clone)]
+struct Busybox {
+    package: StorePath,
+    /// the binary's path, the same on the host and in a sandbox, since the store is bound at its
+    /// own directory.
+    binary: PathBuf,
+    /// how long the binary is.
+    bytes: NonZeroU64,
+}
+
+impl Busybox {
+    /// the busybox at `binary`, `<package>/bin/busybox` in the store.
+    fn at(binary: PathBuf) -> Result<Self, String> {
+        let package = StoreDir::default()
+            .parse(
+                &binary
+                    .ancestors()
+                    .nth(2)
+                    .ok_or("busybox is at <package>/bin/busybox")?
+                    .to_string_lossy(),
+            )
+            .map_err(|e| e.to_string())?;
+        let length = std::fs::metadata(&binary)
+            .map_err(|e| format!("reading {}: {e}", binary.display()))?
+            .len();
+        let bytes =
+            NonZeroU64::new(length).ok_or_else(|| format!("{} is empty", binary.display()))?;
+        Ok(Self {
+            package,
+            binary,
+            bytes,
+        })
+    }
+
+    /// how many whole copies of the binary a sized output is cut from.
+    fn copies(&self, output_bytes: NonZeroU64) -> u64 {
+        output_bytes.get().div_ceil(self.bytes.get())
+    }
+
+    /// a unit's action, named `name`, for `system`: this busybox doing what `does` says.
+    fn action(&self, name: &str, system: &str, does: overhead::Action) -> Result<Action, String> {
+        let program = Action::new(
+            StoreName::new(name.to_owned()).map_err(|e| e.to_string())?,
+            Family::new("overhead").map_err(|e| e.to_string())?,
+            Work::Compile,
+            system,
+            Program {
+                package: self.package.clone(),
+                path: "bin/busybox".to_owned(),
+            },
+        );
+        Ok(doing(program, does, self))
+    }
+}
+
 impl Units {
-    fn new(graph: &UnitGraph, salt: &str, busybox: StorePath) -> Self {
+    fn new(graph: &UnitGraph, salt: &str, busybox: Busybox) -> Self {
         let index: std::collections::HashMap<&str, usize> = graph
             .units()
             .iter()
@@ -150,17 +207,9 @@ impl Plan for Units {
     }
 
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
-        let program = Action::new(
-            StoreName::new(self.names[unit].clone()).map_err(|e| e.to_string())?,
-            Family::new("overhead").map_err(|e| e.to_string())?,
-            Work::Compile,
-            &self.system,
-            Program {
-                package: self.busybox.clone(),
-                path: "bin/busybox".to_owned(),
-            },
-        );
-        let mut action = doing(program, self.action);
+        let mut action = self
+            .busybox
+            .action(&self.names[unit], &self.system, self.action)?;
         // a chain's unit doesn't read its input, but takes it, so it can't start before it.
         for input in inputs {
             action = action.input(input.clone());
@@ -194,38 +243,66 @@ fn reach(direct: &[Vec<usize>]) -> Vec<Vec<usize>> {
     reach
 }
 
-/// `action` running the busybox applet that does what `does` says.
-fn doing(action: Action, does: overhead::Action) -> Action {
+/// `action` running the busybox applets that do what `does` says. a sized output is the copies of
+/// the binary written end to end, then cut to its size: `truncate` shortens it in place, so no
+/// pipe's reader stops before its writer. a unit has no PATH, so the shell names each applet
+/// through the binary, which its first copy, `$1`, is.
+fn doing(action: Action, does: overhead::Action, busybox: &Busybox) -> Action {
     match does {
         overhead::Action::EmptyOutput => action.arg("touch").arg(Template::output()),
-        // the file is sparse on disk, but its NAR holds every byte, which is what an executor
-        // hashes, scans and adds.
-        overhead::Action::FilledOutput { bytes } => action
-            .arg("truncate")
-            .arg("-s")
-            .arg(Template::text(bytes.to_string()))
-            .arg(Template::output()),
+        overhead::Action::RepeatedProgram { bytes } => {
+            let mut action = action
+                .arg("sh")
+                .arg("-c")
+                .arg(Template::text(format!(
+                    "\"$1\" cat \"$@\" > \"$0\" && \"$1\" truncate -s {bytes} \"$0\""
+                )))
+                .arg(Template::output());
+            for _ in 0..busybox.copies(bytes) {
+                action = action.arg(Template::text(busybox.binary.to_string_lossy()));
+            }
+            action
+        }
     }
 }
 
-/// the NAR hash of the regular file every unit of a graph whose action is `action` writes, a file
-/// of that many zero bytes, made sparse in `work_dir` and streamed through the hash a buffer at a
-/// time.
+/// writes at `path` what a unit whose action is `does` writes as its output, by running the unit's
+/// own command outside the sandbox, so a reference is made the one way an output is. it runs with
+/// no environment, as a unit has none but what its action sets.
+fn write_as_a_unit(does: overhead::Action, busybox: &Busybox, path: &Path) -> Result<(), String> {
+    let action = busybox.action("reference", &shikumi_derivation::system(), does)?;
+    let status = std::process::Command::new(&busybox.binary)
+        .env_clear()
+        .args(action.args(&path.to_string_lossy()))
+        .status()
+        .map_err(|e| format!("running {}: {e}", busybox.binary.display()))?;
+    if !status.success() {
+        return Err(format!(
+            "a unit's command for {} ended with {status}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// the NAR hash of the regular file every unit of a graph whose action is `action` writes, made in
+/// `work_dir` by [`write_as_a_unit`] and streamed through the hash a buffer at a time.
 fn output_hash(
     action: overhead::Action,
+    busybox: &Busybox,
     work_dir: &Path,
 ) -> Result<shikumi_derivation::Sha256, String> {
     std::fs::create_dir_all(work_dir)
         .map_err(|e| format!("creating {}: {e}", work_dir.display()))?;
     let path = work_dir.join(format!("reference-output-{}", std::process::id()));
-    let hashed = (|| {
-        std::fs::File::create(&path)?.set_len(action.output_bytes())?;
+    let hashed = write_as_a_unit(action, busybox, &path).and_then(|()| {
         let mut hashing = shikumi_derivation::Hashing::new(std::io::sink());
-        shikumi_derivation::dump_into(&path, &mut hashing)?;
-        Ok::<_, std::io::Error>(hashing.finish().0)
-    })();
+        shikumi_derivation::dump_into(&path, &mut hashing)
+            .map_err(|e| format!("hashing {}: {e}", path.display()))?;
+        Ok(hashing.finish().0)
+    });
     let removed = std::fs::remove_file(&path);
-    let hash = hashed.map_err(|e| format!("hashing {}: {e}", path.display()))?;
+    let hash = hashed?;
     removed.map_err(|e| format!("removing {}: {e}", path.display()))?;
     Ok(hash)
 }
@@ -257,29 +334,24 @@ pub enum Again {
 struct Setup {
     dir: StoreDir,
     graph: UnitGraph,
-    busybox: StorePath,
+    busybox: Busybox,
     choice: Choice,
 }
 
 impl Setup {
     fn new(overhead: &Overhead) -> Result<Self, String> {
         let dir = StoreDir::default();
-        let busybox = dir
-            .parse(
-                &overhead
-                    .busybox
-                    .ancestors()
-                    .nth(2)
-                    .ok_or("busybox is at <package>/bin/busybox")?
-                    .to_string_lossy(),
-            )
-            .map_err(|e| e.to_string())?;
+        let busybox = Busybox::at(overhead.busybox.clone())?;
         let choice = match overhead.executor {
             Executor::OwnedSandbox => Choice::Edit,
             Executor::Derivation => Choice::Derivations,
         };
         Ok(Self {
-            graph: UnitGraph::generate(overhead.shape, overhead.units, overhead.output_bytes),
+            graph: UnitGraph::generate(
+                overhead.shape,
+                overhead.units,
+                overhead::Action::sized(overhead.output_bytes),
+            ),
             dir,
             busybox,
             choice,
@@ -405,11 +477,17 @@ fn salt(iteration: u32) -> String {
     format!("o{}-{iteration}", unix_ms())
 }
 
+/// measures `overhead`, handing each record to `write`, and writes each build's trace to
+/// `<traces>/<iteration>.jsonl` when `traces` names a directory.
 pub async fn measure(
     overhead: &Overhead,
+    traces: Option<&Path>,
     write: &mut dyn FnMut(&Record) -> Result<(), String>,
 ) -> Result<(), String> {
     let setup = Setup::new(overhead)?;
+    if let Some(traces) = traces {
+        made(traces)?;
+    }
     let cli = CliStore::connect(setup.dir.clone(), &overhead.work_dir)
         .await
         .map_err(|e| format!("finding the Nix on the PATH: {e}"))?;
@@ -417,7 +495,7 @@ pub async fn measure(
     let fixture = Fixture::Overhead {
         shape: overhead.shape,
         units: overhead.units,
-        output_bytes: overhead.output_bytes,
+        action: setup.graph.action(),
         digest: setup.graph.digest(),
     };
     // what each executor is measured as: its mechanism and the candidate's name.
@@ -426,7 +504,7 @@ pub async fn measure(
         Executor::Derivation => (Mechanism::DerivationPerUnit, "shikumi-derivations"),
     };
     let candidate = Identifier::new(candidate).map_err(|e| e.to_string())?;
-    let written = output_hash(setup.graph.action(), &overhead.work_dir)?;
+    let written = output_hash(setup.graph.action(), &setup.busybox, &overhead.work_dir)?;
     let scenario = Scenario::do_nothing(overhead.shape);
     for iteration in 0..overhead.iterations {
         let salt = salt(iteration);
@@ -439,7 +517,11 @@ pub async fn measure(
         )
         .await?;
         let built = ran.ran();
-        let steps = steps::of(ran.trace).map_err(|e| e.to_string())?;
+        let finished = ran.trace.finish().map_err(|e| e.to_string())?;
+        if let Some(traces) = traces {
+            write_trace(&finished, &trace_of(traces, iteration))?;
+        }
+        let steps = steps::of_finished(&finished);
         let hashes: Vec<_> = ran.infos.iter().map(|info| info.nar_hash).collect();
         let reference = vec![written; plan.names.len()];
         let record = Record::new(RecordParts {
@@ -507,7 +589,7 @@ pub async fn again(
     summary: &mut dyn Write,
 ) -> Result<(), String> {
     let setup = Setup::new(overhead)?;
-    std::fs::create_dir_all(traces).map_err(|e| format!("creating {}: {e}", traces.display()))?;
+    made(traces)?;
     for iteration in 0..overhead.iterations {
         let salt = salt(iteration);
         let work = overhead.work_dir.join(&salt);
@@ -538,14 +620,8 @@ pub async fn again(
             ));
         }
         let finished = timed.trace.finish().map_err(|e| e.to_string())?;
-        let path = traces.join(format!("{iteration}.jsonl"));
-        let mut out = BufWriter::new(
-            File::create(&path).map_err(|e| format!("creating {}: {e}", path.display()))?,
-        );
-        finished
-            .write(&mut out)
-            .and_then(|()| out.flush())
-            .map_err(|e| format!("writing {}: {e}", path.display()))?;
+        let path = trace_of(traces, iteration);
+        write_trace(&finished, &path)?;
         writeln!(
             summary,
             "iteration={iteration}\twall_ns={}\tmachine_user_ns={}\tmachine_system_ns={}\tran={ran}\tunits={}\ttrace={}",
@@ -560,18 +636,45 @@ pub async fn again(
     Ok(())
 }
 
+/// makes the directory traces are written to.
+fn made(traces: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(traces).map_err(|e| format!("creating {}: {e}", traces.display()))
+}
+
+/// where iteration `iteration`'s trace goes in `traces`.
+fn trace_of(traces: &Path, iteration: u32) -> PathBuf {
+    traces.join(format!("{iteration}.jsonl"))
+}
+
+fn write_trace(finished: &shikumi_trace::Finished, path: &Path) -> Result<(), String> {
+    let mut out = BufWriter::new(
+        File::create(path).map_err(|e| format!("creating {}: {e}", path.display()))?,
+    );
+    finished
+        .write(&mut out)
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// the test busybox, as a fixture runs it.
+    fn busybox() -> Busybox {
+        Busybox::at(shikumi_testing::busybox()).unwrap()
+    }
 
     // a fan-in unit has to bind what a crate with the same reach binds, so its plan declares
     // every unit it reaches, though the graph names only a few.
     #[test]
     fn a_fan_in_unit_declares_every_unit_it_reaches() {
-        let busybox =
-            StorePath::from_base_name("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-busybox").unwrap();
-        let graph = UnitGraph::generate(Shape::FanIn, NonZeroU32::new(40).unwrap(), None);
-        let units = Units::new(&graph, "s", busybox);
+        let graph = UnitGraph::generate(
+            Shape::FanIn,
+            NonZeroU32::new(40).unwrap(),
+            overhead::Action::EmptyOutput,
+        );
+        let units = Units::new(&graph, "s", busybox());
         for (i, unit) in units.units().iter().enumerate() {
             assert_eq!(unit.inputs, (0..i).collect::<Vec<_>>(), "unit {i}");
         }
@@ -583,8 +686,7 @@ mod tests {
     // same empty outputs under the same names, so a chain's edit stops at its second unit.
     #[test]
     fn an_edit_runs_the_first_leaf_and_what_takes_its_output() {
-        let busybox =
-            StorePath::from_base_name("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-busybox").unwrap();
+        let busybox = busybox();
         for (shape, units, expected) in [
             (Shape::Wide, 5, 1),
             (Shape::Chain, 1, 1),
@@ -592,7 +694,11 @@ mod tests {
             (Shape::FanIn, 1, 1),
             (Shape::FanIn, 6, 6),
         ] {
-            let graph = UnitGraph::generate(shape, NonZeroU32::new(units).unwrap(), None);
+            let graph = UnitGraph::generate(
+                shape,
+                NonZeroU32::new(units).unwrap(),
+                overhead::Action::EmptyOutput,
+            );
             let plain = Units::new(&graph, "s", busybox.clone());
             let edited = Units::new(&graph, "s", busybox.clone()).edited("s");
             assert_eq!(edited.run_by_edit(), expected, "{shape:?} {units}");
@@ -603,6 +709,32 @@ mod tests {
                 .filter(|(a, b)| a != b)
                 .count();
             assert_eq!(renamed, 1, "{shape:?} {units}");
+        }
+    }
+
+    // a sized output is the unit's program copied end to end and cut to its size, below one copy,
+    // at exactly two and between copies, so what an executor hashes, scans and adds is a
+    // binary's bytes. the unit's command makes it with no PATH, as in a sandbox.
+    #[test]
+    fn a_sized_output_is_its_program_repeated_and_cut() {
+        let busybox = busybox();
+        let program = std::fs::read(&busybox.binary).unwrap();
+        let length = busybox.bytes.get();
+        let dir = tempfile::tempdir().unwrap();
+        for bytes in [1, length - 1, 2 * length, 2 * length + 7] {
+            let does = overhead::Action::RepeatedProgram {
+                bytes: NonZeroU64::new(bytes).unwrap(),
+            };
+            let path = dir.path().join(format!("out-{bytes}"));
+            write_as_a_unit(does, &busybox, &path).unwrap();
+            let written = std::fs::read(&path).unwrap();
+            let expected: Vec<u8> = program
+                .iter()
+                .copied()
+                .cycle()
+                .take(usize::try_from(bytes).unwrap())
+                .collect();
+            assert!(written == expected, "{bytes} bytes");
         }
     }
 }

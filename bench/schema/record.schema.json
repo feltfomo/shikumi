@@ -163,6 +163,40 @@
     "wall_time_ns"
   ],
   "$defs": {
+    "Action": {
+      "description": "what a unit's builder does, which is also how its output's bytes are made. an executor must not\nadd a setup environment, such as nixpkgs' stdenv, whose own cost would hide the floor being\nmeasured.",
+      "oneOf": [
+        {
+          "description": "create an empty output and nothing else.",
+          "type": "string",
+          "const": "empty-output"
+        },
+        {
+          "description": "create an output file of `bytes` bytes: the unit's own program, a static binary, copied end\nto end as often as it takes and cut there. it's for what an executor pays to hash, scan and\nadd an output the size of a library or a linked test, so the bytes are a real binary's:\nzeros are the reference scanner's cheapest input and a sparse file on disk. the program\nnames its own store path, so each output refers to one path its unit declares, as a linked\nbinary refers to its libraries.",
+          "type": "object",
+          "properties": {
+            "repeated-program": {
+              "type": "object",
+              "properties": {
+                "bytes": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "bytes"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "repeated-program"
+          ]
+        }
+      ]
+    },
     "Bucket": {
       "description": "the time one kind of step took inside a measured build. offsets are from the instant the\nbuild's timer started; when steps ran concurrently, `total_ns` sums them and can exceed the\nspan they cover.",
       "type": "object",
@@ -306,6 +340,10 @@
         {
           "type": "object",
           "properties": {
+            "action": {
+              "description": "what every unit's builder does, which says how long its output is and how its bytes\nwere made.",
+              "$ref": "#/$defs/Action"
+            },
             "digest": {
               "description": "the digest of the unit graph's canonical JSON.",
               "$ref": "#/$defs/Sha256"
@@ -313,15 +351,6 @@
             "kind": {
               "type": "string",
               "const": "overhead"
-            },
-            "output_bytes": {
-              "description": "how long every unit's output is; null for an empty one.",
-              "type": [
-                "integer",
-                "null"
-              ],
-              "format": "uint64",
-              "minimum": 1
             },
             "shape": {
               "$ref": "#/$defs/Shape"
@@ -337,6 +366,7 @@
             "kind",
             "shape",
             "units",
+            "action",
             "digest"
           ]
         }
@@ -767,7 +797,7 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 5
+          "const": 6
         },
         "minor": {
           "const": 0

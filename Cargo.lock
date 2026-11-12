@@ -656,6 +656,7 @@ dependencies = [
  "shikumi-outputs",
  "shikumi-rust",
  "shikumi-state",
+ "shikumi-testing",
  "shikumi-trace",
  "shikumi-transport",
  "tempfile",

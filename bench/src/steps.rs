@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 pub use shikumi_trace::Step;
-use shikumi_trace::Trace;
+use shikumi_trace::{Finished, Trace};
 
 use shikumi_contract::ContractError;
 
@@ -77,6 +77,11 @@ pub fn of(trace: Trace) -> Result<Steps, ContractError> {
     let finished = trace
         .finish()
         .map_err(|e| ContractError::new(e.to_string()))?;
+    Ok(of_finished(&finished))
+}
+
+/// the buckets of a trace that's already finished, such as one that's also written out.
+pub fn of_finished(finished: &Finished) -> Steps {
     let mut buckets: BTreeMap<Step, Bucket> = BTreeMap::new();
     for span in &finished.spans {
         let (start_ns, end_ns) = (span.start_ns(), span.end_ns());
@@ -92,10 +97,10 @@ pub fn of(trace: Trace) -> Result<Steps, ContractError> {
         bucket.first_start_ns = bucket.first_start_ns.min(start_ns);
         bucket.last_end_ns = bucket.last_end_ns.max(end_ns);
     }
-    Ok(Steps {
+    Steps {
         buckets: buckets.into_values().collect(),
         covered_ns: finished.covered_ns(),
-    })
+    }
 }
 
 #[cfg(test)]

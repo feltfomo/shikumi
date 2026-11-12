@@ -1113,8 +1113,8 @@ Its lifetime rules, each with a test that drives it:
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist |
 | Build trace | JSON lines with a schema, `trace.schema.json` version 3.0 | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 5.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
-| Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 3.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 6.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
+| Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement |
 
 A contract changes only through a reviewed design change, by a version bump its schema records. Seven
 contracts are current: the two benchmark contracts, with their schemas in `bench/schema/`; the build

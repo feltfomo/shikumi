@@ -986,13 +986,15 @@ Every candidate's and every backend's speed claims are measured with the same fi
   measurement of it is the floor cost an executor adds per unit: wide for throughput, a chain for
   latency, or fan-in, where each unit takes the units 1, 2, 4, 8 and so on before it and so reaches
   every earlier one, for a unit's cost against its reach. Its outputs are empty or a given size,
-  such as a library's or a linked test's.
+  such as a library's or a linked test's, made of the unit's own static program copied end to end
+  and cut there, so what an executor hashes, scans and adds is a binary's bytes, with the one
+  reference to an input that the program's own path gives, and the graph names how they're made.
 - **The Cargo baseline.** Plain Cargo builds a generated workspace in place, each build reusing the
   session the previous one left, through five scenarios: cold, no-op, a private function edit, a
   public signature edit, and an edit to a file in the hub's crate directory that rustc never reads,
   whose rebuilt output is byte-identical. It runs with incremental compilation on and off, and builds
   the target selection it's given with the Cargo command `shikumi build` plans that selection from.
-- **The result record.** One JSON line per measured build, in a published schema at version 5.0, so
+- **The result record.** One JSON line per measured build, in a published schema at version 6.0, so
   comparing a candidate with the baseline is a join on the record's fields. Each record names the
   commit that measured it, which run of its campaign it came from and, for a candidate with build
   slots, how many; one without them is refused. A Rust build names its target selection, and rows
@@ -1016,12 +1018,12 @@ Every candidate's and every backend's speed claims are measured with the same fi
   reference its outputs are checked against.
 - **The engine's overhead.** `shikumi-bench overhead` builds the overhead fixture through the engine
   with either executor, every unit new to the store, and appends a record per build whose buckets
-  come from the build's own trace. With `--again` it builds the fixture once untimed and syncs the
-  disk, so the first build's writeback isn't timed, then times a second command over the same
-  state, unchanged or with one leaf edited, and writes that command's trace, from which the hold's
-  share of a no-op or an edit is read. An edit runs the leaf and the
-  units that take its output, whose identical outputs cut it off there, and the command stops if
-  the second build runs anything else.
+  come from the build's own trace, which `--traces` also writes out. With `--again` it builds the
+  fixture once untimed and syncs the disk, so the first build's writeback isn't timed, then times
+  a second command over the same state, unchanged or with one leaf edited, and writes that
+  command's trace, from which the hold's share of a no-op or an edit is read. An edit runs the
+  leaf and the units that take its output, whose identical outputs cut it off there, and the
+  command stops if the second build runs anything else.
 - **The store's own operations.** `shikumi-bench store populate` fills a store to a size, and
   `store gc` measures the daemon's collection while a worktree's root generations keep part of a
   fresh unit set, one record per collection. `store delete` frees the same store by one

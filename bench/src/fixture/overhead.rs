@@ -53,29 +53,34 @@ impl Shape {
     }
 }
 
-/// what a unit's builder does. an executor must not add a setup environment, such as nixpkgs'
-/// stdenv, whose own cost would hide the floor being measured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// what a unit's builder does, which is also how its output's bytes are made. an executor must not
+/// add a setup environment, such as nixpkgs' stdenv, whose own cost would hide the floor being
+/// measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Action {
     /// create an empty output and nothing else.
     EmptyOutput,
-    /// create an output file of `bytes` zero bytes and nothing else, for what an executor pays
-    /// to hash, scan and add an output the size of a library or a linked test.
-    FilledOutput { bytes: NonZeroU64 },
+    /// create an output file of `bytes` bytes: the unit's own program, a static binary, copied end
+    /// to end as often as it takes and cut there. it's for what an executor pays to hash, scan and
+    /// add an output the size of a library or a linked test, so the bytes are a real binary's:
+    /// zeros are the reference scanner's cheapest input and a sparse file on disk. the program
+    /// names its own store path, so each output refers to one path its unit declares, as a linked
+    /// binary refers to its libraries.
+    RepeatedProgram { bytes: NonZeroU64 },
 }
 
 impl Action {
     /// the action every unit of a graph whose outputs are `bytes` long runs.
     pub fn sized(bytes: Option<NonZeroU64>) -> Self {
-        bytes.map_or(Self::EmptyOutput, |bytes| Self::FilledOutput { bytes })
+        bytes.map_or(Self::EmptyOutput, |bytes| Self::RepeatedProgram { bytes })
     }
 
     /// how long the output it writes is.
     pub fn output_bytes(self) -> u64 {
         match self {
             Self::EmptyOutput => 0,
-            Self::FilledOutput { bytes } => bytes.get(),
+            Self::RepeatedProgram { bytes } => bytes.get(),
         }
     }
 }
@@ -99,7 +104,7 @@ pub struct UnitGraph {
     units: Vec<Unit>,
 }
 
-contract_version!(GraphVersion, 3, 0);
+contract_version!(GraphVersion, 4, 0);
 
 /// the wire form before validation; the published schema describes this shape.
 #[derive(Deserialize, JsonSchema)]
@@ -152,9 +157,8 @@ impl TryFrom<RawGraph> for UnitGraph {
 }
 
 impl UnitGraph {
-    /// a graph of `units` units of `shape`, each writing an output of `output_bytes`, or an empty
-    /// one without.
-    pub fn generate(shape: Shape, units: NonZeroU32, output_bytes: Option<NonZeroU64>) -> Self {
+    /// a graph of `units` units of `shape`, each running `action`.
+    pub fn generate(shape: Shape, units: NonZeroU32, action: Action) -> Self {
         let names: Vec<Identifier> = (0..units.get())
             .map(|i| Identifier::new(format!("u{i:04}")).expect("generated names are identifiers"))
             .collect();
@@ -173,7 +177,7 @@ impl UnitGraph {
         Self {
             schema_version: GraphVersion,
             shape,
-            action: Action::sized(output_bytes),
+            action,
             units,
         }
     }
@@ -223,7 +227,7 @@ mod tests {
 
     #[test]
     fn wide_graph_has_independent_units() {
-        let graph = UnitGraph::generate(Shape::Wide, nz(12), None);
+        let graph = UnitGraph::generate(Shape::Wide, nz(12), Action::EmptyOutput);
         assert_eq!(graph.units().len(), 12);
         assert!(graph.units().iter().all(|u| u.inputs.is_empty()));
         assert_eq!(graph.action(), Action::EmptyOutput);
@@ -232,7 +236,7 @@ mod tests {
     #[test]
     fn chain_graph_links_each_unit_to_the_one_before() {
         for n in 1..=30 {
-            let graph = UnitGraph::generate(Shape::Chain, nz(n), None);
+            let graph = UnitGraph::generate(Shape::Chain, nz(n), Action::EmptyOutput);
             let units = graph.units();
             assert_eq!(units.len(), n as usize);
             assert!(units[0].inputs.is_empty());
@@ -240,7 +244,7 @@ mod tests {
                 assert_eq!(pair[1].inputs, [pair[0].name.clone()]);
             }
         }
-        let graph = UnitGraph::generate(Shape::Chain, nz(3), None);
+        let graph = UnitGraph::generate(Shape::Chain, nz(3), Action::EmptyOutput);
         assert_eq!(names(graph.units()), ["u0000", "u0001", "u0002"]);
     }
 
@@ -248,7 +252,7 @@ mod tests {
     // it, while taking only the few at powers of two back, so a graph of thousands stays small.
     #[test]
     fn a_fan_in_unit_reaches_every_earlier_unit_through_a_few_inputs() {
-        let graph = UnitGraph::generate(Shape::FanIn, nz(100), None);
+        let graph = UnitGraph::generate(Shape::FanIn, nz(100), Action::EmptyOutput);
         let index: std::collections::HashMap<&Identifier, usize> = graph
             .units()
             .iter()
@@ -272,28 +276,38 @@ mod tests {
     }
 
     #[test]
-    fn a_filled_graph_round_trips_and_names_its_size() {
+    fn a_sized_graph_round_trips_and_names_how_its_bytes_are_made() {
         let bytes = NonZeroU64::new(1 << 20).unwrap();
-        let graph = UnitGraph::generate(Shape::FanIn, nz(9), Some(bytes));
-        assert_eq!(graph.action(), Action::FilledOutput { bytes });
+        let graph = UnitGraph::generate(Shape::FanIn, nz(9), Action::sized(Some(bytes)));
+        assert_eq!(graph.action(), Action::RepeatedProgram { bytes });
         let json = graph.to_canonical_json();
-        assert!(json.contains("\"filled-output\""), "{json}");
+        assert!(json.contains("\"repeated-program\""), "{json}");
         let back: UnitGraph = serde_json::from_str(&json).unwrap();
         assert_eq!(back, graph);
         assert_ne!(
             graph.digest(),
-            UnitGraph::generate(Shape::FanIn, nz(9), None).digest()
+            UnitGraph::generate(Shape::FanIn, nz(9), Action::EmptyOutput).digest()
         );
     }
 
-    // the action is the graph's rather than each unit's, which no 2.x reader required, so a graph
-    // any 2.x version wrote is refused by its version rather than read with its actions dropped.
+    // the action is the graph's rather than each unit's, which no 2.x reader required, and a 3.0
+    // graph's sized outputs were zeros, which no 4.0 action makes, so a graph any earlier version
+    // wrote is refused rather than read as something it didn't build: by its version, or, when it
+    // names the zeros, by that action, which the error names.
     #[test]
     fn a_graph_an_earlier_version_wrote_is_refused() {
         let unit = |name: &str, inputs: &[&str]| json!({ "name": name, "inputs": inputs });
+        let graph = |major: u32, minor: u32, action: serde_json::Value| {
+            json!({
+                "schema_version": { "major": major, "minor": minor },
+                "shape": "chain",
+                "action": action,
+                "units": [unit("a", &[]), unit("b", &["a"])],
+            })
+        };
+        let zeros = json!({ "filled-output": { "bytes": 4096 } });
         let documents = [
             (
-                "2.0",
                 json!({
                     "schema_version": { "major": 2, "minor": 0 },
                     "shape": "chain",
@@ -302,25 +316,23 @@ mod tests {
                         { "name": "b", "inputs": ["a"], "action": "empty-output" },
                     ],
                 }),
+                "2.0 is not the supported version",
             ),
             (
-                "2.1",
-                json!({
-                    "schema_version": { "major": 2, "minor": 1 },
-                    "shape": "chain",
-                    "action": { "filled-output": { "bytes": 4096 } },
-                    "units": [unit("a", &[]), unit("b", &["a"])],
-                }),
+                graph(2, 1, zeros.clone()),
+                "unknown variant `filled-output`",
+            ),
+            (graph(3, 0, zeros), "unknown variant `filled-output`"),
+            (
+                graph(3, 0, json!("empty-output")),
+                "3.0 is not the supported version",
             ),
         ];
-        for (version, document) in documents {
+        for (document, expected) in documents {
             let error = serde_json::from_value::<UnitGraph>(document)
-                .expect_err(version)
+                .expect_err(expected)
                 .to_string();
-            assert!(
-                error.contains(&format!("{version} is not the supported version")),
-                "{version}: {error}"
-            );
+            assert!(error.contains(expected), "{expected}: {error}");
         }
     }
 
@@ -331,15 +343,15 @@ mod tests {
         let pinned = [
             (
                 Shape::Wide,
-                "35cb90bc4d95fae746a2dac1448e116ace1d8157d86c72a71a5802c9ddc94fc2",
+                "ee66efc55e713517788da941aabd3e793122a5592f5d101aec5136237692eea8",
             ),
             (
                 Shape::Chain,
-                "e00d7a612b19b962c5f61a519a42c0f31e88717fff091293459704679ac22b6c",
+                "f72670ff6c64e7acfea222978a4d6ab6708fde814aa7927b8aa3e6400bb883e8",
             ),
         ];
         for (shape, digest) in pinned {
-            let graph = UnitGraph::generate(shape, nz(5), None);
+            let graph = UnitGraph::generate(shape, nz(5), Action::EmptyOutput);
             let json = graph.to_canonical_json();
             let back: UnitGraph = serde_json::from_str(&json).unwrap();
             assert_eq!(back, graph);
@@ -356,8 +368,13 @@ mod tests {
     fn rejects_graphs_that_break_their_shape_or_order() {
         let unit = |name: &str, inputs: &[&str]| json!({ "name": name, "inputs": inputs });
         let graph = |shape: &str, units: Vec<serde_json::Value>| {
-            json!({ "schema_version": { "major": 3, "minor": 0 }, "shape": shape, "action": "empty-output", "units": units })
-                .to_string()
+            json!({
+                "schema_version": { "major": 4, "minor": 0 },
+                "shape": shape,
+                "action": "empty-output",
+                "units": units,
+            })
+            .to_string()
         };
         let cases = [
             graph("wide", vec![]),
@@ -375,7 +392,19 @@ mod tests {
                 vec![unit("a", &[]), unit("b", &["a"]), unit("c", &["b"])],
             ),
             json!({ "schema_version": 1, "shape": "wide", "units": [unit("a", &[])] }).to_string(),
-            json!({ "schema_version": { "major": 3, "minor": 1 }, "shape": "wide", "units": [unit("a", &[])] }).to_string(),
+            json!({
+                "schema_version": { "major": 4, "minor": 1 },
+                "shape": "wide",
+                "units": [unit("a", &[])],
+            })
+            .to_string(),
+            json!({
+                "schema_version": { "major": 4, "minor": 0 },
+                "shape": "wide",
+                "action": { "filled-output": { "bytes": 4096 } },
+                "units": [unit("a", &[])],
+            })
+            .to_string(),
         ];
         for case in cases {
             assert!(

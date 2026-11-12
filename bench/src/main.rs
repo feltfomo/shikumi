@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 
 use shikumi_bench::baseline::{self, BaselineConfig};
-use shikumi_bench::fixture::overhead::{Shape, UnitGraph};
+use shikumi_bench::fixture::overhead::{Action, Shape, UnitGraph};
 use shikumi_bench::fixture::rust_workspace::{
     LargeCrateParams, Percent, RustWorkspace, RustWorkspaceParams,
 };
@@ -59,6 +59,10 @@ enum Command {
     },
 }
 
+/// what `--output-bytes` means, where a graph is generated and where one is measured.
+const OUTPUT_BYTES: &str =
+    "How long each unit's output is, cut from copies of its program; empty without it";
+
 #[derive(Debug, Subcommand)]
 enum Generate {
     #[command(about = "A seeded Cargo workspace")]
@@ -74,7 +78,7 @@ enum Generate {
         shape: Shape,
         #[arg(long)]
         units: NonZeroU32,
-        #[arg(help = "How long each unit's output is; empty without it", long)]
+        #[arg(help = OUTPUT_BYTES, long)]
         output_bytes: Option<NonZeroU64>,
         #[arg(help = "File to write the unit graph to", long)]
         out: PathBuf,
@@ -278,7 +282,7 @@ struct OverheadArgs {
     shape: Shape,
     #[arg(long)]
     units: NonZeroU32,
-    #[arg(help = "How long each unit's output is; empty without it", long)]
+    #[arg(help = OUTPUT_BYTES, long)]
     output_bytes: Option<NonZeroU64>,
     #[arg(
         help = "The executor, as a trace names it",
@@ -332,9 +336,11 @@ struct OverheadArgs {
     )]
     again: Option<shikumi_bench::overhead::Again>,
     #[arg(
-        help = "Directory each timed second build's trace is written to, one file per iteration",
-        long,
-        requires = "again"
+        help = concat!(
+            "Directory each timed build's trace is written to, one file per iteration: ",
+            "each recorded build's, or with --again the second build's"
+        ),
+        long
     )]
     traces: Option<PathBuf>,
 }
@@ -447,7 +453,7 @@ fn run(command: Command) -> Result<(), String> {
             output_bytes,
             out,
         }) => {
-            let graph = UnitGraph::generate(shape, units, output_bytes);
+            let graph = UnitGraph::generate(shape, units, Action::sized(output_bytes));
             fs::write(&out, graph.to_canonical_json())
                 .map_err(|e| format!("writing {}: {e}", out.display()))?;
             println!("{}", graph.digest());
@@ -621,11 +627,16 @@ fn overhead(args: OverheadArgs) -> Result<(), String> {
         .open(&out)
         .map_err(|e| format!("opening {}: {e}", out.display()))?;
     let mut out = BufWriter::new(file);
-    runtime.block_on(shikumi_bench::overhead::measure(&overhead, &mut |record| {
-        out.write_all(record.to_json_line().as_bytes())
-            .and_then(|()| out.flush())
-            .map_err(|e| format!("writing a record: {e}"))
-    }))
+    let traces = args.traces.as_deref();
+    runtime.block_on(shikumi_bench::overhead::measure(
+        &overhead,
+        traces,
+        &mut |record| {
+            out.write_all(record.to_json_line().as_bytes())
+                .and_then(|()| out.flush())
+                .map_err(|e| format!("writing a record: {e}"))
+        },
+    ))
 }
 
 fn cargo_baseline(args: BaselineArgs) -> Result<(), String> {

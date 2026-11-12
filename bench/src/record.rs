@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU32;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use schemars::{JsonSchema, Schema};
@@ -17,11 +17,11 @@ use serde::{Deserialize, Serialize};
 use shikumi_contract::{ContractError, Identifier, Sha256, Text, Trust, contract_version};
 pub use shikumi_rust::Selection;
 
-use crate::fixture::overhead::{Shape, UnitGraph};
+use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 use crate::steps::{Bucket, Step};
 
-contract_version!(RecordVersion, 5, 0);
+contract_version!(RecordVersion, 6, 0);
 
 /// one measured build whose buckets, outcome and fixture agree with each other. it holds the
 /// record as written, checked, so writing it out never regenerates or re-checks anything.
@@ -523,9 +523,9 @@ pub enum Fixture {
     Overhead {
         shape: Shape,
         units: NonZeroU32,
-        /// how long every unit's output is; null for an empty one.
-        #[serde(deserialize_with = "Option::deserialize")]
-        output_bytes: Option<NonZeroU64>,
+        /// what every unit's builder does, which says how long its output is and how its bytes
+        /// were made.
+        action: overhead::Action,
         /// the digest of the unit graph's canonical JSON.
         digest: Sha256,
     },
@@ -558,8 +558,8 @@ impl FixtureModel {
             .digest
             .get_or_init(|| match (&self.workspace, &self.key) {
                 (Some(workspace), _) => workspace.render().digest(),
-                (None, FixtureKey::Overhead(shape, units, output_bytes)) => {
-                    UnitGraph::generate(*shape, *units, *output_bytes).digest()
+                (None, FixtureKey::Overhead(shape, units, action)) => {
+                    UnitGraph::generate(*shape, *units, *action).digest()
                 }
                 (None, FixtureKey::RustWorkspace(..)) => {
                     unreachable!("a workspace's model holds its workspace")
@@ -576,7 +576,7 @@ static MODELS: LazyLock<Mutex<HashMap<FixtureKey, Arc<FixtureModel>>>> =
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum FixtureKey {
     RustWorkspace(u64, RustWorkspaceParams),
-    Overhead(Shape, NonZeroU32, Option<NonZeroU64>),
+    Overhead(Shape, NonZeroU32, overhead::Action),
 }
 
 impl Fixture {
@@ -640,9 +640,9 @@ impl Fixture {
             Self::Overhead {
                 shape,
                 units,
-                output_bytes,
+                action,
                 ..
-            } => FixtureKey::Overhead(*shape, *units, *output_bytes),
+            } => FixtureKey::Overhead(*shape, *units, *action),
         }
     }
 
@@ -1261,6 +1261,8 @@ pub fn record_schema() -> Schema {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     use serde_json::{Value, json};
 
     use super::*;
@@ -1284,7 +1286,7 @@ mod tests {
     fn valid() -> Value {
         let digest = workspace().render().digest().to_string();
         json!({
-            "schema_version": { "major": 5, "minor": 0 },
+            "schema_version": { "major": 6, "minor": 0 },
             "started_at_unix_ms": 1_790_000_000_000u64,
             "machine": {
                 "name": "bench-host",
@@ -1379,7 +1381,7 @@ mod tests {
             "kind": "overhead",
             "shape": "chain",
             "units": 12,
-            "output_bytes": null,
+            "action": "empty-output",
             "digest": "0".repeat(64)
         });
         value["scenario"] = json!("latency-floor");
@@ -1435,7 +1437,7 @@ mod tests {
             "kind": "overhead",
             "shape": "wide",
             "units": 20000,
-            "output_bytes": null,
+            "action": "empty-output",
             "digest": "0".repeat(64)
         });
         value["scenario"] = json!("garbage-collection");
@@ -1557,14 +1559,19 @@ mod tests {
         );
         rejects(|v| v["schema_version"] = json!(4), "is a bare number");
         // a version 4 record held executor rows to a model of rebuilds the product left behind,
-        // and the one reader is 5.0's.
+        // and a 5.0 record's sized overhead outputs were zeros, which no 6.0 fixture makes, so
+        // the one reader is 6.0's.
         rejects(
             |v| v["schema_version"] = json!({ "major": 4, "minor": 0 }),
-            "not the supported version 5.0",
+            "not the supported version 6.0",
         );
         rejects(
-            |v| v["schema_version"] = json!({ "major": 5, "minor": 1 }),
-            "not the supported version 5.0",
+            |v| v["schema_version"] = json!({ "major": 5, "minor": 0 }),
+            "not the supported version 6.0",
+        );
+        rejects(
+            |v| v["schema_version"] = json!({ "major": 6, "minor": 1 }),
+            "not the supported version 6.0",
         );
     }
 
@@ -1625,7 +1632,7 @@ mod tests {
         rejects(|v| v["wall_time_s"] = json!(1.5), "unknown field");
         rejects(
             |v| v["schema_version"] = json!(1),
-            r#"written {"major": 5, "minor": 0}"#,
+            r#"written {"major": 6, "minor": 0}"#,
         );
         rejects(|v| v["scenario"] = json!("warm"), "unknown variant");
         rejects(
@@ -2086,24 +2093,24 @@ mod tests {
             crate::fixture::overhead::UnitGraph::generate(
                 Shape::Chain,
                 NonZeroU32::new(12).unwrap(),
-                None
+                overhead::Action::EmptyOutput
             )
             .digest()
             .to_string()
         );
         parse(&overhead).unwrap().check_fixture().unwrap();
         assert!(parse(&with_nix()).unwrap().check_fixture().is_err());
-        // a graph's output size is part of its bytes, so a record naming one regenerates with it,
-        // and a digest of the graph without it doesn't stand for the sized one.
+        // a graph's action is part of its bytes, so a record naming one regenerates with it, and
+        // a digest of the graph without it doesn't stand for the sized one.
         let bytes = NonZeroU64::new(1 << 20).unwrap();
         let mut sized = overhead.clone();
-        sized["fixture"]["output_bytes"] = json!(bytes.get());
+        sized["fixture"]["action"] = json!({ "repeated-program": { "bytes": bytes.get() } });
         assert!(parse(&sized).unwrap().check_fixture().is_err());
         sized["fixture"]["digest"] = json!(
             crate::fixture::overhead::UnitGraph::generate(
                 Shape::Chain,
                 NonZeroU32::new(12).unwrap(),
-                Some(bytes)
+                overhead::Action::RepeatedProgram { bytes }
             )
             .digest()
             .to_string()

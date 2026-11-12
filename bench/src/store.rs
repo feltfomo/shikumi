@@ -23,7 +23,7 @@ use shikumi_outputs::{Generations, add_manifest, root_manifest};
 use shikumi_trace::{Trace, monotonic_ns, unix_ms};
 use shikumi_transport::{CliStore, Endpoint, SourceNar, StoreTransport, Trust, WorkerStore};
 
-use crate::fixture::overhead::{Shape, UnitGraph};
+use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::measure::machine_cpu;
 use crate::record::{
     Candidate, Cpu, CpuScope, Fixture, Machine, Mechanism, NixEnvironment, NixImplementation,
@@ -264,8 +264,8 @@ fn fixture(units: NonZeroU32) -> Fixture {
     Fixture::Overhead {
         shape: Shape::Wide,
         units,
-        output_bytes: None,
-        digest: UnitGraph::generate(Shape::Wide, units, None).digest(),
+        action: overhead::Action::EmptyOutput,
+        digest: UnitGraph::generate(Shape::Wide, units, overhead::Action::EmptyOutput).digest(),
     }
 }
 
