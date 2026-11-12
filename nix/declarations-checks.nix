@@ -54,9 +54,9 @@ let
   # the rest of the gate shares, so these checks neither fill it nor depend on what else is in it.
   # what fills theirs is the private stores, each with its own byte copy of nixpkgs, and on Lix a
   # twin of it, whose hard links take an inode each. a budget covers every store the check can hold
-  # at once, whatever order its steps finish in, with room for nixpkgs to grow; a check that outgrows
-  # its budget fails with ENOSPC and says so. on Darwin, whose build sandbox has no namespaces, the
-  # same steps run without the bound, and the Linux checks hold their budget.
+  # at once, whatever order its steps finish in, with room for nixpkgs to grow; a check that
+  # outgrows its budget fails with ENOSPC and says so. on Darwin, whose build sandbox has no
+  # namespaces, the same steps run without the bound, and the Linux checks hold their budget.
   space = {
     # three stores at once: the shared cache, the `caches` cases' second one, and one of the steps
     # in `alone`, beside a control store per planted case that holds no nixpkgs.

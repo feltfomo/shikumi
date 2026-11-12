@@ -51,8 +51,8 @@ impl Twin {
     /// mirrors each of `paths`, store paths whose copies lie under `store`, into the twin, unless
     /// it's there already. a copy is mirrored under a name of this process's and renamed into place,
     /// so a run that finds it there finds it whole. it's mirrored in turn, under its lock, so runs
-    /// that start together don't each stage a whole tree of it, an inode per file, beside the others
-    /// for all but one to throw away: the next finds it there.
+    /// that start together don't each stage a whole tree of it, an inode per file, beside the
+    /// others for all but one to throw away: the next finds it there.
     pub(crate) fn mirror(&self, store: &Path, paths: &[&str]) -> Result<(), CacheError> {
         let directory = store_directory(&self.root);
         std::fs::create_dir_all(&directory).map_err(io_at("making", &directory))?;

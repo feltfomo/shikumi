@@ -12,7 +12,22 @@
 # namespace exits.
 set -euo pipefail
 
+# a user namespace is tried before each one this needs, so a build sandbox that refuses them is
+# named as the cause, with what would lift it, rather than left to unshare's bare error.
+namespaces() {
+  local refused
+  if ! refused=$(unshare "$@" -- true 2>&1); then
+    echo "space.sh: this check mounts a tmpfs of its own for its space budget, which needs a user" \
+      "namespace, and the build sandbox refused one ($refused). Nix's sandbox lets a build make" \
+      "one wherever the build machine allows unprivileged user namespaces: see its" \
+      "user.max_user_namespaces, kernel.unprivileged_userns_clone and" \
+      "kernel.apparmor_restrict_unprivileged_userns" >&2
+    exit 1
+  fi
+}
+
 if [ "${1-}" != --mounted ]; then
+  namespaces --user --map-root-user --mount
   exec unshare --user --map-root-user --mount -- bash "$0" --mounted "$(id -u)" "$(id -g)" "$@"
 fi
 user=$2
@@ -23,6 +38,7 @@ shift 5
 
 mount -t tmpfs -o "size=$bytes,nr_inodes=$inodes,mode=0700" space "$TMPDIR"
 cd "$TMPDIR"
+namespaces --user --map-user="$user" --map-group="$group"
 status=0
 unshare --user --map-user="$user" --map-group="$group" -- "$@" || status=$?
 if [ "$status" -ne 0 ]; then

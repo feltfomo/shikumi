@@ -211,7 +211,8 @@ if [ -n "\$copying" ]; then
   fi
 fi
 WRAPPER
-  reference_run window env XDG_CACHE_HOME="$TMPDIR/window/cache" PATH="$TMPDIR/window/bin:$PATH" || {
+  reference_run window env XDG_CACHE_HOME="$TMPDIR/window/cache" \
+    PATH="$TMPDIR/window/bin:$PATH" || {
     cat "$attempts" >&2
     return 1
   }
@@ -254,8 +255,9 @@ WRAPPER
       printf '# edited\n' >> "$repo/apps/web/project.nix"
       repository_git "$repo" commit -qam edited
     fi
-    XDG_CACHE_HOME=$TMPDIR/placed/cache PATH=$TMPDIR/placed/bin:$PATH shikumi registry declarations \
-      --root "$repo" > "$out/placed.$pass.raw" 2> "$out/placed.$pass.stderr" || {
+    XDG_CACHE_HOME=$TMPDIR/placed/cache PATH=$TMPDIR/placed/bin:$PATH \
+      shikumi registry declarations --root "$repo" \
+      > "$out/placed.$pass.raw" 2> "$out/placed.$pass.stderr" || {
       echo "a run whose evaluator writes down its copies failed:" >&2
       cat "$out/placed.$pass.stderr" >&2
       return 1
