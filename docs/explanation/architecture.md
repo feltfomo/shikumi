@@ -465,9 +465,10 @@ leaves every unit's identity as it was.
   while it asks Cargo for the graph and reads the client's Nix configuration, since none needs
   another, then adds the sources, builds
   through the engine and roots what it built in the workspace's next generation before the build's
-  hold goes. Its trace runs from the command's start, so connecting, scanning and adding
-  sources, and rooting are spans beside the units'; asking Cargo for the graph is the trace's
-  uncovered time. The toolchain is a directory of links to store paths, one per name in
+  hold goes, unless the newest generation already roots exactly that. Its trace runs from the
+  command's start, so connecting, planning (asking Cargo and rustc), scanning and adding sources,
+  and rooting are spans beside the units'. The toolchain is a directory of links to store paths,
+  one per name in
   `TOOLCHAIN_LINKS`, which the flake's `rust-toolchain` package makes and the `shikumi` package names.
 - **Graph.** The units are the ones Cargo would build for the build's target selection, from the
   selection's own command asked for its unit graph (`--unit-graph`): `cargo build --workspace` by
@@ -1031,7 +1032,8 @@ instead of failing silently:
   output the store has lost goes at the warm manifest's next refresh. The cache side is a
   target.
 - **GC roots.** Each build writes one manifest whose references are every live unit output and
-  `.drv`. The worktree roots it at `.shikumi/roots/`, beside a bounded number of previous generations.
+  `.drv`, unless the worktree's newest generation already names that set. The worktree roots it at
+  `.shikumi/roots/`, beside a bounded number of previous generations.
   A deleted worktree leaves a dangling root, which the next GC drops along with whatever only it held.
   **Current**, in `shikumi-outputs`:
   - A manifest is a content-addressed path listing the paths it names and referring to them. A set
@@ -1046,6 +1048,8 @@ instead of failing silently:
   - Writers take the directory's lock file. Every link appears by a rename, and the new `root`
     replaces the old one before an older generation's link goes, so the directory always roots a
     whole set of generations.
+  - A build whose set is the newest generation's adds no generation, so a no-op roots nothing
+    new; anything else, a root a writer that died left behind included, gets a new generation.
   - The link is on the daemon's machine, so a root goes through the local daemon only, and the
     `ssh-ng` transport refuses it.
   - Every check whose answer decides what's reused, named or rooted is a hold, not a bare validity
@@ -1197,11 +1201,16 @@ Shikumi is designed for repositories of 100k source files, a few thousand crates
   and references its units read. A unit's closure is a walk of those, linear in the closure. Its
   build slot compares that many paths with its last run's, a lookup each, and mounts and unmounts
   only the difference, so the kernel's serialized mount work follows what changed between a
-  slot's runs rather than a unit's reach.
+  slot's runs rather than a unit's reach. After a run its process looks up each bind the run made,
+  and the ones it kept only when it heard a change. It holds an inotify watch for each directory
+  above a bind a program could reach, so a slot's watches grow with the directories its reach
+  spans, against the user's `fs.inotify.max_user_watches`, and each slot holds one instance
+  against `fs.inotify.max_user_instances`.
 - **Store:** one path per unit stage, so millions of small paths over time. GC and SQLite
   registration at that scale are measured before anything depends on them.
 - **Roots:** a generation re-adds the manifests above the outputs that changed, about one per 4096
-  live paths changed plus the tree's top, and one small manifest over the kept generations. Finding
+  live paths changed plus the tree's top, and one small manifest over the kept generations. A build
+  whose set is unchanged adds none, for one hold of two paths. Finding
   which changed hashes every manifest of the tree once, linear in the live set, across the
   data-parallel pool and keeping only their addresses in memory. A hold is a temporary root per
   path, so it's linear in what it holds. A worktree registers one root, so a collection walks its

@@ -60,10 +60,17 @@ pub async fn add_manifest<T: StoreTransport>(
     live: BTreeSet<StorePath>,
     hold: &T::Hold,
 ) -> Result<SourceAddress, TransportError> {
-    let tree = {
-        let dir = dir.clone();
-        shikumi_parallel::run(move || Tree::address(&dir, live)).await
-    };
+    let tree = Tree::of(dir, live).await;
+    add_tree(store, dir, tree, hold).await
+}
+
+/// [`add_manifest`] for a tree already addressed.
+async fn add_tree<T: StoreTransport>(
+    store: &T,
+    dir: &StoreDir,
+    tree: Tree,
+    hold: &T::Hold,
+) -> Result<SourceAddress, TransportError> {
     let paths: Vec<StorePath> = tree.nodes.iter().map(|node| node.path.clone()).collect();
     let valid = store.hold(hold, &paths).await?;
     let missing: Vec<usize> = (0..tree.nodes.len())
@@ -115,6 +122,17 @@ enum Named {
 }
 
 impl Tree {
+    /// the tree naming `live`, addressed on the data-parallel pool.
+    async fn of(dir: &StoreDir, live: BTreeSet<StorePath>) -> Self {
+        let dir = dir.clone();
+        shikumi_parallel::run(move || Self::address(&dir, live)).await
+    }
+
+    /// the path of the tree's top manifest, which names the whole set.
+    fn top(&self) -> &StorePath {
+        &self.nodes[self.top].path
+    }
+
     /// lays the tree out, then hashes its leaves in parallel and the few manifests above them in
     /// order, since each of those needs its children's paths.
     fn address(dir: &StoreDir, live: BTreeSet<StorePath>) -> Self {
@@ -225,10 +243,12 @@ pub struct Generations {
     keep: NonZeroUsize,
 }
 
-/// the directory's lock, and the generations it held when it was taken, oldest first.
+/// the directory's lock, and what the directory held when it was taken: the generations, oldest
+/// first, and the manifest `root` names, if it names one in the store directory.
 struct Held {
     lock: File,
     generations: Vec<Linked>,
+    root: Option<StorePath>,
 }
 
 /// a generation with the top manifest its link names, if it names a path in the store directory.
@@ -295,31 +315,30 @@ impl Generations {
         hold: &T::Hold,
         on_wait: impl FnOnce() + Send + 'static,
     ) -> Result<Generation, TransportError> {
-        // the manifest is added before the lock is taken, since nothing about it depends on the
-        // directory. the hold keeps it until it's rooted here.
-        let top = add_manifest(store, dir, live, hold).await?;
+        // a build that roots what the newest generation roots adds nothing, which only the
+        // directory, read under its lock, can say. so a changed build adds its tree with the lock
+        // held, and another writer of the same directory waits through that hold and those adds.
+        let tree = Tree::of(dir, live).await;
         let held = self.lock(dir, on_wait).await?;
+        if let Some(newest) = self.unchanged(store, dir, &held, tree.top(), hold).await? {
+            return Ok(newest);
+        }
+        // the hold keeps the tree until it's rooted here.
+        let top = add_tree(store, dir, tree, hold).await?;
         let number = held
             .generations
             .last()
             .map_or(1, |linked| linked.generation.number + 1);
         let link = self.dir.join(format!("{PREFIX}{number}"));
-        let older = held.generations.len().min(self.keep.get() - 1);
-        let (dropped, kept) = held.generations.split_at(held.generations.len() - older);
+        let (dropped, kept) = self.split(&held.generations);
+        let mut tops = named(kept, top.path());
         // a kept generation's manifest is held by the root being replaced, unless it's from a
         // writer that died before rooting it. the hold covers that one: if it's valid it stays so
         // until the new root names it, and if it isn't it roots nothing and goes with the next
         // older ones.
-        let kept_tops: Vec<StorePath> = kept
-            .iter()
-            .filter_map(|linked| linked.top.clone())
-            .collect();
-        let valid = store.hold(hold, &kept_tops).await?;
-        let mut tops: BTreeSet<StorePath> = kept_tops
-            .into_iter()
-            .filter(|top| valid.contains(top))
-            .collect();
-        tops.insert(top.path().clone());
+        let asked: Vec<StorePath> = tops.iter().cloned().collect();
+        let valid = store.hold(hold, &asked).await?;
+        tops.retain(|named| valid.contains(named));
         let root = add_manifest(store, dir, tops, hold).await?;
         make_links(vec![(link.clone(), dir.display(top.path()))]).await?;
         // the new root replaces the old one before any older generation's link goes, so the
@@ -344,6 +363,41 @@ impl Generations {
         .await
         .expect("removing links doesn't panic")?;
         Ok(Generation { number, link })
+    }
+
+    /// `generations`, oldest first, as a root written beside a newer one splits them: the older
+    /// ones it drops, then the newest `keep - 1` it keeps.
+    fn split<'a>(&self, generations: &'a [Linked]) -> (&'a [Linked], &'a [Linked]) {
+        let older = generations.len().min(self.keep.get() - 1);
+        generations.split_at(generations.len() - older)
+    }
+
+    /// the newest generation, when writing a new one would change nothing the directory roots.
+    /// a manifest's path is named for the set it lists, so comparing paths compares sets, and a
+    /// valid manifest's closure is whole in the store. a build's snapshots are in its set beside
+    /// its outputs.
+    async fn unchanged<T: StoreTransport>(
+        &self,
+        store: &T,
+        dir: &StoreDir,
+        held: &Held,
+        top: &StorePath,
+        hold: &T::Hold,
+    ) -> Result<Option<Generation>, TransportError> {
+        let (Some((newest, before)), Some(root)) = (held.generations.split_last(), &held.root)
+        else {
+            return Ok(None);
+        };
+        let (stale, kept) = self.split(before);
+        // a write would drop the stale ones, which is a change.
+        if newest.top.as_ref() != Some(top) || !stale.is_empty() {
+            return Ok(None);
+        }
+        if Tree::of(dir, named(kept, top)).await.top() != root {
+            return Ok(None);
+        }
+        let valid = store.hold(hold, &[top.clone(), root.clone()]).await?;
+        Ok((valid.contains(top) && valid.contains(root)).then(|| newest.generation.clone()))
     }
 
     /// takes the directory's lock on the blocking pool, waiting for a writer that holds it, and
@@ -392,7 +446,12 @@ impl Generations {
                     Ok(Linked { generation, top })
                 })
                 .collect::<Result<_, TransportError>>()?;
-            Ok(Held { lock, generations })
+            let root = target(&dir, &root.join(ROOT))?;
+            Ok(Held {
+                lock,
+                generations,
+                root,
+            })
         })
         .await
         .expect("taking a lock doesn't panic")
@@ -430,9 +489,22 @@ impl Generations {
     }
 }
 
-/// the store path a generation's link names, if it names one in `dir`.
+/// the manifests a root names when it keeps `kept` beside the generation whose top is `top`.
+fn named(kept: &[Linked], top: &StorePath) -> BTreeSet<StorePath> {
+    kept.iter()
+        .filter_map(|linked| linked.top.as_ref())
+        .chain([top])
+        .cloned()
+        .collect()
+}
+
+/// the store path the link at `link` names, if there's a link and it names one in `dir`.
 fn target(dir: &StoreDir, link: &Path) -> Result<Option<StorePath>, TransportError> {
-    let target = std::fs::read_link(link).map_err(TransportError::io(link))?;
+    let target = match std::fs::read_link(link) {
+        Ok(target) => target,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(TransportError::io(link)(error)),
+    };
     Ok(target.to_str().and_then(|text| dir.parse(text).ok()))
 }
 
@@ -617,6 +689,58 @@ mod tests {
                 if kept { "kept" } else { "collected" }
             );
         }
+    }
+
+    // a build that roots exactly what the newest generation roots, as a no-op does, adds no
+    // generation and asks the store nothing beyond one hold; a build with another output adds one;
+    // and a root that names something else, as one a writer that died before rooting leaves,
+    // gets a new generation even for the same set.
+    #[test]
+    fn an_unchanged_build_adds_no_generation_and_a_changed_one_does() {
+        let store = MemoryStore::default();
+        let dir = StoreDir::default();
+        let worktree = tempfile::tempdir().unwrap();
+        let generations = Generations::for_worktree(worktree.path(), keep(2));
+        let runtime = runtime();
+        let first = outputs(&store, "first", 3);
+        let write = |live: &BTreeSet<StorePath>| {
+            runtime
+                .block_on(generations.write(&store, &dir, live.clone(), &MemoryHold::default()))
+                .unwrap()
+                .number
+        };
+        assert_eq!(write(&first), 1);
+        assert_eq!(write(&first), 1, "a first rerun adds nothing");
+        let mut changed = first.clone();
+        changed.insert(output(&store, "changed", 0));
+        assert_eq!(write(&changed), 2);
+        assert_eq!(
+            write(&changed),
+            2,
+            "a rerun with two generations kept adds nothing"
+        );
+        assert_eq!(
+            write(&first),
+            3,
+            "going back to an older set is a new generation"
+        );
+        let root = generations.dir().join(ROOT);
+        std::fs::remove_file(&root).unwrap();
+        std::os::unix::fs::symlink(dir.display(changed.first().unwrap()), &root).unwrap();
+        assert_eq!(
+            write(&first),
+            4,
+            "a root that doesn't name the kept generations' manifest is written again"
+        );
+        let numbers: Vec<u64> = generations
+            .list()
+            .unwrap()
+            .iter()
+            .map(|g| g.number)
+            .collect();
+        assert_eq!(numbers, [3, 4]);
+        store.collect_garbage();
+        assert!(first.iter().all(|path| store.holds(path)));
     }
 
     #[test]
