@@ -616,20 +616,36 @@ step_planted() {
   return "$failed"
 }
 
-# runs one step, its output in OUT/<step>.log, ending with how long it took. a step is called on its
-# own, not in a condition, so `set -e` holds inside it. a step in `alone` has its directory removed
-# when it ends, failing or not, since its logs are in OUT.
+# whether a step is one of those in `alone`.
+declare -A is_alone
+for step in "${alone[@]}"; do
+  is_alone[$step]=1
+done
+
+# runs one step, its output in OUT/<step>.log, ending with how long it took. a step in `alone` has
+# its directory removed when it ends, failing or not, since its logs are in OUT. bash ignores
+# `set -e` in everything a condition or a `||` runs, subshells, functions and the background jobs
+# they start included, so a step stops at its first failing command only if nothing between it and
+# the script's top level is tested: the step runs as a background job of this function, which is
+# itself only ever started as one by `start_step`, and only the waits for them are tested.
 run_step() {
   local step=$1 status=0
   (
     started=$SECONDS
     trap 'echo "$step: $((SECONDS - started)) s, exit $?"' EXIT
     "step_$step"
-  ) > "$out/$step.log" 2>&1 || status=$?
-  if [[ " ${alone[*]} " == *" $step "* ]]; then
+  ) > "$out/$step.log" 2>&1 &
+  wait "$!" || status=$?
+  if [ -n "${is_alone[$step]-}" ]; then
     removed "$TMPDIR/$step"
   fi
   return "$status"
+}
+
+# starts `run_step` for a step as a background job, as it always runs, with its pid in `started`.
+start_step() {
+  run_step "$1" &
+  started=$!
 }
 
 # a directory under TMPDIR this check made, with the read-only directories a store copy has.
@@ -653,18 +669,19 @@ removed() {
 declare -A pids
 together=()
 for step in "${steps[@]}"; do
-  if [[ " ${alone[*]} " == *" $step "* ]]; then
+  if [ -n "${is_alone[$step]-}" ]; then
     together+=("$step")
   else
-    run_step "$step" &
-    pids[$step]=$!
+    start_step "$step"
+    pids[$step]=$started
   fi
 done
 if [ "${#together[@]}" -gt 0 ]; then
   (
     failed=0
     for step in "${together[@]}"; do
-      run_step "$step" || failed=1
+      start_step "$step"
+      wait "$started" || failed=1
     done
     exit "$failed"
   ) &
