@@ -270,9 +270,7 @@ fn a_probe_the_kernel_refuses_says_why() {
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let line = stdout
-        .lines()
-        .find(|line| line.starts_with("probe: "))
+    let line = line_from(&stdout, "probe: ")
         .unwrap_or_else(|| panic!("the probe printed nothing: {stdout}"));
     assert!(
         line.contains("Unavailable")
