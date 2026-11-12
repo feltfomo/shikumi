@@ -890,7 +890,8 @@ action index keys on.
 written while an adder beside the schedule records it and adds it to the store, so no unit waits for
 the store or the database's commit. An output is hashed and scanned for references as it streams
 from its run directory through a buffer, and streamed from there again to the store, so no output is
-ever whole in memory. Every build can record a [trace](#contracts) of where its time went.
+ever whole in memory. A large output's read runs ahead of its hash. Every build can record a
+[trace](#contracts) of where its time went.
 
 A run's directory goes once its output is in the store, unless a unit holding a slot leases it. A
 unit leases its inputs still staged only once it holds its slot, and binds the rest from the store,

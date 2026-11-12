@@ -847,63 +847,186 @@ struct Read {
 /// chunks itself because the NAR's writer hands it pieces of whatever size its copy loop reads,
 /// and a `BufWriter` in between flushes short of its capacity whenever the next piece doesn't
 /// fit, which sent a share of every large output down the serial path.
-struct Reading<H, S> {
-    hashing: H,
-    scanner: S,
+///
+/// one stream's SHA-256 is one core's work, and it's the longest step of a large output, so
+/// nothing else waits behind it: from the first full chunk on, the passes run on a thread of
+/// their own while this one reads the next chunk. an output shorter than a chunk, as most are,
+/// starts no thread.
+struct Reading<'scope, 'env, H, S> {
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    /// what the passes' thread is started from.
+    thread: fn() -> std::thread::Builder,
     chunk: Vec<u8>,
+    passes: Passes<'scope, H, S>,
 }
 
-impl<H: std::io::Write + Send, S: std::io::Write + Send> Reading<H, S> {
-    fn new(hashing: H, scanner: S) -> Self {
-        Self {
-            hashing,
-            scanner,
-            chunk: Vec::with_capacity(shikumi_parallel::POOL_FROM),
-        }
+/// where a reading's chunks are hashed and scanned.
+enum Passes<'scope, H, S> {
+    /// on the reading's own thread, while no chunk has filled.
+    Here(H, S),
+    Ahead(Ahead<'scope, H, S>),
+}
+
+/// a reading's passes on their own thread, and the chunks going round between the two: one being
+/// filled, one waiting and one being passed, so the reading holds [`CHUNKS`] of them whatever the
+/// output's size.
+struct Ahead<'scope, H, S> {
+    filled: std::sync::mpsc::SyncSender<Vec<u8>>,
+    passed: std::sync::mpsc::Receiver<Vec<u8>>,
+    /// how many chunks the reading has made.
+    made: usize,
+    passing: std::thread::ScopedJoinHandle<'scope, std::io::Result<(H, S)>>,
+}
+
+/// where a reading sends its two sides to the thread that passes its chunks.
+type Sides<H, S> = std::sync::mpsc::SyncSender<(H, S)>;
+
+impl<'scope, H, S> Ahead<'scope, H, S>
+where
+    H: std::io::Write + Send + 'scope,
+    S: std::io::Write + Send + 'scope,
+{
+    /// starts the passes' thread, which takes the two sides from the sender this returns before
+    /// its first chunk: a thread that can't start leaves them with the reading.
+    fn start<'env>(
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        thread: std::thread::Builder,
+    ) -> std::io::Result<(Self, Sides<H, S>)> {
+        let (sides, taken) = std::sync::mpsc::sync_channel::<(H, S)>(1);
+        let (filled, to_pass) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        let (give_back, passed) = std::sync::mpsc::channel();
+        let passing = thread.spawn_scoped(scope, move || {
+            let (mut hashing, mut scanner) = taken.recv().map_err(|_| stopped())?;
+            for mut chunk in to_pass {
+                pass(&mut hashing, &mut scanner, &chunk)?;
+                chunk.clear();
+                // a reading that has ended needs no chunk back.
+                let _ = give_back.send(chunk);
+            }
+            Ok((hashing, scanner))
+        })?;
+        // the chunk handed over first and the one the reading takes in its place.
+        let ahead = Self {
+            filled,
+            passed,
+            made: 2,
+            passing,
+        };
+        Ok((ahead, sides))
     }
 
-    fn pass(hashing: &mut H, scanner: &mut S, bytes: &[u8]) -> std::io::Result<()> {
-        if bytes.len() >= shikumi_parallel::POOL_FROM {
-            let (hashed, scanned) = shikumi_parallel::rayon::join(
-                || hashing.write_all(bytes),
-                || scanner.write_all(bytes),
-            );
-            hashed.and(scanned)
+    /// an empty chunk to fill: a new one while fewer than [`CHUNKS`] are made, or else the next
+    /// the thread gives back, waiting for it.
+    fn empty(&mut self) -> std::io::Result<Vec<u8>> {
+        if self.made < CHUNKS {
+            self.made += 1;
+            Ok(Vec::with_capacity(shikumi_parallel::POOL_FROM))
         } else {
-            hashing.write_all(bytes)?;
-            scanner.write_all(bytes)
+            self.passed.recv().map_err(|_| stopped())
         }
-    }
-
-    /// passes the last chunk and gives back the two sides.
-    fn finish(self) -> std::io::Result<(H, S)> {
-        let Self {
-            mut hashing,
-            mut scanner,
-            chunk,
-        } = self;
-        Self::pass(&mut hashing, &mut scanner, &chunk)?;
-        Ok((hashing, scanner))
     }
 }
 
-impl<H: std::io::Write + Send, S: std::io::Write + Send> std::io::Write for Reading<H, S> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let Self {
-            hashing,
-            scanner,
-            chunk,
-        } = self;
-        // a piece that's a chunk or more on its own is passed as it is, without a copy.
-        if chunk.is_empty() && bytes.len() >= shikumi_parallel::POOL_FROM {
-            Self::pass(hashing, scanner, bytes)?;
-            return Ok(bytes.len());
+/// how many chunks a reading whose passes run ahead holds.
+const CHUNKS: usize = 3;
+
+fn pass<H: std::io::Write + Send, S: std::io::Write + Send>(
+    hashing: &mut H,
+    scanner: &mut S,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    if bytes.len() >= shikumi_parallel::POOL_FROM {
+        let (hashed, scanned) =
+            shikumi_parallel::rayon::join(|| hashing.write_all(bytes), || scanner.write_all(bytes));
+        hashed.and(scanned)
+    } else {
+        hashing.write_all(bytes)?;
+        scanner.write_all(bytes)
+    }
+}
+
+/// what a reading's own thread is told when the thread passing its chunks has stopped. why it
+/// stopped is that thread's to say, which [`Reading::finish`] gives back.
+fn stopped() -> std::io::Error {
+    std::io::Error::other("the output's passes stopped before its end")
+}
+
+impl<'scope, 'env, H, S> Reading<'scope, 'env, H, S>
+where
+    H: std::io::Write + Send + 'scope,
+    S: std::io::Write + Send + 'scope,
+{
+    fn new(
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        thread: fn() -> std::thread::Builder,
+        hashing: H,
+        scanner: S,
+    ) -> Self {
+        Self {
+            scope,
+            thread,
+            chunk: Vec::with_capacity(shikumi_parallel::POOL_FROM),
+            passes: Passes::Here(hashing, scanner),
         }
-        let taken = (shikumi_parallel::POOL_FROM - chunk.len()).min(bytes.len());
-        chunk.extend_from_slice(&bytes[..taken]);
-        if chunk.len() == shikumi_parallel::POOL_FROM {
-            Self::pass(hashing, scanner, chunk)?;
-            chunk.clear();
+    }
+
+    /// hands the full chunk to the passes' thread, started at the first one, and takes an empty
+    /// one to fill.
+    fn hand_over(&mut self) -> std::io::Result<()> {
+        match &mut self.passes {
+            Passes::Ahead(ahead) => {
+                let empty = ahead.empty()?;
+                let full = std::mem::replace(&mut self.chunk, empty);
+                ahead.filled.send(full).map_err(|_| stopped())
+            }
+            Passes::Here(..) => {
+                let (ahead, sides) = Ahead::start(self.scope, (self.thread)())?;
+                let full = std::mem::replace(
+                    &mut self.chunk,
+                    Vec::with_capacity(shikumi_parallel::POOL_FROM),
+                );
+                ahead.filled.send(full).map_err(|_| stopped())?;
+                if let Passes::Here(hashing, scanner) =
+                    std::mem::replace(&mut self.passes, Passes::Ahead(ahead))
+                {
+                    // a thread that stopped without them says why when it's joined.
+                    let _ = sides.send((hashing, scanner));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// passes the last chunk and gives back the two sides, or why a pass failed.
+    fn finish(self) -> std::io::Result<(H, S)> {
+        match self.passes {
+            Passes::Here(mut hashing, mut scanner) => {
+                pass(&mut hashing, &mut scanner, &self.chunk)?;
+                Ok((hashing, scanner))
+            }
+            Passes::Ahead(ahead) => {
+                // a thread that has stopped takes no chunk, and says why below.
+                let _ = ahead.filled.send(self.chunk);
+                drop(ahead.filled);
+                match ahead.passing.join() {
+                    Ok(passed) => passed,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+        }
+    }
+}
+
+impl<'scope, H, S> std::io::Write for Reading<'scope, '_, H, S>
+where
+    H: std::io::Write + Send + 'scope,
+    S: std::io::Write + Send + 'scope,
+{
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let taken = (shikumi_parallel::POOL_FROM - self.chunk.len()).min(bytes.len());
+        self.chunk.extend_from_slice(&bytes[..taken]);
+        if self.chunk.len() == shikumi_parallel::POOL_FROM {
+            self.hand_over()?;
         }
         Ok(taken)
     }
@@ -913,13 +1036,20 @@ impl<H: std::io::Write + Send, S: std::io::Write + Send> std::io::Write for Read
     }
 }
 
-/// streams the NAR of the output at `written` through `reading`.
+/// streams the NAR of the output at `written` through a reading into `hashing` and `scanner`.
+/// a pass that fails stops the reading, and its error is the one that comes back.
 fn read_through<H: std::io::Write + Send, S: std::io::Write + Send>(
     written: &std::path::Path,
-    mut reading: Reading<H, S>,
+    thread: fn() -> std::thread::Builder,
+    hashing: H,
+    scanner: S,
 ) -> std::io::Result<(H, S)> {
-    shikumi_derivation::dump_into(written, &mut reading)?;
-    reading.finish()
+    std::thread::scope(|scope| {
+        let mut reading = Reading::new(scope, thread, hashing, scanner);
+        let dumped = shikumi_derivation::dump_into(written, &mut reading);
+        let sides = reading.finish()?;
+        dumped.map(|()| sides)
+    })
 }
 
 /// reads the output at `written` as a NAR, a buffer at a time, without keeping it.
@@ -928,11 +1058,12 @@ fn read_output(
     own: &StorePath,
     closure: &BTreeSet<StorePath>,
 ) -> std::io::Result<Read> {
-    let reading = Reading::new(
+    let (hashing, scanner) = read_through(
+        written,
+        || std::thread::Builder::new().name("shikumi-output".to_owned()),
         Hashing::new(std::io::sink()),
         ReferenceScanner::new(closure.iter().chain([own])),
-    );
-    let (hashing, scanner) = read_through(written, reading)?;
+    )?;
     let (hash, size, _) = hashing.finish();
     Ok(Read {
         hash,
@@ -1183,6 +1314,92 @@ mod tests {
         }
     }
 
+    // the passes move to a thread of their own at the first full chunk, and chunks go round
+    // between the two threads from there, so an output of any size, one that ends on a chunk's
+    // edge included, has to read as its NAR does in one piece. a path named across the edge of
+    // two chunks is found as any other.
+    #[test]
+    fn an_output_reads_the_same_whatever_its_size() {
+        let chunk = shikumi_parallel::POOL_FROM;
+        let other = |hash: &str, name: &str| {
+            StorePath::from_base_name(&format!("{hash}mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}"))
+                .unwrap()
+        };
+        let (own, named, unnamed) = (path("own"), other("1", "named"), other("2", "unnamed"));
+        let closure = BTreeSet::from([named.clone(), unnamed]);
+        let directory = tempfile::tempdir().unwrap();
+        let written = directory.path().join("out");
+        for size in [
+            0,
+            1,
+            chunk - 1,
+            chunk,
+            chunk + 1,
+            2 * chunk,
+            5 * chunk + 12_345,
+        ] {
+            let mut contents: Vec<u8> = (0..size).map(|at| (at % 251) as u8).collect();
+            // a regular file's NAR puts 96 bytes before its contents, so this hash part lies
+            // half in the first chunk and half in the second.
+            let across = chunk - 96 - 16;
+            if let Some(place) = contents.get_mut(across..across + 32) {
+                place.copy_from_slice(named.hash_part().as_bytes());
+            }
+            std::fs::write(&written, &contents).unwrap();
+            let nar = shikumi_derivation::dump(&written).unwrap();
+            let read = read_output(&written, &own, &closure).unwrap();
+            assert_eq!(read.hash, Sha256::digest(&nar), "{size}");
+            assert_eq!(read.size, nar.len() as u64, "{size}");
+            assert_eq!(
+                read.found,
+                shikumi_derivation::scan_references(&nar, &closure),
+                "{size}"
+            );
+            assert_eq!(read.found.contains(&named), size >= across + 32, "{size}");
+        }
+    }
+
+    /// a side of a reading that takes `left` bytes and then fails.
+    struct Failing {
+        left: usize,
+    }
+
+    impl std::io::Write for Failing {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.left {
+                return Err(std::io::Error::other("the side failed"));
+            }
+            self.left -= bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // a pass that fails on its own thread leaves the thread reading the output with nowhere to
+    // send its chunks: the reading has to stop there, not wait for a chunk to come back, and
+    // what comes back is the pass's own error, whether it failed early or at the last chunk.
+    #[test]
+    fn a_pass_that_fails_stops_the_reading_with_its_error() {
+        let chunk = shikumi_parallel::POOL_FROM;
+        let directory = tempfile::tempdir().unwrap();
+        let written = directory.path().join("out");
+        std::fs::write(&written, vec![7u8; 8 * chunk]).unwrap();
+        for left in [0, chunk / 2, 2 * chunk, 8 * chunk] {
+            let failed = read_through(
+                &written,
+                std::thread::Builder::new,
+                Failing { left },
+                std::io::sink(),
+            )
+            .err()
+            .map(|error| error.to_string());
+            assert_eq!(failed.as_deref(), Some("the side failed"), "{left}");
+        }
+    }
+
     // a NAR reaches the reading in whatever pieces its writer copies a file in, and the entries
     // before a file's contents put them off any boundary, so what decides whether hashing and
     // scanning share the pool is how the reading gathers the pieces. only the last piece, shorter
@@ -1196,7 +1413,8 @@ mod tests {
         let large = 4 * shikumi_parallel::POOL_FROM + 12_345;
         std::fs::write(written.join("b"), vec![7u8; large]).unwrap();
         let (hashing, scanner) = Meeting::pair();
-        let (hashing, scanner) = read_through(&written, Reading::new(hashing, scanner)).unwrap();
+        let (hashing, scanner) =
+            read_through(&written, std::thread::Builder::new, hashing, scanner).unwrap();
         for (side, read) in [("hashing", hashing), ("scanning", scanner)] {
             assert!(
                 read.alone < shikumi_parallel::POOL_FROM,
@@ -1206,5 +1424,56 @@ mod tests {
             );
             assert!(read.met >= large - shikumi_parallel::POOL_FROM, "{side}");
         }
+    }
+
+    /// a side of a reading that keeps where each full chunk it's given starts.
+    #[derive(Default)]
+    struct Buffers(BTreeSet<usize>);
+
+    impl std::io::Write for Buffers {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() == shikumi_parallel::POOL_FROM {
+                self.0.insert(bytes.as_ptr() as usize);
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // a large output goes round the reading's chunks, none freed until it ends, so the chunks a
+    // side sees start at as many places as the reading holds chunks.
+    #[test]
+    fn a_reading_holds_its_chunks_whatever_the_output_s_size() {
+        let directory = tempfile::tempdir().unwrap();
+        let written = directory.path().join("out");
+        std::fs::write(&written, vec![7u8; 16 * shikumi_parallel::POOL_FROM]).unwrap();
+        let (seen, _) = read_through(
+            &written,
+            std::thread::Builder::new,
+            Buffers::default(),
+            std::io::sink(),
+        )
+        .unwrap();
+        assert_eq!(seen.0.len(), CHUNKS);
+    }
+
+    // a reading whose thread can't start, as under a limit on threads or processes, fails with
+    // the error starting it gave.
+    #[test]
+    fn a_reading_whose_thread_can_t_start_fails_with_its_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let written = directory.path().join("out");
+        std::fs::write(&written, vec![7u8; 2 * shikumi_parallel::POOL_FROM]).unwrap();
+        // a stack larger than any address space, so the thread can't be made.
+        let unstartable = || std::thread::Builder::new().stack_size(1 << 60);
+        let error = read_through(&written, unstartable, std::io::sink(), std::io::sink())
+            .expect_err("a reading with no thread to pass its chunks finished");
+        assert!(
+            error.raw_os_error().is_some(),
+            "the reading failed with something else than the thread's start: {error}"
+        );
     }
 }
