@@ -1,10 +1,8 @@
-//! the build trace: where a build's time went, step by step, written as JSON lines with a
-//! published schema. every build can record one, and the benchmark harness reads the same spans to
-//! fill a record's buckets, so a cost the product pays can't hide from a measurement of it.
-//!
-//! a trace is a header line, then one line per run of a step and one per unit, in the order they
-//! were recorded. times are nanoseconds on the monotonic clock, as offsets from the trace's start,
-//! so a span recorded in another process on the same machine lines up with the rest.
+//! the build trace, whose lines docs/explanation/architecture.md describes under Contracts. the
+//! benchmark harness reads the same spans to fill a record's buckets, so a cost the product pays
+//! can't hide from a measurement of it. times are nanoseconds on the monotonic clock, as offsets
+//! from the trace's start, so a span recorded in another process on the same machine lines up
+//! with the rest.
 //!
 //! [`Line`] is the contract's one definition: the schema is generated from it, and a trace is
 //! read back, and checked, through it.
@@ -26,7 +24,7 @@ contract_version!(
     /// the trace contract's version.
     TraceVersion,
     3,
-    0
+    1
 );
 
 /// where the trace's schema is tracked, from the repository's root.
@@ -115,6 +113,10 @@ pub enum Line {
     Span(Span),
     /// what happened to one unit.
     Unit(UnitLine),
+    /// what the whole build sent to the store, and what its kept incremental sessions took from
+    /// their seeds, at most once, after the units: a session is kept after its unit's line, so no
+    /// unit's line can say it.
+    Build(BuildLine),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -222,16 +224,32 @@ pub struct UnitLine {
     pub outcome: Outcome,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct BuildLine {
+    /// NAR bytes of sources sent to the store.
+    pub source_bytes_sent: u64,
+    /// NAR bytes of unit outputs sent to the store, by re-addressing or adding them.
+    pub output_bytes_sent: u64,
+    /// the work products in the kept sessions that rustc took from their seeds rather than made
+    /// again, which is what shows a seed was used, not only given; null for a build that keeps no
+    /// sessions.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub reused: Option<u64>,
+}
+
 /// the published schema of one trace line.
 pub fn line_schema() -> Schema {
     schemars::schema_for!(Line)
 }
 
 /// a trace's lines read back and checked against the rules that span lines: one header, first,
-/// and each unit's outcome at most once.
+/// each unit's outcome at most once, and the build's line at most once.
 pub fn read(text: &str) -> Result<Vec<Line>, ContractError> {
     let mut lines = Vec::new();
     let mut units = std::collections::HashSet::new();
+    let mut build = false;
     for (number, line) in text.lines().enumerate() {
         let line: Line = serde_json::from_str(line)
             .map_err(|error| ContractError::new(format!("line {}: {error}", number + 1)))?;
@@ -253,6 +271,12 @@ pub fn read(text: &str) -> Result<Vec<Line>, ContractError> {
                     "line {}: unit {} has a second outcome",
                     number + 1,
                     unit.unit.as_str()
+                )));
+            }
+            (Line::Build(_), _) if std::mem::replace(&mut build, true) => {
+                return Err(ContractError::new(format!(
+                    "line {}: a trace has one build line at most",
+                    number + 1
                 )));
             }
             _ => {}
@@ -299,6 +323,7 @@ pub struct Trace {
 struct Recorded {
     spans: Vec<(Step, Option<UnitName>, u64, u64)>,
     units: Vec<(UnitName, Outcome)>,
+    build: Option<BuildLine>,
     before_start: Option<Step>,
 }
 
@@ -329,6 +354,8 @@ pub struct Finished {
     pub header: Header,
     pub spans: Vec<Span>,
     pub units: Vec<UnitLine>,
+    /// none for a trace whose recorder had no whole build to say it of, such as an engine's own.
+    pub build: Option<BuildLine>,
 }
 
 impl Trace {
@@ -395,6 +422,11 @@ impl Trace {
         self.recorded().units.push((unit.clone(), outcome));
     }
 
+    /// records what the whole build sent and reused.
+    pub fn build(&self, build: BuildLine) {
+        self.recorded().build = Some(build);
+    }
+
     /// the trace's lines, or the first step recorded as starting before it.
     pub fn finish(self) -> Result<Finished, TraceError> {
         let recorded = self
@@ -429,12 +461,13 @@ impl Trace {
                     outcome,
                 })
                 .collect(),
+            build: recorded.build,
         })
     }
 }
 
 impl Finished {
-    /// writes the trace as JSON lines: the header, the spans, then the units.
+    /// writes the trace as JSON lines: the header, the spans, the units, then the build's line.
     pub fn write(&self, out: &mut impl io::Write) -> io::Result<()> {
         let mut line = |line: &Line| {
             serde_json::to_writer(&mut *out, line).map_err(io::Error::from)?;
@@ -446,6 +479,9 @@ impl Finished {
         }
         for unit in &self.units {
             line(&Line::Unit(unit.clone()))?;
+        }
+        if let Some(build) = self.build {
+            line(&Line::Build(build))?;
         }
         Ok(())
     }
@@ -485,6 +521,11 @@ mod tests {
             Line::Unit(UnitLine {
                 unit,
                 outcome: Outcome::Reused,
+            }),
+            Line::Build(BuildLine {
+                source_bytes_sent: 1,
+                output_bytes_sent: 2,
+                reused: Some(3),
             }),
         ]
     }
@@ -552,19 +593,37 @@ mod tests {
                 provenance: Provenance::Asserted,
             },
         );
-        let finished = trace.finish().unwrap();
-        let mut bytes = Vec::new();
-        finished.write(&mut bytes).unwrap();
-        let lines = read(std::str::from_utf8(&bytes).unwrap()).unwrap();
-        assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0], Line::Header(finished.header.clone()));
-        assert_eq!(lines[2], Line::Span(finished.spans[1].clone()));
+        let lines = |trace: Trace| {
+            let finished = trace.finish().unwrap();
+            let mut bytes = Vec::new();
+            finished.write(&mut bytes).unwrap();
+            (
+                read(std::str::from_utf8(&bytes).unwrap()).unwrap(),
+                finished,
+            )
+        };
+        let (written, finished) = lines(trace);
+        assert_eq!(written.len(), 4);
+        assert_eq!(written[0], Line::Header(finished.header.clone()));
+        assert_eq!(written[2], Line::Span(finished.spans[1].clone()));
+        // a build's line comes after its units, whatever was recorded first.
+        let trace = Trace::start();
+        let line = BuildLine {
+            source_bytes_sent: 5,
+            output_bytes_sent: 0,
+            reused: None,
+        };
+        trace.build(line);
+        trace.unit(&unit, Outcome::Reused);
+        let (written, _) = lines(trace);
+        assert_eq!(written.last(), Some(&Line::Build(line)));
     }
 
     #[test]
     fn a_trace_that_breaks_a_rule_is_refused() {
         let header =
-            r#"{"kind":"header","schema_version":{"major":3,"minor":0},"started_at_unix_ms":1}"#;
+            r#"{"kind":"header","schema_version":{"major":3,"minor":1},"started_at_unix_ms":1}"#;
+        let build = r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"reused":null}"#;
         let span = |start: u64, end: u64| {
             format!(
                 r#"{{"kind":"span","step":"compile","unit":null,"start_ns":{start},"end_ns":{end}}}"#
@@ -577,8 +636,13 @@ mod tests {
             format!("{header}\n{}", span(5, 4)),
             format!("{header}\n{unit}\n{unit}"),
             r#"{"kind":"header","schema_version":1,"started_at_unix_ms":1}"#.to_owned(),
-            r#"{"kind":"header","schema_version":{"major":3,"minor":1},"started_at_unix_ms":1}"#
+            r#"{"kind":"header","schema_version":{"major":3,"minor":2},"started_at_unix_ms":1}"#
                 .to_owned(),
+            format!("{header}\n{build}\n{build}"),
+            format!(
+                "{header}\n{}",
+                r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0}"#
+            ),
             format!(
                 "{header}\n{}",
                 r#"{"kind":"span","step":"compile","start_ns":1,"end_ns":2}"#
@@ -592,11 +656,13 @@ mod tests {
         for case in cases {
             assert!(read(&case).is_err(), "accepted {case:?}");
         }
-        assert!(read(&format!("{header}\n{}\n{unit}", span(1, 2))).is_ok());
+        assert!(read(&format!("{header}\n{}\n{unit}\n{build}", span(1, 2))).is_ok());
     }
 
     // an owned run says whether it was seeded, which no 2.x reader required, so a trace any 2.x
-    // version wrote is refused by its version rather than read with a seeded run filled in.
+    // version wrote is refused by its version rather than read with a seeded run filled in. a 3.0
+    // reader knows no build line, so a 3.0 trace is refused by its version too, rather than
+    // read as a build that sent and reused nothing.
     #[test]
     fn a_trace_an_earlier_version_wrote_is_refused() {
         let unit = |run: &str| {
@@ -604,9 +670,11 @@ mod tests {
                 r#"{{"kind":"unit","unit":"a","outcome":{{"kind":"ran","run":{run},"provenance":"asserted"}}}}"#
             )
         };
-        let trace = |minor: u32, step: &str, run: &str| {
+        let trace = |major: u32, minor: u32, step: &str, run: &str| {
             format!(
-                "{{\"kind\":\"header\",\"schema_version\":{{\"major\":2,\"minor\":{minor}}},\"started_at_unix_ms\":1}}\n\
+                "{{\"kind\":\"header\",\
+                 \"schema_version\":{{\"major\":{major},\"minor\":{minor}}},\
+                 \"started_at_unix_ms\":1}}\n\
                  {{\"kind\":\"span\",\"step\":\"{step}\",\"unit\":null,\"start_ns\":1,\"end_ns\":2}}\n{}",
                 unit(run)
             )
@@ -615,6 +683,7 @@ mod tests {
             (
                 "2.0",
                 trace(
+                    2,
                     0,
                     "connect",
                     r#"{"executor":"owned-sandbox","fused":false}"#,
@@ -623,7 +692,17 @@ mod tests {
             (
                 "2.1",
                 trace(
+                    2,
                     1,
+                    "client-configuration",
+                    r#"{"executor":"owned-sandbox","fused":false,"seeded":true}"#,
+                ),
+            ),
+            (
+                "3.0",
+                trace(
+                    3,
+                    0,
                     "client-configuration",
                     r#"{"executor":"owned-sandbox","fused":false,"seeded":true}"#,
                 ),

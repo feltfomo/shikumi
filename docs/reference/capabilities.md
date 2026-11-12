@@ -998,28 +998,38 @@ Every candidate's and every backend's speed claims are measured with the same fi
   public signature edit, and an edit to a file in the hub's crate directory that rustc never reads,
   whose rebuilt output is byte-identical. It runs with incremental compilation on and off, and builds
   the target selection it's given with the Cargo command `shikumi build` plans that selection from.
-- **The result record.** One JSON line per measured build, in a published schema at version 6.0, so
+- **The result record.** One JSON line per measured build, in a published schema at version 7.0, so
   comparing a candidate with the baseline is a join on the record's fields. Each record names the
   commit that measured it, which run of its campaign it came from and, for a candidate with build
   slots, how many; one without them is refused. A Rust build names its target selection, and rows
-  compare only within one. It carries its wall and CPU time, a bucket per kind of step the build
-  paid for, and the outcome its scenario claims: units built and skipped against the fixture's
-  model, bytes sent, and what its outputs are held to. An executor's outputs equal a reference built
-  from an empty start, unless a unit was seeded, which the record says rather than compare, since a
-  seeded output differs from an empty start's by design; Cargo's have no reference. A row whose
-  units compile incrementally says what they started from: how many were seeded, the work products
-  their sessions hold and how many of those rustc reused. Every candidate's model of an edit is the
-  same: a crate rebuilds when a file rustc read for it changed or a crate it depends on rebuilt,
-  never for a file rustc didn't read. A Rust workspace's unit is a crate, built when any of its
-  units ran, and the backend's compiles and links, or its derivations, number at least the crates
-  built. Scenarios cover the Rust fixture, the overhead fixture's per-unit overhead, latency floor
-  and cost against reach, substitution, garbage collection and path registration.
+  compare only within one. It carries its wall and CPU time, the whole machine's CPU over the same
+  window when its own counts only its process tree, so the load it ran under shows, a bucket per
+  kind of step the build paid for, and the outcome its scenario claims: units built and skipped
+  against the fixture's model, bytes sent, and what its outputs are held to. An executor's outputs
+  equal a reference built from an empty start, unless a seeded run made one of them, in the build
+  or in an earlier one it kept it from, which the record says rather than compare, since a seeded
+  output differs from an empty start's by design; Cargo's have no reference. A row whose units
+  compile incrementally says what they started from: how many were seeded, how many of its outputs
+  a seeded run made, the work products their sessions hold and how many of those rustc reused.
+  Every candidate's model of an edit is the same: a crate rebuilds when a file rustc read for it
+  changed or a crate it depends on rebuilt, never for a file rustc didn't read. A Rust workspace's
+  unit is a crate, built when any of its units ran, and the backend's compiles and links, or its
+  derivations, number at least the crates built. Scenarios cover the Rust fixture, the overhead
+  fixture's per-unit overhead, latency floor and cost against reach, substitution, garbage
+  collection and path registration.
 - **The Rust backend through the product.** `shikumi-bench backend` times `shikumi build` on
   generated workspaces with either executor, as the baseline times `cargo`, and appends a cold
   record per build. Each build's workspace is new to the store and its state directory its own, so
   every unit runs and none is seeded. Its buckets come from the command's trace, its outputs from
   its state database, and an untimed build by the other executor, with its own state, is the
   reference its outputs are checked against.
+- **The bar against Cargo.** `shikumi-bench bar` takes `shikumi build` and Cargo with incremental
+  on through every Rust scenario in the same rounds. A round generates its own workspace, from the
+  run's seed plus the round, as three committed Git repositories: one each candidate builds in
+  place, each edit stacked on the last as the baseline stacks them, and one for the reference
+  builds a row is held to. The two candidates take turns inside a scenario and no two measured
+  builds overlap. Every row carries the machine's CPU over its window, and a round's records are
+  written only once the round is measured whole.
 - **The engine's overhead.** `shikumi-bench overhead` builds the overhead fixture through the engine
   with either executor, every unit new to the store, and appends a record per build whose buckets
   come from the build's own trace, which `--traces` also writes out. With `--again` it builds the

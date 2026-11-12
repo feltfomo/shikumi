@@ -2,6 +2,7 @@
 //! record every executor measures itself with.
 
 pub mod backend;
+pub mod bar;
 pub mod baseline;
 pub mod fixture;
 pub mod measure;

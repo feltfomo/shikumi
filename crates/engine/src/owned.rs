@@ -30,7 +30,7 @@ use shikumi_derivation::{
     Hashing, ReferenceScanner, References, Sha256, SourceAddress, StoreDerivation, StoreDir,
     StorePath,
 };
-use shikumi_sandbox::{Bind, Sandbox, Slot, Spec, Watch};
+use shikumi_sandbox::{Bind, Sandbox, Slot, Spec, Watch, WatchLimit};
 use shikumi_trace::{Step, Trace, UnitName, monotonic_ns};
 use shikumi_transport::StoreTransport;
 use tokio::sync::oneshot;
@@ -158,6 +158,8 @@ pub(crate) struct Lending<'a> {
 #[derive(Debug, Default)]
 pub(crate) struct Slots {
     free: Mutex<Vec<Lent>>,
+    /// the first inotify limit a run in any of them said it ran into.
+    unwatched: std::sync::OnceLock<WatchLimit>,
 }
 
 /// a slot's sandbox and its store view, the host directory bound as the store's directory in every
@@ -219,6 +221,11 @@ impl Slots {
             .lock()
             .expect("no panic holds the slots")
             .push(lent);
+    }
+
+    /// the inotify limit a run in the build's slots ran into, if one did.
+    pub(crate) fn unwatched(&self) -> Option<WatchLimit> {
+        self.unwatched.get().copied()
     }
 }
 
@@ -681,6 +688,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         // and goes; one whose program failed is lent again.
         let ran = match ran {
             Ok(ran) => {
+                if let Some(limit) = ran.unwatched {
+                    let _ = slots.unwatched.set(limit);
+                }
                 let (from, to) = (view.clone(), written.clone());
                 let name = path.base_name().to_owned();
                 let taken = blocking(move || {

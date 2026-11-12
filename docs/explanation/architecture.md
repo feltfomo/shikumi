@@ -477,10 +477,10 @@ leaves every unit's identity as it was.
   Cargo's own resolver gives them, a package used by build scripts and by the code built twice where
   Cargo would. Doctests, which rustdoc runs, aren't units. `cargo metadata` gives the packages'
   facts and `Cargo.lock` the registry checksums. The graph is an unstable Cargo output, read at
-  version 1 and refused at any other. RUSTC_BOOTSTRAP appears in one place, the planning cargo, and
-  only when that cargo refuses `-Z` without it; no unit is ever given it. That cargo's rustc is then
-  the builder standing in for it without the variable, so the cfg Cargo resolves target-specific
-  dependencies against is the one a stable build sees.
+  version 1 and refused at any other. RUSTC_BOOTSTRAP appears in one place, the planning cargo,
+  which always gets it, and no unit is ever given it. That cargo's rustc is the builder standing in
+  for it without the variable, so the cfg Cargo resolves target-specific dependencies against is
+  the one a stable build sees. The planning cargos and the rustc probes run side by side.
 - **Sources.** A crates.io crate is a fixed-output derivation that downloads its `.crate` by its
   checksum, unpacked by a unit. Any other package is read from disk and added by content, laid out
   from the workspace's root, so a test's `CARGO_MANIFEST_DIR/../..` lands where it does in the
@@ -1151,9 +1151,9 @@ Its lifetime rules, each with a test that drives it:
 | Serialized declarations `shikumi.declarations` | JSON with a schema, `declarations.schema.json` version 1.0 | declaration layer | the checker |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 3.0 | core | benchmarks, profiling tools |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 3.1 | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 6.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 7.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement |
 
 A contract changes only through a reviewed design change, by a version bump its schema records. Seven
@@ -1162,9 +1162,11 @@ trace, owned by `shikumi-trace` with its schema in `crates/trace/schema/`; the r
 serialized declarations and the toolchain context, with their schemas in `crates/registry/schema/`;
 and the lock, with its schemas in `crates/lock/schema/`. A trace is a header line, then a line per run
 of a step, timed on the monotonic clock from the trace's start, and a line per unit saying which
-executor ran it, and whether as one process with its pair, or that it was reused. Its steps are the
-same closed set a benchmark record's buckets name, so a measurement and a trace of the same build
-agree.
+executor ran it, and whether as one process with its pair, or that it was reused. A build ends it
+with a line saying the source and output bytes it sent and, when it keeps incremental sessions, how
+many work products those took from the sessions they were seeded with, since a session is kept
+after its unit's line. Its steps are the same closed set a benchmark record's buckets name, so a
+measurement and a trace of the same build agree.
 
 The state database isn't a contract: no other program reads it. It's the core's internal state, with
 a versioned schema and migrations so a newer Shikumi opens an older database.

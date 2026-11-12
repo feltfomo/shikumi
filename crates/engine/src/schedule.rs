@@ -408,8 +408,11 @@ where
         hold,
         warnings,
         counts,
+        slots,
         ..
     } = Arc::into_inner(shared).expect("every task of the build has finished");
+    let unwatched = slots.unwatched();
+    drop(slots);
     let warnings = warnings
         .into_inner()
         .expect("no panic holds the build's warnings");
@@ -438,6 +441,7 @@ where
             snapshot: counts.snapshot.into_inner(),
         },
         reused: counts.reused.into_inner(),
+        unwatched,
         hold: Arc::into_inner(hold).expect("every task that held paths has finished"),
     })
 }

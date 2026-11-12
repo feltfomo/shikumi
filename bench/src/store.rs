@@ -26,8 +26,8 @@ use shikumi_transport::{CliStore, Endpoint, SourceNar, StoreTransport, Trust, Wo
 use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::measure::machine_cpu;
 use crate::record::{
-    Candidate, Cpu, CpuScope, Fixture, Machine, Mechanism, NixEnvironment, NixImplementation,
-    Outcome, Record, RecordParts, RunIdentity, Scenario, Transport,
+    Candidate, Cpu, Fixture, Machine, Mechanism, NixEnvironment, NixImplementation, Outcome,
+    Record, RecordParts, RunIdentity, Scenario, Transport,
 };
 use crate::steps::{self, Step};
 
@@ -315,7 +315,7 @@ pub async fn collect(
         let store_valid_paths = valid_paths(&counter).await?;
         counter.close().await.map_err(|e| e.to_string())?;
         let started_at_unix_ms = unix_ms();
-        let (user_before, system_before) = machine_cpu().map_err(|e| e.to_string())?;
+        let machine = machine_cpu().map_err(|e| e.to_string())?;
         let start_ns = monotonic_ns();
         let trace = Trace::starting_at(start_ns);
         trace.time(Step::GarbageCollection, || match collection.freeing {
@@ -323,7 +323,7 @@ pub async fn collect(
             Freeing::Delete { .. } | Freeing::DeleteOne => nix_store_delete(&dir, &named),
         })?;
         let wall_time_ns = monotonic_ns() - start_ns;
-        let (user_after, system_after) = machine_cpu().map_err(|e| e.to_string())?;
+        let machine = machine_cpu().map_err(|e| e.to_string())?.since(machine);
         let steps = steps::of(trace).map_err(|e| e.to_string())?;
 
         let store = connect(session).await?;
@@ -404,11 +404,7 @@ pub async fn collect(
             iteration,
             slots: None,
             wall_time_ns,
-            cpu: Cpu {
-                scope: CpuScope::Machine,
-                user_ns: user_after.saturating_sub(user_before),
-                system_ns: system_after.saturating_sub(system_before),
-            },
+            cpu: Cpu::Machine { machine },
             buckets: steps.buckets,
             covered_ns: steps.covered_ns,
             outcome: Outcome::Collection {

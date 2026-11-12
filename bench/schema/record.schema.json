@@ -266,19 +266,60 @@
       "pattern": "^[0-9a-f]{40}$"
     },
     "Cpu": {
+      "description": "whose CPU time a record counts over the build, with the whole machine's over the same window\nin every record, so the load the build ran under shows.",
+      "oneOf": [
+        {
+          "description": "the measured process and every child it waited for, beside the machine's.",
+          "type": "object",
+          "properties": {
+            "machine": {
+              "$ref": "#/$defs/CpuTime"
+            },
+            "process_tree": {
+              "$ref": "#/$defs/CpuTime"
+            },
+            "scope": {
+              "type": "string",
+              "const": "process-tree"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "scope",
+            "process_tree",
+            "machine"
+          ]
+        },
+        {
+          "description": "every CPU of the machine, which is the only scope that sees a daemon's work; it includes\nwhatever else ran meanwhile.",
+          "type": "object",
+          "properties": {
+            "machine": {
+              "$ref": "#/$defs/CpuTime"
+            },
+            "scope": {
+              "type": "string",
+              "const": "machine"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "scope",
+            "machine"
+          ]
+        }
+      ]
+    },
+    "CpuTime": {
+      "description": "user and system CPU time, in nanoseconds.",
       "type": "object",
       "properties": {
-        "scope": {
-          "$ref": "#/$defs/CpuScope"
-        },
         "system_ns": {
-          "description": "system CPU time over the build, in nanoseconds.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
         },
         "user_ns": {
-          "description": "user CPU time over the build, in nanoseconds.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -286,24 +327,8 @@
       },
       "additionalProperties": false,
       "required": [
-        "scope",
         "user_ns",
         "system_ns"
-      ]
-    },
-    "CpuScope": {
-      "description": "whose CPU time a record counts.",
-      "oneOf": [
-        {
-          "description": "the measured process and every child it waited for.",
-          "type": "string",
-          "const": "process-tree"
-        },
-        {
-          "description": "every CPU of the machine, which is the only scope that sees a daemon's work; it includes\nwhatever else ran meanwhile.",
-          "type": "string",
-          "const": "machine"
-        }
       ]
     },
     "Fixture": {
@@ -797,7 +822,7 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 6
+          "const": 7
         },
         "minor": {
           "const": 0
@@ -899,7 +924,7 @@
           "const": "public-signature-edit"
         },
         {
-          "description": "a build after an edit to the hub's crate directory that rustc never reads, so the rebuilt\nunit's output is byte-identical and everything downstream has to be skipped.",
+          "description": "a build after an edit to a file in the hub's crate directory that rustc never reads, so\nnothing has to compile again: whatever an executor rebuilds of the hub gives byte-identical\noutput, and everything downstream has to be skipped.",
           "type": "string",
           "const": "identical-output-edit"
         },
@@ -1098,6 +1123,11 @@
           "const": "evaluation"
         },
         {
+          "description": "asking a language backend's own tools what to build: for Rust, Cargo's metadata and unit\ngraph and rustc's host and cfg, each a process of its own.",
+          "type": "string",
+          "const": "planning"
+        },
+        {
           "description": "finding which unit sources changed: stats, reads and NAR hashing of the working tree.",
           "type": "string",
           "const": "source-scan"
@@ -1241,6 +1271,12 @@
           "format": "uint32",
           "minimum": 0
         },
+        "seeded_outputs": {
+          "description": "units whose output after the build a run that started from an earlier session made, in\nthis build or an earlier one whose output it kept. a build that runs nothing after a seeded\none still ends with that one's outputs, so it counts them too.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
         "work_products": {
           "description": "object work products in the sessions the built units finalized.",
           "type": "integer",
@@ -1251,6 +1287,7 @@
       "additionalProperties": false,
       "required": [
         "seeded",
+        "seeded_outputs",
         "work_products",
         "reused"
       ]

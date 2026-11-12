@@ -93,6 +93,44 @@
         "outcome",
         "unit"
       ]
+    },
+    {
+      "description": "what the whole build sent to the store, and what its kept incremental sessions took from\ntheir seeds, at most once, after the units: a session is kept after its unit's line, so no\nunit's line can say it.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "build"
+        },
+        "output_bytes_sent": {
+          "description": "NAR bytes of unit outputs sent to the store, by re-addressing or adding them.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reused": {
+          "description": "the work products in the kept sessions that rustc took from their seeds rather than made\nagain, which is what shows a seed was used, not only given; null for a build that keeps no\nsessions.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "source_bytes_sent": {
+          "description": "NAR bytes of sources sent to the store.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "output_bytes_sent",
+        "reused",
+        "source_bytes_sent"
+      ]
     }
   ],
   "$defs": {
@@ -250,6 +288,11 @@
           "const": "evaluation"
         },
         {
+          "description": "asking a language backend's own tools what to build: for Rust, Cargo's metadata and unit\ngraph and rustc's host and cfg, each a process of its own.",
+          "type": "string",
+          "const": "planning"
+        },
+        {
           "description": "finding which unit sources changed: stats, reads and NAR hashing of the working tree.",
           "type": "string",
           "const": "source-scan"
@@ -348,7 +391,7 @@
           "const": 3
         },
         "minor": {
-          "const": 0
+          "const": 1
         }
       },
       "additionalProperties": false,

@@ -41,6 +41,9 @@ struct Warmed {
     /// whether the program leaves a directory where its reads file goes, so reading it fails with
     /// an error other than its absence, whoever the test runs as.
     unreadable: bool,
+    /// whether the program makes a work product only when its session lacks one, and otherwise
+    /// leaves it as it was, as rustc does with a codegen unit it reuses.
+    product: bool,
 }
 
 impl Warmed {
@@ -57,6 +60,7 @@ impl Warmed {
             fits: true,
             fails: false,
             unreadable: false,
+            product: false,
         }
     }
 }
@@ -92,7 +96,15 @@ impl Plan for Warmed {
                 tag = self.tag
             )
         };
-        let script = format!("{bb} rm -f {AT}/reads; {output}; {end}");
+        let product = if self.product {
+            format!(
+                "{{ {bb} test -e {AT}/product.o || echo {tag} > {AT}/product.o; }}; ",
+                tag = self.tag
+            )
+        } else {
+            String::new()
+        };
+        let script = format!("{bb} rm -f {AT}/reads; {product}{output}; {end}");
         Ok(Action::new(
             StoreName::new("warmed".to_owned()).map_err(|e| e.to_string())?,
             Family::new("test").map_err(|e| e.to_string())?,
@@ -266,6 +278,33 @@ fn a_build_seeds_from_its_worktrees_session_and_another_from_the_snapshot() {
             seeded_with(&third),
             "first",
             "another worktree falls back to the snapshot the first build published"
+        );
+    });
+}
+
+// a seeded run's session counts as reused exactly the work products it kept from its seed, as
+// rustc keeps a codegen unit it didn't need to build again: none from an empty start, and in a
+// seeded run neither the files it wrote again nor the ones it removed.
+#[test]
+fn a_seeded_build_counts_the_work_products_it_kept_from_its_seed() {
+    let world = World::new();
+    runtime().block_on(async {
+        let engine = world.engine(Some(world.sessions("a"))).await;
+        let plan = |tag: &str| Warmed {
+            product: true,
+            ..Warmed::new(&world.store, tag, 1, true)
+        };
+        let (_, first) = world.built(&engine, plan("first")).await;
+        assert_eq!((first.seeds.own, first.reused), (0, 0));
+        let (_, second) = world.built(&engine, plan("second")).await;
+        assert_eq!(second.seeds.own, 1);
+        assert_eq!(second.reused, 1, "only the work product outlived its seed");
+        let (_, unseeded) = world
+            .built(&engine, Warmed::new(&world.store, "x", 2, true))
+            .await;
+        assert_eq!(
+            unseeded.reused, 0,
+            "a run with nothing to reuse reused nothing"
         );
     });
 }

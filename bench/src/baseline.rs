@@ -15,7 +15,7 @@ use shikumi_trace::Trace;
 use crate::fixture::rust_workspace::{Edits, RustWorkspace};
 use crate::measure::{Measurement, run_measured};
 use crate::record::{
-    Candidate, Cpu, CpuScope, Fixture, Identity, Machine, Mechanism, Outcome, Record, RecordParts,
+    Candidate, Cpu, Fixture, Identity, Machine, Mechanism, Outcome, Record, RecordParts,
     RunIdentity, Scenario, Selection, unmet,
 };
 use crate::steps::{self, Step};
@@ -111,14 +111,14 @@ const SCRUBBED_ENV: &[&str] = &[
 /// sandbox's does, is allowed. a wrapper isn't overridden with `--config`: any
 /// `build.rustc-wrapper` given there turns off Cargo's cache of `rustc -vV`, which makes every
 /// build pay probes plain Cargo doesn't.
-#[derive(Debug)]
-struct Isolation {
+#[derive(Debug, Clone)]
+pub(crate) struct Isolation {
     /// every `CARGO_PROFILE_` variable in this process's environment, read once per run.
     profile_vars: Vec<OsString>,
 }
 
 impl Isolation {
-    fn new(work_dir: &Path) -> Result<Self, BaselineError> {
+    pub(crate) fn new(work_dir: &Path) -> Result<Self, BaselineError> {
         refuse_configs(work_dir)?;
         Ok(Self {
             profile_vars: std::env::vars_os()
@@ -219,7 +219,7 @@ fn configures_build(text: &str) -> Option<String> {
 
 /// after a cold build, the incremental directory exists exactly when incremental is on: a bar
 /// row named incremental that left none wasn't.
-fn check_incremental(dir: &Path, incremental: bool) -> Result<(), BaselineError> {
+pub(crate) fn check_incremental(dir: &Path, incremental: bool) -> Result<(), BaselineError> {
     let sessions = dir.join("target/debug/incremental");
     let present = std::fs::read_dir(&sessions).is_ok_and(|mut entries| entries.next().is_some());
     if present == incremental {
@@ -319,7 +319,14 @@ pub fn run(
                     compiled,
                     expected,
                 };
-                let record = measured.record(config, &candidate, &fixture, model.graph.units)?;
+                let record = measured.record(
+                    &config.machine,
+                    &config.run,
+                    config.selection,
+                    &candidate,
+                    &fixture,
+                    model.graph.units,
+                )?;
                 sink(&record).map_err(io_error("writing a record"))?;
             }
             shikumi_tree::remove_tree(&dir)
@@ -330,21 +337,23 @@ pub fn run(
 }
 
 /// one Cargo build as it was measured and checked.
-struct Measured {
-    scenario: Scenario,
-    incremental: bool,
-    iteration: u32,
-    measurement: Measurement,
-    compiled: u32,
-    expected: u32,
+pub(crate) struct Measured {
+    pub(crate) scenario: Scenario,
+    pub(crate) incremental: bool,
+    pub(crate) iteration: u32,
+    pub(crate) measurement: Measurement,
+    pub(crate) compiled: u32,
+    pub(crate) expected: u32,
 }
 
 impl Measured {
     /// the build's record. the whole Cargo process is its one step, compiling, and the record's
     /// own rules check the count Cargo reported against the model once more.
-    fn record(
+    pub(crate) fn record(
         self,
-        config: &BaselineConfig,
+        machine: &Machine,
+        run: &RunIdentity,
+        selection: Selection,
         candidate: &Candidate,
         fixture: &Fixture,
         units: u32,
@@ -361,8 +370,8 @@ impl Measured {
             started_at_unix_ms,
             start_ns,
             wall_time_ns,
-            cpu_user_ns,
-            cpu_system_ns,
+            process_tree,
+            machine: machine_cpu,
         } = measurement;
         let trace = Trace::starting_at(start_ns);
         trace.record(Step::Compile, None, start_ns, start_ns + wall_time_ns);
@@ -370,22 +379,21 @@ impl Measured {
         let steps = steps::of(trace).map_err(|e| invalid(e.to_string()))?;
         Record::new(RecordParts {
             started_at_unix_ms,
-            machine: config.machine.clone(),
+            machine: machine.clone(),
             nix: None,
             candidate: candidate.clone(),
-            run: config.run.clone(),
+            run: run.clone(),
             transport: None,
             fixture: fixture.clone(),
             scenario,
-            selection: Some(config.selection),
+            selection: Some(selection),
             incremental: Some(incremental),
             iteration,
             slots: None,
             wall_time_ns,
-            cpu: Cpu {
-                scope: CpuScope::ProcessTree,
-                user_ns: cpu_user_ns,
-                system_ns: cpu_system_ns,
+            cpu: Cpu::ProcessTree {
+                process_tree,
+                machine: machine_cpu,
             },
             buckets: steps.buckets,
             covered_ns: steps.covered_ns,
@@ -405,7 +413,7 @@ impl Measured {
 }
 
 /// builds and returns the measurement with the number of crates Cargo reported compiling.
-fn build(
+pub(crate) fn build(
     cargo: &Path,
     dir: &Path,
     selection: Selection,
@@ -441,7 +449,11 @@ fn build(
 /// a scenario that compiled other than the fixture's dependency model predicts measured
 /// something other than its name: a no-op that rebuilt, an edit Cargo never saw, or an edit that
 /// landed in the wrong crate.
-fn check_compiled(scenario: Scenario, compiled: u32, expected: u32) -> Result<(), BaselineError> {
+pub(crate) fn check_compiled(
+    scenario: Scenario,
+    compiled: u32,
+    expected: u32,
+) -> Result<(), BaselineError> {
     if compiled == expected {
         Ok(())
     } else {
@@ -454,7 +466,7 @@ fn check_compiled(scenario: Scenario, compiled: u32, expected: u32) -> Result<()
     }
 }
 
-fn cargo_version(cargo: &Path) -> Result<Text, BaselineError> {
+pub(crate) fn cargo_version(cargo: &Path) -> Result<Text, BaselineError> {
     let output = Command::new(cargo)
         .arg("--version")
         .output()

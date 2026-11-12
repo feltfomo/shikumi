@@ -1,7 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufWriter, Write};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -51,6 +51,10 @@ enum Command {
     )]
     Backend(BackendArgs),
     #[command(
+        about = "Time `shikumi build` against Cargo with incremental on through every Rust scenario, taking turns in each round, and append one record per build"
+    )]
+    Bar(BarArgs),
+    #[command(
         about = "Print the published JSON schemas, or write each to its tracked path under a repository root"
     )]
     Schema {
@@ -62,6 +66,8 @@ enum Command {
 /// what `--output-bytes` means, where a graph is generated and where one is measured.
 const OUTPUT_BYTES: &str =
     "How long each unit's output is, cut from copies of its program; empty without it";
+
+const CARGO: &str = "The cargo program the Cargo builds run";
 
 #[derive(Debug, Subcommand)]
 enum Generate {
@@ -216,8 +222,9 @@ fn named<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
     serde_json::from_value(serde_json::Value::String(text.to_owned())).map_err(|e| e.to_string())
 }
 
+/// what every subcommand that times `shikumi build` on generated workspaces takes.
 #[derive(Debug, Args)]
-struct BackendArgs {
+struct ShikumiArgs {
     #[command(flatten)]
     run: RunArgs,
     #[command(flatten)]
@@ -229,18 +236,6 @@ struct BackendArgs {
         value_parser = named::<Selection>
     )]
     selection: Selection,
-    #[arg(
-        help = "The executor, as a trace names it",
-        long,
-        value_parser = named::<shikumi_trace::Executor>
-    )]
-    executor: shikumi_trace::Executor,
-    #[arg(
-        help = "Builds to time; each one's workspace is generated from the seed plus its number",
-        long,
-        default_value = "3"
-    )]
-    iterations: u32,
     #[arg(
         help = "Where the Nix ran, as a record names it",
         long,
@@ -268,6 +263,74 @@ struct BackendArgs {
     machine: Option<String>,
     #[arg(help = "JSON lines file the records are appended to", long)]
     out: PathBuf,
+}
+
+/// what a measurement through `shikumi build` takes from its command line.
+struct ShikumiParts {
+    /// the first round's or build's workspace, whose seed and parameters the rest follow.
+    workspace: shikumi_bench::fixture::rust_workspace::RustWorkspace,
+    shikumi: shikumi_bench::backend::Shikumi,
+    work_dir: PathBuf,
+    /// the records file.
+    out: PathBuf,
+}
+
+impl ShikumiArgs {
+    fn parts(self) -> Result<ShikumiParts, String> {
+        let name = self
+            .machine
+            .map(Text::new)
+            .transpose()
+            .map_err(|e| format!("--machine: {e}"))?;
+        let shikumi = shikumi_bench::backend::Shikumi {
+            selection: self.selection,
+            shikumi: self.shikumi,
+            toolchain: self.toolchain,
+            slots: self.slots,
+            socket: self.socket,
+            machine: measure::machine(name).map_err(|e| format!("describing this machine: {e}"))?,
+            environment: self.nix_environment,
+            run: self.run.identity()?,
+        };
+        Ok(ShikumiParts {
+            workspace: self.workspace.generate()?,
+            shikumi,
+            work_dir: self.work_dir,
+            out: self.out,
+        })
+    }
+}
+
+#[derive(Debug, Args)]
+struct BackendArgs {
+    #[command(flatten)]
+    shikumi: ShikumiArgs,
+    #[arg(
+        help = "The executor, as a trace names it",
+        long,
+        value_parser = named::<shikumi_trace::Executor>
+    )]
+    executor: shikumi_trace::Executor,
+    #[arg(
+        help = "Builds to time; each one's workspace is generated from the seed plus its number",
+        long,
+        default_value = "3"
+    )]
+    iterations: u32,
+}
+
+#[derive(Debug, Args)]
+struct BarArgs {
+    #[command(flatten)]
+    shikumi: ShikumiArgs,
+    #[arg(
+        help = "Rounds to time; each one's workspace is generated from the seed plus its number",
+        long,
+        default_value = "3"
+    )]
+    rounds: u32,
+    #[arg(help = CARGO, long, default_value = "cargo")]
+    cargo: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -396,7 +459,7 @@ struct BaselineArgs {
     out: PathBuf,
     #[arg(help = "Machine name to record instead of the host name", long)]
     machine: Option<String>,
-    #[arg(long, default_value = "cargo")]
+    #[arg(help = CARGO, long, default_value = "cargo")]
     cargo: PathBuf,
     #[arg(
         help = "Which targets Cargo builds, as a record names the selection",
@@ -464,6 +527,7 @@ fn run(command: Command) -> Result<(), String> {
         Command::Store(command) => store_command(command),
         Command::Overhead(args) => overhead(args),
         Command::Backend(args) => backend(args),
+        Command::Bar(args) => bar(args),
         Command::Schema { write } => schema(write),
     }
 }
@@ -548,43 +612,70 @@ fn measure_cell(
 }
 
 fn backend(args: BackendArgs) -> Result<(), String> {
-    let name = args
-        .machine
-        .map(Text::new)
-        .transpose()
-        .map_err(|e| format!("--machine: {e}"))?;
-    let workspace = args.workspace.generate()?;
+    let ShikumiParts {
+        workspace,
+        shikumi,
+        work_dir,
+        out,
+    } = args.shikumi.parts()?;
     let backend = shikumi_bench::backend::Backend {
         seed: workspace.seed(),
         params: workspace.params().clone(),
-        selection: args.selection,
         executor: args.executor,
         iterations: args.iterations,
-        shikumi: args.shikumi,
-        toolchain: args.toolchain,
-        slots: args.slots,
-        socket: args.socket,
-        work_dir: args.work_dir,
-        machine: measure::machine(name).map_err(|e| format!("describing this machine: {e}"))?,
-        environment: args.nix_environment,
-        run: args.run.identity()?,
+        work_dir,
+        shikumi,
     };
-    // one current-thread runtime, as the store transport is driven everywhere else.
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    appending(&out, |write| {
+        current_thread()?.block_on(shikumi_bench::backend::measure(&backend, write))
+    })
+}
+
+fn bar(args: BarArgs) -> Result<(), String> {
+    let ShikumiParts {
+        workspace,
+        shikumi,
+        work_dir,
+        out,
+    } = args.shikumi.parts()?;
+    let bar = shikumi_bench::bar::Bar {
+        seed: workspace.seed(),
+        params: workspace.params().clone(),
+        rounds: args.rounds,
+        cargo: args.cargo,
+        work_dir,
+        shikumi,
+    };
+    appending(&out, |write| {
+        current_thread()?.block_on(shikumi_bench::bar::measure(&bar, write))
+    })
+}
+
+/// one current-thread runtime, as the store transport is driven everywhere else.
+fn current_thread() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("starting the runtime: {e}"))?;
+        .map_err(|e| format!("starting the runtime: {e}"))
+}
+
+/// runs `measure` with a writer that appends each record to `out` as a line, flushed at once, so
+/// a run that stops keeps every record it made.
+fn appending(
+    out: &Path,
+    measure: impl FnOnce(&mut dyn FnMut(&Record) -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
     let file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&args.out)
-        .map_err(|e| format!("opening {}: {e}", args.out.display()))?;
+        .open(out)
+        .map_err(|e| format!("opening {}: {e}", out.display()))?;
     let mut out = BufWriter::new(file);
-    runtime.block_on(shikumi_bench::backend::measure(&backend, &mut |record| {
+    measure(&mut |record| {
         out.write_all(record.to_json_line().as_bytes())
             .and_then(|()| out.flush())
             .map_err(|e| format!("writing a record: {e}"))
-    }))
+    })
 }
 
 fn overhead(args: OverheadArgs) -> Result<(), String> {

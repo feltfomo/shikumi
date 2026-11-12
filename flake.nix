@@ -245,10 +245,11 @@
           // lib.optionalAttrs (lib.hasSuffix "-linux" system) (
             import ./nix/measure.nix {
               inherit
-                pkgs
-                bench
-                shikumi
+                rustToolchain
                 testBusybox
+                shikumi
+                bench
+                pkgs
                 ;
             }
           );

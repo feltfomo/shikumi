@@ -3,11 +3,11 @@
 
 use std::io;
 use std::process::{Command, Output};
-use std::time::Duration;
 
 use shikumi_contract::Text;
+use shikumi_trace::{monotonic_ns, unix_ms};
 
-use crate::record::Machine;
+use crate::record::{CpuTime, Machine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Measurement {
@@ -15,25 +15,25 @@ pub struct Measurement {
     /// the monotonic-clock reading the wall time starts from, which a timeline anchors on.
     pub start_ns: u64,
     pub wall_time_ns: u64,
-    pub cpu_user_ns: u64,
-    pub cpu_system_ns: u64,
+    /// the measured child's and every descendant's it waited for.
+    pub process_tree: CpuTime,
+    /// the whole machine's over the same window, from [`machine_cpu`].
+    pub machine: CpuTime,
 }
-
-use shikumi_trace::{monotonic_ns, unix_ms};
 
 /// user and system CPU time summed over every CPU of the machine, from `/proc/stat`. it's the
 /// only CPU measure that sees work a daemon does on a client's behalf, so it's what a build
 /// through the store is charged with; it includes whatever else the machine ran meanwhile.
-pub fn machine_cpu() -> io::Result<(u64, u64)> {
+pub fn machine_cpu() -> io::Result<CpuTime> {
     let stat = std::fs::read_to_string("/proc/stat")?;
     // SAFETY: sysconf only reads a configuration value.
     let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     cpu_times(&stat, u64::try_from(per_second).unwrap_or(100).max(1))
 }
 
-/// user and system nanoseconds from `/proc/stat`'s first line: user and nice are user time,
-/// system, irq and softirq system time, in ticks of `per_second`.
-fn cpu_times(stat: &str, per_second: u64) -> io::Result<(u64, u64)> {
+/// user and system time from `/proc/stat`'s first line: user and nice are user time, system, irq
+/// and softirq system time, in ticks of `per_second`.
+fn cpu_times(stat: &str, per_second: u64) -> io::Result<CpuTime> {
     let line = stat
         .lines()
         .find(|line| line.starts_with("cpu "))
@@ -45,7 +45,10 @@ fn cpu_times(stat: &str, per_second: u64) -> io::Result<(u64, u64)> {
         .collect();
     let field = |index: usize| ticks.get(index).copied().unwrap_or(0);
     let ns = |ticks: u64| ticks * (1_000_000_000 / per_second);
-    Ok((ns(field(0) + field(1)), ns(field(2) + field(5) + field(6))))
+    Ok(CpuTime {
+        user_ns: ns(field(0) + field(1)),
+        system_ns: ns(field(2) + field(5) + field(6)),
+    })
 }
 
 /// runs `command` to completion and measures it. CPU time comes from the difference in
@@ -53,28 +56,24 @@ fn cpu_times(stat: &str, per_second: u64) -> io::Result<(u64, u64)> {
 /// rustc processes under Cargo are included. the difference is only this child's while no other
 /// thread in the process reaps a child during the run, so callers measure from one thread.
 pub fn run_measured(command: &mut Command) -> io::Result<(Measurement, Output)> {
-    let before = children_rusage()?;
+    let tree = children_rusage()?;
+    let machine = machine_cpu()?;
     let started_at_unix_ms = unix_ms();
     let start_ns = monotonic_ns();
     let output = command.output()?;
     let wall_time_ns = monotonic_ns() - start_ns;
-    let after = children_rusage()?;
     let measurement = Measurement {
         started_at_unix_ms,
         start_ns,
         wall_time_ns,
-        cpu_user_ns: saturating_u64(after.user.saturating_sub(before.user).as_nanos()),
-        cpu_system_ns: saturating_u64(after.system.saturating_sub(before.system).as_nanos()),
+        process_tree: children_rusage()?.since(tree),
+        machine: machine_cpu()?.since(machine),
     };
     Ok((measurement, output))
 }
 
-struct CpuTimes {
-    user: Duration,
-    system: Duration,
-}
-
-fn children_rusage() -> io::Result<CpuTimes> {
+/// the CPU time of every child this process has waited for, and their descendants it waited for.
+fn children_rusage() -> io::Result<CpuTime> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: getrusage writes a complete rusage into the pointer it's given and reads nothing from
     // it; the buffer is zeroed, properly aligned and lives for the call.
@@ -84,18 +83,17 @@ fn children_rusage() -> io::Result<CpuTimes> {
     }
     // SAFETY: getrusage returned 0, so it initialised the struct.
     let usage = unsafe { usage.assume_init() };
-    let duration = |t: libc::timeval| {
-        Duration::from_secs(u64::try_from(t.tv_sec).unwrap_or(0))
-            + Duration::from_micros(u64::try_from(t.tv_usec).unwrap_or(0))
+    let ns = |t: libc::timeval| {
+        let seconds = u64::try_from(t.tv_sec).unwrap_or(0);
+        let micros = u64::try_from(t.tv_usec).unwrap_or(0);
+        seconds
+            .saturating_mul(1_000_000_000)
+            .saturating_add(micros * 1_000)
     };
-    Ok(CpuTimes {
-        user: duration(usage.ru_utime),
-        system: duration(usage.ru_stime),
+    Ok(CpuTime {
+        user_ns: ns(usage.ru_utime),
+        system_ns: ns(usage.ru_stime),
     })
-}
-
-fn saturating_u64(value: u128) -> u64 {
-    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 /// describes this machine. `name` overrides the host name, which is what a published result should
@@ -148,7 +146,8 @@ mod tests {
         command.args(["-c", "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"]);
         let (measurement, output) = run_measured(&mut command).unwrap();
         assert!(output.status.success());
-        assert!(measurement.cpu_user_ns + measurement.cpu_system_ns > 0);
+        let tree = measurement.process_tree;
+        assert!(tree.user_ns + tree.system_ns > 0);
         assert!(measurement.wall_time_ns > 0);
     }
 
@@ -157,9 +156,9 @@ mod tests {
     #[test]
     fn cpu_times_sum_the_user_and_system_fields() {
         let stat = "cpu  10 2 30 400 50 6 7 80 0 0\ncpu0 1 1 1 1 1 1 1 1 0 0\n";
-        let (user, system) = cpu_times(stat, 100).unwrap();
-        assert_eq!(user, 12 * 10_000_000);
-        assert_eq!(system, (30 + 6 + 7) * 10_000_000);
+        let times = cpu_times(stat, 100).unwrap();
+        assert_eq!(times.user_ns, 12 * 10_000_000);
+        assert_eq!(times.system_ns, (30 + 6 + 7) * 10_000_000);
         assert!(cpu_times("intr 1 2 3\n", 100).is_err());
     }
 }

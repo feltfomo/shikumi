@@ -5,8 +5,7 @@
 //! sets and the dev-dependency rules Cargo's own resolver applies. Cargo is asked only to plan.
 //!
 //! the graph is an unstable Cargo output, read as a contract at version 1: any other version, or a
-//! field missing, fails planning. a cargo that refuses `-Z` on its own is given RUSTC_BOOTSTRAP,
-//! and nothing else is, see [`load`].
+//! field missing, fails planning.
 
 use std::path::Path;
 
@@ -116,84 +115,63 @@ fn args(manifest: &Path, selection: Selection) -> Vec<std::ffi::OsString> {
     args
 }
 
-/// whether a planning cargo gets RUSTC_BOOTSTRAP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Bootstrap {
-    /// only if the cargo refuses `-Z` without it.
-    IfRefused,
-    /// always, as a cargo that refuses would; for the test that the cfg stays stable.
-    #[cfg(test)]
-    Always,
+/// how an error names the planning cargo's command for `selection`.
+fn command(cargo: impl std::fmt::Display, selection: Selection) -> String {
+    format!("{cargo} {} --unit-graph", selection.cargo().join(" "))
 }
 
 /// Cargo's unit graph for the workspace at `manifest`.
 ///
-/// a cargo built for the stable channel refuses `-Z` unless it's given RUSTC_BOOTSTRAP=1. that
-/// cargo then probes its rustc for the target's cfg, and a bootstrapped rustc reports cfg names a
-/// stable one doesn't, against which Cargo would pick target-specific dependencies a stable build
-/// never sees. so a bootstrapped cargo's rustc is the builder standing in for it, which runs the
-/// real rustc without the variable: the probes see the stable cfg, and the variable reaches that
-/// cargo process alone.
+/// the planning cargo always gets RUSTC_BOOTSTRAP, since a cargo released on the stable or beta
+/// channel refuses `-Z` without it, as it starts (Cargo 0.100.0 `src/workspace/features.rs`,
+/// `CliUnstable::parse`). a bootstrapped rustc reports cfg names a stable one doesn't, which
+/// would change the target-specific dependencies Cargo picks, so that cargo's rustc is the
+/// builder, which runs the real rustc without the variable.
 pub(crate) async fn load(
     toolchain: &Toolchain,
     dir: &StoreDir,
     manifest: &Path,
     selection: Selection,
-    bootstrap: Bootstrap,
 ) -> Result<UnitGraph, RustError> {
-    let run = |bootstrapped: bool| {
-        let mut command = tokio::process::Command::new(&toolchain.cargo);
-        command
-            .args(args(manifest, selection))
-            .stdin(std::process::Stdio::null())
-            .env_remove(BOOTSTRAP);
-        if bootstrapped {
-            command
-                .env(BOOTSTRAP, "1")
-                .env("RUSTC", toolchain.builder_program(dir))
-                .env(shikumi_rust_builder::AS_RUSTC, toolchain.rustc_program(dir));
-        }
-        async move {
-            command.output().await.map_err(|source| RustError::Tool {
-                tool: format!("{} test --unit-graph", toolchain.cargo.display()),
-                detail: source.to_string(),
-            })
-        }
-    };
-    let mut output = match bootstrap {
-        Bootstrap::IfRefused => run(false).await?,
-        #[cfg(test)]
-        Bootstrap::Always => run(true).await?,
-    };
-    // Cargo's words for `-Z` on a channel that doesn't allow it (Cargo 0.100.0
-    // `src/context/mod.rs`, `nightly_features_allowed`).
-    if !output.status.success()
-        && String::from_utf8_lossy(&output.stderr).contains("only accepted on the nightly channel")
-    {
-        output = run(true).await?;
-    }
-    let cargo = cargo_version(&toolchain.cargo).await;
-    if !output.status.success() {
-        return Err(RustError::Tool {
-            tool: format!("{cargo} test --unit-graph"),
-            detail: String::from_utf8_lossy(&output.stderr)
-                .trim_end()
-                .to_owned(),
-        });
-    }
-    let graph: UnitGraph =
-        serde_json::from_slice(&output.stdout).map_err(|error| RustError::Tool {
-            tool: format!("{cargo} test --unit-graph"),
-            detail: format!("its unit graph didn't read as version {VERSION}: {error}"),
+    let output = tokio::process::Command::new(&toolchain.cargo)
+        .args(args(manifest, selection))
+        .stdin(std::process::Stdio::null())
+        .env(BOOTSTRAP, "1")
+        .env("RUSTC", toolchain.builder_program(dir))
+        .env(shikumi_rust_builder::AS_RUSTC, toolchain.rustc_program(dir))
+        .output()
+        .await
+        .map_err(|source| RustError::Tool {
+            tool: command(toolchain.cargo.display(), selection),
+            detail: source.to_string(),
         })?;
+    // the version is asked only for an error to name, so a build that plans pays no process for
+    // it.
+    let failed = async |detail: String| RustError::Tool {
+        tool: command(cargo_version(&toolchain.cargo).await, selection),
+        detail,
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr)
+            .trim_end()
+            .to_owned();
+        return Err(failed(stderr).await);
+    }
+    let graph: UnitGraph = match serde_json::from_slice(&output.stdout) {
+        Ok(graph) => graph,
+        Err(error) => {
+            return Err(failed(format!(
+                "its unit graph didn't read as version {VERSION}: {error}"
+            ))
+            .await);
+        }
+    };
     if graph.version != VERSION {
-        return Err(RustError::Tool {
-            tool: format!("{cargo} test --unit-graph"),
-            detail: format!(
-                "it gave a unit graph at version {}, and only version {VERSION} is read",
-                graph.version
-            ),
-        });
+        return Err(failed(format!(
+            "it gave a unit graph at version {}, and only version {VERSION} is read",
+            graph.version
+        ))
+        .await);
     }
     Ok(graph)
 }
@@ -284,13 +262,7 @@ mod tests {
             .build()
             .unwrap();
         let planned = runtime
-            .block_on(load(
-                &toolchain,
-                &dir,
-                &manifest,
-                Selection::Tests,
-                Bootstrap::Always,
-            ))
+            .block_on(load(&toolchain, &dir, &manifest, Selection::Tests))
             .unwrap();
         assert!(
             !takes_extra(&planned),
@@ -308,5 +280,29 @@ mod tests {
             takes_extra(&control),
             "the control didn't take the dependency, so this test can't tell the cfg apart"
         );
+    }
+
+    // a plan that fails names the command it ran, which is the selection's own.
+    #[test]
+    fn a_failed_plan_names_the_selection_s_command() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = directory.path().join("Cargo.toml");
+        std::fs::write(&manifest, "not a manifest").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let toolchain = toolchain();
+        for (selection, named) in [
+            (Selection::Default, " build --unit-graph: "),
+            (Selection::Tests, " test --no-run --unit-graph: "),
+            (Selection::AllTargets, " build --all-targets --unit-graph: "),
+        ] {
+            let failed = runtime
+                .block_on(load(&toolchain, &StoreDir::default(), &manifest, selection))
+                .expect_err("a manifest that doesn't parse planned")
+                .to_string();
+            assert!(failed.contains(named), "{selection:?} failed as {failed}");
+        }
     }
 }

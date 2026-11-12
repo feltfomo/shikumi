@@ -190,6 +190,9 @@ fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Resul
     for warning in &report.warnings {
         writeln!(err, "warm state: {warning}")?;
     }
+    if let Some(limit) = report.unwatched {
+        writeln!(err, "{limit}")?;
+    }
     for variable in &report.host_variables {
         writeln!(err, "{variable}")?;
     }
@@ -198,8 +201,8 @@ fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Resul
         writeln!(
             err,
             "incremental sessions seeded: {} from the worktree's own, {} copied from it, {} from \
-             store snapshots",
-            seeds.own, seeds.own_copy, seeds.snapshot
+             store snapshots; {} work products reused from them",
+            seeds.own, seeds.own_copy, seeds.snapshot, report.reused
         )?;
     }
     let executor = match report.executor {
@@ -275,6 +278,41 @@ mod tests {
                 assert_eq!(parsed.socket, invocation.socket);
                 assert_eq!(parsed.trace, invocation.trace);
             }
+        }
+    }
+
+    // a build whose slots ran into an inotify limit says so once, naming the setting that lifts
+    // it, and a build whose slots didn't says nothing of it.
+    #[test]
+    fn a_build_at_a_watch_limit_names_the_setting_once() {
+        let report = |unwatched| Report {
+            fallback: None,
+            executor: Executor::OwnedSandbox,
+            units: 1,
+            ran: 1,
+            source_bytes: 0,
+            output_bytes: 0,
+            generation: shikumi_outputs::Generation {
+                number: 1,
+                link: PathBuf::from("/w/.shikumi/roots/generation-1"),
+            },
+            seeding: crate::Seeding::Supported,
+            warnings: Vec::new(),
+            unwatched,
+            host_variables: Vec::new(),
+            seeds: shikumi_engine::Seeds::default(),
+            reused: 0,
+            executables: Vec::new(),
+        };
+        for (unwatched, times) in [(Some(shikumi_engine::WatchLimit::Instances), 1), (None, 0)] {
+            let mut err = Vec::new();
+            say(&report(unwatched), &mut Vec::new(), &mut err).unwrap();
+            let said = String::from_utf8(err).unwrap();
+            let naming = said
+                .lines()
+                .filter(|line| line.contains("fs.inotify.max_user_instances"))
+                .count();
+            assert_eq!(naming, times, "{said}");
         }
     }
 }

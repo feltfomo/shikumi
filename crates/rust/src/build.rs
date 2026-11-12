@@ -10,7 +10,7 @@ use shikumi_derivation::StoreDir;
 use shikumi_engine::{Choice, Config, Engine, Executor, Fallback, Plan};
 use shikumi_outputs::{Generation, Generations};
 use shikumi_state::{Database, StateDir};
-use shikumi_trace::{Outcome, Step, Trace};
+use shikumi_trace::{BuildLine, Outcome, Step, Trace};
 use shikumi_transport::{ClientOptions, Endpoint, StoreTransport, WorkerStore};
 
 use crate::{RustError, Selection, Toolchain};
@@ -56,11 +56,16 @@ pub struct Report {
     pub seeding: Seeding,
     /// what went wrong with warm state, which cost speed and failed nothing.
     pub warnings: Vec<String>,
+    /// the inotify limit the owned sandbox's slots ran into, which cost speed and failed
+    /// nothing.
+    pub unwatched: Option<shikumi_engine::WatchLimit>,
     /// each variable a build script read that's set in the caller's environment and that the
     /// build didn't pass it, which the build names, once each.
     pub host_variables: Vec<crate::HostVariable>,
     /// what the units that ran were seeded from.
     pub seeds: shikumi_engine::Seeds,
+    /// how many work products the kept sessions took from their seeds rather than made again.
+    pub reused: usize,
     /// each binary and test executable, at its path in the store.
     pub executables: Vec<Built>,
 }
@@ -133,11 +138,15 @@ pub async fn build(request: Request) -> Result<Report, RustError> {
             .await
             .map_err(RustError::from)
     };
-    let asking = crate::ask(
-        &dir,
-        &request.toolchain,
-        &request.manifest,
-        request.selection,
+    let asking = trace.time_async(
+        Step::Planning,
+        None,
+        crate::ask(
+            &dir,
+            &request.toolchain,
+            &request.manifest,
+            request.selection,
+        ),
     );
     // the client's Nix configuration, which the daemon is told with every derivation build, is
     // read beside both.
@@ -188,6 +197,19 @@ pub async fn build(request: Request) -> Result<Report, RustError> {
         .count();
     let output_bytes = built.units.iter().map(|unit| unit.sent).sum();
     let outputs: Vec<_> = built.units.iter().map(|unit| unit.output.clone()).collect();
+    let seeding = if !plan.keeps_sessions() {
+        Seeding::NotSupported(Unseeded::NoFixedPaths)
+    } else if engine.executor() == Executor::Derivation {
+        Seeding::NotSupported(Unseeded::Derivations)
+    } else {
+        Seeding::Supported
+    };
+    trace.build(BuildLine {
+        source_bytes_sent: plan.source_bytes_sent(),
+        output_bytes_sent: output_bytes,
+        reused: (seeding == Seeding::Supported)
+            .then(|| u64::try_from(built.reused).unwrap_or(u64::MAX)),
+    });
     if let Some(path) = &request.trace {
         let finished = Arc::into_inner(trace)
             .expect("the engine keeps no handle on a trace once its build returns")
@@ -247,18 +269,13 @@ pub async fn build(request: Request) -> Result<Report, RustError> {
             directory: executable.directory.to_owned(),
         })
         .collect();
-    let seeding = if !plan.keeps_sessions() {
-        Seeding::NotSupported(Unseeded::NoFixedPaths)
-    } else if engine.executor() == Executor::Derivation {
-        Seeding::NotSupported(Unseeded::Derivations)
-    } else {
-        Seeding::Supported
-    };
     Ok(Report {
         seeding,
         warnings: built.warnings.clone(),
+        unwatched: built.unwatched,
         host_variables,
         seeds: built.seeds,
+        reused: built.reused,
         fallback,
         executor: engine.executor(),
         units: plan.units().len(),

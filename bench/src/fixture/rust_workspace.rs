@@ -299,7 +299,22 @@ impl RustWorkspace {
                 tree.insert(format!("{dir}/src/m{module:04}.rs"), self.module(functions));
             }
         }
+        let (path, contents) = self.notes(false);
+        tree.insert(path, contents);
         tree
+    }
+
+    /// the file in the identical-output edit's crate that rustc never reads, before the edit or
+    /// after it. it's in the base tree, so in a checkout it's tracked and the edit changes a
+    /// tracked file, as a developer's edit to a crate's notes does.
+    fn notes(&self, edited: bool) -> (String, String) {
+        let krate = &self.crates[self.target(Edit::IdenticalOutput)];
+        let contents = if edited {
+            format!("Notes on {}, which the build never reads.\n", krate.name)
+        } else {
+            format!("Notes on {}.\n", krate.name)
+        };
+        (format!("crates/{}/NOTES.md", krate.name), contents)
     }
 
     /// the one file `edit` changes, rendered with `applied` edits in it too, so edits stack in
@@ -309,10 +324,8 @@ impl RustWorkspace {
         let target = self.target(edit);
         let krate = &self.crates[target];
         if edit == Edit::IdenticalOutput {
-            return Patch {
-                path: format!("crates/{}/NOTES.md", krate.name),
-                contents: format!("Notes on {}, which the build never reads.\n", krate.name),
-            };
+            let (path, contents) = self.notes(true);
+            return Patch { path, contents };
         }
         let contents = self.lib(
             krate,
@@ -563,7 +576,7 @@ mod tests {
         let digest = |s: &str| Sha256::of(s.as_bytes()).to_string();
         assert_eq!(
             ws.render().digest().to_string(),
-            "8a30fc225ca296280317d13b99ac0fc50e575f5002caacf82d192980eb474b2a",
+            "83b9c358f87a8202451f03c1e066f5d67a6999d64b67864fb6385de16efe4bb6",
             "the base tree for seed 42 changed"
         );
         let one = ws.patch(Edit::OneFunction, Edits::default());
@@ -705,11 +718,19 @@ mod tests {
     }
 
     #[test]
-    fn the_identical_output_edit_adds_one_unread_file_to_the_hub() {
+    fn the_identical_output_edit_changes_one_unread_file_in_the_hub() {
         let ws = RustWorkspace::generate(3, small()).unwrap();
         let patch = ws.patch(Edit::IdenticalOutput, Edits::default());
         assert_eq!(patch.path, "crates/c0000/NOTES.md");
-        assert!(ws.render().get(&patch.path).is_none());
+        let base = ws.render();
+        let before = base
+            .get(&patch.path)
+            .expect("the base tree holds the notes");
+        assert_ne!(
+            before,
+            patch.contents.as_str(),
+            "the edit changes the notes"
+        );
         assert_eq!(
             patch,
             ws.patch(

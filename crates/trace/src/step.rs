@@ -43,6 +43,9 @@ steps! {
     ClientConfiguration,
     /// evaluating Nix expressions, where a build has any to evaluate.
     Evaluation,
+    /// asking a language backend's own tools what to build: for Rust, Cargo's metadata and unit
+    /// graph and rustc's host and cfg, each a process of its own.
+    Planning,
     /// finding which unit sources changed: stats, reads and NAR hashing of the working tree.
     SourceScan,
     /// adding changed unit sources to the store as content-addressed paths.

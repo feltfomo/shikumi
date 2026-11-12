@@ -31,6 +31,7 @@ use std::sync::Arc;
 use shikumi_action::ActionError;
 use shikumi_derivation::{SelfReference, StoreDir, StorePath};
 use shikumi_outputs::ReaddressError;
+pub use shikumi_sandbox::WatchLimit;
 use shikumi_sandbox::{Availability, Cause, Sandbox, SandboxError};
 use shikumi_state::{Database, StateError};
 pub use shikumi_trace::Executor;
@@ -214,6 +215,9 @@ pub struct Built<H> {
     pub reused: usize,
     /// what went wrong with warm state, which is a cache: it costs speed and never fails a build.
     pub warnings: Vec<String>,
+    /// the inotify limit the owned sandbox's slots ran into, which costs speed and never fails a
+    /// build.
+    pub unwatched: Option<WatchLimit>,
     pub hold: H,
 }
 

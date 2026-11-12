@@ -2,8 +2,10 @@
 # checks use. each is a NixOS test driver run by hand, never a check: it fills its store to millions
 # of paths and collects garbage in it, builds the overhead fixture through the engine with
 # `shikumi-bench overhead`, whose units run the busybox the flake defines for tests, or builds a
-# generated workspace with `shikumi build`. its daemon keeps NixOS's default `cores` of 0, which
-# gives a build the whole machine unless its client says otherwise.
+# generated workspace with `shikumi build`, alone or against Cargo with `shikumi-bench bar`, which
+# keeps each workspace in a Git repository of its own and runs the toolchain's own cargo. its daemon
+# keeps NixOS's default `cores` of 0, which gives a build the whole machine unless its client says
+# otherwise.
 #
 # the driver keeps its VM's state under `$XDG_RUNTIME_DIR` and shares `$XDG_RUNTIME_DIR/shared-xchg`
 # with it, which the VM sees at /tmp/shared. it runs `plan.sh` from there as the untrusted user
@@ -19,6 +21,9 @@
   # the static busybox the overhead fixture's units run, which `plan.sh` finds in
   # SHIKUMI_TEST_BUSYBOX.
   testBusybox,
+  # the toolchain `shikumi build` builds with by default, which `plan.sh` finds in
+  # SHIKUMI_RUST_TOOLCHAIN, so the bar's Cargo is the same toolchain's.
+  rustToolchain,
 }:
 let
   inherit (pkgs) lib;
@@ -34,6 +39,16 @@ let
   # the root ext4 filesystem, with no image and no overlay.
   variants = {
     "" = { };
+    # builds in cgroups of their own, which every implementation takes only with the `cgroups`
+    # experimental feature (CppNix 2.35.3 and Determinate Nix 3.24.2
+    # src/libstore/linux/build/linux-derivation-builder.cc; Lix 2.95.4 and 2.96.0
+    # lix/libstore/settings/use-cgroups.md).
+    "cgroups-" = {
+      nix.settings = {
+        use-cgroups = true;
+        extra-experimental-features = [ "cgroups" ];
+      };
+    };
     "optimise-" = {
       nix.settings.auto-optimise-store = true;
     };
@@ -91,10 +106,14 @@ let
         environment = {
           etc."shikumi/disposable-store".text = "this VM's store is collected and filled by measurements\n";
           systemPackages = [
+            pkgs.git
             shikumi
             bench
           ];
-          variables.SHIKUMI_TEST_BUSYBOX = lib.getExe' testBusybox "busybox";
+          variables = {
+            SHIKUMI_TEST_BUSYBOX = lib.getExe' testBusybox "busybox";
+            SHIKUMI_RUST_TOOLCHAIN = "${rustToolchain}";
+          };
         };
         systemd.services.shikumi-sync = {
           path = [ pkgs.coreutils ];
@@ -108,6 +127,7 @@ let
         };
         # collections run inside, and the measurement's own tools are rooted only by this.
         system.extraDependencies = [
+          rustToolchain
           testBusybox
           shikumi
           bench

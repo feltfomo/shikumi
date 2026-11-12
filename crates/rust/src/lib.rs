@@ -339,16 +339,12 @@ pub(crate) async fn ask(
     manifest: &Path,
     selection: Selection,
 ) -> Result<Asked, RustError> {
-    let host = Host::probe(dir, toolchain).await?;
-    let (metadata, graph) = tokio::try_join!(
+    // each of the three is a process of its own that needs nothing another says, so planning
+    // waits for the slowest rather than their sum.
+    let (host, metadata, graph) = tokio::try_join!(
+        Host::probe(dir, toolchain),
         metadata::load(&toolchain.cargo, manifest),
-        unit_graph::load(
-            toolchain,
-            dir,
-            manifest,
-            selection,
-            unit_graph::Bootstrap::IfRefused,
-        ),
+        unit_graph::load(toolchain, dir, manifest, selection),
     )?;
     let lock_path = metadata.workspace_root.join("Cargo.lock");
     let lock = lock::Lock::parse(

@@ -33,7 +33,7 @@ use shikumi_transport::{CliStore, Endpoint, PathInfo, StoreTransport, Trust, Wor
 use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::measure::machine_cpu;
 use crate::record::{
-    Candidate, Cpu, CpuScope, Fixture, Identity, Machine, Mechanism, NixEnvironment, Outcome,
+    Candidate, Cpu, CpuTime, Fixture, Identity, Machine, Mechanism, NixEnvironment, Outcome,
     Record, RecordParts, RunIdentity, Scenario, Transport,
 };
 use crate::steps;
@@ -364,9 +364,8 @@ impl Setup {
 struct Command {
     started_at_unix_ms: u64,
     wall_time_ns: u64,
-    /// the whole machine's user and system CPU over the same time.
-    user_ns: u64,
-    system_ns: u64,
+    /// the whole machine's CPU over the same time.
+    machine: CpuTime,
     trace: Trace,
     units: Vec<Produced>,
     infos: Vec<PathInfo>,
@@ -394,7 +393,7 @@ async fn command(
     let database = Database::open(&work.join("state.sqlite")).map_err(|e| e.to_string())?;
     let generations = Generations::new(work.join("roots"), NonZeroUsize::MIN);
     let started_at_unix_ms = unix_ms();
-    let (user_before, system_before) = machine_cpu().map_err(|e| e.to_string())?;
+    let machine = machine_cpu().map_err(|e| e.to_string())?;
     let start_ns = monotonic_ns();
     let trace = Arc::new(Trace::starting_at(start_ns));
     let store = trace
@@ -447,7 +446,7 @@ async fn command(
         .map_err(|e| format!("rooting the build: {e}"))?;
     drop(built.hold);
     let wall_time_ns = monotonic_ns() - start_ns;
-    let (user_after, system_after) = machine_cpu().map_err(|e| e.to_string())?;
+    let machine = machine_cpu().map_err(|e| e.to_string())?.since(machine);
     let trust = store.trust().await.map_err(|e| e.to_string())?;
     drop(engine);
     let produced: Vec<StorePath> = built.units.iter().map(|unit| unit.output.clone()).collect();
@@ -463,8 +462,7 @@ async fn command(
     Ok(Command {
         started_at_unix_ms,
         wall_time_ns,
-        user_ns: user_after.saturating_sub(user_before),
-        system_ns: system_after.saturating_sub(system_before),
+        machine,
         trace: Arc::try_unwrap(trace).map_err(|_| "the build kept its trace".to_owned())?,
         units: built.units,
         infos,
@@ -550,10 +548,8 @@ pub async fn measure(
                     .expect("a slot count above zero fits"),
             ),
             wall_time_ns: ran.wall_time_ns,
-            cpu: Cpu {
-                scope: CpuScope::Machine,
-                user_ns: ran.user_ns,
-                system_ns: ran.system_ns,
+            cpu: Cpu::Machine {
+                machine: ran.machine,
             },
             buckets: steps.buckets,
             covered_ns: steps.covered_ns,
@@ -626,8 +622,8 @@ pub async fn again(
             summary,
             "iteration={iteration}\twall_ns={}\tmachine_user_ns={}\tmachine_system_ns={}\tran={ran}\tunits={}\ttrace={}",
             timed.wall_time_ns,
-            timed.user_ns,
-            timed.system_ns,
+            timed.machine.user_ns,
+            timed.machine.system_ns,
             timed.units.len(),
             path.display(),
         )
