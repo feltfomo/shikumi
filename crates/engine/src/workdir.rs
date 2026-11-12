@@ -1,167 +1,170 @@
-//! the owned sandbox's part of an engine's work directory: where each run's directory, each slot's
-//! view, each running engine's lock and each jobserver lie, and the `<pid>-<n>` names that say
-//! which engine made an entry. it's the one place that layout is written and read, so the engine
-//! that makes an entry and the sweep that removes an ended engine's agree on it.
+//! the owned sandbox's part of an engine's work directory: each engine's own directory, holding its
+//! run directories, its slots' views and its jobservers, and the lock beside it that says the
+//! engine is running. [`layout`] is the one place that layout is named, so the engine that makes an
+//! entry, the sweep that removes an ended engine's, and the tests that look at them agree on it.
+//!
+//! an engine's name is its pid and a random part: a pid alone is reused by the kernel and repeated
+//! across PID namespaces, so two engines, or an engine and an ended one's leftovers, would share
+//! names. anything in the work directory outside [`layout::ENGINES`] is no engine's here.
 
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-/// an entry of one engine's: the engine's process, and the entry's number in it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Named {
-    pid: u32,
-    number: u64,
+/// the names of the work directory's entries for the owned sandbox.
+pub mod layout {
+    /// where every engine's directory and lock are, in the work directory.
+    pub const ENGINES: &str = "engines";
+    /// a lock's name is its engine's, then this.
+    pub const LOCK: &str = ".lock";
+    /// where an engine's run directories are, in its directory.
+    pub const STAGING: &str = "staging";
+    /// where an engine's slots' views are, in its directory, beside the run directories rather
+    /// than among them, so whatever walks those finds only runs.
+    pub const SLOTS: &str = "slots";
+    /// an engine's jobserver's name, in its directory, is this and its number.
+    pub const JOBSERVER: &str = "jobserver-";
 }
 
-impl Named {
-    fn mine(number: u64) -> Self {
-        Self {
-            pid: std::process::id(),
-            number,
-        }
-    }
+use layout::{ENGINES, JOBSERVER, LOCK, SLOTS, STAGING};
 
-    fn name(self) -> String {
-        format!("{}-{}", self.pid, self.number)
-    }
-
-    fn parse(name: &str) -> Option<Self> {
-        let (pid, number) = name.split_once('-')?;
-        Some(Self {
-            pid: pid.parse().ok()?,
-            number: number.parse().ok()?,
-        })
-    }
-}
-
-/// a jobserver's file name is this, then its [`Named`] name.
-const JOBSERVER: &str = "jobserver-";
-
+/// one engine's place in the work directory, held by everything that writes there.
 #[derive(Debug, Clone)]
 pub(crate) struct WorkDir {
-    root: PathBuf,
+    claim: Arc<Claim>,
+}
+
+/// an engine's directory and its lock, a shared lock on the file beside the directory, held for
+/// as long as anything of the engine's may write in the directory: the kernel drops it when the
+/// process ends, however it ends, so a later engine knows the directory is left over. when the
+/// last holder lets go, the engine ended cleanly, and both go.
+#[derive(Debug)]
+pub(crate) struct Claim {
+    dir: PathBuf,
+    lock_path: PathBuf,
+    _lock: File,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // what's left is scratch, which the next engine's sweep removes if this doesn't.
+        remove_engine(&self.dir, &self.lock_path);
+    }
+}
+
+/// where the lock of the engine named `name` is, in `engines`.
+fn lock_of(engines: &Path, name: &str) -> PathBuf {
+    engines.join(format!("{name}{LOCK}"))
+}
+
+/// removes an engine's directory and, once that's gone, its lock: a lock is made first and
+/// removed last, so a directory is never left without one.
+fn remove_engine(dir: &Path, lock: &Path) {
+    if shikumi_sandbox::remove_tree(dir).is_ok() {
+        let _ = std::fs::remove_file(lock);
+    }
 }
 
 impl WorkDir {
-    pub(crate) fn new(root: PathBuf) -> Self {
-        Self { root }
-    }
-
-    /// where each run's directory is made.
-    fn staging(&self) -> PathBuf {
-        self.root.join("staging")
-    }
-
-    /// where each slot's store view is made, beside the run directories rather than among them,
-    /// so whatever walks those finds only runs.
-    fn slots(&self) -> PathBuf {
-        self.root.join("slots")
-    }
-
-    /// where each running engine holds its lock, by its process.
-    fn owners(&self) -> PathBuf {
-        self.root.join("owners")
-    }
-
-    fn owner(&self, pid: u32) -> PathBuf {
-        self.owners().join(pid.to_string())
-    }
-
     /// this engine's run directory `number`.
     pub(crate) fn run_dir(&self, number: u64) -> PathBuf {
-        self.staging().join(Named::mine(number).name())
+        self.claim.dir.join(STAGING).join(number.to_string())
     }
 
     /// this engine's slot view `number`.
     pub(crate) fn view(&self, number: u64) -> PathBuf {
-        self.slots().join(Named::mine(number).name())
+        self.claim.dir.join(SLOTS).join(number.to_string())
     }
 
-    /// this engine's jobserver `number`, in the work directory itself.
+    /// this engine's jobserver `number`.
     pub(crate) fn jobserver(&self, number: u64) -> PathBuf {
-        let name = format!("{JOBSERVER}{}", Named::mine(number).name());
-        self.root.join(name)
+        self.claim.dir.join(format!("{JOBSERVER}{number}"))
     }
 
-    /// takes `pid`'s lock, a shared lock on its file in the owners' directory, held for the
-    /// engine's life: the kernel drops it when the process ends, however it ends, so a later
-    /// engine knows the entries named for that process are left over.
-    pub(crate) fn claim(&self, pid: u32) -> io::Result<File> {
-        std::fs::create_dir_all(self.owners())?;
-        let path = self.owner(pid);
-        loop {
-            let file = File::options().create(true).append(true).open(&path)?;
-            file.lock_shared()?;
-            // a sweep removes an ended engine's lock file while it holds that lock, so a lock
-            // taken meanwhile is on a file no other engine will find: it's taken again on the
-            // file at the path now.
-            if is_at(&file, &path)? {
-                return Ok(file);
-            }
-        }
+    /// the claim, for something that writes in the engine's directory after the engine itself may
+    /// have let go, such as a removal left to run on its own.
+    pub(crate) fn claim(&self) -> Arc<Claim> {
+        self.claim.clone()
     }
 
-    /// every entry named for an engine, by the engine's process: run directories, views and
-    /// jobservers.
-    fn entries(&self) -> Vec<(u32, PathBuf)> {
-        let mut found = Vec::new();
-        for (directory, prefix) in [
-            (self.staging(), ""),
-            (self.slots(), ""),
-            (self.root.clone(), JOBSERVER),
-        ] {
-            let Ok(entries) = std::fs::read_dir(&directory) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let named = name
-                    .to_str()
-                    .and_then(|name| name.strip_prefix(prefix))
-                    .and_then(Named::parse);
-                if let Some(named) = named {
-                    found.push((named.pid, entry.path()));
-                }
+    /// claims a directory of this engine's own in the work directory `root`, under a name no
+    /// other engine has, with its lock taken, then removes what engines that have ended left.
+    pub(crate) fn claim_in(root: &Path) -> io::Result<Self> {
+        let engines = root.join(ENGINES);
+        std::fs::create_dir_all(&engines)?;
+        let (name, lock_path, lock) = loop {
+            let name = format!("{}-{}", std::process::id(), random_part()?);
+            let lock_path = lock_of(&engines, &name);
+            let lock = File::options()
+                .create_new(true)
+                .append(true)
+                .open(&lock_path)?;
+            // a sweep can find the lock in the moment before it's taken, take it, and remove it;
+            // the name then goes, and another is made.
+            if locked(&lock, &lock_path)? {
+                break (name, lock_path, lock);
             }
+        };
+        let dir = engines.join(&name);
+        for below in [STAGING, SLOTS] {
+            std::fs::create_dir_all(dir.join(below))?;
         }
-        found
+        let work = Self {
+            claim: Arc::new(Claim {
+                dir,
+                lock_path,
+                _lock: lock,
+            }),
+        };
+        sweep(&engines, &name, |_| {});
+        Ok(work)
     }
+}
 
-    /// removes every entry named for a process whose engine has ended, but `me`: one whose lock
-    /// can be taken alone has no engine holding it. a lock is the test, not whether the pid is
-    /// alive, since a pid is reused and an engine in another pid namespace has one this process
-    /// can't see. a removal that fails leaves scratch for the next engine, nothing a build reads.
-    pub(crate) fn sweep(&self, me: u32) {
-        self.sweep_with(me, |_| {});
+/// whether `file`, the lock just made at `path`, is held shared, and is still the file there.
+fn locked(file: &File, path: &Path) -> io::Result<bool> {
+    file.lock_shared()?;
+    is_at(file, path)
+}
+
+/// a random hex part for an engine's name, from the kernel's generator.
+fn random_part() -> io::Result<String> {
+    let mut bytes = [0u8; 8];
+    std::io::Read::read_exact(&mut File::open("/dev/urandom")?, &mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// removes the directory and lock of every engine in `engines` but `mine` that has ended: one
+/// whose lock can be taken alone has no engine holding it. a lock is the test, never a pid, which
+/// is reused and means nothing across PID namespaces. a directory whose removal fails keeps its
+/// lock file for the next sweep. a directory with no lock file beside it stays: an engine makes its
+/// lock first and removes it last, so only something outside Shikumi, such as a cleaner of old
+/// files, removed it, and its engine may well be running. `between` is called with each ended
+/// engine's name once it's found ended and before its directory goes.
+fn sweep(engines: &Path, mine: &str, mut between: impl FnMut(&str)) {
+    let Ok(entries) = std::fs::read_dir(engines) else {
+        return;
+    };
+    let mut names = std::collections::BTreeSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        names.insert(name.strip_suffix(LOCK).unwrap_or(name).to_owned());
     }
-
-    /// [`WorkDir::sweep`], calling `between` with each ended engine's pid once it's found ended
-    /// and before its entries go.
-    fn sweep_with(&self, me: u32, mut between: impl FnMut(u32)) {
-        let mut by_engine: std::collections::BTreeMap<u32, Vec<PathBuf>> = Default::default();
-        for (pid, path) in self.entries() {
-            if pid != me {
-                by_engine.entry(pid).or_default().push(path);
-            }
-        }
-        for (pid, entries) in by_engine {
-            // the ended engine's lock is taken, and made if it's gone, and held until its entries
-            // and its file are: an engine starting under the same pid meanwhile waits for it, and
-            // then finds its lock on a file that's gone, see [`WorkDir::claim`].
-            let lock = self.owner(pid);
-            let held = File::options().create(true).append(true).open(&lock);
-            let Ok(held) = held.and_then(|file| file.try_lock().map(|()| file).map_err(Into::into))
-            else {
-                continue;
-            };
-            between(pid);
-            for entry in entries {
-                let _ = shikumi_sandbox::remove_tree(&entry);
-            }
-            let _ = std::fs::remove_file(&lock);
-            drop(held);
-        }
+    names.remove(mine);
+    for name in names {
+        let lock_path = lock_of(engines, &name);
+        let lock = File::options().append(true).open(&lock_path);
+        let Ok(lock) = lock.and_then(|file| file.try_lock().map(|()| file).map_err(Into::into))
+        else {
+            continue;
+        };
+        between(&name);
+        remove_engine(&engines.join(&name), &lock_path);
+        drop(lock);
     }
 }
 
@@ -180,74 +183,54 @@ fn is_at(file: &File, path: &Path) -> io::Result<bool> {
 mod tests {
     use super::*;
 
-    // an entry's name is written and read in one place, and a name that isn't an engine's is
-    // nobody's.
+    // a sweep can take a new engine's lock in the moment between the engine making it and taking
+    // it, and remove it: the engine has to notice and claim another name, so no later sweep can
+    // remove its directory while it runs.
     #[test]
-    fn an_entry_s_name_reads_back_as_written() {
-        let named = Named {
-            pid: 4_194_304,
-            number: u64::MAX,
-        };
-        assert_eq!(Named::parse(&named.name()), Some(named));
-        for other in ["4194304", "x-1", "1-x", "-1", "1-", "jobserver-1-2"] {
-            assert_eq!(Named::parse(other), None, "{other}");
-        }
-    }
-
-    // a pid an ended engine had is reused by a new engine while a sweep removes the ended one's
-    // entries: the new engine's lock and entries have to come through, and a third engine has to
-    // see the new one as running. the new engine starts at the one moment it can hurt, between
-    // the sweep finding the pid ended and the sweep taking its entries.
-    #[test]
-    fn a_new_engine_under_an_ended_one_s_pid_survives_the_sweep() {
+    fn a_lock_a_sweep_took_first_is_made_again() {
         let directory = tempfile::tempdir().unwrap();
-        let work = WorkDir::new(directory.path().join("work"));
-        let reused = 4_999_998;
-        let left = work.staging().join(
-            Named {
-                pid: reused,
-                number: 0,
-            }
-            .name(),
-        );
-        std::fs::create_dir_all(&left).unwrap();
-        let new_entry = work.staging().join(
-            Named {
-                pid: reused,
-                number: 7,
-            }
-            .name(),
-        );
-        let (started, claimed) = std::sync::mpsc::channel();
-        let mut new_engine = None;
-        // the sweeping engine claims its own pid first, as every engine does.
-        let _sweeper = work.claim(1).unwrap();
-        work.sweep_with(1, |pid| {
-            assert_eq!(pid, reused);
-            let (work, new_entry, started) = (work.clone(), new_entry.clone(), started.clone());
-            new_engine = Some(std::thread::spawn(move || {
-                let lock = work.claim(reused).unwrap();
-                std::fs::create_dir_all(&new_entry).unwrap();
-                let _ = started.send(());
-                lock
-            }));
-            // a new engine that isn't held back has claimed its pid and made its entry by now; one
-            // that is waits for the sweep, which goes on.
-            let _ = claimed.recv_timeout(std::time::Duration::from_millis(500));
+        let engines = directory.path().join(ENGINES);
+        std::fs::create_dir_all(&engines).unwrap();
+        let racing = lock_of(&engines, "racer");
+        let made = File::options()
+            .create_new(true)
+            .append(true)
+            .open(&racing)
+            .unwrap();
+        let mut taking = None;
+        sweep(&engines, "sweeper", |name| {
+            assert_eq!(name, "racer");
+            let (racing, made) = (racing.clone(), made.try_clone().unwrap());
+            // the new engine takes its lock now, and waits for the sweep to let go of it.
+            taking = Some(std::thread::spawn(move || locked(&made, &racing).unwrap()));
+            std::thread::sleep(std::time::Duration::from_millis(200));
         });
-        let lock = new_engine
-            .expect("the sweep found the ended engine")
+        let held_where_found = taking
+            .expect("the sweep found the unheld lock")
             .join()
             .unwrap();
-        assert!(!left.exists(), "the ended engine's entry stayed");
         assert!(
-            is_at(&lock, &work.owner(reused)).unwrap(),
-            "the new engine holds a lock no later engine can see"
+            !held_where_found,
+            "the engine took a lock the sweep had removed, and would go on without one"
         );
-        work.sweep(2);
-        assert!(
-            new_entry.exists(),
-            "a later sweep took the running engine's entry"
+    }
+
+    // an engine's directory goes when everything holding its claim has let go, and its lock with
+    // it, so a work directory doesn't keep one per engine that ever ran.
+    #[test]
+    fn a_claim_let_go_takes_its_directory_and_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let work = WorkDir::claim_in(directory.path()).unwrap();
+        std::fs::create_dir_all(work.run_dir(0).join("out")).unwrap();
+        let held = work.claim();
+        drop(work);
+        let engines = directory.path().join(ENGINES);
+        assert_eq!(
+            std::fs::read_dir(&engines).unwrap().count(),
+            2,
+            "the engine's directory went while something still held its claim"
         );
+        drop(held);
+        assert_eq!(std::fs::read_dir(&engines).unwrap().count(), 0);
     }
 }

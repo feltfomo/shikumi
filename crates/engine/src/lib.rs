@@ -40,6 +40,7 @@ use tokio::sync::Semaphore;
 
 pub use plan::{Pair, Plan, Unit, Warm};
 pub use shikumi_state::Confirmation;
+pub use workdir::layout;
 
 use crate::closure::Closures;
 use crate::owned::Owned;
@@ -306,14 +307,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
                         // the sweep of ended engines' leftovers is blocking file work.
                         let made = {
                             let into = work.clone();
-                            tokio::task::spawn_blocking(move || {
-                                Owned::new(sandbox, into, warm, available)
-                            })
-                            .await
-                            .map_err(|error| EngineError::Io {
-                                path: work.clone(),
-                                source: std::io::Error::other(error),
-                            })?
+                            blocking(move || Owned::new(sandbox, into, warm, available)).await
                         };
                         let owned =
                             made.map_err(|source| EngineError::Io { path: work, source })?;
@@ -405,5 +399,15 @@ pub async fn interruptible<F: Future>(work: F) -> Result<F::Output, Interrupted>
     tokio::select! {
         output = work => Ok(output),
         () = interrupted => Err(Interrupted),
+    }
+}
+
+/// runs blocking work on the runtime's blocking pool, off its workers, and gives back what it
+/// returns. a panic there is a bug in Shikumi, so it goes on as a panic of the task awaiting it,
+/// as one in that task would.
+pub(crate) async fn blocking<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> R {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(done) => done,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
     }
 }

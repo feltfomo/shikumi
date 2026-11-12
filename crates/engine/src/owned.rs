@@ -7,13 +7,14 @@
 //! store directory a program sees is the slot's view, a host directory of the slot's own, with
 //! only the closure of the unit's declared inputs bound into it, read-only, changed between runs by
 //! the difference. the program writes its output there at the path the action's derivation would
-//! give it, as a file or a directory, as it would under the daemon, and the output is moved out
+//! give it, as a file or a directory, as it would under the daemon, and the output is taken out
 //! into a run directory of its own once the program exits; the slot empties the view of anything
 //! else before its next run.
 //!
 //! until the build's adder has added an output, a dependent binds it from the directory it was
 //! written in, at the content-addressed path it's being added under. [`Staging`] owns those
-//! directories; when each goes is in docs/explanation/architecture.md, under Execution.
+//! directories. when a view and a run directory go is in docs/explanation/architecture.md, under
+//! Execution.
 //!
 //! it also runs a fused pair's codegen unit with a [`Release`], and keeps the engine's jobserver.
 
@@ -35,8 +36,8 @@ use tokio::sync::oneshot;
 
 use crate::jobserver::{self, Jobserver};
 use crate::warm::{WarmDir, WarmStore};
-use crate::workdir::WorkDir;
-use crate::{Core, EngineError};
+use crate::workdir::{Claim, WorkDir};
+use crate::{Core, EngineError, blocking};
 
 /// the device nodes a builder gets.
 const DEVICES: [&str; 5] = ["null", "zero", "full", "random", "urandom"];
@@ -56,8 +57,6 @@ pub(crate) struct Owned {
     tokens: usize,
     /// the pool everything running on the engine shares, while anything does.
     pool: Mutex<Weak<Jobserver>>,
-    /// this engine's lock in its work directory, held for its life; see [`WorkDir::claim`].
-    _alive: std::fs::File,
 }
 
 /// one unit as the owned sandbox runs it.
@@ -121,11 +120,8 @@ impl Owned {
         warm: WarmStore,
         tokens: usize,
     ) -> std::io::Result<Self> {
-        let work = WorkDir::new(work);
-        let alive = work.claim(std::process::id())?;
-        work.sweep(std::process::id());
+        let work = WorkDir::claim_in(&work)?;
         Ok(Self {
-            _alive: alive,
             sandbox,
             work,
             warm,
@@ -166,16 +162,36 @@ pub(crate) struct Slots {
 }
 
 /// a slot's sandbox and its store view, the host directory bound as the store's directory in every
-/// run it makes, which goes with it.
+/// run it makes, which goes with it, and the engine's claim on its work directory, held until the
+/// view is gone.
 #[derive(Debug)]
 pub(crate) struct Lent {
-    slot: Slot,
+    /// only ever taken by the drop.
+    slot: Option<Slot>,
     view: PathBuf,
+    claim: Arc<Claim>,
+}
+
+impl Lent {
+    fn slot(&mut self) -> &mut Slot {
+        self.slot
+            .as_mut()
+            .expect("a lent slot is held until it's dropped")
+    }
 }
 
 impl Drop for Lent {
     fn drop(&mut self) {
-        remove_detached(vec![self.view.clone()]);
+        // the view goes only once the slot's processes have: a program still running writes it,
+        // which would keep its removal from finishing, or would write into it as it goes.
+        let (slot, view, claim) = (self.slot.take(), self.view.clone(), self.claim.clone());
+        shikumi_sandbox::after_drop(move || {
+            if let Some(slot) = slot {
+                slot.end();
+            }
+            let _ = shikumi_sandbox::remove_tree(&view);
+            drop(claim);
+        });
     }
 }
 
@@ -193,8 +209,9 @@ impl Slots {
                 source,
             })?;
         Ok(Lent {
-            slot: owned.sandbox.slot(vec![PathBuf::from(store)]),
+            slot: Some(owned.sandbox.slot(vec![PathBuf::from(store)])),
             view,
+            claim: owned.work.claim(),
         })
     }
 
@@ -214,6 +231,9 @@ impl Slots {
 #[derive(Debug, Default)]
 pub(crate) struct Staging {
     state: Mutex<StagingState>,
+    /// the claim on the work directory the run directories are in, held by their removal when
+    /// the staging is dropped, so the engine's directory goes after them.
+    claim: Option<Arc<Claim>>,
 }
 
 #[derive(Debug, Default)]
@@ -262,6 +282,14 @@ pub(crate) struct Lease {
 }
 
 impl Staging {
+    /// the run directories of a build on `owned`, or of one that runs nothing in the owned sandbox.
+    pub(crate) fn new(owned: Option<&Owned>) -> Self {
+        Self {
+            state: Mutex::default(),
+            claim: owned.map(|owned| owned.work.claim()),
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, StagingState> {
         self.state.lock().expect("no panic holds the staging")
     }
@@ -418,22 +446,13 @@ impl Drop for Staging {
         let state = self.state.get_mut().expect("no panic holds the staging");
         let dirs: Vec<PathBuf> = state.runs.drain().map(|(_, run)| run.dir).collect();
         // only a build that failed or was dropped leaves directories behind.
-        remove_detached(dirs);
-    }
-}
-
-/// removes scratch directories that something dropped still owned, where nothing is left to await
-/// the removal: it's blocking I/O, so it goes to the blocking pool and runs to its end on its own,
-/// and with no runtime left, as at exit, it runs here. every path that finishes normally removes
-/// its directories with [`retire`] instead, which its caller awaits.
-pub(crate) fn remove_detached(dirs: Vec<PathBuf>) {
-    if dirs.is_empty() {
-        return;
-    }
-    let remove = move || remove_dirs(&dirs);
-    match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => drop(runtime.spawn_blocking(remove)),
-        Err(_) => remove(),
+        if !dirs.is_empty() {
+            let claim = self.claim.take();
+            shikumi_sandbox::after_drop(move || {
+                remove_dirs(&dirs);
+                drop(claim);
+            });
+        }
     }
 }
 
@@ -445,11 +464,11 @@ fn remove_dirs(dirs: &[PathBuf]) {
     }
 }
 
-/// removes directories on the blocking pool, off the runtime's workers.
+/// removes directories on the blocking pool, off the runtime's workers: every path that finishes
+/// normally awaits its removals this way, and only a drop leaves them to run on their own.
 pub(crate) async fn retire(dirs: Vec<PathBuf>) {
     if !dirs.is_empty() {
-        // a removal that panicked leaves scratch behind and nothing else.
-        let _ = tokio::task::spawn_blocking(move || remove_dirs(&dirs)).await;
+        blocking(move || remove_dirs(&dirs)).await;
     }
 }
 
@@ -473,29 +492,38 @@ impl Owned {
         Ok(pool)
     }
 
-    /// copies `files` out of a running unit's output at `written` into a new run directory, for
-    /// its metadata unit. the process goes on while the copy runs; what keeps the copy whole is the
-    /// program's promise, a pair's, never to write the files again once it has said its line,
-    /// which the Rust builder keeps (its `copy_outputs`).
+    /// copies `files` out of a running unit's output, `output` in the slot's `view`, into a new
+    /// run directory, for its metadata unit. the process goes on while the copy runs; what keeps
+    /// the copy whole is the program's promise, a pair's, never to write the files again once it
+    /// has said its line, which the Rust builder keeps (its `copy_outputs`). the program can still
+    /// change the output under the copy, so it's copied without following a link on the way, and
+    /// a file that isn't a regular file is refused: the metadata unit gets nothing its inputs
+    /// don't give it.
     async fn hand(
         &self,
         staging: &Staging,
-        written: &std::path::Path,
+        (view, output): (&std::path::Path, &str),
         files: &[String],
     ) -> Handoff {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         let dir = self.work.run_dir(number);
         staging.begin(number, dir.clone());
         for file in files {
-            let (from, to) = (written.join(file), dir.join(RELEASED).join(file));
-            let copied = async {
+            let relative = std::path::Path::new(output).join(file);
+            let to = dir.join(RELEASED).join(file);
+            let from = view.to_owned();
+            let copied = blocking(move || {
                 let parent = to.parent().expect("a released file is under its directory");
-                tokio::fs::create_dir_all(parent).await?;
-                tokio::fs::copy(&from, &to).await
-            };
-            if let Err(error) = copied.await {
+                std::fs::create_dir_all(parent)?;
+                shikumi_sandbox::copy_out(&from, &relative, &to)
+            })
+            .await;
+            if let Err(error) = copied {
                 retire(staging.abandon(number)).await;
-                return Handoff::Failed(format!("copying {}: {error}", from.display()));
+                return Handoff::Failed(format!(
+                    "copying {}: {error}",
+                    view.join(output).join(file).display()
+                ));
             }
         }
         Handoff::Released { number, dir }
@@ -596,24 +624,23 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             uid: builder::UID,
             gid: builder::GID,
         };
-        // where the program writes its output, the derivation's output path in the slot's view, and
         // where it's kept once the program has exited.
-        let writing = lent.view.join(path.base_name());
         let written = run_dir.join(path.base_name());
         // the program holds a token for as long as it runs, as each of its extra threads does.
         let token = jobserver.take().await.map_err(|source| EngineError::Io {
             path: jobserver.path().to_owned(),
             source,
         })?;
+        let view = lent.view.clone();
         let ran = match release {
-            None => lent.slot.run(spec, None).await,
+            None => lent.slot().run(spec, None).await,
             Some(Release { line, files, to }) => {
                 let (seen, said) = oneshot::channel();
                 let watch = Watch {
                     line: line.into_bytes(),
                     seen,
                 };
-                let from = &writing;
+                let from = (view.as_path(), path.base_name());
                 let handing = async move {
                     // a program that ends without its line drops the watch; the release is kept
                     // to say why, once the run's end says it.
@@ -624,7 +651,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                         Some(to)
                     }
                 };
-                let (ran, unsent) = tokio::join!(lent.slot.run(spec, Some(watch)), handing);
+                let (ran, unsent) = tokio::join!(lent.slot().run(spec, Some(watch)), handing);
                 if let Some(to) = unsent {
                     let why = match &ran {
                         Ok(ran) if ran.exit.success() => {
@@ -647,20 +674,27 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         // a slot whose run couldn't set up, or ended any other way than its program's, has ended,
         // and goes; one whose program failed is lent again.
         let ran = match ran {
-            Ok(ran) => match tokio::fs::rename(&writing, &written).await {
-                Ok(()) => {
-                    slots.give_back(lent);
-                    Ok(ran)
+            Ok(ran) => {
+                let (from, to) = (view.clone(), written.clone());
+                let name = path.base_name().to_owned();
+                let taken = blocking(move || {
+                    shikumi_sandbox::take_out(&from, std::ffi::OsStr::new(&name), &to)
+                })
+                .await;
+                // a program that wrote no output fails when its output is read, as its own.
+                match taken {
+                    Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+                        Err(EngineError::Io {
+                            path: view.join(path.base_name()),
+                            source,
+                        })
+                    }
+                    _ => {
+                        slots.give_back(lent);
+                        Ok(ran)
+                    }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    slots.give_back(lent);
-                    Ok(ran)
-                }
-                Err(source) => Err(EngineError::Io {
-                    path: writing,
-                    source,
-                }),
-            },
+            }
             Err(error) => Err(error.into()),
         };
         retire(staging.release(lease)).await;
@@ -775,7 +809,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         let addressed = {
             // the closure is shared, not copied: a unit's reaches thousands of paths.
             let (dir, named, closure) = (self.dir.clone(), unit.clone(), Arc::clone(closure));
-            tokio::task::spawn_blocking(move || {
+            blocking(move || {
                 let read =
                     read_output(&written, &path, &closure).map_err(|error| EngineError::Unit {
                         unit: named.to_string(),
@@ -788,10 +822,6 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 address(&dir, &named, read, path, written)
             })
             .await
-            .map_err(|error| EngineError::Unit {
-                unit: unit.to_string(),
-                detail: format!("reading its output: {error}"),
-            })?
         };
         trace.record(Step::OutputAdd, Some(unit), start, monotonic_ns());
         let staged = addressed?;
@@ -985,6 +1015,120 @@ mod tests {
         assert_eq!(sources.get(&a), Some(&PathBuf::from("/run/0/a")));
         assert!(staging.release(lease).is_empty());
         assert_eq!(staging.release(reading), vec![PathBuf::from("/run/0")]);
+    }
+
+    /// what [`survivor_probe`] does, when the test below runs this test binary as a slot's program:
+    /// where it is, so it can exec itself again.
+    const PROBE: &str = "SHIKUMI_ENGINE_SURVIVOR";
+
+    // a slot's view goes when the slot does, and a program still writing it would leave it behind,
+    // or have it removed from under it: the view goes only once nothing of the slot's runs is left.
+    // the program here clears the death signal it was started with and writes its view until it's
+    // killed, so nothing ends it but its slot's end.
+    #[test]
+    fn a_slot_s_view_goes_only_once_its_programs_have() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, view) = (directory.path().join("root"), directory.path().join("view"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&view).unwrap();
+        let marker = format!("shikumi-engine-survivor-{}", std::process::id());
+        let exe = std::env::current_exe().unwrap();
+        let exe_dir = exe.parent().unwrap().to_owned();
+        let bind = |source: &std::path::Path, target: &str, writable| Bind {
+            source: source.to_owned(),
+            target: PathBuf::from(target),
+            writable,
+        };
+        let spec = Spec {
+            program: exe.clone(),
+            arg0: OsString::from("survivor"),
+            args: shikumi_testing::only_ignored("owned::tests::survivor_probe")
+                .iter()
+                .map(OsString::from)
+                .collect(),
+            env: vec![
+                (OsString::from(PROBE), exe.clone().into_os_string()),
+                (
+                    OsString::from(shikumi_testing::MARKER),
+                    OsString::from(&marker),
+                ),
+            ],
+            binds: vec![
+                bind(std::path::Path::new("/nix/store"), "/nix/store", false),
+                Bind {
+                    source: exe_dir.clone(),
+                    target: exe_dir,
+                    writable: false,
+                },
+                bind(&view, "/view", true),
+                bind(std::path::Path::new("/dev/null"), "/dev/null", true),
+            ],
+            files: Vec::new(),
+            dirs: vec![PathBuf::from("/build")],
+            cwd: PathBuf::from("/build"),
+            hostname: "localhost".to_owned(),
+            uid: 1000,
+            gid: 100,
+        };
+        let work = WorkDir::claim_in(&directory.path().join("work")).unwrap();
+        let lent = Lent {
+            slot: Some(Sandbox::new(root).slot(vec![PathBuf::from("/view")])),
+            view: view.clone(),
+            claim: work.claim(),
+        };
+        let ready = view.join("ready");
+        shikumi_testing::runtime().block_on(async {
+            {
+                let run = async move {
+                    let mut lent = lent;
+                    lent.slot().run(spec, None).await
+                };
+                tokio::pin!(run);
+                let started = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    shikumi_testing::while_running(run, || ready.exists()),
+                )
+                .await;
+                assert!(started.is_ok(), "the probe never started writing its view");
+            }
+        });
+        // the run and its slot are dropped; the view goes on the blocking pool, which the
+        // runtime's end waited for.
+        let ended = shikumi_testing::within(std::time::Duration::from_secs(10), || {
+            !view.exists() && shikumi_testing::running(&marker).is_empty()
+        });
+        let left = shikumi_testing::running(&marker);
+        for pid in &left {
+            // SAFETY: kill sends a signal; the pid is a process this test's slot started.
+            unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
+        }
+        let stayed = view.exists();
+        if stayed {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let _ = shikumi_sandbox::remove_tree(&view);
+        }
+        assert!(
+            ended,
+            "the slot's view or its programs outlived it: view stayed {stayed}, processes {left:?}"
+        );
+    }
+
+    /// a program that outlives its slot if it can: it execs itself so the thread it runs on, which
+    /// has no death signal, is its process's own, then writes its view until it's killed.
+    #[test]
+    #[ignore = "run by a_slot_s_view_goes_only_once_its_programs_have inside a slot"]
+    fn survivor_probe() {
+        let Some(exe) = std::env::var_os(PROBE) else {
+            return;
+        };
+        shikumi_testing::exec_again(&exe);
+        std::fs::write("/view/ready", "").unwrap();
+        let mut written = 0u64;
+        loop {
+            let _ = std::fs::create_dir_all(format!("/view/alive-{}/below", written % 64));
+            written += 1;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// one side of a reading. each piece large enough for the pool waits for the other side to

@@ -369,7 +369,7 @@ where
         dependents: graph.dependents.iter().map(Vec::len).collect(),
         trace: trace.clone(),
         hold,
-        staging: Staging::default(),
+        staging: Staging::new(core.owned.as_ref()),
         slots: crate::owned::Slots::default(),
         room: Arc::new(Semaphore::new(core.queued as usize)),
         jobserver,
@@ -987,7 +987,7 @@ where
                         running.env.clone(),
                     );
                     let (staged, dir) = (self.staging.located(&inputs), core.dir.clone());
-                    tokio::task::spawn_blocking(move || {
+                    crate::blocking(move || {
                         let on_disk = |path: &StorePath| {
                             staged
                                 .get(path)
@@ -997,7 +997,6 @@ where
                         plan.warm(unit, &inputs, &action, &env, &on_disk)
                     })
                     .await
-                    .expect("a backend saying what a unit keeps warm doesn't panic")
                 };
                 let warm = match wanted {
                     Some(warm) => {
@@ -1223,12 +1222,11 @@ where
     ) -> Option<(Sha256, String)> {
         let (on_disk, key) = (on_disk?, made.key?);
         let (plan, action, unit) = (self.plan.clone(), made.action.clone(), made.unit);
-        tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             plan.source_reads_of(unit, &action, &on_disk, &references)
                 .map(|reads| (key, reads))
         })
         .await
-        .expect("a backend saying what a run read doesn't panic")
     }
 
     /// sends an owned output to the adder once the build's room has space for it, and returns

@@ -41,7 +41,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
 
 use crate::plan::{Plan, Warm};
-use crate::{Core, EngineError};
+use crate::{Core, EngineError, blocking};
 
 /// in a kept session's directory, the session itself.
 const SESSION: &str = "session";
@@ -225,10 +225,7 @@ impl Drop for Leftovers {
                 let _ = finish_run(sessions.as_deref(), &run, owner);
             }
         };
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(give)),
-            Err(_) => give(),
-        }
+        shikumi_sandbox::after_drop(give);
     }
 }
 
@@ -349,13 +346,6 @@ impl<P, H> Context<'_, P, H> {
             .expect("no panic holds the build's warnings")
             .push(format!("{}: {warning}", self.unit));
     }
-}
-
-/// a blocking closure's result, on the blocking pool.
-async fn blocking<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> R {
-    tokio::task::spawn_blocking(work)
-        .await
-        .expect("warm state's file work doesn't panic")
 }
 
 /// removes a directory that may already be gone.

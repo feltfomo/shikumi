@@ -822,18 +822,30 @@ action index keys on.
   run in its slot. On Linux each run gets its own user, PID, network, IPC and UTS namespaces and a
   session keyring of its own, and the program has no capability over its slot's namespaces. Its
   store view holds exactly its declared closure, every mount below each input included, bound
-  read-only, and listing the store shows only that closure. Its `/build` is a fresh tmpfs, the
+  read-only, an input that's a link shown as that link, and listing the store shows only that
+  closure. Its `/build` is a fresh tmpfs, the
   slot's root is read-only to it, and what it left in the store view beside its output, the view's
-  mode, times, attributes and flags included, is put back before the next run. Descriptors it would
-  inherit are closed at its exec, and its PID namespace dies with it, so nothing it forked outlives
-  it.
+  mode, times, attributes and flags included, is put back before the next run. Its output is taken
+  out of the view whatever permissions it left on it, and read as a daemon reads a builder's.
+  Descriptors it would inherit are closed at its exec, and its PID namespace dies with it, so
+  nothing it forked outlives it.
+- **What a program can still touch.** The store view is a writable directory its program owns, so
+  from a mount namespace of its own, where an input's mountpoint is no mountpoint, the program can
+  remove or rename that mountpoint, which takes the bind away from the slot's namespaces too. After
+  every run the slot looks up each bind a program could reach that way and checks it's still its
+  bind of its source; when one isn't, the slot starts again with new namespaces and an emptied
+  view. Whatever Shikumi removes, copies or takes out of a tree a program wrote, it walks by
+  descriptor without following a link, so a link the program swapped in leads nowhere.
 - **Build slots.** A slot keeps one user namespace and two mount namespaces in it for its build:
   the run namespace a program runs in, and beside it a control namespace where every host path
   still resolves, which makes the binds the run namespace sees. Between runs the slot changes the
   store view by the difference in binds, so a path the last run had and this one doesn't is gone.
-  A slot ends with its build, however the build ends, and a run that fails to set up ends its slot
-  at once. It needs Linux 5.12 or later. macOS has no per-unit sandbox, since no Seatbelt profile
-  provides one, so there every unit runs as a derivation.
+  The slot's process is the init of a PID namespace of its own, so every process its runs start is
+  ended with it, whatever it did to itself, and it dies with Shikumi's process. So a slot ends with
+  its build however the build ends, the engine killed outright included, and its view goes only
+  once its processes have. A run that fails to set up ends its slot at once. It needs Linux 5.12
+  or later. macOS has no per-unit sandbox, since no Seatbelt profile provides one, so there every
+  unit runs as a derivation.
 - **Why slots.** Every per-path bind takes the kernel's global mount lock, so binding a run's whole
   closure for every run would serialize every slot's setup on its reach. A slot takes the lock only
   for what changed between its runs, and pays a lookup per path for the rest.
@@ -861,20 +873,27 @@ action index keys on.
   CLI is the conformance oracle. The owned sandbox binds its inputs from this machine's store, so it
   runs against a local daemon only.
 
-**Current:** the action record is `shikumi-action` in `crates/action/`, the sandbox `shikumi-sandbox`
-in `crates/sandbox/`, and the scheduler, both executors and confirmation `shikumi-engine` in
-`crates/engine/`. An owned unit's dependents bind its output from where it was written while an adder
-beside the schedule records it and adds it to the store, so no unit waits for the store or the
-database's commit. An output is hashed and scanned for references as it streams from its run
-directory through a buffer, and streamed from there again to the store, so no output is ever whole
-in memory. A run's directory goes once its output is in the store and every unit that reads it
-directly has started and let it go. The build's room for waiting outputs bounds the outputs not yet
-in the store, beside one written output per slot whose unit waits for room. It doesn't bound the
-directories kept after their outputs are in the store for readers that haven't started, so a wide
-fan-in keeps one for every output whose readers it hasn't finished. Each path's references are asked
-of the store once, by whichever unit needs them first, and kept; a unit's closure is walked over
-them from its inputs when it starts, with units walking side by side. Every build can record a
-[trace](#contracts) of where its time went.
+**Current:** the action record is `shikumi-action` in `crates/action/`, the sandbox
+`shikumi-sandbox` in `crates/sandbox/`, and the scheduler, both executors and confirmation
+`shikumi-engine` in `crates/engine/`. An owned unit's dependents bind its output from where it was
+written while an adder beside the schedule records it and adds it to the store, so no unit waits for
+the store or the database's commit. An output is hashed and scanned for references as it streams
+from its run directory through a buffer, and streamed from there again to the store, so no output is
+ever whole in memory. Every build can record a [trace](#contracts) of where its time went.
+
+A run's directory goes once its output is in the store and every unit that reads it directly has
+started and let it go. The build's room for waiting outputs bounds the outputs not yet in the store,
+beside one written output per slot whose unit waits for room. It doesn't bound the directories kept
+after their outputs are in the store for readers that haven't started, so a wide fan-in keeps one
+for every output whose readers it hasn't finished. Each path's references are asked of the store
+once, by whichever unit needs them first, and kept; a unit's closure is walked over them from its
+inputs when it starts, with units walking side by side.
+
+Each engine's run directories, slot views and jobservers are in a directory of its own in the work
+directory, named for that engine alone, since a pid is reused and repeats across PID namespaces. A
+lock beside it is held while anything of the engine's may write there. The directory and its lock
+go when the engine ends, and the next engine to start removes those of every engine whose lock it
+can take, one that was killed among them.
 
 **Fused pairs.** A backend can pair a metadata unit with its codegen unit when the codegen unit's
 program writes, part way through, exactly what the metadata unit's would. The owned sandbox then

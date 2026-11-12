@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use shikumi_action::{Action, Family, Program, Template, Work};
 use shikumi_derivation::{StoreDir, StoreName, StorePath};
+use shikumi_engine::layout::{ENGINES, JOBSERVER, LOCK, SLOTS, STAGING};
 use shikumi_engine::{Choice, Config, Engine, EngineError, Executor, Pair, Plan, Unit};
 use shikumi_state::{Database, Provenance};
 use shikumi_testing::{assert_all_gone, busybox, running, runtime};
@@ -166,6 +167,19 @@ impl World {
         assert_eq!(engine.executor(), Executor::OwnedSandbox);
         engine
     }
+}
+
+/// what's in the `below` directory, [`STAGING`] for run directories and [`SLOTS`] for views, of
+/// every engine's own directory in the work directory `work`, which each engine names for itself.
+fn engine_entries(work: &Path, below: &str) -> Vec<PathBuf> {
+    let Ok(engines) = std::fs::read_dir(work.join(ENGINES)) else {
+        return Vec::new();
+    };
+    engines
+        .flatten()
+        .filter_map(|engine| std::fs::read_dir(engine.path().join(below)).ok())
+        .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
+        .collect()
 }
 
 /// a finished trace, written and read back through the contract.
@@ -379,8 +393,8 @@ fn a_slow_store_holds_the_outputs_waiting_for_it_to_the_build_s_room() {
         .collect();
     let plan = Arc::new(Shells::new(&units));
     let paused = world.store.pause(shikumi_transport::Operation::AddSources);
-    let staging = world.work().join("staging");
-    let runs = || std::fs::read_dir(&staging).map_or(0, |dir| dir.count());
+    let work = world.work();
+    let runs = || engine_entries(&work, STAGING).len();
     runtime().block_on(async {
         let engine = world
             .engine_with(NonZeroUsize::new(2).unwrap(), NonZeroUsize::MIN)
@@ -728,8 +742,8 @@ fn a_run_s_directory_goes_once_its_output_is_added_and_unbound() {
             &format!("{}={marker} {{bb}} sleep 1000", shikumi_testing::MARKER),
         ),
     ]));
-    let staging = world.work().join("staging");
-    let runs = |staging: &Path| std::fs::read_dir(staging).map_or(0, Iterator::count);
+    let work = world.work();
+    let runs = |work: &Path| engine_entries(work, STAGING).len();
     let before = world.store.len();
     runtime().block_on(async {
         let engine = world.engine().await;
@@ -746,7 +760,7 @@ fn a_run_s_directory_goes_once_its_output_is_added_and_unbound() {
                 // b's, which c may still bind, are left.
                 if world.store.len() >= before + 2
                     && !running(&marker).is_empty()
-                    && runs(&staging) <= 2
+                    && runs(&work) <= 2
                 {
                     break;
                 }
@@ -756,7 +770,7 @@ fn a_run_s_directory_goes_once_its_output_is_added_and_unbound() {
         assert!(
             retired.is_ok(),
             "{} run directories stayed while c ran, a's among them",
-            runs(&staging)
+            runs(&work)
         );
     });
     assert_all_gone(&marker);
@@ -779,7 +793,7 @@ fn two_units_with_the_same_output_add_it_once_from_the_directory_kept() {
         .named(0, "same")
         .named(1, "same"),
     );
-    let staging = world.work().join("staging");
+    let work = world.work();
     runtime().block_on(async {
         let engine = world.engine().await;
         let built = engine
@@ -817,7 +831,7 @@ fn two_units_with_the_same_output_add_it_once_from_the_directory_kept() {
             assert_eq!(&bytes, expected);
         }
     });
-    let left = std::fs::read_dir(&staging).map_or(0, Iterator::count);
+    let left = engine_entries(&work, STAGING).len();
     assert_eq!(left, 0, "{left} run directories outlived the build");
 }
 
@@ -1062,66 +1076,234 @@ fn a_slot_s_view_goes_with_its_build_whatever_its_program_left() {
         let engine = world.engine().await;
         engine.build(plan, &Arc::new(Trace::start())).await.unwrap();
     });
-    let slots = world.work().join("slots");
-    let views = || -> Vec<PathBuf> {
-        std::fs::read_dir(&slots)
-            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
-            .unwrap_or_default()
-    };
+    let work = world.work();
+    let views = || engine_entries(&work, SLOTS);
     // the views go off the runtime's workers, so the runtime stays up while they do.
-    let gone = (0..250).any(|_| {
-        std::thread::sleep(Duration::from_millis(20));
-        views().is_empty()
-    });
+    let gone = shikumi_testing::within(Duration::from_secs(5), || views().is_empty());
     assert!(gone, "a slot's view outlived its build: {:?}", views());
     drop(runtime);
 }
 
-// a build killed outright leaves its run directories, its slots' views and its jobserver behind.
-// the next engine on the work directory removes those of every engine that has ended, the
-// read-only directories a program made among them, and leaves a running engine's alone, whose lock
-// it can't take whatever its pid says.
+// a build killed outright leaves its engine's directory behind: its run directories, its slots'
+// views and its jobserver. the next engine on the work directory removes those of every engine
+// that has ended, the read-only directories a program made among them included, one whose pid
+// the kernel has since given this engine among them, and leaves a running engine's alone, whose
+// lock it can't take, and one whose lock something else removed.
 #[test]
 fn an_ended_engine_s_leftovers_go_with_the_next_engine() {
     use std::os::unix::fs::PermissionsExt;
     let world = World::new();
-    let work = world.work();
-    let mut child = std::process::Command::new(busybox())
-        .arg("true")
-        .spawn()
-        .unwrap();
-    let ended = child.id().to_string();
-    child.wait().unwrap();
-    let live = "4999999";
-    let left = [
-        work.join(format!("staging/{ended}-0")),
-        work.join(format!("slots/{ended}-1")),
-        work.join(format!("jobserver-{ended}-2")),
-    ];
-    let kept = [
-        work.join(format!("staging/{live}-0")),
-        work.join(format!("slots/{live}-1")),
-    ];
-    for dir in left.iter().chain(&kept) {
-        std::fs::create_dir_all(dir.join("made/below")).unwrap();
-        std::fs::write(dir.join("made/below/out"), "x").unwrap();
-        std::fs::set_permissions(dir.join("made"), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let engines = world.work().join(ENGINES);
+    let ended_name = format!("{}-0123456789abcdef", std::process::id());
+    let lock = |name: &str| engines.join(format!("{name}{LOCK}"));
+    let (ended, unlocked, live) = (
+        engines.join(&ended_name),
+        engines.join("2-lock-gone"),
+        engines.join("3-live"),
+    );
+    let made = |engine: &Path| [engine.join(STAGING).join("0"), engine.join(SLOTS).join("1")];
+    for engine in [&ended, &unlocked, &live] {
+        for dir in made(engine) {
+            std::fs::create_dir_all(dir.join("made/below")).unwrap();
+            std::fs::write(dir.join("made/below/out"), "x").unwrap();
+            std::fs::set_permissions(dir.join("made"), std::fs::Permissions::from_mode(0o500))
+                .unwrap();
+        }
+        std::fs::write(engine.join(format!("{JOBSERVER}2")), "").unwrap();
     }
-    std::fs::create_dir_all(work.join("owners")).unwrap();
-    let holder = std::fs::File::create(work.join("owners").join(live)).unwrap();
+    std::fs::File::create(lock(&ended_name)).unwrap();
+    let holder = std::fs::File::create(lock("3-live")).unwrap();
     holder.lock_shared().unwrap();
+    let plan = Arc::new(Shells::new(&[("unit", &[], "echo built > $out")]));
     runtime().block_on(async {
-        world.engine().await;
+        world
+            .engine()
+            .await
+            .build(plan, &Arc::new(Trace::start()))
+            .await
+            .expect("an ended engine's leftovers failed the build");
     });
-    for dir in &left {
-        assert!(!dir.exists(), "an ended engine's {} stayed", dir.display());
-    }
-    for dir in &kept {
+    assert!(!ended.exists(), "an ended engine's directory stayed");
+    assert!(!lock(&ended_name).exists(), "an ended engine's lock stayed");
+    assert!(
+        !lock("2-lock-gone").exists(),
+        "the sweep made a lock for a directory without one"
+    );
+    for dir in made(&live).into_iter().chain(made(&unlocked)) {
         assert!(
             dir.join("made/below/out").exists(),
-            "a live engine's {} went",
+            "a running engine's {} went",
             dir.display()
         );
         std::fs::set_permissions(dir.join("made"), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+}
+
+// a program may leave its output, and its store directory, without the owner's permissions, as
+// `chmod -R a-w $out` does, which a daemon's builder may: the output is moved out of the slot's
+// view and read whatever the program left, and a unit that reads it sees it as a daemon's would.
+#[test]
+fn an_output_its_program_locked_is_taken_and_read() {
+    let world = World::new();
+    let plan = Arc::new(Shells::new(&[
+        (
+            "locked",
+            &[],
+            "{bb} mkdir -p $out/d && echo inside > $out/d/f && {bb} chmod 0 $out/d/f && \
+             {bb} chmod 0 $out/d && {bb} chmod a-w $out && {bb} chmod 0 /nix/store",
+        ),
+        ("reader", &[0], "{bb} cat {input}/d/f > $out"),
+    ]));
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        engine
+            .build(plan, &Arc::new(Trace::start()))
+            .await
+            .expect("an output its program locked failed the build");
+    });
+}
+
+// a fused pair's codegen program can make the file it releases a link to a host file; what the
+// metadata unit gets is never the host file's bytes, which no declared input holds.
+#[test]
+fn a_released_link_doesnt_copy_a_host_file() {
+    let world = World::new();
+    let secret = world.directory.path().join("secret");
+    std::fs::write(&secret, "host secret\n").unwrap();
+    let plan = Arc::new(
+        Shells::new(&[
+            (
+                "meta",
+                &[],
+                "{bb} mkdir $out; echo interface > $out/lib.rmeta",
+            ),
+            (
+                "code",
+                &[],
+                &format!(
+                    "{{bb}} mkdir $out; {{bb}} ln -s {} $out/lib.rmeta; echo '{RELEASED}'; \
+                     echo code > $out/lib.rlib",
+                    secret.display()
+                ),
+            ),
+        ])
+        .paired(0, 1),
+    );
+    let built = runtime().block_on(async {
+        world
+            .engine()
+            .await
+            .build(plan, &Arc::new(Trace::start()))
+            .await
+    });
+    let error = built.expect_err("a release through a link was handed over");
+    assert!(
+        error.to_string().contains("lib.rmeta: is a link"),
+        "the build failed, but not for the link: {error}"
+    );
+}
+
+// a program can make its output a link to a host directory, which is what the output is, and a
+// unit reading the output sees that link, as under a daemon, never the host directory it names.
+#[test]
+fn an_output_that_s_a_link_shows_its_readers_no_host_file() {
+    let world = World::new();
+    let host = world.directory.path().join("host");
+    std::fs::create_dir(&host).unwrap();
+    std::fs::write(host.join("secret"), "host secret\n").unwrap();
+    let plan = Arc::new(Shells::new(&[
+        (
+            "linker",
+            &[],
+            &format!("{{bb}} ln -s {} $out", host.display()),
+        ),
+        (
+            "reader",
+            &[0],
+            "{bb} cat {input}/secret > $out 2>/dev/null || echo unread > $out",
+        ),
+    ]));
+    let read = runtime().block_on(async {
+        let built = world
+            .engine()
+            .await
+            .build(plan, &Arc::new(Trace::start()))
+            .await
+            .expect("a build whose output is a link failed");
+        let info = world
+            .store
+            .query_path_info(std::slice::from_ref(&built.units[1].output));
+        let info = info.await.unwrap().remove(0);
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut world.store.read_nar(&info), &mut bytes)
+            .await
+            .unwrap();
+        bytes
+    });
+    let unread = shikumi_derivation::NarNode::regular(false, b"unread\n".to_vec())
+        .to_nar()
+        .unwrap()
+        .bytes;
+    assert_eq!(
+        read,
+        unread,
+        "the reader read the host file its input's link names: {}",
+        String::from_utf8_lossy(&read)
+    );
+}
+
+// an engine that ends cleanly leaves nothing of its own in the work directory, its lock included:
+// an engine runs once per command, and the work directory outlives thousands of them.
+#[test]
+fn an_engine_that_ends_cleanly_leaves_nothing_behind() {
+    let world = World::new();
+    let plan = Arc::new(Shells::new(&[("unit", &[], "echo built > $out")]));
+    let runtime = runtime();
+    runtime.block_on(async {
+        let engine = world.engine().await;
+        engine.build(plan, &Arc::new(Trace::start())).await.unwrap();
+    });
+    let work = world.work();
+    let left = || -> Vec<PathBuf> {
+        let mut left = Vec::new();
+        let mut walking = vec![work.clone()];
+        while let Some(dir) = walking.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path == work.join("root") || path == work.join("warm") {
+                    continue;
+                }
+                if entry.file_type().unwrap().is_dir() {
+                    walking.push(path);
+                } else {
+                    left.push(path);
+                }
+            }
+        }
+        left
+    };
+    // what goes with the engine goes off the runtime's workers.
+    let gone = shikumi_testing::within(Duration::from_secs(5), || left().is_empty());
+    assert!(gone, "an engine that ended cleanly left {:?}", left());
+    drop(runtime);
+}
+
+// two engines can share a work directory with the same pid, from two PID namespaces or as two
+// engines in one process: each builds with entries of its own.
+#[test]
+fn two_engines_with_one_pid_build_side_by_side() {
+    let world = World::new();
+    let plan = || {
+        Arc::new(Shells::new(&[
+            ("first", &[], "{bb} sleep 1; echo first > $out"),
+            ("second", &[0], "echo second > $out"),
+        ]))
+    };
+    runtime().block_on(async {
+        let (one, two) = tokio::join!(world.engine(), world.engine());
+        let (first, second) = (Arc::new(Trace::start()), Arc::new(Trace::start()));
+        let (one, two) = tokio::join!(one.build(plan(), &first), two.build(plan(), &second));
+        one.expect("the first engine's build failed beside the second's");
+        two.expect("the second engine's build failed beside the first's");
+    });
 }
