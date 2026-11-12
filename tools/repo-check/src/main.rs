@@ -6,8 +6,11 @@ mod attributes;
 mod errexit;
 mod history;
 mod links;
+mod manifests;
 mod names;
 mod pipes;
+mod removal;
+mod rust;
 mod shell;
 
 use std::collections::HashMap;
@@ -32,8 +35,13 @@ enum Command {
     Attributes,
     /// pipes into a reader that stops early, under pipefail.
     Pipes,
-    /// shell functions called where bash ignores `set -e`.
+    /// shell functions called where bash ignores `set -e`, and scripts that drop it in command
+    /// substitutions.
     Errexit,
+    /// trees removed outside shikumi-tree.
+    Removal,
+    /// crate manifests that don't take the workspace's lints.
+    Manifests,
     /// prints the digest line for a name to add to the private-name list.
     Digest,
 }
@@ -60,13 +68,15 @@ impl Command {
     /// every command, in the order the help lists them. the help and the parsing both read this, so
     /// a command can't be parsed without being listed, and a variant left out of it is never
     /// constructed, which the gate's Clippy refuses.
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::Links,
         Self::Names,
         Self::History,
         Self::Attributes,
         Self::Pipes,
         Self::Errexit,
+        Self::Removal,
+        Self::Manifests,
         Self::Digest,
     ];
 
@@ -78,6 +88,8 @@ impl Command {
             Self::Attributes => "attributes",
             Self::Pipes => "pipes",
             Self::Errexit => "errexit",
+            Self::Removal => "removal",
+            Self::Manifests => "manifests",
             Self::Digest => "digest",
         }
     }
@@ -89,7 +101,9 @@ impl Command {
             | Self::History
             | Self::Attributes
             | Self::Pipes
-            | Self::Errexit => Input::TrackedPaths,
+            | Self::Errexit
+            | Self::Removal
+            | Self::Manifests => Input::TrackedPaths,
             Self::Digest => Input::Name,
         }
     }
@@ -198,27 +212,31 @@ fn main() -> ExitCode {
         eprintln!("{}", usage());
         return ExitCode::from(2);
     };
-    let findings = match command {
-        Command::Digest => return digest(),
-        Command::Links => tracked_paths().and_then(|paths| check_links(&paths)),
-        Command::Names => tracked_paths().and_then(|paths| {
-            let matcher = names::Matcher::protected();
-            check_each(
-                &paths,
-                |_| true,
-                |path, contents| names::check(&matcher, path, contents),
-            )
-        }),
-        Command::History => {
-            tracked_paths().and_then(|paths| check_each(&paths, history::applies, history::check))
-        }
-        Command::Attributes => tracked_paths()
-            .and_then(|paths| check_each(&paths, attributes::applies, attributes::check)),
-        Command::Pipes => {
-            tracked_paths().and_then(|paths| check_each(&paths, shell::applies, pipes::check))
-        }
-        Command::Errexit => tracked_paths().and_then(|paths| check_errexit(&paths)),
-    };
+    let findings =
+        match command {
+            Command::Digest => return digest(),
+            Command::Links => tracked_paths().and_then(|paths| check_links(&paths)),
+            Command::Names => tracked_paths().and_then(|paths| {
+                let matcher = names::Matcher::protected();
+                check_each(
+                    &paths,
+                    |_| true,
+                    |path, contents| names::check(&matcher, path, contents),
+                )
+            }),
+            Command::History => tracked_paths()
+                .and_then(|paths| check_each(&paths, history::applies, history::check)),
+            Command::Attributes => tracked_paths()
+                .and_then(|paths| check_each(&paths, rust::applies, attributes::check)),
+            Command::Removal => tracked_paths()
+                .and_then(|paths| check_each(&paths, removal::applies, removal::check)),
+            Command::Manifests => tracked_paths()
+                .and_then(|paths| check_each(&paths, manifests::applies, manifests::check)),
+            Command::Pipes => {
+                tracked_paths().and_then(|paths| check_each(&paths, shell::applies, pipes::check))
+            }
+            Command::Errexit => tracked_paths().and_then(|paths| check_errexit(&paths)),
+        };
     match findings {
         Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,
         Ok(findings) => {
@@ -290,7 +308,10 @@ fn check_errexit(paths: &[String]) -> io::Result<Vec<Finding>> {
         .filter_map(|path| Some((path.as_str(), read(path)?)));
     let libraries = errexit::Libraries::find(shell, &read);
     check_each(paths, shell::applies, |path, contents| {
-        errexit::check(path, contents, &read, &libraries)
+        let mut findings = errexit::check(path, contents, &read, &libraries);
+        findings.extend(errexit::inherited(path, contents));
+        findings.sort_by_key(Finding::position);
+        findings
     })
 }
 
@@ -379,6 +400,8 @@ mod tests {
         assert_eq!(parse(&["history"]), Some(Command::History));
         assert_eq!(parse(&["attributes"]), Some(Command::Attributes));
         assert_eq!(parse(&["errexit"]), Some(Command::Errexit));
+        assert_eq!(parse(&["removal"]), Some(Command::Removal));
+        assert_eq!(parse(&["manifests"]), Some(Command::Manifests));
         assert_eq!(parse(&["link"]), None);
         assert_eq!(parse(&[]), None);
         assert_eq!(parse(&["links", "names"]), None);
@@ -391,7 +414,7 @@ mod tests {
         let help = usage();
         assert_eq!(
             help,
-            "usage: repo-check <links|names|history|attributes|pipes|errexit> \
+            "usage: repo-check <links|names|history|attributes|pipes|errexit|removal|manifests> \
              < NUL-separated tracked paths\n       \
              repo-check digest < name"
         );

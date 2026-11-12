@@ -11,6 +11,7 @@
 # same files, as it would without the mount. the tmpfs goes when the last process in its mount
 # namespace exits.
 set -euo pipefail
+shopt -s inherit_errexit
 
 # a user namespace is tried before each one this needs, so a build sandbox that refuses them is
 # named as the cause, with what would lift it, rather than left to unshare's bare error.

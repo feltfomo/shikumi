@@ -68,6 +68,7 @@ let
       # untrusted user.
       sshSetup = pkgs.writeShellScript "ssh-setup" ''
         set -euo pipefail
+        shopt -s inherit_errexit
         mkdir -p -m 700 "$HOME/.ssh"
         ssh-keygen -q -t ed25519 -N "" -f "$HOME/.ssh/id_ed25519"
         cp "$HOME/.ssh/id_ed25519.pub" "$HOME/.ssh/authorized_keys"

@@ -12,8 +12,14 @@
 //! `source "$helpers"`, one any library defines. a library is a tracked script some shell sources
 //! through a Nix path literal. a command whose name is built from a variable counts when its
 //! literal start begins a known function's name, as `"step_$step"` does. a command substitution
-//! is opaque here: bash drops `set -e` in every one, condition or not, and that's no shape this
-//! rule names.
+//! is opaque to that rule: bash drops `set -e` in every one, condition or not, unless the shell
+//! runs `shopt -s inherit_errexit`. so a second rule has every script that turns `set -e` on turn
+//! that on too: a shell script, and each of a Nix file's indented strings that runs its own `set`,
+//! such as a `writeShellScript` body. a builder phase that doesn't needs nothing, since stdenv's
+//! setup turns both on (nixpkgs 26.11, `pkgs/stdenv/generic/setup.sh` line 13), and a library runs
+//! under its sourcer's options. the NixOS test driver runs each machine command after a
+//! `set -euo pipefail;` of its own and no shopt, text this check never sees, so a command
+//! substitution in a machine command still drops `set -e`.
 //!
 //! a `.nix` file is read whole, for the reason [`crate::shell`] gives, and so is a library, which
 //! runs under its sourcer's options; another `.sh` or `.bash` file is read once it turns `set -e`
@@ -144,28 +150,77 @@ pub(crate) fn check(
     findings
 }
 
+/// every script in `contents` that turns `set -e` on without `shopt -s inherit_errexit`, at its
+/// `set`.
+pub(crate) fn inherited(path: &str, contents: &[u8]) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for script in &scripts_in(path, contents) {
+        if let Some(at) = errexit_at(&script.text)
+            && !inherits(&script.text)
+        {
+            let offset = script.at.get(at).copied().unwrap_or(0);
+            findings.push(Finding::at(
+                path,
+                Position::of(contents, offset),
+                "this script turns `set -e` on without `shopt -s inherit_errexit`, so bash drops \
+                 `set -e` inside every command substitution and a failing command there goes on; \
+                 turn it on beside the `set`",
+            ));
+        }
+    }
+    findings
+}
+
 /// whether a script turns `set -e` on, by a `set` with an `e` in a flag cluster or
 /// `set -o errexit`.
 fn errexit(contents: &[u8]) -> bool {
-    String::from_utf8_lossy(contents).lines().any(|line| {
+    errexit_at(contents).is_some()
+}
+
+/// where a script first turns `set -e` on: the start of that `set`'s line.
+fn errexit_at(contents: &[u8]) -> Option<usize> {
+    lines(contents).find_map(|(at, line)| {
         let mut words = line.split_whitespace();
         if words.next() != Some("set") {
-            return false;
+            return None;
         }
         let mut words = words.peekable();
         while let Some(word) = words.next() {
             if word == "-o" && words.peek() == Some(&"errexit") {
-                return true;
+                return Some(at);
             }
             if let Some(flags) = word.strip_prefix('-')
                 && !flags.starts_with('-')
                 && flags.contains('e')
             {
-                return true;
+                return Some(at);
             }
         }
-        false
+        None
     })
+}
+
+/// whether a script runs `shopt -s inherit_errexit`, which keeps `set -e` in its command
+/// substitutions.
+fn inherits(contents: &[u8]) -> bool {
+    lines(contents).any(|(_, line)| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("shopt")
+            && words.next() == Some("-s")
+            && words.any(|word| word == "inherit_errexit")
+    })
+}
+
+/// each line of `contents` with where it starts.
+fn lines(contents: &[u8]) -> impl Iterator<Item = (usize, String)> + '_ {
+    let mut at = 0;
+    contents
+        .split_inclusive(|&byte| byte == b'\n')
+        .map(move |line| {
+            let start = at;
+            at += line.len();
+            (start, String::from_utf8_lossy(line).into_owned())
+        })
 }
 
 /// shell text and, for each byte of it, the byte of the file it came from.
@@ -1331,5 +1386,61 @@ mod tests {
                    \x20 EOF\n\
                    \x20 step || true\n''\n";
         assert_eq!(found("x.nix", nix), [(7, 3)]);
+    }
+
+    fn inherit_findings(path: &str, source: &str) -> Vec<(usize, usize)> {
+        inherited(path, source.as_bytes())
+            .into_iter()
+            .map(|finding| {
+                let position = finding.position().unwrap();
+                (position.line, position.column)
+            })
+            .collect()
+    }
+
+    // a script that turns `set -e` on, by any spelling, without `inherit_errexit` is found at its
+    // `set`, and so is each indented string of a Nix file that runs its own, such as a
+    // `writeShellScript` body; the shopt in one string doesn't cover another.
+    #[test]
+    fn set_e_without_inherit_errexit_is_found() {
+        assert_eq!(
+            inherit_findings(
+                "a.sh",
+                "#!/usr/bin/env bash\nset -euo pipefail\nx=$(false)\n"
+            ),
+            [(2, 1)]
+        );
+        assert_eq!(inherit_findings("a.sh", "set -o errexit\n"), [(1, 1)]);
+        assert_eq!(
+            inherit_findings(
+                "a.sh",
+                "set -e\nshopt -s nullglob\n# shopt -s inherit_errexit\n"
+            ),
+            [(1, 1)]
+        );
+        let nix = "{\n  a = writeShellScript \"a\" ''\n    set -euo pipefail\n    \
+                   shopt -s inherit_errexit\n  '';\n  b = writeShellScript \"b\" ''\n    \
+                   set -eu\n  '';\n}\n";
+        assert_eq!(inherit_findings("x.nix", nix), [(7, 5)]);
+    }
+
+    // a script that turns both on passes, whichever comes first and with other options beside
+    // the shopt, as does one that never turns `set -e` on, a library it sources, and a builder
+    // phase, which runs no `set` of its own since stdenv's setup turns both on.
+    #[test]
+    fn set_e_with_inherit_errexit_or_none_at_all_passes() {
+        assert_eq!(
+            inherit_findings("a.sh", "set -euo pipefail\nshopt -s inherit_errexit\n"),
+            []
+        );
+        assert_eq!(
+            inherit_findings("a.sh", "shopt -s nullglob inherit_errexit\nset -e\n"),
+            []
+        );
+        assert_eq!(inherit_findings("lib.sh", "step() { x=$(false); }\n"), []);
+        assert_eq!(
+            inherit_findings("x.nix", "{ buildPhase = ''\n  x=$(false)\n''; }\n"),
+            []
+        );
     }
 }

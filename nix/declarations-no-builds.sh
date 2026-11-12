@@ -73,6 +73,7 @@
 # was yes. such a reader reads files itself, or the pipe ends in one that reads to the end, as
 # repo-check's `pipes` holds.
 set -euo pipefail
+shopt -s inherit_errexit
 
 layer=$1
 nixpkgs=$2

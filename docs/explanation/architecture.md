@@ -838,7 +838,7 @@ action index keys on.
   descriptor without following a link, so a link the program swapped in leads nowhere. Shikumi
   removes the trees it made itself the same way, apart from the Rust builder's own incremental
   sessions, which it prunes with std's remover because it's built from its own files and libc
-  alone.
+  alone. The gate's `lint-removal` check holds both.
 - **Build slots.** A slot keeps one user namespace and two mount namespaces in it for its build:
   the run namespace a program runs in, and beside it a control namespace where every host path
   still resolves, which makes the binds the run namespace sees. Between runs the slot changes the

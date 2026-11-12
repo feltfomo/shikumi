@@ -7,9 +7,8 @@
 //! following a link, and a directory's owner permissions are put back through its own descriptor,
 //! so nothing here ever reaches outside the tree.
 //!
-//! Shikumi removes every tree through [`remove_tree`] but one: the Rust builder prunes its own
-//! incremental sessions with std's remover, since it's built from its own files and libc alone, so
-//! a change elsewhere leaves every Rust unit's identity as it was. std's remover walks by
+//! Shikumi removes every tree through [`remove_tree`], which the gate's `lint-removal` check holds;
+//! its rule, in `tools/repo-check/src/removal.rs`, names the one exception. std's remover walks by
 //! descriptor and follows no link too, but it never gives the owner back a permission, so a
 //! directory a program made read-only stops it, and it holds a descriptor per level, so a tree
 //! deeper than the process's descriptor limit stops it as well. a walk here holds two at once.

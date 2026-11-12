@@ -1,7 +1,7 @@
 # Rust style
 
 How Rust in this repository is written: the lints the gate holds, manifests, errors, contracts, one
-definition per shape, types, unsafe code, concurrency and tests. Read it with
+definition per shape, types, unsafe code, removing a tree, concurrency and tests. Read it with
 [the writing guide](../writing.md#code-comments), which owns comments, and
 [contributing](../contributing.md#dependencies), which owns adding a crate.
 
@@ -27,8 +27,9 @@ The root `Cargo.toml` sets these lints for the whole workspace:
 | `clippy::todo` | deny | no unfinished code paths |
 | `clippy::undocumented_unsafe_blocks` | deny | every `unsafe` block says why it's sound |
 
-Every crate opts in with `[lints] workspace = true`, and a new crate does the same. A finding is
-fixed, not silenced: nothing in the tree carries an `#[allow]` or `#[expect]`.
+Every crate opts in with `[lints] workspace = true`, and a new crate does the same; the gate's
+`lint-manifests` check fails a crate manifest without it. A finding is fixed, not silenced: nothing
+in the tree carries an `#[allow]` or `#[expect]`.
 
 ## Workspace and manifests
 
@@ -103,6 +104,13 @@ says why every requirement of that call holds there. The gate holds both halves:
 `multiple_unsafe_ops_per_block` refuses a block with more than one unsafe operation, and
 `undocumented_unsafe_blocks` one without the comment right above it. Whether the comment's reasons
 are true is still held in review.
+
+## Removing a tree
+
+A tree is removed through `shikumi_tree::remove_tree`, never std's or Tokio's `remove_dir_all`.
+[shikumi-tree's header](../../crates/tree/src/lib.rs) says what its walk holds that theirs
+doesn't, and the gate's `lint-removal` check fails a `remove_dir_all` anywhere else.
+[Its rule](../../tools/repo-check/src/removal.rs) names the one exception.
 
 ## Concurrency
 

@@ -365,6 +365,14 @@
                 name = "lint-errexit";
                 subcommand = "errexit";
               };
+              lint-removal = repoCheckRun {
+                name = "lint-removal";
+                subcommand = "removal";
+              };
+              lint-manifests = repoCheckRun {
+                name = "lint-manifests";
+                subcommand = "manifests";
+              };
             };
 
           formatter = pkgs.nixfmt;

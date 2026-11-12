@@ -111,6 +111,12 @@ only its `wait` is tested. The gate's `lint-errexit` check holds this over the s
 `.nix` file's indented strings, every shell script that turns `set -e` on, and every script they
 source; [its rule](../../tools/repo-check/src/errexit.rs) says exactly what counts as a call.
 
+Bash also drops `set -e` inside every command substitution unless `shopt -s inherit_errexit` is on.
+stdenv's setup turns it on for every builder phase, but a script run on its own, or a
+`writeShellScript` body, starts without it. So a shell script that turns `set -e` on runs the shopt
+beside its `set`, and so does an indented string that runs its own `set`. `lint-errexit` holds
+that too.
+
 ## List order
 
 When the order of a list doesn't affect behavior, order its elements by rendered length, longest

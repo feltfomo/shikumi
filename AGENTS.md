@@ -62,7 +62,15 @@ output for the current system:
 - `lint-errexit`: no shell function is called where bash ignores `set -e`, in a shell script that
   turns it on, a Nix file's indented strings, or a script either sources: after `if`, `elif`,
   `while`, `until` or `!`, or before a `&&` or `||`, where a failing command inside it doesn't stop
-  it. A step that has to be tested runs as a background job, and only its `wait` is tested.
+  it. A step that has to be tested runs as a background job, and only its `wait` is tested. Every
+  shell script that turns `set -e` on, and every indented string in a Nix file that runs its own
+  `set -e`, also runs `shopt -s inherit_errexit`, since bash drops `set -e` inside every command
+  substitution without it.
+- `lint-removal`: no tracked Rust file outside `crates/tree` names `remove_dir_all`, std's or
+  Tokio's, so every tree is removed through shikumi-tree's descriptor walk. The rule names its one
+  exception.
+- `lint-manifests`: every crate manifest carries `[lints] workspace = true`, since one without it
+  drops the workspace's Clippy denials silently.
 - `conformance-cppnix-2-35`, `conformance-determinate-3-24`, `conformance-lix-2-95` and
   `conformance-lix-2-96`: one NixOS VM test per Nix implementation, defined in `nix/conformance.nix`.
   Inside each VM an untrusted user runs `shikumi-conformance` three times, through the CLI, the daemon
@@ -120,7 +128,7 @@ output for the current system:
 The checks see only what Git tracks, so a new file needs `git add --intent-to-add` before the gate sees
 it. For quick passes while working, run the same tools inside `nix develop`: `cargo nextest run`,
 `cargo clippy --all-targets`, and `git ls-files -z | cargo run -q -p repo-check -- links` (or `names`,
-`history`, `attributes`, `pipes` or `errexit`).
+`history`, `attributes`, `pipes`, `errexit`, `removal` or `manifests`).
 One conformance VM builds on its own with `nix build .#checks.x86_64-linux.conformance-lix-2-95`; its
 reports are `report-cli.txt`, `report-socket.txt` and `report-ssh.txt` in the result, each beside the
 run's stderr, and the build log prints them too.

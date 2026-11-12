@@ -46,6 +46,7 @@ let
   # the sandbox has no home.
   prelude = ''
     set -euo pipefail
+    shopt -s inherit_errexit
     export XDG_CACHE_HOME="$TMPDIR/cache"
   '';
 
