@@ -361,6 +361,10 @@
                 name = "lint-pipes";
                 subcommand = "pipes";
               };
+              lint-errexit = repoCheckRun {
+                name = "lint-errexit";
+                subcommand = "errexit";
+              };
             };
 
           formatter = pkgs.nixfmt;

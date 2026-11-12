@@ -469,20 +469,28 @@ fn a_changed_unit_with_the_same_bytes_stops_the_rebuild_there() {
 /// confines the calling thread, and the runtime and processes it starts, to two of the cores it
 /// may use, so an engine made after sizes itself for a machine of two.
 fn confine_to_two_cores() {
-    // SAFETY: a cpu_set_t is plain bits, which zeroed is the empty set; sched_getaffinity and
-    // sched_setaffinity each read or write one set of the size they're given, for this thread.
-    unsafe {
-        let mut allowed: libc::cpu_set_t = std::mem::zeroed();
-        let size = std::mem::size_of::<libc::cpu_set_t>();
-        assert_eq!(libc::sched_getaffinity(0, size, &mut allowed), 0);
-        let mut two: libc::cpu_set_t = std::mem::zeroed();
-        let cores = (0..libc::CPU_SETSIZE as usize).filter(|&cpu| libc::CPU_ISSET(cpu, &allowed));
-        for cpu in cores.take(2) {
-            libc::CPU_SET(cpu, &mut two);
-        }
-        assert_eq!(libc::CPU_COUNT(&two), 2, "this test needs two cores");
-        assert_eq!(libc::sched_setaffinity(0, size, &two), 0);
+    let size = std::mem::size_of::<libc::cpu_set_t>();
+    // SAFETY: a cpu_set_t is plain bits, which zeroed is the empty set.
+    let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: sched_getaffinity writes one set of the size it's given into a live local.
+    let got = unsafe { libc::sched_getaffinity(0, size, &mut allowed) };
+    assert_eq!(got, 0);
+    // SAFETY: as `allowed`.
+    let mut two: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let cores = (0..libc::CPU_SETSIZE as usize).filter(|&cpu| {
+        // SAFETY: CPU_ISSET reads one bit of a live set, and cpu is below CPU_SETSIZE.
+        unsafe { libc::CPU_ISSET(cpu, &allowed) }
+    });
+    for cpu in cores.take(2) {
+        // SAFETY: CPU_SET writes one bit of a live set, and cpu is below CPU_SETSIZE.
+        unsafe { libc::CPU_SET(cpu, &mut two) };
     }
+    // SAFETY: CPU_COUNT reads a live set.
+    let count = unsafe { libc::CPU_COUNT(&two) };
+    assert_eq!(count, 2, "this test needs two cores");
+    // SAFETY: sched_setaffinity reads one set of the size it's given, for this thread.
+    let set = unsafe { libc::sched_setaffinity(0, size, &two) };
+    assert_eq!(set, 0);
 }
 
 // whatever runs on one engine at once shares its pool of the machine's cores: a confirmation's
@@ -672,16 +680,16 @@ fn an_engine_that_cant_sandbox_says_why_and_falls_back() {
     command
         .args(["--exact", "engine_and_print", "--ignored", "--nocapture"])
         .env(FALLBACK_WORK, directory.path());
-    // SAFETY: unshare is a system call, and nothing else runs between the fork and the exec.
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
-            if libc::unshare(libc::CLONE_NEWUSER) == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
-    }
+    let unshare = || {
+        // SAFETY: unshare takes a plain value and touches no memory.
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    // SAFETY: the hook makes one system call, as a child may between the fork and the exec.
+    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, unshare) };
     let output = command.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(

@@ -5,11 +5,8 @@
 //! the fix is a reader that reads to the end, such as `grep … > /dev/null` or `sed -n '1,20p'`, or
 //! one that reads its files itself.
 //!
-//! every shell fragment a Nix file holds runs under pipefail: stdenv's setup sets it for every
-//! builder phase, and the NixOS test driver sets `set -euo pipefail` before each command a machine
-//! runs (nixpkgs 26.11, `pkgs/stdenv/generic/setup.sh` line 5 and
-//! `nixos/lib/test-driver/src/test_driver/machine/__init__.py` line 1191). so a `.nix` file is read
-//! whole, and a shell script when it turns pipefail on.
+//! a `.nix` file is read whole and a shell script once it turns pipefail on, for the reason
+//! [`crate::shell`] gives.
 //!
 //! shell isn't parsed here. a pipe is a `|` that isn't `||`, `|&`'s first half aside, or Nix's `|>`,
 //! outside a comment, and the command after it, past spaces and line continuations, is read by its
@@ -34,10 +31,6 @@ const GREP_EARLY_LONG: [&str; 5] = [
 const GREP_EARLY_SHORT: &[u8] = b"qmlL";
 /// grep's short flags that take the rest of their cluster, or the next word, as a value.
 const GREP_VALUED_SHORT: &[u8] = b"efABCD";
-
-pub(crate) fn applies(path: &str) -> bool {
-    path.ends_with(".nix") || path.ends_with(".sh") || path.ends_with(".bash")
-}
 
 /// every pipe in `contents` that ends in an early reader, at its `|`.
 pub(crate) fn check(path: &str, contents: &[u8]) -> Vec<Finding> {
@@ -220,8 +213,6 @@ mod tests {
     #[test]
     fn only_shell_under_pipefail_and_nix_are_read() {
         assert_eq!(found("check.sh", "producer | grep -q done\n"), []);
-        assert!(applies("nix/x.nix") && applies("a.sh") && applies("b.bash"));
-        assert!(!applies("crates/a/src/lib.rs") && !applies("docs/a.md"));
         assert_eq!(found("x.nix", "''\n  producer | head -1\n''\n"), [(2, 12)]);
     }
 }

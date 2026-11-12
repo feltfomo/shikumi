@@ -397,19 +397,25 @@ fn jobserver(command: &mut Command) -> Result<(), String> {
             "-j --jobserver-fds={read_end},{write_end} --jobserver-auth={read_end},{write_end}"
         ),
     );
-    // SAFETY: the closure runs in the child between fork and exec and calls only fcntl, which is
-    // async-signal-safe, on the two descriptors the parent opened and keeps open until it exits.
-    unsafe {
-        command.pre_exec(move || {
-            for fd in [read_end, write_end] {
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
+    let inherit = move || {
+        for fd in [read_end, write_end] {
+            // SAFETY: fcntl takes plain values; the parent opened fd and keeps it open until it
+            // exits.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
             }
-            Ok(())
-        });
-    }
+            // SAFETY: as above.
+            let set = unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
+            if set < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: the hook runs in the child between fork and exec, and calls only fcntl, which is
+    // async-signal-safe.
+    unsafe { command.pre_exec(inherit) };
     Ok(())
 }
 

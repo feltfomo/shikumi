@@ -1881,10 +1881,8 @@ mod tests {
                 rlim_max: 0,
             };
             // SAFETY: getrlimit writes one rlimit into a live local.
-            assert_eq!(
-                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
-                0
-            );
+            let got = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+            assert_eq!(got, 0);
             // SAFETY: dup takes a descriptor this process holds open and returns a new one.
             let free = unsafe { libc::dup(0) };
             // SAFETY: free was just opened by dup, and is closed once.
@@ -2767,10 +2765,8 @@ mod tests {
             filter: filter.as_mut_ptr(),
         };
         // SAFETY: PR_SET_NO_NEW_PRIVS takes plain values.
-        assert_eq!(
-            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
-            0
-        );
+        let set_no_new_privs = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+        assert_eq!(set_no_new_privs, 0);
         // SAFETY: the program points at the live filter, of the length it gives.
         let set = unsafe {
             libc::syscall(

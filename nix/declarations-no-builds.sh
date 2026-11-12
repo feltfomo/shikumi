@@ -211,8 +211,10 @@ if [ -n "\$copying" ]; then
   fi
 fi
 WRAPPER
+  # a background job keeps `set -e` in the run, which a `||` on the call itself would drop.
   reference_run window env XDG_CACHE_HOME="$TMPDIR/window/cache" \
-    PATH="$TMPDIR/window/bin:$PATH" || {
+    PATH="$TMPDIR/window/bin:$PATH" &
+  wait "$!" || {
     cat "$attempts" >&2
     return 1
   }
@@ -397,9 +399,11 @@ step_failures() {
 # only a reader through the path's context waits for it (determinate 3.24.2
 # src/libexpr/primops.cc:2840-2845 and src/libstore/async-path-writer.cc:52-94), so a plant that
 # strips the context reads it only once an earlier run has written it. a case with a `victim` repository finds that repository's keyed copy in the
-# control's store, as the producer's store holds it after evaluating the victim.
+# control's store, as the producer's store holds it after evaluating the victim. the control's
+# directory is STORE; an evaluation that fails leaves `unreached` in it, so a failure without it
+# is the control's own setup, whatever status that setup failed with.
 control() {
-  local repository=$1 case=$2 request=$3 store=$TMPDIR/control-$2 argument run
+  local repository=$1 case=$2 request=$3 store=$4 argument run
   local extra=()
   if [ -f "$planted/$case/control" ]; then
     while read -r argument; do
@@ -423,7 +427,10 @@ control() {
       --option sandbox false --option build-users-group "" --option substituters "" \
       "${extra[@]}" "$control_layer/produce.nix" --argstr nixpkgs "$nixpkgs" --arg root "$repository" \
       --argstr request "$request" > "$out/$case.control.$run.json" \
-      2> "$out/$case.control.$run.stderr" || [ "$run" = warm ] || return 1
+      2> "$out/$case.control.$run.stderr" || [ "$run" = warm ] || {
+      : > "$store/unreached"
+      return 1
+    }
   done
 }
 
@@ -447,6 +454,7 @@ staged() {
 # evaluates.
 plant() {
   local case=$1 repository=$TMPDIR/planted/$1 named request reached=0
+  local controlled=$TMPDIR/control-$1
   named=$(cat "$planted/$case/refusal")
   request=$(cat "$references/planted-request.json")
   if [ -f "$planted/$case/request" ]; then
@@ -469,7 +477,15 @@ plant() {
     cat "$out/$case.stderr"
     return 1
   }
-  control "$repository" "$case" "$request" && reached=1
+  # the control runs as a background job, so it stops at a failure in setting up its store, and
+  # that failure is named as its own rather than read as an evaluation that didn't reach the plant.
+  control "$repository" "$case" "$request" "$controlled" &
+  if wait "$!"; then
+    reached=1
+  elif [ ! -e "$controlled/unreached" ]; then
+    echo "the control of $case failed to set up, before evaluating anything"
+    return 1
+  fi
   if [ -f "$planted/$case/reached" ]; then
     grep -qF -f "$planted/$case/reached" \
       "$out/$case.control.counted.json" "$out/$case.control.counted.stderr" \

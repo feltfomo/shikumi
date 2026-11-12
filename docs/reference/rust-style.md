@@ -17,13 +17,15 @@ as surely as one set to `deny`.
 
 The root `Cargo.toml` sets these lints for the whole workspace:
 
-| Lint                            | Level | Why it's on                                                   |
-| ------------------------------- | ----- | ------------------------------------------------------------- |
-| `unsafe_op_in_unsafe_fn`        | deny  | an unsafe operation needs its own block, even in an unsafe fn |
-| `missing_debug_implementations` | warn  | every public type can be printed in a failure                 |
-| `unreachable_pub`               | warn  | `pub` means reachable from outside the crate                  |
-| `clippy::dbg_macro`             | deny  | no debugging leftovers                                        |
-| `clippy::todo`                  | deny  | no unfinished code paths                                      |
+| Lint | Level | Why it's on |
+| --- | --- | --- |
+| `unsafe_op_in_unsafe_fn` | deny | an unsafe operation needs its own block, even in an unsafe fn |
+| `missing_debug_implementations` | warn | every public type can be printed in a failure |
+| `unreachable_pub` | warn | `pub` means reachable from outside the crate |
+| `clippy::dbg_macro` | deny | no debugging leftovers |
+| `clippy::multiple_unsafe_ops_per_block` | deny | an `unsafe` block wraps one operation |
+| `clippy::todo` | deny | no unfinished code paths |
+| `clippy::undocumented_unsafe_blocks` | deny | every `unsafe` block says why it's sound |
 
 Every crate opts in with `[lints] workspace = true`, and a new crate does the same. A finding is
 fixed, not silenced: nothing in the tree carries an `#[allow]` or `#[expect]`.
@@ -97,7 +99,10 @@ names in `names`.
 
 `unsafe` is allowed where it's the only way to reach the platform, such as `getrusage` through
 `libc`. Each `unsafe` block is as small as the call it wraps, and carries a `// SAFETY:` comment that
-says why every requirement of that call holds there.
+says why every requirement of that call holds there. The gate holds both halves: Clippy's
+`multiple_unsafe_ops_per_block` refuses a block with more than one unsafe operation, and
+`undocumented_unsafe_blocks` one without the comment right above it. Whether the comment's reasons
+are true is still held in review.
 
 ## Concurrency
 

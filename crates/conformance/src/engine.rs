@@ -639,16 +639,16 @@ async fn fallback_child<H>(
 ) -> Result<(), HarnessError> {
     let case = Child::Fallback.case();
     let mut command = child_command(Child::Fallback, salt, work_dir)?;
-    // SAFETY: unshare is a system call, and nothing else runs between the fork and the exec.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::unshare(libc::CLONE_NEWUSER) == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
-    }
+    let unshare = || {
+        // SAFETY: unshare takes a plain value and touches no memory.
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    // SAFETY: the hook makes one system call, as a child may between the fork and the exec.
+    unsafe { command.pre_exec(unshare) };
     let output = command.output().await.map_err(engine_error)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {

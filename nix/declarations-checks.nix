@@ -373,7 +373,8 @@ in
         git checkout -q -b again HEAD~2
         pin nixpkgs elsewhere E
         git checkout -q main
-        if git merge -q --no-edit again > $out/merge-same-shard 2>&1; then
+        git merge -q --no-edit again > $out/merge-same-shard 2>&1 &
+        if wait "$!"; then
           echo "the same pin moved on both branches merged without a conflict" >&2
           exit 1
         fi

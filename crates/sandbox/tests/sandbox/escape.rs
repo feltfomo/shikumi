@@ -196,8 +196,10 @@ fn a_mount_below_a_read_only_input_is_read_only_too() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("input");
     std::fs::create_dir_all(input.join("below")).unwrap();
-    // SAFETY: geteuid and getegid take no arguments and touch no memory.
-    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    // SAFETY: geteuid takes no arguments and touches no memory.
+    let uid = unsafe { libc::geteuid() };
+    // SAFETY: as geteuid.
+    let gid = unsafe { libc::getegid() };
     let uid_map = format!("0 {uid} 1\n").into_bytes();
     let gid_map = format!("0 {gid} 1\n").into_bytes();
     let paths = [

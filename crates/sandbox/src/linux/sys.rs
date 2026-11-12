@@ -9,13 +9,18 @@ use std::os::fd::RawFd;
 use super::MountAttr;
 
 pub(super) fn errno() -> i32 {
-    // SAFETY: errno is thread-local and always readable.
-    unsafe { *libc::__errno_location() }
+    // SAFETY: __errno_location takes nothing and returns this thread's errno, which lives as long
+    // as the thread.
+    let at = unsafe { libc::__errno_location() };
+    // SAFETY: `at` is this thread's errno, aligned and always readable.
+    unsafe { *at }
 }
 
 pub(super) fn set_errno(value: i32) {
-    // SAFETY: errno is thread-local and always writable.
-    unsafe { *libc::__errno_location() = value }
+    // SAFETY: as in `errno`.
+    let at = unsafe { libc::__errno_location() };
+    // SAFETY: `at` is this thread's errno, aligned and always writable.
+    unsafe { *at = value }
 }
 
 fn ok(status: libc::c_int) -> bool {

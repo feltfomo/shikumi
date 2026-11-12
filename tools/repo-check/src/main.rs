@@ -3,10 +3,12 @@
 //! and a developer pipes `git ls-files -z`. both run the same code over the same kind of list.
 
 mod attributes;
+mod errexit;
 mod history;
 mod links;
 mod names;
 mod pipes;
+mod shell;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -30,6 +32,8 @@ enum Command {
     Attributes,
     /// pipes into a reader that stops early, under pipefail.
     Pipes,
+    /// shell functions called where bash ignores `set -e`.
+    Errexit,
     /// prints the digest line for a name to add to the private-name list.
     Digest,
 }
@@ -56,12 +60,13 @@ impl Command {
     /// every command, in the order the help lists them. the help and the parsing both read this, so
     /// a command can't be parsed without being listed, and a variant left out of it is never
     /// constructed, which the gate's Clippy refuses.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Links,
         Self::Names,
         Self::History,
         Self::Attributes,
         Self::Pipes,
+        Self::Errexit,
         Self::Digest,
     ];
 
@@ -72,15 +77,19 @@ impl Command {
             Self::History => "history",
             Self::Attributes => "attributes",
             Self::Pipes => "pipes",
+            Self::Errexit => "errexit",
             Self::Digest => "digest",
         }
     }
 
     const fn input(self) -> Input {
         match self {
-            Self::Links | Self::Names | Self::History | Self::Attributes | Self::Pipes => {
-                Input::TrackedPaths
-            }
+            Self::Links
+            | Self::Names
+            | Self::History
+            | Self::Attributes
+            | Self::Pipes
+            | Self::Errexit => Input::TrackedPaths,
             Self::Digest => Input::Name,
         }
     }
@@ -192,10 +201,23 @@ fn main() -> ExitCode {
     let findings = match command {
         Command::Digest => return digest(),
         Command::Links => tracked_paths().and_then(|paths| check_links(&paths)),
-        Command::Names => tracked_paths().and_then(|paths| check_names(&paths)),
-        Command::History => tracked_paths().and_then(|paths| check_history(&paths)),
-        Command::Attributes => tracked_paths().and_then(|paths| check_attributes(&paths)),
-        Command::Pipes => tracked_paths().and_then(|paths| check_pipes(&paths)),
+        Command::Names => tracked_paths().and_then(|paths| {
+            let matcher = names::Matcher::protected();
+            check_each(
+                &paths,
+                |_| true,
+                |path, contents| names::check(&matcher, path, contents),
+            )
+        }),
+        Command::History => {
+            tracked_paths().and_then(|paths| check_each(&paths, history::applies, history::check))
+        }
+        Command::Attributes => tracked_paths()
+            .and_then(|paths| check_each(&paths, attributes::applies, attributes::check)),
+        Command::Pipes => {
+            tracked_paths().and_then(|paths| check_each(&paths, shell::applies, pipes::check))
+        }
+        Command::Errexit => tracked_paths().and_then(|paths| check_errexit(&paths)),
     };
     match findings {
         Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,
@@ -237,44 +259,39 @@ fn tracked_paths() -> io::Result<Vec<String>> {
     Ok(paths)
 }
 
-fn check_names(paths: &[String]) -> io::Result<Vec<Finding>> {
-    let matcher = names::Matcher::protected();
-    let per_file = parallel_map(paths, |path| {
+/// `check` over every path `applies` takes, read whole, on every core, its findings in the paths'
+/// order.
+fn check_each(
+    paths: &[String],
+    applies: impl Fn(&str) -> bool,
+    check: impl Fn(&str, &[u8]) -> Vec<Finding> + Sync,
+) -> io::Result<Vec<Finding>> {
+    let read: Vec<&String> = paths.iter().filter(|path| applies(path)).collect();
+    let per_file = parallel_map(&read, |path| {
         let contents = std::fs::read(path)
             .map_err(|e| io::Error::new(e.kind(), format!("reading {path}: {e}")))?;
-        Ok(names::check(&matcher, path, &contents))
+        Ok(check(path, &contents))
     });
     flatten(per_file)
 }
 
-fn check_history(paths: &[String]) -> io::Result<Vec<Finding>> {
-    let pages: Vec<&String> = paths.iter().filter(|p| history::applies(p)).collect();
-    let per_file = parallel_map(&pages, |path| {
-        let contents = std::fs::read(path)
-            .map_err(|e| io::Error::new(e.kind(), format!("reading {path}: {e}")))?;
-        Ok(history::check(path, &contents))
-    });
-    flatten(per_file)
-}
-
-fn check_attributes(paths: &[String]) -> io::Result<Vec<Finding>> {
-    let sources: Vec<&String> = paths.iter().filter(|p| attributes::applies(p)).collect();
-    let per_file = parallel_map(&sources, |path| {
-        let contents = std::fs::read(path)
-            .map_err(|e| io::Error::new(e.kind(), format!("reading {path}: {e}")))?;
-        Ok(attributes::check(path, &contents))
-    });
-    flatten(per_file)
-}
-
-fn check_pipes(paths: &[String]) -> io::Result<Vec<Finding>> {
-    let scripts: Vec<&String> = paths.iter().filter(|p| pipes::applies(p)).collect();
-    let per_file = parallel_map(&scripts, |path| {
-        let contents = std::fs::read(path)
-            .map_err(|e| io::Error::new(e.kind(), format!("reading {path}: {e}")))?;
-        Ok(pipes::check(path, &contents))
-    });
-    flatten(per_file)
+fn check_errexit(paths: &[String]) -> io::Result<Vec<Finding>> {
+    // a sourced script is read only when it's tracked, as everything the checks read is.
+    let tracked: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+    let read = |path: &str| {
+        tracked
+            .contains(path)
+            .then(|| std::fs::read(path).ok())
+            .flatten()
+    };
+    let shell = paths
+        .iter()
+        .filter(|path| shell::applies(path))
+        .filter_map(|path| Some((path.as_str(), read(path)?)));
+    let libraries = errexit::Libraries::find(shell, &read);
+    check_each(paths, shell::applies, |path, contents| {
+        errexit::check(path, contents, &read, &libraries)
+    })
 }
 
 fn check_links(paths: &[String]) -> io::Result<Vec<Finding>> {
@@ -361,6 +378,7 @@ mod tests {
         assert_eq!(parse(&["digest"]), Some(Command::Digest));
         assert_eq!(parse(&["history"]), Some(Command::History));
         assert_eq!(parse(&["attributes"]), Some(Command::Attributes));
+        assert_eq!(parse(&["errexit"]), Some(Command::Errexit));
         assert_eq!(parse(&["link"]), None);
         assert_eq!(parse(&[]), None);
         assert_eq!(parse(&["links", "names"]), None);
@@ -373,7 +391,8 @@ mod tests {
         let help = usage();
         assert_eq!(
             help,
-            "usage: repo-check <links|names|history|attributes|pipes> < NUL-separated tracked paths\n       \
+            "usage: repo-check <links|names|history|attributes|pipes|errexit> \
+             < NUL-separated tracked paths\n       \
              repo-check digest < name"
         );
         for command in Command::ALL {

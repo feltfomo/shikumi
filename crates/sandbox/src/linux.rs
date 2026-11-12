@@ -621,8 +621,10 @@ fn receive(p: &Prepared) -> (usize, RawFd) {
     if received != 8 || header.is_null() {
         fail(p, Setup::Descriptors);
     }
-    // SAFETY: the header isn't null, so it's the first one in the control buffer recvmsg filled.
-    let (level, kind) = unsafe { ((*header).cmsg_level, (*header).cmsg_type) };
+    // SAFETY: the header isn't null, so it's the first one in the control buffer recvmsg filled,
+    // which is a live local; it's read whole without assuming the buffer's alignment.
+    let header_read = unsafe { std::ptr::read_unaligned(header) };
+    let (level, kind) = (header_read.cmsg_level, header_read.cmsg_type);
     if level != libc::SOL_SOCKET || kind != libc::SCM_RIGHTS {
         fail(p, Setup::Descriptors);
     }
@@ -1314,10 +1316,8 @@ mod tests {
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = interrupted as *const () as libc::sighandler_t;
         // SAFETY: the new action is a live local, and the old one isn't asked for.
-        assert_eq!(
-            unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) },
-            0
-        );
+        let set = unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
+        assert_eq!(set, 0);
         let (failures, ended) = (
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicBool::new(false)),
@@ -1375,7 +1375,14 @@ mod tests {
             && interrupting.elapsed() < std::time::Duration::from_secs(30)
         {
             // SAFETY: tgkill takes plain values; the thread is this test's own.
-            unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, signal) };
+            unsafe {
+                libc::syscall(
+                    libc::SYS_tgkill,
+                    std::process::id() as libc::pid_t,
+                    tid,
+                    signal,
+                )
+            };
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         ended.store(true, Ordering::SeqCst);

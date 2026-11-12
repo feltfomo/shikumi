@@ -104,6 +104,13 @@ answer was yes or not. Let the reader read a file, as `grep -qF pattern file`, o
 one that reads to the end, as `grep pattern > /dev/null` or `sed -n '1,20p'`. The gate's
 `lint-pipes` check holds this, and holds the same of every shell script that turns pipefail on.
 
+Every builder phase runs under `set -e` too, and bash ignores it in everything a condition runs:
+after `if`, `elif`, `while`, `until` or `!`, and before a `&&` or `||`. A function called there goes
+on past its first failing command, so a step that has to be tested runs as a background job, and
+only its `wait` is tested. The gate's `lint-errexit` check holds this over the same shell, every
+`.nix` file's indented strings, every shell script that turns `set -e` on, and every script they
+source; [its rule](../../tools/repo-check/src/errexit.rs) says exactly what counts as a call.
+
 ## List order
 
 When the order of a list doesn't affect behavior, order its elements by rendered length, longest
