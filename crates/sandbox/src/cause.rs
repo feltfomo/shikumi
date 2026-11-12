@@ -17,7 +17,7 @@ macro_rules! setup {
         }
 
         impl Setup {
-            const ALL: &'static [Setup] = &[$(Setup::$step,)*];
+            pub(crate) const ALL: &'static [Setup] = &[$(Setup::$step,)*];
 
             /// the code a sandbox's process reports the step by. it's the discriminant, so a process
             /// that may only make system calls reports it without a lookup that could fail.
@@ -40,13 +40,19 @@ macro_rules! setup {
 }
 
 setup! {
-    /// creating the user, mount, PID, network, IPC and UTS namespaces.
+    /// creating the slot's user and mount namespaces.
     Unshare => "creating its namespaces",
+    /// creating a run's own user, PID, network, IPC and UTS namespaces, nested in the slot's.
+    RunNamespaces => "creating a run's namespaces",
+    /// moving between the slot's control and run mount namespaces.
+    Switch => "switching between its mount namespaces",
     /// denying `setgroups`, which an unprivileged group map requires first.
     Groups => "denying setgroups in its user namespace",
     UserMap => "mapping its user",
     GroupMap => "mapping its group",
     Hostname => "setting its host name",
+    /// giving a run a session keyring of its own.
+    Keyring => "giving a run its own keyring",
     /// making every mount private, so nothing the run mounts reaches the host.
     PrivateMounts => "making its mounts private",
     /// mounting the private root.
@@ -56,6 +62,12 @@ setup! {
     Bind => "binding an input into its root",
     /// making a bind read-only.
     Remount => "making an input read-only",
+    /// taking down a bind the slot's previous run had and this one doesn't.
+    Unmount => "taking down an input the run no longer has",
+    /// mounting a run's own empty directory, such as `/build`, and taking it down after.
+    Scratch => "mounting a run's scratch directory",
+    /// making the root read-only, so a run can't leave anything in it for the next.
+    ReadOnlyRoot => "making its root read-only",
     /// starting the run's first process in its PID namespace.
     FirstProcess => "starting its first process",
     /// tying that process's life to the sandbox's own process.
@@ -155,16 +167,16 @@ impl Cause {
     /// the restriction that explains `step` failing with `errno`, given the kernel's settings.
     pub(crate) fn diagnose(step: Setup, errno: i32, restrictions: Restrictions) -> Self {
         let denied = errno == libc::EPERM || errno == libc::EACCES;
-        match step {
-            Setup::Unshare if errno == libc::EINVAL => Self::NoUserNamespaces,
-            Setup::Unshare if errno == libc::ENOSPC || errno == libc::EUSERS => {
-                if restrictions.max_user_namespaces == Some(0) {
-                    Self::NamespacesDisabled
-                } else {
-                    Self::NamespaceLimit
-                }
+        // a step that makes a user namespace fails in its own ways, which the settings below
+        // explain; every other step fails only as any step can.
+        let making = matches!(step, Setup::Unshare | Setup::RunNamespaces).then_some(errno);
+        match making {
+            Some(libc::EINVAL) => Self::NoUserNamespaces,
+            Some(libc::ENOSPC | libc::EUSERS) if restrictions.max_user_namespaces == Some(0) => {
+                Self::NamespacesDisabled
             }
-            Setup::Unshare if denied && restrictions.unprivileged_clone == Some(0) => {
+            Some(libc::ENOSPC | libc::EUSERS) => Self::NamespaceLimit,
+            Some(_) if denied && restrictions.unprivileged_clone == Some(0) => {
                 Self::UnprivilegedClone
             }
             _ if denied && restrictions.apparmor == Some(1) => Self::AppArmor { step, errno },

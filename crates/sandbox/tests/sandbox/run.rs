@@ -21,6 +21,7 @@ fn a_program_can_read_only_what_it_was_given() {
     runtime().block_on(async {
         let sandbox = Sandbox::new(root.clone());
         let undeclared = sandbox
+            .slot(Vec::new())
             .run(spec(&["cat", &file], Vec::new()), None)
             .await
             .unwrap();
@@ -30,6 +31,7 @@ fn a_program_can_read_only_what_it_was_given() {
             String::from_utf8_lossy(&undeclared.log)
         );
         let declared = sandbox
+            .slot(Vec::new())
             .run(
                 spec(
                     &["cat", &file],
@@ -74,11 +76,13 @@ fn a_read_only_input_cant_be_written_and_the_output_can() {
     runtime().block_on(async {
         let sandbox = Sandbox::new(root.clone());
         let written = sandbox
+            .slot(Vec::new())
             .run(spec(&["touch", "/in/x"], binds.clone()), None)
             .await
             .unwrap();
         assert!(!written.exit.success(), "a read-only input took a write");
         let made = sandbox
+            .slot(Vec::new())
             .run(spec(&["touch", "/out/x"], binds), None)
             .await
             .unwrap();
@@ -150,7 +154,7 @@ fn a_program_that_isnt_there_fails_the_run_with_the_exec_s_error() {
     let (_directory, root) = root();
     let mut spec = spec(&[], Vec::new());
     spec.program = PathBuf::from("/nowhere/program");
-    let ended = runtime().block_on(Sandbox::new(root.clone()).run(spec, None));
+    let ended = runtime().block_on(Sandbox::new(root.clone()).slot(Vec::new()).run(spec, None));
     let Err(SandboxError::Run(error)) = ended else {
         panic!("a missing program didn't fail the run: {ended:?}");
     };
@@ -167,16 +171,15 @@ fn a_run_copies_none_of_the_caller_s_memory() {
     let (_directory, root) = root();
     let mut memory = vec![1u8; PAGES * 4096];
     let faults = || {
-        // SAFETY: an all-zero rusage is valid, and getrusage writes one into a live local.
-        unsafe {
-            let mut usage = std::mem::zeroed::<libc::rusage>();
-            libc::getrusage(libc::RUSAGE_THREAD, &mut usage);
-            usage.ru_minflt
-        }
+        // SAFETY: rusage is plain data, and an all-zero one is valid.
+        let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
+        // SAFETY: getrusage writes one rusage into a live local.
+        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) };
+        usage.ru_minflt
     };
     let faulted = runtime().block_on(async {
-        let sandbox = Sandbox::new(root.clone());
-        let run = sandbox.run(spec(&["sleep", "1"], Vec::new()), None);
+        let mut slot = Sandbox::new(root.clone()).slot(Vec::new());
+        let run = slot.run(spec(&["sleep", "1"], Vec::new()), None);
         let rewrite = async {
             // long enough for the run's processes to have started and set up.
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -201,6 +204,7 @@ fn a_program_s_exit_code_and_output_come_back() {
     let (_directory, root) = root();
     runtime().block_on(async {
         let ran = Sandbox::new(root.clone())
+            .slot(Vec::new())
             .run(
                 spec(&["sh", "-c", "echo out; echo err >&2; exit 3"], Vec::new()),
                 None,
@@ -253,16 +257,16 @@ fn a_probe_the_kernel_refuses_says_why() {
             "--nocapture",
         ])
         .env(PROBE_ROOT, &root);
-    // SAFETY: unshare is a system call, and nothing else runs between the fork and the exec.
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
-            if libc::unshare(libc::CLONE_NEWUSER) == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
-        });
-    }
+    let hook = || {
+        // SAFETY: unshare takes no memory.
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    // SAFETY: the hook makes one system call, as a child may between the fork and the exec.
+    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, hook) };
     let output = command.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(

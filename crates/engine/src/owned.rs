@@ -3,10 +3,13 @@
 //! output is addressed by content and added to the store. the output is asserted: no derivation
 //! produced it, so it stays local until one confirms it.
 //!
-//! the store directory a program sees is a fresh host directory of the run's own, with only the
-//! closure of the unit's declared inputs bound into it, read-only. the program writes its output
-//! there at the path the action's derivation would give it, as a file or a directory, as it
-//! would under the daemon, and the output is read back from that directory once it exits.
+//! a unit runs in one of the build's slots, whose sandbox keeps its namespaces for the build. the
+//! store directory a program sees is the slot's view, a host directory of the slot's own, with
+//! only the closure of the unit's declared inputs bound into it, read-only, changed between runs by
+//! the difference. the program writes its output there at the path the action's derivation would
+//! give it, as a file or a directory, as it would under the daemon, and the output is moved out
+//! into a run directory of its own once the program exits; the slot empties the view of anything
+//! else before its next run.
 //!
 //! until the build's adder has added an output, a dependent binds it from the directory it was
 //! written in, at the content-addressed path it's being added under. [`Staging`] owns those
@@ -25,13 +28,14 @@ use shikumi_derivation::{
     Hashing, ReferenceScanner, References, Sha256, SourceAddress, StoreDerivation, StoreDir,
     StorePath,
 };
-use shikumi_sandbox::{Bind, Sandbox, Spec, Watch};
+use shikumi_sandbox::{Bind, Sandbox, Slot, Spec, Watch};
 use shikumi_trace::{Step, Trace, UnitName, monotonic_ns};
 use shikumi_transport::StoreTransport;
 use tokio::sync::oneshot;
 
 use crate::jobserver::{self, Jobserver};
 use crate::warm::{WarmDir, WarmStore};
+use crate::workdir::WorkDir;
 use crate::{Core, EngineError};
 
 /// the device nodes a builder gets.
@@ -40,8 +44,8 @@ const DEVICES: [&str; 5] = ["null", "zero", "full", "random", "urandom"];
 #[derive(Debug)]
 pub(crate) struct Owned {
     sandbox: Sandbox,
-    /// where each run's store directory is made.
-    staging: PathBuf,
+    /// where each run's directory, slot view and jobserver is made.
+    work: WorkDir,
     next: AtomicU64,
     /// what every run is given whatever its unit: the builder's `/etc` files and the devices.
     files: Vec<(PathBuf, Vec<u8>)>,
@@ -52,6 +56,8 @@ pub(crate) struct Owned {
     tokens: usize,
     /// the pool everything running on the engine shares, while anything does.
     pool: Mutex<Weak<Jobserver>>,
+    /// this engine's lock in its work directory, held for its life; see [`WorkDir::claim`].
+    _alive: std::fs::File,
 }
 
 /// one unit as the owned sandbox runs it.
@@ -107,10 +113,21 @@ pub(crate) struct Staged {
 }
 
 impl Owned {
-    pub(crate) fn new(sandbox: Sandbox, staging: PathBuf, warm: WarmStore, tokens: usize) -> Self {
-        Self {
+    /// the owned sandbox over the engine's work directory `work`, after removing what engines
+    /// that have ended left there.
+    pub(crate) fn new(
+        sandbox: Sandbox,
+        work: PathBuf,
+        warm: WarmStore,
+        tokens: usize,
+    ) -> std::io::Result<Self> {
+        let work = WorkDir::new(work);
+        let alive = work.claim(std::process::id())?;
+        work.sweep(std::process::id());
+        Ok(Self {
+            _alive: alive,
             sandbox,
-            staging,
+            work,
             warm,
             tokens,
             pool: Mutex::new(Weak::new()),
@@ -130,7 +147,62 @@ impl Owned {
                     }
                 })
                 .collect(),
+        })
+    }
+}
+
+/// what a build lends each owned unit it runs: its run directories and its slots.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Lending<'a> {
+    pub(crate) staging: &'a Staging,
+    pub(crate) slots: &'a Slots,
+}
+
+/// a build's slots that no unit holds now. a slot is made when a unit finds none free, so a build
+/// never has more than its engine's build slots, and every one goes with the build.
+#[derive(Debug, Default)]
+pub(crate) struct Slots {
+    free: Mutex<Vec<Lent>>,
+}
+
+/// a slot's sandbox and its store view, the host directory bound as the store's directory in every
+/// run it makes, which goes with it.
+#[derive(Debug)]
+pub(crate) struct Lent {
+    slot: Slot,
+    view: PathBuf,
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        remove_detached(vec![self.view.clone()]);
+    }
+}
+
+impl Slots {
+    /// a free slot, or a new one with a view of its own in `owned`'s work directory.
+    async fn take(&self, owned: &Owned, store: &str) -> Result<Lent, EngineError> {
+        if let Some(lent) = self.free.lock().expect("no panic holds the slots").pop() {
+            return Ok(lent);
         }
+        let view = owned.work.view(owned.next.fetch_add(1, Ordering::Relaxed));
+        tokio::fs::create_dir_all(&view)
+            .await
+            .map_err(|source| EngineError::Io {
+                path: view.clone(),
+                source,
+            })?;
+        Ok(Lent {
+            slot: owned.sandbox.slot(vec![PathBuf::from(store)]),
+            view,
+        })
+    }
+
+    fn give_back(&self, lent: Lent) {
+        self.free
+            .lock()
+            .expect("no panic holds the slots")
+            .push(lent);
     }
 }
 
@@ -365,11 +437,11 @@ pub(crate) fn remove_detached(dirs: Vec<PathBuf>) {
     }
 }
 
-/// removes run directories, which hold only what their programs wrote: one left behind by a
-/// failure here is scratch, never anything a later build reads.
+/// removes run directories and slot views, which hold only what their programs wrote, however
+/// they left it: one left behind by a failure here is scratch, never anything a later build reads.
 fn remove_dirs(dirs: &[PathBuf]) {
     for dir in dirs {
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = shikumi_sandbox::remove_tree(dir);
     }
 }
 
@@ -390,11 +462,9 @@ impl Owned {
         if let Some(pool) = shared.upgrade() {
             return Ok(pool);
         }
-        let number = self.next.fetch_add(1, Ordering::Relaxed);
-        // beside the run directories, not among them: whatever walks those finds only runs. it's
-        // the engine's work directory, which the engine made before it made this.
-        let dir = self.staging.parent().unwrap_or(&self.staging);
-        let path = dir.join(format!("jobserver-{}-{number}", std::process::id()));
+        let path = self
+            .work
+            .jobserver(self.next.fetch_add(1, Ordering::Relaxed));
         let pool = Arc::new(
             Jobserver::new(&path, self.tokens)
                 .map_err(|source| EngineError::Io { path, source })?,
@@ -414,9 +484,7 @@ impl Owned {
         files: &[String],
     ) -> Handoff {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
-        let dir = self
-            .staging
-            .join(format!("{}-{number}", std::process::id()));
+        let dir = self.work.run_dir(number);
         staging.begin(number, dir.clone());
         for file in files {
             let (from, to) = (written.join(file), dir.join(RELEASED).join(file));
@@ -441,7 +509,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     pub(crate) async fn run_owned(
         &self,
         owned: &Owned,
-        staging: &Staging,
+        lent: Lending<'_>,
         running: Running<'_>,
         release: Option<Release>,
         jobserver: &Jobserver,
@@ -456,6 +524,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             out,
             env,
         } = running;
+        let Lending { staging, slots } = lent;
         let dir = &self.dir;
         let path = drv
             .output(OUTPUT)
@@ -466,9 +535,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             .of(self.store.as_ref(), action.inputs(), trace, unit)
             .await?;
         let number = owned.next.fetch_add(1, Ordering::Relaxed);
-        let run_dir = owned
-            .staging
-            .join(format!("{}-{number}", std::process::id()));
+        let run_dir = owned.work.run_dir(number);
         staging.begin(number, run_dir.clone());
         tokio::fs::create_dir_all(&run_dir)
             .await
@@ -476,10 +543,17 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 path: run_dir.clone(),
                 source,
             })?;
+        let mut lent = match slots.take(owned, dir.as_str()).await {
+            Ok(lent) => lent,
+            Err(error) => {
+                retire(staging.abandon(number)).await;
+                return Err(error);
+            }
+        };
         let (sources, lease) = staging.lease(&closure);
         let mut binds = Vec::with_capacity(closure.len() + owned.devices.len() + 1);
         binds.push(Bind {
-            source: run_dir.clone(),
+            source: lent.view.clone(),
             target: PathBuf::from(dir.as_str()),
             writable: true,
         });
@@ -522,7 +596,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             uid: builder::UID,
             gid: builder::GID,
         };
-        // where the program writes its output: the derivation's output path, in the run's store.
+        // where the program writes its output, the derivation's output path in the slot's view, and
+        // where it's kept once the program has exited.
+        let writing = lent.view.join(path.base_name());
         let written = run_dir.join(path.base_name());
         // the program holds a token for as long as it runs, as each of its extra threads does.
         let token = jobserver.take().await.map_err(|source| EngineError::Io {
@@ -530,14 +606,14 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             source,
         })?;
         let ran = match release {
-            None => owned.sandbox.run(spec, None).await,
+            None => lent.slot.run(spec, None).await,
             Some(Release { line, files, to }) => {
                 let (seen, said) = oneshot::channel();
                 let watch = Watch {
                     line: line.into_bytes(),
                     seen,
                 };
-                let from = &written;
+                let from = &writing;
                 let handing = async move {
                     // a program that ends without its line drops the watch; the release is kept
                     // to say why, once the run's end says it.
@@ -548,7 +624,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                         Some(to)
                     }
                 };
-                let (ran, unsent) = tokio::join!(owned.sandbox.run(spec, Some(watch)), handing);
+                let (ran, unsent) = tokio::join!(lent.slot.run(spec, Some(watch)), handing);
                 if let Some(to) = unsent {
                     let why = match &ran {
                         Ok(ran) if ran.exit.success() => {
@@ -568,10 +644,32 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             }
         };
         drop(token);
+        // a slot whose run couldn't set up, or ended any other way than its program's, has ended,
+        // and goes; one whose program failed is lent again.
+        let ran = match ran {
+            Ok(ran) => match tokio::fs::rename(&writing, &written).await {
+                Ok(()) => {
+                    slots.give_back(lent);
+                    Ok(ran)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    slots.give_back(lent);
+                    Ok(ran)
+                }
+                Err(source) => Err(EngineError::Io {
+                    path: writing,
+                    source,
+                }),
+            },
+            Err(error) => Err(error.into()),
+        };
         retire(staging.release(lease)).await;
         let staged = match ran {
             Ok(ran) => {
                 let t = ran.times;
+                // the slot's setup on this side, working out the binds and emptying its view,
+                // and then in its process, either side of the process taking the run.
+                trace.record(Step::SandboxSetup, Some(unit), t.prepare_ns, t.spawn_ns);
                 trace.record(Step::ProcessStart, Some(unit), t.spawn_ns, t.setup_start_ns);
                 trace.record(
                     Step::SandboxSetup,
@@ -594,7 +692,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                     })
                 }
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         };
         match staged {
             Ok(staged) => Ok(stage(staging, number, staged, dependents).await),

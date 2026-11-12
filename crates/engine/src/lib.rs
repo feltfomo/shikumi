@@ -20,6 +20,7 @@ mod owned;
 mod plan;
 mod schedule;
 mod warm;
+mod workdir;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -298,15 +299,26 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
             Choice::Edit => {
                 let sandbox = Sandbox::new(root);
                 match sandbox.probe().await {
-                    Availability::Available => (
-                        Some(Owned::new(
-                            sandbox,
-                            config.work_dir.join("staging"),
-                            warm::WarmStore::new(config.sessions, config.work_dir.join("warm")),
-                            available,
-                        )),
-                        None,
-                    ),
+                    Availability::Available => {
+                        let work = config.work_dir.clone();
+                        let warm =
+                            warm::WarmStore::new(config.sessions, config.work_dir.join("warm"));
+                        // the sweep of ended engines' leftovers is blocking file work.
+                        let made = {
+                            let into = work.clone();
+                            tokio::task::spawn_blocking(move || {
+                                Owned::new(sandbox, into, warm, available)
+                            })
+                            .await
+                            .map_err(|error| EngineError::Io {
+                                path: work.clone(),
+                                source: std::io::Error::other(error),
+                            })?
+                        };
+                        let owned =
+                            made.map_err(|source| EngineError::Io { path: work, source })?;
+                        (Some(owned), None)
+                    }
                     Availability::Unavailable(cause) => (None, Some(Fallback(cause))),
                 }
             }

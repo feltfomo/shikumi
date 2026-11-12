@@ -818,13 +818,25 @@ action index keys on.
 - **The owned sandbox.** Shikumi runs the program itself in an unprivileged namespace sandbox and
   adds the output to the store by content, and seeds a unit's warm state there, as
   [Rust below the crate](#rust-below-the-crate) describes.
-- **Its invariant:** a unit sees only its declared inputs. On Linux each run gets its own user,
-  mount, PID, network, IPC and UTS namespaces. Its store directory is a fresh directory of the run's
-  own, with the closure of its declared inputs bound into it read-only, every mount below them
-  included, and the program writes its output there. Descriptors it would inherit are closed at its
-  exec, and killing the run kills its PID namespace, so nothing it forked outlives it. It needs Linux
-  5.12 or later. macOS has no per-unit sandbox, since no Seatbelt profile provides one, so there
-  every unit runs as a derivation.
+- **Its invariant:** a unit sees only its declared inputs, and nothing a run does reaches the next
+  run in its slot. On Linux each run gets its own user, PID, network, IPC and UTS namespaces and a
+  session keyring of its own, and the program has no capability over its slot's namespaces. Its
+  store view holds exactly its declared closure, every mount below each input included, bound
+  read-only, and listing the store shows only that closure. Its `/build` is a fresh tmpfs, the
+  slot's root is read-only to it, and what it left in the store view beside its output, the view's
+  mode, times, attributes and flags included, is put back before the next run. Descriptors it would
+  inherit are closed at its exec, and its PID namespace dies with it, so nothing it forked outlives
+  it.
+- **Build slots.** A slot keeps one user namespace and two mount namespaces in it for its build:
+  the run namespace a program runs in, and beside it a control namespace where every host path
+  still resolves, which makes the binds the run namespace sees. Between runs the slot changes the
+  store view by the difference in binds, so a path the last run had and this one doesn't is gone.
+  A slot ends with its build, however the build ends, and a run that fails to set up ends its slot
+  at once. It needs Linux 5.12 or later. macOS has no per-unit sandbox, since no Seatbelt profile
+  provides one, so there every unit runs as a derivation.
+- **Why slots.** Every per-path bind takes the kernel's global mount lock, so binding a run's whole
+  closure for every run would serialize every slot's setup on its reach. A slot takes the lock only
+  for what changed between its runs, and pays a lookup per path for the rest.
 - **What the program sees** is what a daemon's Linux sandbox shows the action's derivation's
   builder: the same arguments and environment with the output at the derivation's own output path,
   `/build` as its working directory, uid 1000 and gid 100, `localhost`, and the daemon's `/etc`
@@ -1140,8 +1152,10 @@ Shikumi is designed for repositories of 100k source files, a few thousand crates
   at 3000 projects and 6002 tracked `.nix` files and 281 ms at 10000 projects and 20002 files, on 16
   cores: it grows with the document, which a shell needs only part of.
 - **Closures:** a build keeps each path's references once, so its table is linear in the paths
-  and references its units read. A unit's closure is a walk of those, linear in the closure, and
-  the paths each unit binds into the owned sandbox are that many in any case.
+  and references its units read. A unit's closure is a walk of those, linear in the closure. Its
+  build slot compares that many paths with its last run's, a lookup each, and mounts and unmounts
+  only the difference, so the kernel's serialized mount work follows what changed between a
+  slot's runs rather than a unit's reach.
 - **Store:** one path per unit stage, so millions of small paths over time. GC and SQLite
   registration at that scale are measured before anything depends on them.
 - **Roots:** a generation re-adds the manifests above the outputs that changed, about one per 4096

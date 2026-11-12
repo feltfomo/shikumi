@@ -172,6 +172,8 @@ struct Build<T: StoreTransport, P> {
     trace: Arc<Trace>,
     hold: Arc<T::Hold>,
     staging: Staging,
+    /// the owned sandbox's slots, each kept for the build and lent to one unit at a time.
+    slots: crate::owned::Slots,
     /// a permit per byte of owned outputs the build may keep waiting for the store.
     room: Arc<Semaphore>,
     /// the owned sandbox's pool of tokens, the engine's, which the build holds while it runs.
@@ -368,6 +370,7 @@ where
         trace: trace.clone(),
         hold,
         staging: Staging::default(),
+        slots: crate::owned::Slots::default(),
         room: Arc::new(Semaphore::new(core.queued as usize)),
         jobserver,
     });
@@ -1010,7 +1013,10 @@ where
                 let ran = core
                     .run_owned(
                         owned,
-                        &self.staging,
+                        crate::owned::Lending {
+                            staging: &self.staging,
+                            slots: &self.slots,
+                        },
                         running,
                         release,
                         self.jobserver

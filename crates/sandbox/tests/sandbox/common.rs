@@ -67,7 +67,9 @@ pub(crate) fn ran(root: &Path, spec: Spec) -> Ran {
     runtime().block_on(async {
         tokio::time::timeout(
             Duration::from_secs(60),
-            Sandbox::new(root.to_owned()).run(spec, None),
+            Sandbox::new(root.to_owned())
+                .slot(Vec::new())
+                .run(spec, None),
         )
         .await
         .expect("the run ended within a minute")
@@ -101,8 +103,8 @@ pub(crate) fn marked(mut spec: Spec, marker: &str) -> Spec {
 /// the run's future.
 pub(crate) fn start_and_drop(root: &Path, spec: Spec, marker: &str, count: usize) {
     runtime().block_on(async {
-        let sandbox = Sandbox::new(root.to_owned());
-        let run = sandbox.run(spec, None);
+        let mut slot = Sandbox::new(root.to_owned()).slot(Vec::new());
+        let run = slot.run(spec, None);
         tokio::pin!(run);
         let started = tokio::time::timeout(Duration::from_secs(30), async {
             loop {

@@ -1,8 +1,9 @@
 //! the owned sandbox: Shikumi runs a unit's program itself, in unprivileged namespaces it sets up,
 //! where the program sees only what it's given: its declared inputs bound read-only, its output
-//! directory, a few device nodes and a private root on tmpfs. there's no network, no view of the
-//! host's processes and no way to gain privileges. this crate doesn't know what a unit, an action
-//! or a store path is; the engine decides what to bind.
+//! directory, a few device nodes and a private root on tmpfs. a build slot keeps its namespaces for
+//! the build and changes what its runs see by the difference between them. there's no network, no
+//! view of the host's processes and no way to gain privileges. this crate doesn't know what a unit,
+//! an action or a store path is; the engine decides what to bind.
 //!
 //! it runs on Linux only. macOS has no per-unit sandbox, since no Seatbelt profile provides one,
 //! so there [`Sandbox::probe`] says it's unavailable and every unit runs as a derivation. what a
@@ -14,7 +15,7 @@ mod linux;
 
 use std::ffi::OsString;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use cause::{Cause, Setting, Setup};
 
@@ -84,10 +85,14 @@ impl fmt::Display for Exit {
     }
 }
 
-/// monotonic-clock readings around one run: when the sandbox's process started, when its setup
-/// ended and the program was about to start, and when the run was seen to end.
+/// monotonic-clock readings around one run: when the run was asked for, when the sandbox's process
+/// was sent it, when that process began and ended its setup and the program was about to start, and
+/// when the run was seen to end. the slot's setup is in two parts: before the send, working out
+/// the run's binds against the last run's and emptying what that run left, and after it, in the
+/// slot's process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Times {
+    pub prepare_ns: u64,
     pub spawn_ns: u64,
     pub setup_start_ns: u64,
     pub setup_end_ns: u64,
@@ -146,8 +151,9 @@ impl std::error::Error for SandboxError {
     }
 }
 
-/// the owned sandbox, rooted at an empty host directory each run mounts its private root on. every
-/// run mounts its own in its own mount namespace, so runs side by side share the directory.
+/// the owned sandbox, rooted at an empty host directory each slot mounts its private root on.
+/// every slot mounts its own in a mount namespace of its own, so slots side by side share the
+/// directory, and the host's stays empty.
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     root: PathBuf,
@@ -159,24 +165,22 @@ impl Sandbox {
         Self { root }
     }
 
-    /// runs `spec` and waits for it, telling `watch`, if any, when the program writes its line.
-    /// dropping the future kills the run's whole process tree. the spec is taken whole, since
-    /// preparing the run moves it off the runtime's threads.
-    pub async fn run(&self, spec: Spec, watch: Option<Watch>) -> Result<Ran, SandboxError> {
-        #[cfg(target_os = "linux")]
-        {
-            linux::run(&self.root, spec, linux::Mode::Run, watch).await
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (spec, watch);
-            Err(SandboxError::Setup(Cause::Platform))
+    /// a build slot's sandbox, which keeps its namespaces and its root from its first run until
+    /// it's dropped, and changes the root between runs by what each run binds differently.
+    /// `cleared` names the targets of writable directories it empties, and puts back as it first
+    /// found them, before every run but the first, so nothing a run leaves there reaches the next.
+    pub fn slot(&self, cleared: Vec<PathBuf>) -> Slot {
+        Slot {
+            #[cfg(target_os = "linux")]
+            inner: linux::Slot::new(self.root.clone(), cleared),
+            #[cfg(not(target_os = "linux"))]
+            _cleared: cleared,
         }
     }
 
-    /// whether a run can set itself up here, found by setting one up the way every run does, with
-    /// no program: a restriction that lets one step through and stops a later one, as AppArmor's
-    /// on Ubuntu does, is caught as surely as one that refuses the first.
+    /// whether a run can set itself up here, found by setting a slot and a run up the way every
+    /// one is, with no program: a restriction that lets one step through and stops a later one, as
+    /// AppArmor's on Ubuntu does, is caught as surely as one that refuses the first.
     pub async fn probe(&self) -> Availability {
         #[cfg(target_os = "linux")]
         {
@@ -188,6 +192,52 @@ impl Sandbox {
         #[cfg(not(target_os = "linux"))]
         {
             Availability::Unavailable(Cause::Platform)
+        }
+    }
+}
+
+/// removes the tree at `path` that a program left, or a run's directory holding one: the
+/// directories it made unreadable or unwritable included, without following a symlink out of it.
+/// whatever owns such a tree removes it with this, so what a program can do to a directory is
+/// undone the same way everywhere.
+pub fn remove_tree(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.is_dir() {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        for entry in std::fs::read_dir(path)? {
+            remove_tree(&entry?.path())?;
+        }
+        std::fs::remove_dir(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// a build slot's sandbox; see [`Sandbox::slot`]. dropping it ends its namespaces and every process
+/// in them.
+#[derive(Debug)]
+pub struct Slot {
+    #[cfg(target_os = "linux")]
+    inner: linux::Slot,
+    #[cfg(not(target_os = "linux"))]
+    _cleared: Vec<PathBuf>,
+}
+
+impl Slot {
+    /// runs `spec` in the slot and waits for it, telling `watch`, if any, when the program writes
+    /// its line. the spec is taken whole, since working out the run moves it off the runtime's
+    /// threads. a run that fails to set up, or whose future is dropped, ends the slot, and every
+    /// later run on it fails; one whose program fails leaves it as it was.
+    pub async fn run(&mut self, spec: Spec, watch: Option<Watch>) -> Result<Ran, SandboxError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.run(spec, linux::Mode::Run, watch).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (spec, watch);
+            Err(SandboxError::Setup(Cause::Platform))
         }
     }
 }

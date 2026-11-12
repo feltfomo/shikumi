@@ -595,9 +595,12 @@ Two executors run the same actions, and a language backend never knows which one
   what a daemon's Linux sandbox would show the unit's derivation: the same arguments, environment,
   output path, working directory, user and `/etc`, though not the daemon's empty list of
   supplementary groups, which an unprivileged sandbox can't drop. It has no network and gains no
-  privilege, and
-  nothing it starts outlives it. It needs unprivileged user namespaces and Linux 5.12 or later, and
-  builds against the local daemon's store.
+  privilege, and nothing it starts outlives it. Each build slot keeps one sandbox for the build and
+  changes what its next run sees by the inputs that differ, so a run's mounts follow what changed
+  and the rest of what it reads costs a lookup each. Nothing a run leaves, in the filesystem, the
+  mount table, a process, an IPC object or a keyring, reaches the next run in its slot. It needs
+  unprivileged user namespaces and Linux 5.12 or later, and builds against the local daemon's
+  store.
 - **Where the sandbox can't start**, every unit runs as a derivation, and Shikumi says which
   restriction stopped it and what would lift it: Ubuntu's AppArmor restriction, on by default from
   24.04, `kernel.unprivileged_userns_clone`, `user.max_user_namespaces`, or a kernel without user

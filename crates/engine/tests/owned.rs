@@ -1044,3 +1044,84 @@ fn an_entry_whose_built_output_was_collected_gives_way_to_the_next_run() {
         );
     });
 }
+
+// a slot's view goes with its build whatever the last program to run in it left there, a directory
+// it made unwritable included: an engine that runs for weeks would otherwise keep a view per slot
+// for every build.
+#[test]
+fn a_slot_s_view_goes_with_its_build_whatever_its_program_left() {
+    let world = World::new();
+    let plan = Arc::new(Shells::new(&[(
+        "locker",
+        &[],
+        "{bb} mkdir -p /nix/store/left/inside && {bb} touch /nix/store/left/inside/f \
+         && {bb} chmod 500 /nix/store/left/inside && echo out > $out",
+    )]));
+    let runtime = runtime();
+    runtime.block_on(async {
+        let engine = world.engine().await;
+        engine.build(plan, &Arc::new(Trace::start())).await.unwrap();
+    });
+    let slots = world.work().join("slots");
+    let views = || -> Vec<PathBuf> {
+        std::fs::read_dir(&slots)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    };
+    // the views go off the runtime's workers, so the runtime stays up while they do.
+    let gone = (0..250).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        views().is_empty()
+    });
+    assert!(gone, "a slot's view outlived its build: {:?}", views());
+    drop(runtime);
+}
+
+// a build killed outright leaves its run directories, its slots' views and its jobserver behind.
+// the next engine on the work directory removes those of every engine that has ended, the
+// read-only directories a program made among them, and leaves a running engine's alone, whose lock
+// it can't take whatever its pid says.
+#[test]
+fn an_ended_engine_s_leftovers_go_with_the_next_engine() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new();
+    let work = world.work();
+    let mut child = std::process::Command::new(busybox())
+        .arg("true")
+        .spawn()
+        .unwrap();
+    let ended = child.id().to_string();
+    child.wait().unwrap();
+    let live = "4999999";
+    let left = [
+        work.join(format!("staging/{ended}-0")),
+        work.join(format!("slots/{ended}-1")),
+        work.join(format!("jobserver-{ended}-2")),
+    ];
+    let kept = [
+        work.join(format!("staging/{live}-0")),
+        work.join(format!("slots/{live}-1")),
+    ];
+    for dir in left.iter().chain(&kept) {
+        std::fs::create_dir_all(dir.join("made/below")).unwrap();
+        std::fs::write(dir.join("made/below/out"), "x").unwrap();
+        std::fs::set_permissions(dir.join("made"), std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    std::fs::create_dir_all(work.join("owners")).unwrap();
+    let holder = std::fs::File::create(work.join("owners").join(live)).unwrap();
+    holder.lock_shared().unwrap();
+    runtime().block_on(async {
+        world.engine().await;
+    });
+    for dir in &left {
+        assert!(!dir.exists(), "an ended engine's {} stayed", dir.display());
+    }
+    for dir in &kept {
+        assert!(
+            dir.join("made/below/out").exists(),
+            "a live engine's {} went",
+            dir.display()
+        );
+        std::fs::set_permissions(dir.join("made"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}

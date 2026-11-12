@@ -1,40 +1,50 @@
 //! the sandbox on Linux, built from unprivileged namespaces in the order bubblewrap 0.11.2 and
 //! Bazel 9.3.2's linux-sandbox take them: namespaces, `setgroups` denied, the identity maps, then a
-//! private root of binds and `pivot_root`.
+//! private root and `pivot_root`.
 //!
-//! a run is three processes. Shikumi starts the sandbox's process, which makes the namespaces, the
-//! maps and the root's mounts, then starts the run's first process into the new PID namespace,
-//! where it's PID 1. that one ties its life to the sandbox's process with `PR_SET_PDEATHSIG`,
-//! switches to the root and execs the program, and the sandbox's process only waits for it and
-//! reports how it ended. what a run sees and what outlives it are in
-//! docs/explanation/architecture.md, under Execution.
+//! a slot is a process of its own that holds a user namespace and two mount namespaces in it for
+//! as long as the slot lives. the control namespace is a copy of the host's, so every host path a
+//! bind names resolves there. the run namespace is a copy of that, pivoted into the slot's root, a
+//! tmpfs the control namespace mounted at the root directory and shares with it, so every mount the
+//! control namespace makes under the root reaches the run namespace too, and the host's tree is
+//! nowhere in it. a run changes the root by the difference between its binds and the slot's last
+//! run's, which [`slot`] works out.
+//!
+//! a run is the slot's process taking a command, changing the root, and starting the run's first
+//! process into the run namespace, in a user, PID, network, IPC and UTS namespace of the run's own,
+//! where it's PID 1. that one ties its life to the slot's process with `PR_SET_PDEATHSIG`, maps
+//! itself, and execs the program as a user with no capability over the slot's namespaces, so it
+//! can't change the slot's mounts, and its PID namespace dies with it. what a run sees and what
+//! outlives it are in docs/explanation/architecture.md, under Execution.
 //!
 //! neither process is a fork: each shares its parent's memory, as a `posix_spawn` child does, for
-//! the reason at [`spawn_and_wait`]. the sandbox's process never execs, so it shares Shikumi's
-//! memory for the whole run. so the two processes may only make system calls on memory prepared
-//! before they start, and write nothing but their own stacks and the run's [`Life`]. everything
-//! they need, the program's arguments and environment included, is built in [`prepare`], and they
-//! report back through a pipe with fixed-size messages written in one call each. no signal handler
-//! of Shikumi's runs in them: every signal stays blocked and every handled one is reset before the
-//! first can arrive.
+//! the reason at [`spawn_and_wait`]. the slot's process never execs, so it shares Shikumi's memory
+//! for its whole life. so the two processes may only make system calls on memory prepared before
+//! they use it, through [`sys`], and write nothing but their own stacks and the slot's [`Life`].
+//! the slot's setup is built when it starts, each run's when the run is sent, and both stay alive
+//! until the slot's process has ended. they report back through a pipe with fixed-size messages
+//! written in one call each. no signal handler of Shikumi's runs in them: every signal stays
+//! blocked and every handled one is reset before the first can arrive.
 //!
 //! it needs Linux 5.12 or later, for `mount_setattr` and `close_range`'s close-on-exec flag; an
 //! older kernel fails the probe, and every unit runs as a derivation.
 
-use std::collections::BTreeSet;
-use std::ffi::{CString, OsString};
+mod slot;
+mod sys;
+
+use std::ffi::{CStr, CString};
 use std::io;
-use std::ops::Bound;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
 
 use tokio::io::AsyncReadExt;
 
-use crate::cause::Restrictions;
-use crate::{Bind, Cause, Exit, LOG_TAIL, Ran, SandboxError, Setup, Spec, Times, Watch};
+use crate::{Cause, LOG_TAIL, Setup, Watch};
+
+pub(crate) use slot::{Slot, probe};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -44,14 +54,81 @@ pub(crate) enum Mode {
     Probe,
 }
 
-/// a step failed: its [`Setup::code`] and its errno.
+/// one message on the slot's report pipe: a tag byte, then a body whose size the tag sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Message {
+    /// a step failed: the step and its errno.
+    Failed(Setup, i32),
+    /// the run's setup finished: when it started and ended.
+    Ready(u64, u64),
+    /// the program couldn't be executed: the errno `execve` gave.
+    ExecFailed(i32),
+    /// the run's first process ended: its wait status.
+    Exited(libc::c_int),
+}
+
 const FAILED: u8 = 1;
-/// the setup finished: when it started and ended.
 const READY: u8 = 2;
-/// the run's first process ended: its wait status.
 const EXITED: u8 = 3;
-/// the program couldn't be executed: the errno `execve` gave.
 const EXEC_FAILED: u8 = 4;
+
+/// the longest message, its tag and its body.
+const LONGEST: usize = 17;
+
+impl Message {
+    /// the size of the body that follows `tag`, or `None` for a tag no message has.
+    fn body_size(tag: u8) -> Option<usize> {
+        match tag {
+            FAILED => Some(5),
+            READY => Some(16),
+            EXEC_FAILED | EXITED => Some(4),
+            _ => None,
+        }
+    }
+
+    /// the message as the pipe carries it, in a buffer of its own, since the slot's processes may
+    /// not allocate: the buffer and how much of it is the message.
+    fn encode(self) -> ([u8; LONGEST], usize) {
+        let mut bytes = [0u8; LONGEST];
+        let tag = match self {
+            Self::Failed(step, errno) => {
+                bytes[1] = step.code();
+                bytes[2..6].copy_from_slice(&errno.to_le_bytes());
+                FAILED
+            }
+            Self::Ready(start, end) => {
+                bytes[1..9].copy_from_slice(&start.to_le_bytes());
+                bytes[9..17].copy_from_slice(&end.to_le_bytes());
+                READY
+            }
+            Self::ExecFailed(errno) => {
+                bytes[1..5].copy_from_slice(&errno.to_le_bytes());
+                EXEC_FAILED
+            }
+            Self::Exited(status) => {
+                bytes[1..5].copy_from_slice(&status.to_le_bytes());
+                EXITED
+            }
+        };
+        bytes[0] = tag;
+        let size = Self::body_size(tag).expect("every message's tag has a body");
+        (bytes, 1 + size)
+    }
+
+    /// the message `tag` and its `body` make, or `None` where the body names no step there is.
+    fn decode(tag: u8, body: &[u8]) -> Option<Self> {
+        let word = |at: usize| i32::from_le_bytes(body[at..at + 4].try_into().expect("four bytes"));
+        let long =
+            |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().expect("eight bytes"));
+        match tag {
+            FAILED => Some(Self::Failed(Setup::from_code(body[0])?, word(1))),
+            READY => Some(Self::Ready(long(0), long(8))),
+            EXEC_FAILED => Some(Self::ExecFailed(word(0))),
+            EXITED => Some(Self::Exited(word(0))),
+            _ => None,
+        }
+    }
+}
 
 /// each of the two processes' stacks. they hold a few frames of system calls, so this is ample.
 const STACK: usize = 128 * 1024;
@@ -71,7 +148,7 @@ impl Stacks {
         ((self.0.as_ptr() as usize + offset) & !15) as *mut libc::c_void
     }
 
-    fn sandbox_top(&self) -> *mut libc::c_void {
+    fn slot_top(&self) -> *mut libc::c_void {
         self.top(STACK)
     }
 
@@ -80,18 +157,24 @@ impl Stacks {
     }
 }
 
-/// one mount a sandbox makes, prepared as C strings.
+/// one bind a run makes, prepared as C strings, with its target as the control namespace sees it.
 struct Mount {
     source: CString,
     target: CString,
     /// the target's directories, outermost first, made right before the mount rather than with
-    /// the root's, so a target under another bind lands inside that bind.
+    /// the root's, so a target under another bind lands inside that one.
     ancestors: Vec<CString>,
     /// whether the target is a directory, or a file the mount needs created first.
     directory: bool,
     /// made read-only with every mount below it, so a mount inside an input can't be written
     /// through it.
     read_only: bool,
+}
+
+/// a bind the slot takes down: its target, and whether its mountpoint is a directory.
+struct Unmount {
+    target: CString,
+    directory: bool,
 }
 
 /// the argument `mount_setattr` takes (`struct mount_attr` in Linux 5.12
@@ -105,9 +188,37 @@ struct MountAttr {
 }
 
 const MOUNT_ATTR_RDONLY: u64 = 0x1;
+/// what makes a mount read-only, for the root and for each read-only bind.
+const READ_ONLY: MountAttr = MountAttr {
+    attr_set: MOUNT_ATTR_RDONLY,
+    attr_clr: 0,
+    propagation: 0,
+    userns_fd: 0,
+};
 const AT_RECURSIVE: libc::c_int = 0x8000;
+/// `open_tree`'s flag for a detached copy of the tree rather than the tree itself (Linux 5.2
+/// `include/uapi/linux/mount.h`).
+const OPEN_TREE_CLONE: libc::c_uint = 1;
+/// `move_mount`'s flag for a source given as a descriptor (Linux 5.2).
+const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x4;
 /// `close_range` marks the descriptors close-on-exec rather than closing them (Linux 5.11).
 const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+
+const DOT: &CStr = c".";
+const EMPTY: &CStr = c"";
+const SLASH: &CStr = c"/";
+const TMPFS: &CStr = c"tmpfs";
+const TMPFS_OPTIONS: &CStr = c"mode=0755";
+const PROC: &CStr = c"/proc";
+const MOUNT_NAMESPACE: &CStr = c"/proc/self/ns/mnt";
+const SETGROUPS: &CStr = c"/proc/self/setgroups";
+const UID_MAP: &CStr = c"/proc/self/uid_map";
+const GID_MAP: &CStr = c"/proc/self/gid_map";
+/// the same three, relative to `/proc`, for a run's first process, which has no `/proc` of its own
+/// and reaches the slot's through a descriptor.
+const OWN_SETGROUPS: &CStr = c"self/setgroups";
+const OWN_UID_MAP: &CStr = c"self/uid_map";
+const OWN_GID_MAP: &CStr = c"self/gid_map";
 
 /// NUL-terminated strings and the null-terminated array of pointers to them that `execve` takes.
 struct Strings {
@@ -136,33 +247,135 @@ impl Strings {
     }
 }
 
-/// everything the sandbox's processes need, built before they start. the descriptors are
-/// [`Descriptors`]', kept open until the processes have ended.
+/// the defences a slot leaves out on purpose, each so an escape test can show it catches the
+/// leak that defence stops. only tests make a slot with any.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Leaks {
+    /// the run namespace's root stays writable.
+    pub(crate) writable_root: bool,
+    /// a run's scratch directories are mounted for the slot's first run and kept.
+    pub(crate) shared_scratch: bool,
+    /// the store view isn't emptied between runs.
+    pub(crate) kept_view: bool,
+    /// a run shares the slot's PID namespace, so what it starts outlives it.
+    pub(crate) shared_pid: bool,
+    /// the program runs as root in the slot's user namespace, with its capabilities over the
+    /// slot's mounts.
+    pub(crate) root_in_slot: bool,
+    /// a run shares the slot's IPC namespace.
+    pub(crate) shared_ipc: bool,
+    /// a run shares the slot's user namespace and session keyring, and with them its keyrings.
+    pub(crate) shared_keyrings: bool,
+}
+
+impl Leaks {
+    /// whether a run gets a user namespace of its own, which owns its other namespaces and keeps
+    /// its keyrings, and whose maps its first process writes.
+    fn own_user_namespace(self) -> bool {
+        !self.root_in_slot && !self.shared_keyrings
+    }
+
+    /// whether a run's first process joins a session keyring of its own.
+    fn own_session_keyring(self) -> bool {
+        !self.shared_keyrings
+    }
+
+    /// the namespaces a run's first process is cloned into.
+    fn run_namespaces(self) -> libc::c_int {
+        let mut namespaces = libc::CLONE_NEWNET | libc::CLONE_NEWUTS;
+        if self.own_user_namespace() {
+            namespaces |= libc::CLONE_NEWUSER;
+        }
+        if !self.shared_ipc {
+            namespaces |= libc::CLONE_NEWIPC;
+        }
+        if !self.shared_pid {
+            namespaces |= libc::CLONE_NEWPID;
+        }
+        namespaces
+    }
+
+    /// whether a run mounts its scratch directories fresh: every run does, but in a slot that
+    /// keeps them, where only its first does.
+    fn fresh_scratch(self, first_run: bool) -> bool {
+        !self.shared_scratch || first_run
+    }
+
+    /// whether a run's scratch directories are taken down after it.
+    fn scratch_taken_down(self) -> bool {
+        !self.shared_scratch
+    }
+
+    /// the identities the slot's user namespace maps to the caller's: the run's, or root's in a
+    /// slot whose program runs as root.
+    fn slot_identity(self, uid: u32, gid: u32) -> (u32, u32) {
+        if self.root_in_slot {
+            (0, 0)
+        } else {
+            (uid, gid)
+        }
+    }
+}
+
+/// what the slot's process needs for its whole life, built before it starts. the descriptors are
+/// [`Descriptors`]', kept open until the process has ended.
 struct Prepared {
-    mode: Mode,
-    /// where the processes report, and the program's standard input and output.
+    /// where the processes report, where commands arrive, and the program's standard input.
     report: RawFd,
+    commands: RawFd,
     stdin: RawFd,
-    log: RawFd,
+    stacks: Stacks,
+    root: CString,
+    /// the slot's maps, from its user namespace to the caller's.
+    uid_map: Vec<u8>,
+    gid_map: Vec<u8>,
+    /// each run's maps, from its own user namespace to the slot's, the same ids on both sides.
+    run_uid_map: Vec<u8>,
+    run_gid_map: Vec<u8>,
+    leaks: Leaks,
+}
+
+/// one line of a user namespace's map: `inside` there is `outside` in the namespace above.
+fn id_map(inside: u32, outside: u32) -> Vec<u8> {
+    format!("{inside} {outside} 1\n").into_bytes()
+}
+
+/// one run: the changes to the slot's root and the program, built before the run is sent.
+struct Run {
+    mode: Mode,
+    unmounts: Vec<Unmount>,
+    /// files that go, and files written, with the directories they need first.
+    stale_files: Vec<CString>,
+    file_dirs: Vec<CString>,
+    files: Vec<(CString, Vec<u8>)>,
+    mounts: Vec<Mount>,
+    /// the run's own empty directories, each a tmpfs mounted for the run and taken down after it,
+    /// after the directories it needs, and the binds made inside them.
+    scratch: Vec<(Vec<CString>, CString)>,
+    /// whether the scratch directories are mounted fresh for this run, as [`Leaks::fresh_scratch`]
+    /// decides.
+    fresh_scratch: bool,
+    scratch_mounts: Vec<Mount>,
+    hostname: Vec<u8>,
+    cwd: CString,
     program: CString,
     argv: Strings,
     envp: Strings,
-    stacks: Stacks,
-    root: CString,
-    dirs: Vec<CString>,
-    files: Vec<(CString, Vec<u8>)>,
-    mounts: Vec<Mount>,
-    uid_map: Vec<u8>,
-    gid_map: Vec<u8>,
-    hostname: Vec<u8>,
-    cwd: CString,
-    dot: CString,
-    tmpfs: CString,
-    tmpfs_options: CString,
-    slash: CString,
-    setgroups: CString,
-    uid_map_path: CString,
-    gid_map_path: CString,
+}
+
+impl Run {
+    /// execs the program with its arguments and environment; it returns only if that failed.
+    fn exec(&self) {
+        // SAFETY: the program is NUL-terminated, and both arrays are [`Strings`]: null-terminated
+        // arrays of pointers to NUL-terminated strings, alive as long as the run is.
+        unsafe {
+            libc::execve(
+                self.program.as_ptr(),
+                self.argv.pointers.as_ptr(),
+                self.envp.pointers.as_ptr(),
+            )
+        };
+    }
 }
 
 fn cstr(path: &Path) -> io::Result<CString> {
@@ -170,181 +383,12 @@ fn cstr(path: &Path) -> io::Result<CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a sandbox path holds a NUL"))
 }
 
-fn nul_free(bytes: Vec<u8>, what: &str) -> Result<CString, SandboxError> {
-    CString::new(bytes).map_err(|_| {
-        SandboxError::Run(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("the program's {what} holds a NUL"),
-        ))
-    })
-}
-
-/// the descriptors a run's processes are given: the report pipe's and the log pipe's writing ends,
-/// and the program's standard input.
+/// the descriptors the slot's process is given: the report pipe's writing end, its end of the
+/// command socket, and the programs' standard input.
 struct Descriptors {
     _report: OwnedFd,
-    _log: OwnedFd,
+    _commands: OwnedFd,
     _stdin: OwnedFd,
-}
-
-/// the directories `path` needs that `made` lacks, outermost first, now counted in `made`. a
-/// directory is made only with every one above it, so the walk up from `path` stops at the first
-/// one already there.
-fn unmade<'a>(path: &'a Path, made: &mut BTreeSet<PathBuf>) -> Vec<&'a Path> {
-    let mut missing: Vec<&Path> = path
-        .ancestors()
-        .take_while(|ancestor| *ancestor != Path::new("/") && !made.contains(*ancestor))
-        .collect();
-    missing.reverse();
-    made.extend(missing.iter().map(|ancestor| ancestor.to_path_buf()));
-    missing
-}
-
-fn prepare(
-    root: &Path,
-    spec: &Spec,
-    mode: Mode,
-    report: OwnedFd,
-    log: OwnedFd,
-) -> Result<(Prepared, Descriptors), SandboxError> {
-    let io = |path: &Path| {
-        let path = path.to_owned();
-        move |source| SandboxError::Io { path, source }
-    };
-    // a target is made before the switch to the root, as the caller's user on the host's
-    // filesystem, so one that climbed out with `..` would make files beside the root.
-    let inside = |target: &Path| -> Result<PathBuf, SandboxError> {
-        let mut components = target.components();
-        let plain = components.next() == Some(std::path::Component::RootDir)
-            && components.all(|c| matches!(c, std::path::Component::Normal(_)));
-        if !plain {
-            return Err(SandboxError::Io {
-                path: target.to_owned(),
-                source: io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "a sandbox target has to be an absolute path without `.` or `..`",
-                ),
-            });
-        }
-        Ok(root.join(target.strip_prefix("/").expect("an absolute path")))
-    };
-    let mut dirs = Vec::new();
-    let mut seen = BTreeSet::new();
-    // every directory a target or an extra directory needs, outermost first, each once.
-    let mut want = |path: &Path, dirs: &mut Vec<CString>| -> Result<(), SandboxError> {
-        for ancestor in unmade(path, &mut seen) {
-            dirs.push(cstr(&inside(ancestor)?).map_err(io(ancestor))?);
-        }
-        Ok(())
-    };
-    for dir in &spec.dirs {
-        want(dir, &mut dirs)?;
-    }
-    let mut mounts = Vec::with_capacity(spec.binds.len());
-    // the directories the mounts so far have made and that no later mount hides: a unit's
-    // thousands of inputs share their ancestors, and each skipped one is a system call less on
-    // the run's waiting path.
-    let mut made = BTreeSet::new();
-    for Bind {
-        source,
-        target,
-        writable,
-    } in &spec.binds
-    {
-        let meta = std::fs::metadata(source).map_err(io(source))?;
-        let mut ancestors = Vec::new();
-        if let Some(parent) = target.parent() {
-            for ancestor in unmade(parent, &mut made) {
-                ancestors.push(cstr(&inside(ancestor)?).map_err(io(ancestor))?);
-            }
-        }
-        // the mount hides whatever was made at its target or below it, so a later target there
-        // makes its ancestors again, inside the mount. paths order by component, so those are
-        // the ones from the target up to its first path that isn't below it.
-        while let Some(hidden) = made
-            .range::<Path, _>((Bound::Included(target.as_path()), Bound::Unbounded))
-            .next()
-            .filter(|made| made.starts_with(target))
-            .cloned()
-        {
-            made.remove(&hidden);
-        }
-        mounts.push(Mount {
-            source: cstr(source).map_err(io(source))?,
-            target: cstr(&inside(target)?).map_err(io(target))?,
-            ancestors,
-            directory: meta.is_dir(),
-            read_only: !writable,
-        });
-    }
-    let mut files = Vec::with_capacity(spec.files.len());
-    for (target, contents) in &spec.files {
-        if let Some(parent) = target.parent() {
-            want(parent, &mut dirs)?;
-        }
-        files.push((
-            cstr(&inside(target)?).map_err(io(target))?,
-            contents.clone(),
-        ));
-    }
-    let argv = std::iter::once(&spec.arg0)
-        .chain(&spec.args)
-        .map(|arg| nul_free(arg.as_bytes().to_vec(), "argument"))
-        .collect::<Result<_, _>>()?;
-    let envp = spec
-        .env
-        .iter()
-        .map(|(name, value)| {
-            let mut entry = Vec::with_capacity(name.len() + value.len() + 1);
-            entry.extend_from_slice(name.as_bytes());
-            entry.push(b'=');
-            entry.extend_from_slice(value.as_bytes());
-            nul_free(entry, "environment")
-        })
-        .collect::<Result<_, _>>()?;
-    let null = Path::new("/dev/null");
-    let stdin = OwnedFd::from(std::fs::File::open(null).map_err(io(null))?);
-    // SAFETY: geteuid and getegid can't fail.
-    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    let fixed = |text: &str| CString::new(text).expect("a constant holds no NUL");
-    let prepared = Prepared {
-        mode,
-        report: report.as_raw_fd(),
-        stdin: stdin.as_raw_fd(),
-        log: log.as_raw_fd(),
-        program: cstr(&spec.program).map_err(io(&spec.program))?,
-        argv: Strings::new(argv),
-        envp: Strings::new(envp),
-        stacks: Stacks::new(),
-        root: cstr(root).map_err(io(root))?,
-        dirs,
-        files,
-        mounts,
-        uid_map: format!("{} {uid} 1\n", spec.uid).into_bytes(),
-        gid_map: format!("{} {gid} 1\n", spec.gid).into_bytes(),
-        hostname: spec.hostname.as_bytes().to_vec(),
-        cwd: cstr(&spec.cwd).map_err(io(&spec.cwd))?,
-        dot: fixed("."),
-        tmpfs: fixed("tmpfs"),
-        tmpfs_options: fixed("mode=0755"),
-        slash: fixed("/"),
-        setgroups: fixed("/proc/self/setgroups"),
-        uid_map_path: fixed("/proc/self/uid_map"),
-        gid_map_path: fixed("/proc/self/gid_map"),
-    };
-    Ok((
-        prepared,
-        Descriptors {
-            _report: report,
-            _log: log,
-            _stdin: stdin,
-        },
-    ))
-}
-
-fn errno() -> i32 {
-    // SAFETY: errno is thread-local and always readable.
-    unsafe { *libc::__errno_location() }
 }
 
 /// the monotonic clock, read with one system call, which is all a child may do. it's the clock
@@ -360,406 +404,522 @@ fn now_ns() -> u64 {
 }
 
 /// writes one message in one call, which a pipe keeps whole below `PIPE_BUF`.
-fn say(fd: RawFd, message: &[u8]) {
-    // SAFETY: the buffer is valid for its length and the descriptor is the report pipe.
-    unsafe { libc::write(fd, message.as_ptr().cast(), message.len()) };
+fn say(fd: RawFd, message: Message) {
+    let (bytes, size) = message.encode();
+    sys::write(fd, &bytes[..size]);
 }
 
 /// reports a failed step and ends the process without running anything of the parent's.
 fn fail(p: &Prepared, step: Setup) -> ! {
-    let errno = errno();
-    let mut message = [0u8; 6];
-    message[0] = FAILED;
-    message[1] = step.code();
-    message[2..].copy_from_slice(&errno.to_le_bytes());
-    say(p.report, &message);
-    // SAFETY: _exit ends the process without running atexit handlers or destructors.
-    unsafe { libc::_exit(127) }
+    say(p.report, Message::Failed(step, sys::errno()));
+    sys::exit(127)
 }
 
-/// writes a whole buffer to a file, with system calls only.
-fn write_file(path: &CString, bytes: &[u8], create: bool) -> bool {
-    let flags = if create {
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC
-    } else {
-        libc::O_WRONLY | libc::O_CLOEXEC
-    };
-    // SAFETY: the path is NUL-terminated; open returns a descriptor or -1.
-    let fd = unsafe { libc::open(path.as_ptr(), flags, 0o644) };
+/// writes a whole buffer to the file at `path` under `at`, opened with `flags`, with system calls
+/// only.
+fn write_file(at: RawFd, path: &CStr, bytes: &[u8], flags: libc::c_int) -> bool {
+    let fd = sys::openat(at, path, flags | libc::O_CLOEXEC, 0o644);
     if fd < 0 {
         return false;
     }
     let mut written = 0;
     while written < bytes.len() {
-        // SAFETY: the rest of the buffer is valid for its length; fd is open.
-        let n = unsafe { libc::write(fd, bytes[written..].as_ptr().cast(), bytes.len() - written) };
+        let n = sys::write(fd, &bytes[written..]);
         if n <= 0 {
-            // SAFETY: fd is open and closed once.
-            unsafe { libc::close(fd) };
+            sys::close(fd);
             return false;
         }
         written += n as usize;
     }
-    // SAFETY: fd is open and closed once.
-    unsafe { libc::close(fd) == 0 }
+    sys::close(fd)
 }
 
-/// closes every descriptor but `keep`, so the sandbox's process holds nothing Shikumi waits on,
-/// such as the end of another run's log pipe it got with Shikumi's descriptors, which would keep
-/// that run's reader waiting until this one ended. the probe has checked for a kernel with
-/// `close_range`, so a failure here ends the run rather than leaving descriptors open.
-fn close_all_but(p: &Prepared, keep: [RawFd; 2]) {
-    let (low, high) = (keep[0].min(keep[1]), keep[0].max(keep[1]));
+/// closes every descriptor above the standard three but `keep`, so the slot's process holds
+/// nothing Shikumi waits on, such as the end of a run's log pipe it got with Shikumi's
+/// descriptors, which would keep that run's reader waiting until the slot ended. the probe has
+/// checked for a kernel with `close_range`, so a failure here ends the slot rather than leaving
+/// descriptors open.
+fn close_all_but(p: &Prepared, mut keep: [RawFd; 2]) {
+    keep.sort_unstable();
+    let [low, high] = keep;
     let ranges = [
-        (0, low - 1),
+        (3, low - 1),
         (low + 1, high - 1),
         (high + 1, libc::c_int::MAX),
     ];
     for (first, last) in ranges {
-        if first > last {
-            continue;
-        }
-        // SAFETY: close_range only closes descriptors in the range.
-        let closed = unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                first as libc::c_uint,
-                last as libc::c_uint,
-                0,
-            )
-        };
-        if closed != 0 {
+        if first <= last && !sys::close_range(first as libc::c_uint, last as libc::c_uint, 0) {
             fail(p, Setup::Descriptors);
         }
     }
 }
 
-/// the sandbox's process, from its start in [`spawn_and_wait`] to its own end. it runs only system
-/// calls on what [`prepare`] built, and never returns: it never execs, and the run's first process
-/// execs the program from what was prepared.
+/// opens a namespace or directory for the slot's own use, never the program's.
+fn open_own(p: &Prepared, path: &CStr, flags: libc::c_int, step: Setup) -> RawFd {
+    let fd = sys::open(path, flags | libc::O_CLOEXEC, 0);
+    if fd < 0 {
+        fail(p, step);
+    }
+    fd
+}
+
+/// what the slot's process holds between runs: its two mount namespaces and the control
+/// namespace's `/proc`, each a descriptor.
+struct Held {
+    control: RawFd,
+    run: RawFd,
+    proc: RawFd,
+}
+
+/// the slot's process, from its start in [`spawn_and_wait`] to its own end: it makes the slot's
+/// namespaces and root, then runs each command it's sent until the command socket closes. it runs
+/// only system calls on what was prepared, and never returns or execs.
 fn enter(p: &Prepared, life: &Life) -> ! {
-    let start = now_ns();
-    let null = std::ptr::null();
-    let ok = |status: libc::c_int| status == 0;
-    // SAFETY: each call below is a plain system call on NUL-terminated strings and buffers
-    // [`prepare`] built in the memory this process shares with Shikumi, which stay alive because
-    // CLONE_VFORK holds the thread that owns them until this process ends.
-    unsafe {
-        if !ok(libc::unshare(
-            libc::CLONE_NEWUSER
-                | libc::CLONE_NEWNS
-                | libc::CLONE_NEWPID
-                | libc::CLONE_NEWNET
-                | libc::CLONE_NEWIPC
-                | libc::CLONE_NEWUTS,
-        )) {
-            fail(p, Setup::Unshare);
-        }
-        if !write_file(&p.setgroups, b"deny\n", false) {
-            fail(p, Setup::Groups);
-        }
-        if !write_file(&p.uid_map_path, &p.uid_map, false) {
-            fail(p, Setup::UserMap);
-        }
-        if !write_file(&p.gid_map_path, &p.gid_map, false) {
-            fail(p, Setup::GroupMap);
-        }
-        if !ok(libc::sethostname(
-            p.hostname.as_ptr().cast(),
-            p.hostname.len(),
-        )) {
-            fail(p, Setup::Hostname);
-        }
-        if !ok(libc::mount(
-            null,
-            p.slash.as_ptr(),
-            null,
-            libc::MS_REC | libc::MS_PRIVATE,
-            null.cast(),
-        )) {
-            fail(p, Setup::PrivateMounts);
-        }
-        // the root holds the binds and nothing else: no `/proc`, since the program needs none to
-        // compile, and mounting one is refused under container runtimes that mask parts of the
-        // host's, which would make the sandbox unavailable there for nothing.
-        if !ok(libc::mount(
-            p.tmpfs.as_ptr(),
-            p.root.as_ptr(),
-            p.tmpfs.as_ptr(),
-            libc::MS_NOSUID | libc::MS_NODEV,
-            p.tmpfs_options.as_ptr().cast(),
-        )) {
-            fail(p, Setup::Root);
-        }
-        for dir in &p.dirs {
-            if !ok(libc::mkdir(dir.as_ptr(), 0o755)) && errno() != libc::EEXIST {
-                fail(p, Setup::Directory);
-            }
-        }
-        for (path, contents) in &p.files {
-            if !write_file(path, contents, true) {
-                fail(p, Setup::File);
-            }
-        }
-        for mount in &p.mounts {
-            for dir in &mount.ancestors {
-                if !ok(libc::mkdir(dir.as_ptr(), 0o755)) && errno() != libc::EEXIST {
-                    fail(p, Setup::Directory);
-                }
-            }
-            let made = if mount.directory {
-                ok(libc::mkdir(mount.target.as_ptr(), 0o755)) || errno() == libc::EEXIST
-            } else {
-                let fd = libc::open(
-                    mount.target.as_ptr(),
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC,
-                    0o644,
-                );
-                fd >= 0 && ok(libc::close(fd))
-            };
-            if !made {
-                fail(p, Setup::Bind);
-            }
-            if !ok(libc::mount(
-                mount.source.as_ptr(),
-                mount.target.as_ptr(),
-                null,
-                libc::MS_BIND | libc::MS_REC,
-                null.cast(),
-            )) {
-                fail(p, Setup::Bind);
-            }
-            // read-only through every mount below too; a remount would reach only the top one.
-            // adding a restriction needs none of the flags the host's mounts are locked with.
-            let attr = MountAttr {
-                attr_set: MOUNT_ATTR_RDONLY,
-                attr_clr: 0,
-                propagation: 0,
-                userns_fd: 0,
-            };
-            if mount.read_only
-                && libc::syscall(
-                    libc::SYS_mount_setattr,
-                    libc::AT_FDCWD,
-                    mount.target.as_ptr(),
-                    AT_RECURSIVE,
-                    &attr as *const MountAttr,
-                    std::mem::size_of::<MountAttr>(),
-                ) != 0
-            {
-                fail(p, Setup::Remount);
-            }
-        }
-        // the run's first process reads the end of this pipe the sandbox's process holds open:
-        // if that process dies before the first one has asked for its death signal, the read sees
-        // the pipe close and the first process ends, rather than outliving it unwatched.
-        let mut ends = [0; 2];
-        if !ok(libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC)) {
-            fail(p, Setup::FirstProcess);
-        }
-        let [life_read, life_write] = ends;
-        let first = First {
-            p,
-            start,
-            life_read,
-            life_write,
-        };
-        // CLONE_VFORK holds this process until the first one has exec'd or ended, so nothing
-        // writes the memory they share meanwhile but the first process, on its own stack. a
-        // run dropped meanwhile doesn't kill this process, see [`Life`]; it's told instead, and
-        // ends once the first process no longer uses Shikumi's memory.
-        let me = libc::getpid();
-        if life.mark(me, -me).is_err() {
-            libc::_exit(127);
-        }
-        let pid = libc::clone(
-            first_process,
-            p.stacks.first_top(),
-            libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
-            &first as *const First as *mut libc::c_void,
-        );
-        if life.mark(-me, me).is_err() {
-            // the run was dropped while the first process started. if it execs, its death signal
-            // ends it with this process.
-            libc::_exit(127);
-        }
-        if pid < 0 {
-            fail(p, Setup::FirstProcess);
-        }
-        libc::close(life_read);
-        close_all_but(p, [p.report, life_write]);
-        let mut status = 0;
-        while libc::waitpid(pid, &mut status, 0) < 0 && errno() == libc::EINTR {}
-        let mut message = [0u8; 5];
-        message[0] = EXITED;
-        message[1..].copy_from_slice(&status.to_le_bytes());
-        say(p.report, &message);
-        libc::_exit(0);
+    close_all_but(p, [p.report, p.commands]);
+    if !sys::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) {
+        fail(p, Setup::Unshare);
+    }
+    if !write_file(libc::AT_FDCWD, SETGROUPS, b"deny\n", libc::O_WRONLY) {
+        fail(p, Setup::Groups);
+    }
+    if !write_file(libc::AT_FDCWD, UID_MAP, &p.uid_map, libc::O_WRONLY) {
+        fail(p, Setup::UserMap);
+    }
+    if !write_file(libc::AT_FDCWD, GID_MAP, &p.gid_map, libc::O_WRONLY) {
+        fail(p, Setup::GroupMap);
+    }
+    if !sys::mount(None, SLASH, None, libc::MS_REC | libc::MS_PRIVATE, None) {
+        fail(p, Setup::PrivateMounts);
+    }
+    // the root holds the binds and nothing else: no `/proc`, since the program needs none to
+    // compile, and mounting one is refused under container runtimes that mask parts of the host's,
+    // which would make the sandbox unavailable there for nothing. it's the one mount the two
+    // namespaces share, so a mount the control namespace makes in it reaches the run namespace,
+    // and nothing else does.
+    let tmpfs_flags = libc::MS_NOSUID | libc::MS_NODEV;
+    if !sys::mount(
+        Some(TMPFS),
+        &p.root,
+        Some(TMPFS),
+        tmpfs_flags,
+        Some(TMPFS_OPTIONS),
+    ) || !sys::mount(None, &p.root, None, libc::MS_SHARED, None)
+    {
+        fail(p, Setup::Root);
+    }
+    let control = open_own(p, MOUNT_NAMESPACE, libc::O_RDONLY, Setup::Switch);
+    let proc = open_own(p, PROC, libc::O_PATH | libc::O_DIRECTORY, Setup::Switch);
+    if !sys::unshare(libc::CLONE_NEWNS) {
+        fail(p, Setup::Unshare);
+    }
+    let run = open_own(p, MOUNT_NAMESPACE, libc::O_RDONLY, Setup::Switch);
+    // the run namespace's root takes the control namespace's mounts and gives none back, and
+    // `pivot_root` refuses a shared one (Linux 5.12 fs/namespace.c, `pivot_root`).
+    if !sys::mount(None, &p.root, None, libc::MS_SLAVE, None) {
+        fail(p, Setup::Root);
+    }
+    if !sys::chdir(&p.root) || !sys::pivot_root(DOT, DOT) {
+        fail(p, Setup::Pivot);
+    }
+    // the host's tree, now stacked on the root, is detached. every mount in it is private, made
+    // so with the control namespace's before the copy, so its unmount reaches no other namespace;
+    // the one shared mount was the root, which the pivot took out of it.
+    if !sys::umount2(DOT, libc::MNT_DETACH) {
+        fail(p, Setup::Pivot);
+    }
+    // read-only in the run namespace alone, where nothing but the control namespace's mounts
+    // change it: a program that could write the root could leave a file for the next run.
+    if !p.leaks.writable_root && !sys::mount_setattr(libc::AT_FDCWD, DOT, 0, &READ_ONLY) {
+        fail(p, Setup::ReadOnlyRoot);
+    }
+    if !sys::setns(control, libc::CLONE_NEWNS) {
+        fail(p, Setup::Switch);
+    }
+    let held = Held { control, run, proc };
+    loop {
+        let (pointer, log) = receive(p);
+        // SAFETY: the run a command names stays alive until this process has ended, held by the
+        // thread waiting for it, and nothing writes it once it's sent.
+        let run = unsafe { &*(pointer as *const Run) };
+        apply(p, run, &held, log, life);
     }
 }
 
-/// what the first process is started with: the prepared run, when the setup started and the
-/// life pipe's ends.
+/// the next command: the address of the run it sends, and the descriptor the run's program writes
+/// its output to. a command socket that's closed ends the slot.
+fn receive(p: &Prepared) -> (usize, RawFd) {
+    let mut pointer = [0u8; 8];
+    // room for one descriptor's control message, aligned as `cmsghdr` wants.
+    let mut control = [0u64; 4];
+    let mut io = libc::iovec {
+        iov_base: pointer.as_mut_ptr().cast(),
+        iov_len: pointer.len(),
+    };
+    // SAFETY: msghdr is plain data, and a zeroed one is a valid empty message, filled in below.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut io;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = std::mem::size_of_val(&control) as _;
+    let received = loop {
+        // SAFETY: every buffer the message names is a live local of the size it gives.
+        let n = unsafe { libc::recvmsg(p.commands, &mut message, libc::MSG_CMSG_CLOEXEC) };
+        if n >= 0 || sys::errno() != libc::EINTR {
+            break n;
+        }
+    };
+    if received == 0 {
+        sys::exit(0);
+    }
+    // SAFETY: the message names its control buffer, a live local the macro reads within.
+    let header = unsafe { libc::CMSG_FIRSTHDR(&message) };
+    if received != 8 || header.is_null() {
+        fail(p, Setup::Descriptors);
+    }
+    // SAFETY: the header isn't null, so it's the first one in the control buffer recvmsg filled.
+    let (level, kind) = unsafe { ((*header).cmsg_level, (*header).cmsg_type) };
+    if level != libc::SOL_SOCKET || kind != libc::SCM_RIGHTS {
+        fail(p, Setup::Descriptors);
+    }
+    // SAFETY: the header is in the control buffer, and its data follows it there.
+    let data = unsafe { libc::CMSG_DATA(header) };
+    // SAFETY: an SCM_RIGHTS message carries a descriptor at its data, which needn't be aligned.
+    let log = unsafe { std::ptr::read_unaligned(data as *const RawFd) };
+    (usize::from_le_bytes(pointer), log)
+}
+
+/// makes the directories `dirs`, and any that's there already is fine.
+fn make_dirs(p: &Prepared, dirs: &[CString]) {
+    for dir in dirs {
+        if !sys::mkdir(dir, 0o755) && sys::errno() != libc::EEXIST {
+            fail(p, Setup::Directory);
+        }
+    }
+}
+
+/// makes one bind, in the control namespace, under the root both namespaces share. a read-only
+/// bind is made read-only as a detached copy, before it's attached: a mount's flags are its own,
+/// so ones set once it's attached would never reach the copy the run namespace gets.
+fn bind(p: &Prepared, mount: &Mount) {
+    make_dirs(p, &mount.ancestors);
+    let made = if mount.directory {
+        sys::mkdir(&mount.target, 0o755) || sys::errno() == libc::EEXIST
+    } else {
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC;
+        let fd = sys::open(&mount.target, flags, 0o644);
+        fd >= 0 && sys::close(fd)
+    };
+    if !made {
+        fail(p, Setup::Bind);
+    }
+    if !mount.read_only {
+        let flags = libc::MS_BIND | libc::MS_REC;
+        if !sys::mount(
+            Some(mount.source.as_c_str()),
+            &mount.target,
+            None,
+            flags,
+            None,
+        ) {
+            fail(p, Setup::Bind);
+        }
+        return;
+    }
+    let clone = OPEN_TREE_CLONE | AT_RECURSIVE as libc::c_uint | libc::O_CLOEXEC as libc::c_uint;
+    let tree = sys::open_tree(&mount.source, clone);
+    if tree < 0 {
+        fail(p, Setup::Bind);
+    }
+    // read-only through every mount below too; a remount would reach only the top one. adding a
+    // restriction needs none of the flags the host's mounts are locked with.
+    let whole_tree = libc::AT_EMPTY_PATH | AT_RECURSIVE;
+    if !sys::mount_setattr(tree, EMPTY, whole_tree, &READ_ONLY) {
+        fail(p, Setup::Remount);
+    }
+    if !sys::move_mount(tree, EMPTY, &mount.target, MOVE_MOUNT_F_EMPTY_PATH) {
+        fail(p, Setup::Bind);
+    }
+    sys::close(tree);
+}
+
+/// one run, in the slot's process: the root changed to the run's, its first process started in
+/// the run namespace, waited for, and its scratch taken down, then its end reported. a step that
+/// fails ends the slot, whose state is then unknown.
+fn apply(p: &Prepared, run: &Run, held: &Held, log: RawFd, life: &Life) {
+    let start = now_ns();
+    for unmount in &run.unmounts {
+        if !sys::umount2(&unmount.target, libc::MNT_DETACH) {
+            fail(p, Setup::Unmount);
+        }
+        let removed = if unmount.directory {
+            sys::rmdir(&unmount.target)
+        } else {
+            sys::unlink(&unmount.target)
+        };
+        // a mountpoint another bind is stacked on stays until that one goes too.
+        if !removed && sys::errno() != libc::ENOENT && sys::errno() != libc::EBUSY {
+            fail(p, Setup::Unmount);
+        }
+    }
+    for file in &run.stale_files {
+        if !sys::unlink(file) && sys::errno() != libc::ENOENT {
+            fail(p, Setup::File);
+        }
+    }
+    make_dirs(p, &run.file_dirs);
+    for (path, contents) in &run.files {
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC;
+        if !write_file(libc::AT_FDCWD, path, contents, flags) {
+            fail(p, Setup::File);
+        }
+    }
+    for mount in &run.mounts {
+        bind(p, mount);
+    }
+    for (ancestors, dir) in run.scratch.iter().filter(|_| run.fresh_scratch) {
+        make_dirs(p, ancestors);
+        if !sys::mkdir(dir, 0o755) && sys::errno() != libc::EEXIST {
+            fail(p, Setup::Scratch);
+        }
+        let flags = libc::MS_NOSUID | libc::MS_NODEV;
+        if !sys::mount(Some(TMPFS), dir, Some(TMPFS), flags, Some(TMPFS_OPTIONS)) {
+            fail(p, Setup::Scratch);
+        }
+    }
+    for mount in &run.scratch_mounts {
+        bind(p, mount);
+    }
+    // the run's first process reads the end of this pipe the slot's process holds open: if that
+    // process dies before the first one has asked for its death signal, the read sees the pipe
+    // close and the first process ends, rather than outliving it unwatched.
+    let Some([life_read, life_write]) = sys::pipe2(libc::O_CLOEXEC) else {
+        fail(p, Setup::FirstProcess);
+    };
+    let first = First {
+        p,
+        run,
+        proc: held.proc,
+        log,
+        start,
+        life_read,
+        life_write,
+    };
+    // the first process starts in the run namespace, whose root it then has; the slot's process
+    // goes back to the control namespace, where every host path still resolves.
+    if !sys::setns(held.run, libc::CLONE_NEWNS) {
+        fail(p, Setup::Switch);
+    }
+    // CLONE_VFORK holds this process until the first one has exec'd or ended, so nothing writes
+    // the memory they share meanwhile but the first process, on its own stack. a run dropped
+    // meanwhile doesn't kill this process, see [`Life`]; it's told instead, and ends once the
+    // first process no longer uses Shikumi's memory.
+    let me = sys::getpid();
+    if life.mark(me, -me).is_err() {
+        sys::exit(127);
+    }
+    let flags = libc::CLONE_VM | libc::CLONE_VFORK | p.leaks.run_namespaces() | libc::SIGCHLD;
+    // SAFETY: the first process runs `first_process` on the upper of the prepared stacks, which
+    // nothing else uses, with `first`, a live local this process doesn't touch until the clone
+    // returns, which CLONE_VFORK holds until the first one has exec'd or ended.
+    let pid = unsafe {
+        libc::clone(
+            first_process,
+            p.stacks.first_top(),
+            flags,
+            &first as *const First as *mut libc::c_void,
+        )
+    };
+    let cloned = sys::errno();
+    if life.mark(-me, me).is_err() {
+        // the run was dropped while the first process started. if it execs, its death signal
+        // ends it with this process.
+        sys::exit(127);
+    }
+    if !sys::setns(held.control, libc::CLONE_NEWNS) {
+        fail(p, Setup::Switch);
+    }
+    if pid < 0 {
+        sys::set_errno(cloned);
+        fail(p, Setup::RunNamespaces);
+    }
+    sys::close(life_read);
+    sys::close(log);
+    let Some(status) = sys::wait(pid) else {
+        fail(p, Setup::FirstProcess);
+    };
+    sys::close(life_write);
+    // the first process was PID 1 of its namespace, so everything it started is gone, and nothing
+    // holds the scratch.
+    let taken_down = p.leaks.scratch_taken_down();
+    for (_, dir) in run.scratch.iter().rev().filter(|_| taken_down) {
+        if !sys::umount2(dir, libc::MNT_DETACH) {
+            fail(p, Setup::Scratch);
+        }
+    }
+    say(p.report, Message::Exited(status));
+}
+
+/// what the first process is started with: the slot and the run, the control namespace's `/proc`,
+/// the program's output, when the run started, and the life pipe's ends.
 struct First<'a> {
     p: &'a Prepared,
+    run: &'a Run,
+    proc: RawFd,
+    log: RawFd,
     start: u64,
     life_read: RawFd,
     life_write: RawFd,
 }
 
-/// the run's first process, PID 1 of the new namespace, until it execs the program. it runs on
-/// its own stack in Shikumi's memory, so like the sandbox's process it only makes system calls on
-/// what [`prepare`] built, and it never returns.
+/// the run's first process, PID 1 of its namespace, until it execs the program. it runs on its own
+/// stack in Shikumi's memory, so like the slot's process it only makes system calls on what was
+/// prepared, and it never returns.
 extern "C" fn first_process(arg: *mut libc::c_void) -> libc::c_int {
-    // SAFETY: `arg` is the `First` the sandbox's process passed, which stays alive since that
-    // process is held until this one execs or ends.
-    let First {
-        p,
-        start,
-        life_read,
-        life_write,
-    } = unsafe { &*(arg as *const First<'_>) };
-    let p = *p;
-    let ok = |status: libc::c_int| status == 0;
-    // SAFETY: each call below is a plain system call on NUL-terminated strings and buffers built
-    // before the clone.
-    unsafe {
-        libc::close(*life_write);
-        if !ok(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0)) {
-            fail(p, Setup::DeathSignal);
+    // SAFETY: `arg` is the `First` the slot's process passed, which stays alive since that process
+    // is held until this one execs or ends.
+    let first = unsafe { &*(arg as *const First<'_>) };
+    let (p, run) = (first.p, first.run);
+    sys::close(first.life_write);
+    if !sys::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) {
+        fail(p, Setup::DeathSignal);
+    }
+    if sys::readable(first.life_read) {
+        // the slot's process is gone, so nothing would ever reap this one.
+        sys::exit(127);
+    }
+    sys::close(first.life_read);
+    // the run's own user namespace, which owns its other namespaces: a run's keyrings and
+    // everything else a user namespace keeps start empty, and the program runs as the same ids it
+    // would in the slot's, with no capability over the slot's mounts.
+    if p.leaks.own_user_namespace() {
+        if !write_file(first.proc, OWN_SETGROUPS, b"deny\n", libc::O_WRONLY) {
+            fail(p, Setup::Groups);
         }
-        let mut watch = libc::pollfd {
-            fd: *life_read,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if libc::poll(&mut watch, 1, 0) != 0 {
-            // the sandbox's process is gone, so nothing would ever reap this one.
-            libc::_exit(127);
+        if !write_file(first.proc, OWN_UID_MAP, &p.run_uid_map, libc::O_WRONLY) {
+            fail(p, Setup::UserMap);
         }
-        libc::close(*life_read);
-        if !ok(libc::chdir(p.root.as_ptr())) {
-            fail(p, Setup::Pivot);
-        }
-        if !ok(libc::syscall(libc::SYS_pivot_root, p.dot.as_ptr(), p.dot.as_ptr()) as libc::c_int) {
-            fail(p, Setup::Pivot);
-        }
-        if !ok(libc::umount2(p.dot.as_ptr(), libc::MNT_DETACH)) {
-            fail(p, Setup::Pivot);
-        }
-        if !ok(libc::chdir(p.cwd.as_ptr())) {
-            fail(p, Setup::WorkingDirectory);
-        }
-        if !ok(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) {
-            fail(p, Setup::NoNewPrivileges);
-        }
-        // a descriptor Shikumi holds without close-on-exec would reach the program and let it read
-        // what no bind gives it. they're marked here rather than closed, so the report pipe still
-        // works until the exec, which closes them all.
-        if libc::syscall(
-            libc::SYS_close_range,
-            3 as libc::c_uint,
-            libc::c_uint::MAX,
-            CLOSE_RANGE_CLOEXEC,
-        ) != 0
-        {
-            fail(p, Setup::Descriptors);
+        if !write_file(first.proc, OWN_GID_MAP, &p.run_gid_map, libc::O_WRONLY) {
+            fail(p, Setup::GroupMap);
         }
     }
-    let mut message = [0u8; 17];
-    message[0] = READY;
-    message[1..9].copy_from_slice(&start.to_le_bytes());
-    message[9..].copy_from_slice(&now_ns().to_le_bytes());
-    say(p.report, &message);
-    // SAFETY: _exit ends the process without running anything of Shikumi's; execve takes the
-    // prepared, null-terminated arrays and returns only on failure.
-    unsafe {
-        if p.mode == Mode::Probe {
-            libc::_exit(0);
-        }
-        // the program starts with no signal blocked, as a spawned process does. every handler
-        // was reset in the sandbox's process, so none of Shikumi's can run here meanwhile.
-        let mut none = std::mem::MaybeUninit::<libc::sigset_t>::zeroed();
-        libc::sigemptyset(none.as_mut_ptr());
-        libc::pthread_sigmask(libc::SIG_SETMASK, none.as_ptr(), std::ptr::null_mut());
-        libc::execve(
-            p.program.as_ptr(),
-            p.argv.pointers.as_ptr(),
-            p.envp.pointers.as_ptr(),
-        );
-        let mut message = [0u8; 5];
-        message[0] = EXEC_FAILED;
-        message[1..].copy_from_slice(&errno().to_le_bytes());
-        say(p.report, &message);
-        libc::_exit(127)
+    // a session keyring of the run's own: the one it would inherit is the slot's, which every run
+    // in it would share. a kernel built without keys has none to share.
+    if p.leaks.own_session_keyring()
+        && sys::join_session_keyring() < 0
+        && sys::errno() != libc::ENOSYS
+    {
+        fail(p, Setup::Keyring);
     }
+    if !sys::sethostname(&run.hostname) {
+        fail(p, Setup::Hostname);
+    }
+    if !sys::dup2(first.log, 1) || !sys::dup2(first.log, 2) {
+        fail(p, Setup::Descriptors);
+    }
+    if !sys::chdir(&run.cwd) {
+        fail(p, Setup::WorkingDirectory);
+    }
+    if !sys::prctl(libc::PR_SET_NO_NEW_PRIVS, 1) {
+        fail(p, Setup::NoNewPrivileges);
+    }
+    // a descriptor Shikumi holds without close-on-exec would reach the program and let it read
+    // what no bind gives it. they're marked here rather than closed, so the report pipe still
+    // works until the exec, which closes them all.
+    if !sys::close_range(3, libc::c_uint::MAX, CLOSE_RANGE_CLOEXEC) {
+        fail(p, Setup::Descriptors);
+    }
+    say(p.report, Message::Ready(first.start, now_ns()));
+    if run.mode == Mode::Probe {
+        sys::exit(0);
+    }
+    // the program starts with no signal blocked, as a spawned process does. every handler was
+    // reset in the slot's process, so none of Shikumi's can run here meanwhile.
+    sys::set_signal_mask(&sys::empty_signal_set());
+    run.exec();
+    let errno = sys::errno();
+    say(p.report, Message::ExecFailed(errno));
+    sys::exit(127)
 }
 
-/// what the sandbox's process is started with.
+/// what the slot's process is started with.
 struct Start<'a> {
     p: &'a Prepared,
     life: &'a Life,
 }
 
-/// the sandbox's process from its first instruction: it publishes its PID, unless the run was
+/// the slot's process from its first instruction: it publishes its PID, unless the slot was
 /// dropped before it started, takes its standard streams, resets every signal handler, and
-/// enters the sandbox.
-extern "C" fn sandbox_process(arg: *mut libc::c_void) -> libc::c_int {
+/// enters the slot.
+extern "C" fn slot_process(arg: *mut libc::c_void) -> libc::c_int {
     // SAFETY: `arg` is the `Start` the spawning thread passed, which stays alive since that thread
     // is held until this process ends.
     let Start { p, life } = unsafe { &*(arg as *const Start<'_>) };
-    // SAFETY: getpid can't fail.
-    let pid = unsafe { libc::getpid() };
-    if life.mark(NOT_STARTED, pid).is_err() {
-        // SAFETY: _exit ends the process without running anything of Shikumi's.
-        unsafe { libc::_exit(127) }
+    if life.mark(NOT_STARTED, sys::getpid()).is_err() {
+        sys::exit(127);
     }
-    // SAFETY: plain system calls on descriptors and structs prepared before the clone.
-    unsafe {
-        if libc::dup2(p.stdin, 0) < 0 || libc::dup2(p.log, 1) < 0 || libc::dup2(p.log, 2) < 0 {
-            fail(p, Setup::Descriptors);
-        }
-        // this process shares Shikumi's memory, so none of Shikumi's handlers may ever run in it
-        // or in the first process: every signal stays blocked here, and every handled one goes
-        // back to its default, as `posix_spawn` does for the same reason. SIGPIPE, which Rust
-        // ignores, goes back too, so the program starts with it as any spawned process does.
-        let mut action = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
-        for signal in 1..=libc::SIGRTMAX() {
-            if libc::sigaction(signal, std::ptr::null(), action.as_mut_ptr()) != 0 {
-                continue;
-            }
-            let handler = (*action.as_ptr()).sa_sigaction;
-            if (handler != libc::SIG_IGN && handler != libc::SIG_DFL) || signal == libc::SIGPIPE {
-                let mut default = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
-                (*default.as_mut_ptr()).sa_sigaction = libc::SIG_DFL;
-                libc::sigaction(signal, default.as_ptr(), std::ptr::null_mut());
-            }
-        }
+    // the slot's own standard streams hold nothing of Shikumi's; each run's first process points
+    // its output at the run's log.
+    if !sys::dup2(p.stdin, 0) || !sys::dup2(p.stdin, 1) || !sys::dup2(p.stdin, 2) {
+        fail(p, Setup::Descriptors);
     }
+    // this process shares Shikumi's memory, so none of Shikumi's handlers may ever run in it or in
+    // a first process: every signal stays blocked here, and every handled one goes back to its
+    // default, as `posix_spawn` does for the same reason. SIGPIPE, which Rust ignores, goes back
+    // too, so the program starts with it as any spawned process does.
+    sys::reset_signal_handlers();
     enter(p, life)
 }
 
-/// the sandbox's process hasn't started.
+/// the slot's process hasn't started.
 const NOT_STARTED: libc::pid_t = 0;
-/// the run was dropped before its sandbox's process started, which then ends at once.
+/// the slot was dropped before its process started, which then ends at once.
 const CANCELLED: libc::pid_t = libc::pid_t::MIN;
-/// the run was dropped while the first process shared Shikumi's memory; the sandbox's process ends
+/// the slot was dropped while a first process shared Shikumi's memory; the slot's process ends
 /// once it no longer does.
 const CANCEL_ONCE_STARTED: libc::pid_t = libc::pid_t::MIN + 1;
-/// the sandbox's process has ended, and it's being reaped or was.
+/// the slot's process has ended, and it's being reaped or was.
 const ENDED: libc::pid_t = libc::pid_t::MIN + 2;
-/// the run was dropped while the sandbox's process could be killed, and it was.
+/// the slot was dropped while its process could be killed, and it was.
 const KILLED: libc::pid_t = libc::pid_t::MIN + 3;
 
-/// the life of a run's sandbox's process, which the run's future, the thread that started it and
-/// the process itself share: [`NOT_STARTED`], then the process's PID while it may be killed, its
-/// negated PID while the first process shares Shikumi's memory and it may not, and in the end
-/// [`ENDED`], or [`CANCELLED`], [`KILLED`] or [`CANCEL_ONCE_STARTED`] when the run was dropped.
+/// a [`Life`]'s state, read from the one integer the slot's process may change. a PID is never as
+/// low as the constants above, so each value is one state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    NotStarted,
+    /// the process's PID, while it may be killed.
+    Running(libc::pid_t),
+    /// the process's PID, while a run's first process shares Shikumi's memory and it may not be.
+    Starting(libc::pid_t),
+    Cancelled,
+    CancelOnceStarted,
+    Ended,
+    Killed,
+}
+
+impl State {
+    fn of(raw: libc::pid_t) -> Self {
+        match raw {
+            NOT_STARTED => Self::NotStarted,
+            CANCELLED => Self::Cancelled,
+            CANCEL_ONCE_STARTED => Self::CancelOnceStarted,
+            ENDED => Self::Ended,
+            KILLED => Self::Killed,
+            pid if pid > 0 => Self::Running(pid),
+            negated => Self::Starting(-negated),
+        }
+    }
+}
+
+/// the life of a slot's process, which the slot, the thread that started it and the process itself
+/// share: [`NOT_STARTED`], then the process's PID while it may be killed, its negated PID while a
+/// run's first process shares Shikumi's memory and it may not, and in the end [`ENDED`], or
+/// [`CANCELLED`], [`KILLED`] or [`CANCEL_ONCE_STARTED`] when the slot was dropped.
 ///
-/// killed while the first process shares the memory, the sandbox's process would free its
-/// starting thread, which would free the first process's stack and everything it reads while it
-/// still runs. so a dropped run kills the sandbox's process only while that can't happen, and
-/// otherwise leaves it to end itself once the first process has exec'd.
+/// killed while the first process shares the memory, the slot's process would free its starting
+/// thread, which would free the first process's stack and everything it reads while it still
+/// runs. so a dropped slot kills its process only while that can't happen, and otherwise leaves
+/// it to end itself once the first process has exec'd.
 #[derive(Debug, Default)]
 struct Life {
     state: AtomicI32,
@@ -775,185 +935,192 @@ impl Life {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// moves the state from `from` to `to`, or says what it is instead. the sandbox's process
-    /// calls this with nothing but atomics, which is all it may use.
+    /// moves the state from `from` to `to`, or says what it is instead. the slot's process calls
+    /// this with nothing but atomics, which is all it may use.
     fn mark(&self, from: libc::pid_t, to: libc::pid_t) -> Result<(), libc::pid_t> {
         self.state
             .compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst)
             .map(drop)
     }
 
-    /// ends the run's processes as soon as that's safe, for a run that was dropped.
+    /// ends the slot's processes as soon as that's safe, for a slot that was dropped.
     fn cancel(&self) {
         let _reap = self.lock();
-        let mut state = self.state.load(Ordering::SeqCst);
+        let mut raw = self.state.load(Ordering::SeqCst);
         loop {
+            let state = State::of(raw);
             let to = match state {
-                NOT_STARTED => CANCELLED,
-                // marked before the kill, so the process can't start the first one after it was
+                State::NotStarted => CANCELLED,
+                // marked before the kill, so the process can't start a first one after it was
                 // told to die: it finds the mark changed and ends instead.
-                pid if pid > 0 => KILLED,
-                CANCELLED | CANCEL_ONCE_STARTED | ENDED | KILLED => return,
-                _starting => CANCEL_ONCE_STARTED,
-            };
-            match self.mark(state, to) {
-                Ok(()) if to == KILLED => {
-                    // SAFETY: the process isn't reaped while the lock is held, so the PID is its.
-                    unsafe { libc::kill(state, libc::SIGKILL) };
+                State::Running(_) => KILLED,
+                State::Starting(_) => CANCEL_ONCE_STARTED,
+                State::Cancelled | State::CancelOnceStarted | State::Ended | State::Killed => {
                     return;
                 }
-                Ok(()) => return,
-                Err(now) => state = now,
+            };
+            match self.mark(raw, to) {
+                Ok(()) => {
+                    if let State::Running(pid) = state {
+                        // SAFETY: kill takes plain values; the process isn't reaped while the lock
+                        // is held, so the PID is still its.
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                    return;
+                }
+                Err(now) => raw = now,
             }
         }
     }
 
     /// marks the process ended, before it's reaped, and returns the state it ended in.
-    fn end(&self) -> libc::pid_t {
+    fn end(&self) -> State {
         let _reap = self.lock();
-        self.state.swap(ENDED, Ordering::SeqCst)
+        State::of(self.state.swap(ENDED, Ordering::SeqCst))
     }
 }
 
-/// cancels the run's processes when the run is dropped before they ended.
-struct Kill(Arc<Life>);
-
-impl Drop for Kill {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
-/// how the sandbox's process ended.
+/// how the slot's process ended.
 struct Ended {
-    status: libc::c_int,
-    /// whether the first process may still run on memory this thread was keeping for it: only
-    /// when something else killed the sandbox's process while the first one started.
+    /// whether a first process may still run on memory this thread was keeping for it: only when
+    /// something else killed the slot's process while the first one started.
     abandoned: bool,
 }
 
-/// starts the sandbox's process and waits for it to end. it shares this thread's memory, as a
+/// starts the slot's process and waits for it to end. it shares this thread's memory, as a
 /// `posix_spawn` child does, so no copy of Shikumi's page tables is made or torn down for it, and
-/// nothing Shikumi writes while the program runs faults on a page it shares. CLONE_VFORK holds
-/// this thread until the process ends, which keeps everything the process reads alive and leaves
-/// it the only writer of this thread's state.
+/// nothing Shikumi writes while a program runs faults on a page it shares. CLONE_VFORK holds this
+/// thread until the process ends, which keeps everything the process reads alive and leaves it the
+/// only writer of this thread's state.
 fn spawn_and_wait(p: &Prepared, life: &Life) -> io::Result<Ended> {
     let start = Start { p, life };
-    // SAFETY: the masks are live locals; clone runs `sandbox_process` on a stack of its own in
-    // the prepared reservation, with `start`, which outlives it as this thread is held.
+    let before = sys::set_signal_mask(&sys::full_signal_set());
+    let flags = libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD;
+    // SAFETY: the slot's process runs `slot_process` on the lower of the prepared stacks, which
+    // nothing else uses, with `start`, a live local that outlives it, since CLONE_VFORK holds this
+    // thread until the process ends.
     let pid = unsafe {
-        let mut all = std::mem::MaybeUninit::<libc::sigset_t>::zeroed();
-        let mut before = std::mem::MaybeUninit::<libc::sigset_t>::zeroed();
-        libc::sigfillset(all.as_mut_ptr());
-        libc::pthread_sigmask(libc::SIG_SETMASK, all.as_ptr(), before.as_mut_ptr());
-        let pid = libc::clone(
-            sandbox_process,
-            p.stacks.sandbox_top(),
-            libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
+        libc::clone(
+            slot_process,
+            p.stacks.slot_top(),
+            flags,
             &start as *const Start as *mut libc::c_void,
-        );
-        let error = io::Error::last_os_error();
-        libc::pthread_sigmask(libc::SIG_SETMASK, before.as_ptr(), std::ptr::null_mut());
-        if pid < 0 {
-            return Err(error);
-        }
-        pid
+        )
     };
-    // the process has ended; it's marked so, under the lock a kill takes, before it's reaped.
-    // SAFETY: waitid writes one siginfo into a live local; WNOWAIT leaves the process unreaped.
-    unsafe {
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        while libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            info.as_mut_ptr(),
-            libc::WEXITED | libc::WNOWAIT,
-        ) != 0
-        {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
+    let cloned = io::Error::last_os_error();
+    sys::set_signal_mask(&before);
+    if pid < 0 {
+        return Err(cloned);
     }
-    let state = life.end();
-    let mut status = 0;
-    // SAFETY: waitpid writes the status into a live local.
-    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+    // the process has ended; it's marked so, under the lock a kill takes, before it's reaped.
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    loop {
+        let flags = libc::WEXITED | libc::WNOWAIT;
+        // SAFETY: waitid writes one siginfo into a live local; WNOWAIT leaves the process unreaped.
+        let waited =
+            unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, info.as_mut_ptr(), flags) };
+        if waited == 0 {
+            break;
+        }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
         }
     }
-    let starting = state < 0 && state > ENDED;
-    let abandoned = starting || (state == CANCEL_ONCE_STARTED && libc::WIFSIGNALED(status));
-    Ok(Ended { status, abandoned })
-}
-
-/// what the sandbox's processes reported.
-#[derive(Debug, Default)]
-struct Report {
-    failed: Option<(Setup, i32)>,
-    ready: Option<(u64, u64)>,
-    exec_failed: Option<i32>,
-    exited: Option<libc::c_int>,
-}
-
-fn parse(bytes: &[u8]) -> io::Result<Report> {
-    let truncated = || io::Error::new(io::ErrorKind::InvalidData, "a sandbox report ends early");
-    let mut report = Report::default();
-    let mut rest = bytes;
-    while let Some((&tag, after)) = rest.split_first() {
-        let take = |n: usize| after.get(..n).ok_or_else(truncated);
-        match tag {
-            FAILED => {
-                let body = take(5)?;
-                let step = Setup::from_code(body[0]).ok_or_else(truncated)?;
-                let errno = i32::from_le_bytes(body[1..5].try_into().expect("four bytes"));
-                report.failed.get_or_insert((step, errno));
-                rest = &after[5..];
-            }
-            READY => {
-                let body = take(16)?;
-                let word = |i: usize| {
-                    u64::from_le_bytes(
-                        body[i..i + 8]
-                            .try_into()
-                            .expect("a READY body is two 8-byte words"),
-                    )
-                };
-                report.ready = Some((word(0), word(8)));
-                rest = &after[16..];
-            }
-            EXEC_FAILED => {
-                let body = take(4)?;
-                report.exec_failed = Some(i32::from_le_bytes(body.try_into().expect("four bytes")));
-                rest = &after[4..];
-            }
-            EXITED => {
-                let body = take(4)?;
-                report.exited = Some(i32::from_le_bytes(body.try_into().expect("four bytes")));
-                rest = &after[4..];
-            }
-            other => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("a sandbox report has an unknown message {other}"),
-                ));
-            }
+    let state = life.end();
+    let status = sys::wait(pid).ok_or_else(io::Error::last_os_error)?;
+    let abandoned = match state {
+        State::Starting(_) => true,
+        State::CancelOnceStarted => libc::WIFSIGNALED(status),
+        State::NotStarted | State::Running(_) | State::Cancelled | State::Ended | State::Killed => {
+            false
         }
+    };
+    Ok(Ended { abandoned })
+}
+
+/// reads the next message, or `None` once the slot's process has ended and the pipe closed.
+async fn next_message(
+    reports: &mut tokio::net::unix::pipe::Receiver,
+) -> io::Result<Option<Message>> {
+    let invalid = |what: String| io::Error::new(io::ErrorKind::InvalidData, what);
+    let mut tag = [0u8; 1];
+    if reports.read(&mut tag).await? == 0 {
+        return Ok(None);
     }
-    Ok(report)
+    let size = Message::body_size(tag[0]).ok_or_else(|| {
+        invalid(format!(
+            "a sandbox report has an unknown message {}",
+            tag[0]
+        ))
+    })?;
+    let mut body = [0u8; LONGEST - 1];
+    reports
+        .read_exact(&mut body[..size])
+        .await
+        .map_err(|_| invalid("a sandbox report ends early".to_owned()))?;
+    Message::decode(tag[0], &body[..size])
+        .map(Some)
+        .ok_or_else(|| invalid(format!("a sandbox report names no step {}", body[0])))
 }
 
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let [read, write] = sys::pipe2(libc::O_CLOEXEC).ok_or_else(io::Error::last_os_error)?;
+    // SAFETY: pipe2 just opened both, and each is owned once.
+    Ok(unsafe { (OwnedFd::from_raw_fd(read), OwnedFd::from_raw_fd(write)) })
+}
+
+/// a connected pair of sequenced-packet sockets, which keep each command whole.
+fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
-    // SAFETY: pipe2 writes two descriptors into the array.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+    let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
+    // SAFETY: socketpair writes two descriptors into the array.
+    if unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: pipe2 just opened both, and each is owned once.
+    // SAFETY: socketpair just opened both, and each is owned once.
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// sends a command: `pointer`, the address of the run, and `log`, the descriptor the program
+/// writes to, which the slot's process gets a copy of.
+fn send(commands: &OwnedFd, pointer: usize, log: &OwnedFd) -> io::Result<()> {
+    let bytes = pointer.to_le_bytes();
+    let mut control = [0u64; 4];
+    let mut io = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    let descriptor = std::mem::size_of::<RawFd>() as libc::c_uint;
+    // SAFETY: msghdr is plain data, and a zeroed one is a valid empty message, filled in below.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut io;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    // SAFETY: CMSG_SPACE only computes a size.
+    message.msg_controllen = unsafe { libc::CMSG_SPACE(descriptor) } as _;
+    // SAFETY: the message names its control buffer, a live local with room for the header.
+    let header = unsafe { libc::CMSG_FIRSTHDR(&message) };
+    // SAFETY: CMSG_LEN only computes a size.
+    let length = unsafe { libc::CMSG_LEN(descriptor) };
+    let filled = libc::cmsghdr {
+        cmsg_len: length as _,
+        cmsg_level: libc::SOL_SOCKET,
+        cmsg_type: libc::SCM_RIGHTS,
+    };
+    // SAFETY: the header is the first in the control buffer, which is aligned for it.
+    unsafe { header.write(filled) };
+    // SAFETY: the header is in the control buffer, and its data follows it there.
+    let data = unsafe { libc::CMSG_DATA(header) };
+    // SAFETY: the control buffer has room for one descriptor at the data, which needn't be
+    // aligned.
+    unsafe { std::ptr::write_unaligned(data as *mut RawFd, log.as_raw_fd()) };
+    // SAFETY: every buffer the message names is a live local of the size it gives.
+    let sent = unsafe { libc::sendmsg(commands.as_raw_fd(), &message, libc::MSG_NOSIGNAL) };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// finds a watched line in a program's output as it arrives in pieces: a line can be split across
@@ -1023,135 +1190,9 @@ async fn tail(log: OwnedFd, mut watch: Option<Watch>) -> io::Result<Vec<u8>> {
     }
 }
 
-pub(crate) async fn run(
-    root: &Path,
-    spec: Spec,
-    mode: Mode,
-    watch: Option<Watch>,
-) -> Result<Ran, SandboxError> {
-    let failed = SandboxError::Run;
-    let joined = |e: tokio::task::JoinError| SandboxError::Run(io::Error::other(e));
-    let (report_read, report_write) = pipe().map_err(failed)?;
-    let (log_read, log_write) = pipe().map_err(failed)?;
-    let ((prepared, descriptors), spec) = {
-        let root = root.to_owned();
-        tokio::task::spawn_blocking(move || {
-            prepare(&root, &spec, mode, report_write, log_write).map(|prepared| (prepared, spec))
-        })
-        .await
-        .map_err(joined)??
-    };
-    let life = Arc::new(Life::default());
-    let kill = Kill(life.clone());
-    let spawn_ns = now_ns();
-    // the thread is held for the whole run, see [`spawn_and_wait`]. a run dropped meanwhile has
-    // the process ended, and the thread then reaps it, drops what was prepared and its ends of the
-    // pipes, and comes back.
-    let waited = {
-        let life = life.clone();
-        tokio::task::spawn_blocking(move || {
-            let ended = spawn_and_wait(&prepared, &life);
-            drop(descriptors);
-            if let Ok(Ended {
-                abandoned: true, ..
-            }) = ended
-            {
-                // the first process may still be running on its stack and reading what was
-                // prepared, so they're left to it: freed, they could be reused under it. this
-                // happens only when something else kills the sandbox's process during the first
-                // one's start.
-                std::mem::forget(prepared);
-            }
-            ended.map(|ended| ended.status)
-        })
-    };
-    let reported = async {
-        let mut bytes = Vec::new();
-        tokio::net::unix::pipe::Receiver::from_owned_fd(report_read)?
-            .read_to_end(&mut bytes)
-            .await?;
-        Ok::<_, io::Error>(bytes)
-    };
-    let (log, status, reported) = tokio::join!(tail(log_read, watch), waited, reported);
-    let exit_ns = now_ns();
-    drop(kill);
-    let status = status.map_err(joined)?.map_err(failed)?;
-    let report = parse(&reported.map_err(failed)?).map_err(failed)?;
-    if let Some((step, errno)) = report.failed {
-        return Err(SandboxError::Setup(Cause::diagnose(
-            step,
-            errno,
-            Restrictions::read(),
-        )));
-    }
-    if let Some(errno) = report.exec_failed {
-        let error = io::Error::from_raw_os_error(errno);
-        return Err(SandboxError::Run(io::Error::new(
-            error.kind(),
-            format!("executing {}: {error}", spec.program.display()),
-        )));
-    }
-    let succeeded = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
-    let (Some((setup_start_ns, setup_end_ns)), true) = (report.ready, succeeded) else {
-        return Err(SandboxError::Run(io::Error::other(format!(
-            "the sandbox's process ended with wait status {status} before its setup finished"
-        ))));
-    };
-    let exit = match (mode, report.exited) {
-        (Mode::Probe, _) => Exit::Code(0),
-        (Mode::Run, Some(raw)) if libc::WIFEXITED(raw) => Exit::Code(libc::WEXITSTATUS(raw)),
-        (Mode::Run, Some(raw)) if libc::WIFSIGNALED(raw) => Exit::Signal(libc::WTERMSIG(raw)),
-        (Mode::Run, other) => {
-            return Err(SandboxError::Run(io::Error::other(format!(
-                "the sandbox's process ended without saying how the program did ({other:?})"
-            ))));
-        }
-    };
-    Ok(Ran {
-        exit,
-        times: Times {
-            spawn_ns,
-            setup_start_ns,
-            setup_end_ns,
-            exit_ns,
-        },
-        log: log.map_err(failed)?,
-    })
-}
-
-/// sets up a sandbox as a run does, with one read-only bind and one writable device, and stops
-/// before any program. the read-only bind is the root's own parent, which exists wherever the
-/// root does.
-pub(crate) async fn probe(root: &Path) -> Result<(), Cause> {
-    let spec = Spec {
-        program: PathBuf::from("/"),
-        arg0: OsString::from("probe"),
-        args: Vec::new(),
-        env: Vec::new(),
-        binds: vec![
-            Bind {
-                source: root.parent().unwrap_or(Path::new("/")).to_owned(),
-                target: PathBuf::from("/probe"),
-                writable: false,
-            },
-            Bind {
-                source: PathBuf::from("/dev/null"),
-                target: PathBuf::from("/dev/null"),
-                writable: true,
-            },
-        ],
-        files: vec![(PathBuf::from("/etc/probe"), b"probe\n".to_vec())],
-        dirs: vec![PathBuf::from("/build")],
-        cwd: PathBuf::from("/build"),
-        hostname: "localhost".to_owned(),
-        uid: 1000,
-        gid: 100,
-    };
-    match run(root, spec, Mode::Probe, None).await {
-        Ok(_) => Ok(()),
-        Err(SandboxError::Setup(cause)) => Err(cause),
-        Err(other) => Err(Cause::Failed(other.to_string())),
-    }
+/// a failure to set up, as the user reads it.
+fn diagnosed(step: Setup, errno: i32) -> Cause {
+    Cause::diagnose(step, errno, crate::cause::Restrictions::read())
 }
 
 #[cfg(test)]
@@ -1177,5 +1218,50 @@ mod tests {
         assert!(!matcher.feed(b"not released\n"));
         assert!(!matcher.feed(b"released"));
         assert!(matcher.feed(b"\nreleased\n"));
+    }
+
+    // what the slot's processes write is what Shikumi reads back, for every message and every
+    // step a failure can name, with values at both ends of their range.
+    #[test]
+    fn every_report_reads_back_as_it_was_written() {
+        let mut messages = vec![
+            Message::Ready(0, u64::MAX),
+            Message::Ready(7, 9),
+            Message::ExecFailed(libc::ENOENT),
+            Message::ExecFailed(i32::MIN),
+            Message::Exited(0),
+            Message::Exited(i32::MAX),
+        ];
+        messages.extend(Setup::ALL.iter().map(|&step| Message::Failed(step, -1)));
+        for message in messages {
+            let (bytes, size) = message.encode();
+            let body_size = Message::body_size(bytes[0]).expect("an encoded tag is known");
+            assert_eq!(size, 1 + body_size, "{message:?}");
+            assert_eq!(
+                Message::decode(bytes[0], &bytes[1..size]),
+                Some(message),
+                "{message:?}"
+            );
+        }
+    }
+
+    // each value the slot's process can leave in its life reads as one state, so the end of a
+    // slot is told apart from a run's start, which a range of raw values once mixed up.
+    #[test]
+    fn every_life_reads_as_one_state() {
+        let cases = [
+            (NOT_STARTED, State::NotStarted),
+            (CANCELLED, State::Cancelled),
+            (CANCEL_ONCE_STARTED, State::CancelOnceStarted),
+            (ENDED, State::Ended),
+            (KILLED, State::Killed),
+            (1, State::Running(1)),
+            (4_194_304, State::Running(4_194_304)),
+            (-1, State::Starting(1)),
+            (-4_194_304, State::Starting(4_194_304)),
+        ];
+        for (raw, state) in cases {
+            assert_eq!(State::of(raw), state, "{raw}");
+        }
     }
 }
