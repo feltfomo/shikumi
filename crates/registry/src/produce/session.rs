@@ -27,7 +27,7 @@ use crate::context::stat::{Fresh, Seen, StatCache};
 use crate::context::tree::{self, Nar};
 use crate::context::{
     Cache, CacheError, DocumentKey, Fact, Identity, Key, Part, Registered, Root, Scratch,
-    remove_tree, store_directory,
+    store_directory,
 };
 use crate::contract::RelativePath;
 use crate::declarations::{Catalog, Declarations, Evaluated, Failed, Failure};
@@ -692,14 +692,16 @@ impl<'p> Session<'p> {
                 .expect("a store path has a name");
             let target = directory.join(name);
             if std::fs::symlink_metadata(&target).is_ok() {
-                remove_tree(&target).map_err(self.writing("deleting an unregistered", &target))?;
+                shikumi_tree::remove_tree(&target)
+                    .map_err(self.writing("deleting an unregistered", &target))?;
             }
             // a directory moves to another parent only while it's writable, since its `..`
             // changes; so what it holds is made canonical first, and the directory itself once
             // it's in place.
-            within(scratch.path(), canonical).map_err(self.writing("placing", scratch.path()))?;
+            shikumi_tree::canonical_within(scratch.path())
+                .map_err(self.writing("placing", scratch.path()))?;
             std::fs::rename(scratch.path(), &target).map_err(self.writing("placing", &target))?;
-            canonical(&target).map_err(self.writing("placing", &target))
+            shikumi_tree::canonical(&target).map_err(self.writing("placing", &target))
         })?;
         let registered: Vec<Registered> = placing
             .iter()
@@ -967,36 +969,6 @@ struct Stock {
     nixpkgs: Wanted,
 }
 
-/// `entry` as Nix leaves an entry of a store copy: not writable, executable where its owner could
-/// execute it or it's a directory, and its mtime one second after the epoch (cppnix 2.35.3
-/// src/libstore/posix-fs-canonicalise.cc:13-34, determinate 3.24.2 13-34, lix 2.95.4
-/// lix/libstore/local-store.cc:465-502, lix 2.96.0 475-512).
-fn canonical(entry: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let metadata = std::fs::symlink_metadata(entry)?;
-    let mode = if metadata.is_dir() || metadata.permissions().mode() & 0o100 != 0 {
-        0o555
-    } else {
-        0o444
-    };
-    std::fs::File::open(entry)?
-        .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))?;
-    std::fs::set_permissions(entry, std::fs::Permissions::from_mode(mode))
-}
-
-/// `apply` to everything under `directory`, each directory after what it holds, which a read-only
-/// directory would refuse otherwise.
-fn within(directory: &Path, apply: fn(&Path) -> io::Result<()>) -> io::Result<()> {
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            within(&entry.path(), apply)?;
-        }
-        apply(&entry.path())?;
-    }
-    Ok(())
-}
-
 /// the evaluator's text with the private store's real location written as the store directory it
 /// stands for, which is how every other path in it is printed, and anything else under Shikumi's
 /// cache directory named as that, so no finding carries where this machine keeps it.
@@ -1187,33 +1159,5 @@ mod tests {
     fn replacing_writes_every_occurrence() {
         assert_eq!(replaced(b"a/t/x a/t/y", b"a/t", b"s"), b"s/x s/y");
         assert_eq!(replaced(b"none", b"a/t", b"s"), b"none");
-    }
-
-    // a placed tree is a store copy's: nothing writable, every mtime Nix's, executables still
-    // executable, and the directory itself last, once it's in place.
-    #[test]
-    fn a_placed_tree_is_canonical_throughout() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let base = tempfile::tempdir().unwrap();
-        let tree = base.path().join("tree");
-        std::fs::create_dir_all(tree.join("a/b")).unwrap();
-        std::fs::write(tree.join("a/b/c.nix"), "1").unwrap();
-        std::fs::write(tree.join("x.sh"), "2").unwrap();
-        std::fs::set_permissions(tree.join("x.sh"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-        within(&tree, canonical).unwrap();
-        canonical(&tree).unwrap();
-        for (path, mode) in [
-            ("", 0o555),
-            ("a", 0o555),
-            ("a/b", 0o555),
-            ("a/b/c.nix", 0o444),
-            ("x.sh", 0o555),
-        ] {
-            let metadata = std::fs::symlink_metadata(tree.join(path)).unwrap();
-            assert_eq!(metadata.mode() & 0o777, mode, "{path}");
-            assert_eq!(metadata.mtime(), 1, "{path}");
-        }
-        remove_tree(&tree).unwrap();
     }
 }

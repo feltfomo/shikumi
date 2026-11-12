@@ -835,7 +835,10 @@ action index keys on.
   every run the slot looks up each bind a program could reach that way and checks it's still its
   bind of its source; when one isn't, the slot starts again with new namespaces and an emptied
   view. Whatever Shikumi removes, copies or takes out of a tree a program wrote, it walks by
-  descriptor without following a link, so a link the program swapped in leads nowhere.
+  descriptor without following a link, so a link the program swapped in leads nowhere. Shikumi
+  removes the trees it made itself the same way, apart from the Rust builder's own incremental
+  sessions, which it prunes with std's remover because it's built from its own files and libc
+  alone.
 - **Build slots.** A slot keeps one user namespace and two mount namespaces in it for its build:
   the run namespace a program runs in, and beside it a control namespace where every host path
   still resolves, which makes the binds the run namespace sees. Between runs the slot changes the
@@ -874,7 +877,8 @@ action index keys on.
   runs against a local daemon only.
 
 **Current:** the action record is `shikumi-action` in `crates/action/`, the sandbox
-`shikumi-sandbox` in `crates/sandbox/`, and the scheduler, both executors and confirmation
+`shikumi-sandbox` in `crates/sandbox/`, the walk every tree removal and copy-out takes
+`shikumi-tree` in `crates/tree/`, and the scheduler, both executors and confirmation
 `shikumi-engine` in `crates/engine/`. An owned unit's dependents bind its output from where it was
 written while an adder beside the schedule records it and adds it to the store, so no unit waits for
 the store or the database's commit. An output is hashed and scanned for references as it streams

@@ -242,7 +242,7 @@ fn a_mount_below_a_read_only_input_is_read_only_too() {
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let line = line_from(&stdout, "submount: ")
+    let line = shikumi_testing::line_from(&stdout, "submount: ")
         .unwrap_or_else(|| panic!("the child printed nothing: {stdout}"));
     assert!(
         line.contains("written=false"),

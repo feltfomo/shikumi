@@ -77,15 +77,6 @@ pub(crate) fn ran(root: &Path, spec: Spec) -> Ran {
     })
 }
 
-/// the part of `stdout` from `prefix` on, in the first line that holds it. a child test's line can
-/// follow its own test header on one line: libtest writes the header before a test's output when it
-/// runs one test thread, as on one CPU.
-pub(crate) fn line_from<'a>(stdout: &'a str, prefix: &str) -> Option<&'a str> {
-    stdout
-        .lines()
-        .find_map(|line| line.find(prefix).map(|at| &line[at..]))
-}
-
 pub(crate) fn log(ran: &Ran) -> String {
     String::from_utf8_lossy(&ran.log).into_owned()
 }

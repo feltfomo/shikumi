@@ -7,8 +7,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
-use crate::common::line_from;
-
 const TREE: &str = "SHIKUMI_REMOVE_TREE";
 const VICTIM: &str = "SHIKUMI_REMOVE_VICTIM";
 
@@ -20,7 +18,7 @@ fn remove_tree_child() {
     let Some(tree) = std::env::var_os(TREE).map(PathBuf::from) else {
         return;
     };
-    println!("removed: {:?}", shikumi_sandbox::remove_tree(&tree));
+    println!("removed: {:?}", shikumi_tree::remove_tree(&tree));
 }
 
 /// runs [`remove_tree_child`] traced, swaps the tree's `d` for a link to the victim its
@@ -37,7 +35,7 @@ fn tracer() {
         return;
     };
     let swapped = tree.join("d");
-    let mut command = shikumi_testing::rerun("remove::remove_tree_child");
+    let mut command = shikumi_testing::rerun("remove_tree_child");
     command
         .env(TREE, &tree)
         .stdout(std::process::Stdio::piped());
@@ -68,7 +66,7 @@ fn tracer() {
     let _ = child.wait();
     let mut stdout = String::new();
     std::io::Read::read_to_string(&mut out, &mut stdout).unwrap();
-    let line = line_from(&stdout, "removed: ").unwrap_or("no result");
+    let line = shikumi_testing::line_from(&stdout, "removed: ").unwrap_or("no result");
     println!("traced: swaps {swaps}, {line}");
 }
 
@@ -86,13 +84,13 @@ fn a_directory_swapped_for_a_link_mid_removal_leads_nowhere() {
     std::fs::create_dir(&victim).unwrap();
     std::fs::write(victim.join("kept"), "outside the tree").unwrap();
     std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let output = shikumi_testing::rerun("remove::tracer")
+    let output = shikumi_testing::rerun("tracer")
         .env(TREE, &tree)
         .env(VICTIM, &victim)
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = line_from(&stdout, "traced: ").unwrap_or_else(|| {
+    let line = shikumi_testing::line_from(&stdout, "traced: ").unwrap_or_else(|| {
         panic!(
             "the tracer printed nothing: {stdout}{}",
             String::from_utf8_lossy(&output.stderr)
@@ -128,13 +126,12 @@ const PATH_CALLS: [(libc::c_long, usize); 6] = [
 fn trace(pid: libc::pid_t, mut swap: impl FnMut(&[u8]) -> bool) -> usize {
     let mut status = 0;
     // SAFETY: waitpid writes the status into a live local.
-    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    let stopped = unsafe { libc::waitpid(pid, &mut status, 0) };
+    assert_eq!(stopped, pid);
     let options = libc::PTRACE_O_TRACESYSGOOD | libc::PTRACE_O_TRACECLONE | libc::PTRACE_O_EXITKILL;
     // SAFETY: PTRACE_SETOPTIONS takes plain values for a stopped tracee.
-    assert_eq!(
-        unsafe { libc::ptrace(libc::PTRACE_SETOPTIONS, pid, 0, options) },
-        0
-    );
+    let set = unsafe { libc::ptrace(libc::PTRACE_SETOPTIONS, pid, 0, options) };
+    assert_eq!(set, 0);
     let resume = |tid: libc::pid_t, signal: libc::c_int| {
         // SAFETY: PTRACE_SYSCALL takes plain values for a stopped tracee.
         unsafe { libc::ptrace(libc::PTRACE_SYSCALL, tid, 0, signal) };

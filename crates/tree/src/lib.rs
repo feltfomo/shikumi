@@ -1,10 +1,18 @@
-//! what's done to a tree a program left: removing it, emptying a directory of it but for what the
-//! caller keeps, giving its owner back the permissions it took away, taking an entry out of it and
-//! copying a file out of it. a program owns the tree, so it can take any permission off anything in
-//! it, and while it still runs it can swap any directory for a link to anywhere its user can write.
-//! so every walk here goes by descriptor: each entry is opened or acted on relative to its parent's
-//! descriptor, never following a link, and a directory's owner permissions are put back through
-//! its own descriptor, so nothing here ever reaches outside the tree.
+//! what's done to a tree a program left or Shikumi made: removing it, emptying a directory of it
+//! but for what the caller keeps, giving its owner back the permissions it took away, making it
+//! read-only as a store path is, taking an entry out of it and copying a file out of it. a program
+//! owns the tree, so it can take any permission off anything in it, and while it still runs it can
+//! swap any directory for a link to anywhere its user can write. so every walk here goes by
+//! descriptor: each entry is opened or acted on relative to its parent's descriptor, never
+//! following a link, and a directory's owner permissions are put back through its own descriptor,
+//! so nothing here ever reaches outside the tree.
+//!
+//! Shikumi removes every tree through [`remove_tree`] but one: the Rust builder prunes its own
+//! incremental sessions with std's remover, since it's built from its own files and libc alone, so
+//! a change elsewhere leaves every Rust unit's identity as it was. std's remover walks by
+//! descriptor and follows no link too, but it never gives the owner back a permission, so a
+//! directory a program made read-only stops it, and it holds a descriptor per level, so a tree
+//! deeper than the process's descriptor limit stops it as well. a walk here holds two at once.
 
 use std::ffi::{CStr, CString, OsStr};
 use std::io;
@@ -137,6 +145,8 @@ enum Act {
     Enter,
     /// give the owner read on the regular file, which a walk into a directory gives it on that.
     Readable,
+    /// make it read-only as a store path is: a directory once everything in it is.
+    Settle,
 }
 
 /// how a walk leaves a directory it's in once it has seen every name in it.
@@ -145,6 +155,8 @@ enum Leaving {
     Top,
     /// back up to its parent, where it stays.
     Enter,
+    /// made read-only as a store path is, once everything in it is, then back up to its parent.
+    Settle,
     /// back up to its parent, and remove it there by this name: everything below goes too.
     Remove(CString),
 }
@@ -182,6 +194,10 @@ fn walk(top: OwnedFd, top_stat: &Stat, act: &mut dyn FnMut(&[u8], &Stat) -> Act)
             let gone = match done.leaving {
                 Leaving::Top => return Ok(()),
                 Leaving::Enter => None,
+                Leaving::Settle => {
+                    settle(&current, &done.stat)?;
+                    None
+                }
                 Leaving::Remove(name) => Some(name),
             };
             let parent = open_at(current.as_fd(), c"..", OFlags::RDONLY | OFlags::DIRECTORY)?;
@@ -208,7 +224,7 @@ fn walk(top: OwnedFd, top_stat: &Stat, act: &mut dyn FnMut(&[u8], &Stat) -> Act)
             continue;
         };
         let directory = kind(&stat) == FileType::Directory;
-        let goes = match if removing {
+        let leaving = match if removing {
             Act::Remove
         } else {
             act(&relative, &stat)
@@ -218,17 +234,22 @@ fn walk(top: OwnedFd, top_stat: &Stat, act: &mut dyn FnMut(&[u8], &Stat) -> Act)
                 unlink_at(current.as_fd(), &name, AtFlags::empty())?;
                 continue;
             }
-            Act::Remove => true,
+            Act::Remove => Leaving::Remove(name.clone()),
             Act::Enter if !directory => continue,
-            Act::Enter => false,
+            Act::Enter => Leaving::Enter,
             Act::Readable => {
                 readable(current.as_fd(), &name)?;
                 continue;
             }
+            Act::Settle if !directory => {
+                settle_at(current.as_fd(), &name)?;
+                continue;
+            }
+            Act::Settle => Leaving::Settle,
         };
         // a directory that turned into something else since it was looked at goes as that.
         let Some((child, child_stat)) = open_dir(current.as_fd(), &name)? else {
-            if goes {
+            if matches!(leaving, Leaving::Remove(_)) {
                 unlink_at(current.as_fd(), &name, AtFlags::empty())?;
             }
             continue;
@@ -236,23 +257,23 @@ fn walk(top: OwnedFd, top_stat: &Stat, act: &mut dyn FnMut(&[u8], &Stat) -> Act)
         frames.push(Frame {
             stat: child_stat,
             names: names(&child)?.into_iter(),
-            leaving: if goes {
-                Leaving::Remove(name)
-            } else {
-                Leaving::Enter
-            },
+            leaving,
             depth: relative.len(),
         });
         current = child;
     }
 }
 
-/// removes the tree at `path` that a program left, or a run's directory holding one: the
-/// directories it made unreadable or unwritable included, and only what's in the tree, whatever
-/// it turns into meanwhile. the directories above `path` are the caller's, and followed. a tree
-/// that's already gone is removed.
+/// removes the tree at `path`, or the file: every directory in it whatever permissions were taken
+/// off it, at any depth, and only what's in the tree, whatever it turns into meanwhile. the
+/// directories above `path` are the caller's, and followed. a tree that's already gone, or whose
+/// parent is, is removed.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
-    let (parent, name) = open_parent(path)?;
+    let (parent, name) = match open_parent(path) {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
     let Some(stat) = stat_at(parent.as_fd(), &name)? else {
         return Ok(());
     };
@@ -268,7 +289,7 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
 /// empties the directory at `path` of everything `keep` doesn't name, by its path below `path`,
 /// walking into the directories `lead` names, which stay, to reach what's kept below them. the
 /// directory's owner gets its permissions on it back first.
-pub(crate) fn empty(
+pub fn empty(
     path: &Path,
     keep: &dyn Fn(&[u8]) -> bool,
     lead: &dyn Fn(&[u8]) -> bool,
@@ -283,6 +304,73 @@ pub(crate) fn empty(
             Act::Remove
         }
     })
+}
+
+/// the times Nix gives every entry of a store path, a link's own included: a modification time one
+/// second after the epoch, the access time kept (cppnix 2.35.3
+/// src/libstore/posix-fs-canonicalise.cc:13-34, determinate 3.24.2 13-34, lix 2.95.4
+/// lix/libstore/local-store.cc:465-502, lix 2.96.0 475-512).
+const STORE_TIMES: rustix::fs::Timestamps = rustix::fs::Timestamps {
+    last_access: rustix::fs::Timespec {
+        tv_sec: 0,
+        tv_nsec: rustix::fs::UTIME_OMIT,
+    },
+    last_modification: rustix::fs::Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    },
+};
+
+/// what Nix leaves on an entry of a store path that isn't a link, from the same sources: no write
+/// for anyone, execute for everyone where the owner had it or it's a directory, and
+/// [`STORE_TIMES`].
+fn settle(fd: &OwnedFd, stat: &Stat) -> io::Result<()> {
+    let executable =
+        kind(stat) == FileType::Directory || Mode::from_raw_mode(stat.st_mode).contains(Mode::XUSR);
+    let mode = if executable { 0o555 } else { 0o444 };
+    rustix::fs::fchmod(fd, Mode::from_raw_mode(mode))?;
+    Ok(rustix::fs::futimens(fd, &STORE_TIMES)?)
+}
+
+/// settles the entry `name` under `at` that isn't a directory, opened without following a link;
+/// a link keeps its mode, which nothing reads, and gets [`STORE_TIMES`] on itself, never on what
+/// it names.
+fn settle_at(at: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let entry = match open_at(at, name, flags) {
+        Ok(entry) => entry,
+        Err(Errno::LOOP) => {
+            rustix::fs::utimensat(at, name, &STORE_TIMES, AtFlags::SYMLINK_NOFOLLOW)?;
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let stat = rustix::fs::fstat(&entry)?;
+    settle(&entry, &stat)
+}
+
+/// makes the entry at `path` read-only as a store path is, as Nix leaves one, a link's own time
+/// included. the directories above `path` are the caller's, and followed.
+pub fn canonical(path: &Path) -> io::Result<()> {
+    let (parent, name) = open_parent(path)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    match open_at(parent.as_fd(), &name, flags) {
+        Ok(directory) => {
+            let stat = rustix::fs::fstat(&directory)?;
+            settle(&directory, &stat)
+        }
+        Err(Errno::NOTDIR | Errno::LOOP) => settle_at(parent.as_fd(), &name),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// makes everything below the directory at `path` read-only as a store path is, each directory
+/// once what it holds is, since a read-only directory refuses changes to its entries. `path`
+/// itself keeps its owner's permissions, for a caller that moves it to another parent first, which
+/// needs write on it for its `..`; [`canonical`] settles it after.
+pub fn canonical_within(path: &Path) -> io::Result<()> {
+    let (top, stat) = open_dir_path(path)?;
+    walk(top, &stat, &mut |_, _| Act::Settle)
 }
 
 /// gives the owner read on the regular file at `name` under `at`, opened without following a
@@ -425,6 +513,77 @@ mod tests {
         mode(&tree, 0o500);
         remove_tree(&tree).unwrap();
         assert!(!tree.exists());
+    }
+
+    // a store copy is a tree of read-only directories as deep as the source it copies, so its
+    // paths can outgrow the longest one the kernel takes; walked by descriptor, it goes whole.
+    #[test]
+    fn a_tree_deeper_than_the_longest_path_is_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        // built from the bottom up, each level moved under a new top, so no path made here is
+        // longer than two names.
+        let name = "d".repeat(250);
+        let top = directory.path().join("top");
+        std::fs::create_dir(&top).unwrap();
+        std::fs::write(top.join("f"), "x").unwrap();
+        for _ in 0..20 {
+            let parent = directory.path().join("parent");
+            std::fs::create_dir(&parent).unwrap();
+            std::fs::rename(&top, parent.join(&name)).unwrap();
+            mode(&parent.join(&name), 0o555);
+            std::fs::rename(&parent, &top).unwrap();
+        }
+        remove_tree(&top).unwrap();
+        assert!(!top.exists(), "the tree stayed");
+    }
+
+    // a tree made canonical is what Nix leaves of a store path: read-only, execute where the owner
+    // had it, its mtime 1, a link's own mtime included. what a link names outside the tree is
+    // never touched.
+    #[test]
+    fn a_tree_made_canonical_is_read_only_as_a_store_path_is() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = tempfile::tempdir().unwrap();
+        let outside = directory.path().join("outside");
+        std::fs::write(&outside, "host").unwrap();
+        mode(&outside, 0o644);
+        let tree = directory.path().join("tree");
+        std::fs::create_dir_all(tree.join("d/e")).unwrap();
+        std::fs::write(tree.join("d/e/file"), "x").unwrap();
+        std::fs::write(tree.join("run"), "x").unwrap();
+        mode(&tree.join("run"), 0o700);
+        std::os::unix::fs::symlink(&outside, tree.join("d/link")).unwrap();
+        canonical_within(&tree).unwrap();
+        canonical(&tree).unwrap();
+        let settled = |relative: &str| {
+            let metadata = std::fs::symlink_metadata(tree.join(relative)).unwrap();
+            (metadata.mode() & 0o7777, metadata.mtime())
+        };
+        for (relative, expected) in [
+            ("", 0o555),
+            ("d", 0o555),
+            ("d/e", 0o555),
+            ("d/e/file", 0o444),
+            ("run", 0o555),
+        ] {
+            assert_eq!(settled(relative), (expected, 1), "{relative}");
+        }
+        let link = std::fs::symlink_metadata(tree.join("d/link")).unwrap();
+        assert!(link.file_type().is_symlink());
+        assert_eq!(link.mtime(), 1, "a link kept its own time");
+        let host = std::fs::metadata(&outside).unwrap();
+        assert_eq!((host.mode() & 0o7777, host.mtime() == 1), (0o644, false));
+        remove_tree(&tree).unwrap();
+    }
+
+    // a path whose parent is gone is gone too, and removing it is done: a caller removing what may
+    // already be gone, such as a session directory whose worktree's sessions were swept, takes
+    // that as removed whichever level went first.
+    #[test]
+    fn a_tree_whose_parent_is_gone_is_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let gone = directory.path().join("parent").join("tree");
+        remove_tree(&gone).unwrap();
     }
 
     // emptying keeps what's named and the way to it, and nothing else, whatever its permissions.

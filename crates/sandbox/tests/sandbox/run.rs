@@ -274,7 +274,7 @@ fn a_probe_the_kernel_refuses_says_why() {
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let line = line_from(&stdout, "probe: ")
+    let line = shikumi_testing::line_from(&stdout, "probe: ")
         .unwrap_or_else(|| panic!("the probe printed nothing: {stdout}"));
     assert!(
         line.contains("Unavailable")

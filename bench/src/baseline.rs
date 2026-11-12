@@ -322,7 +322,7 @@ pub fn run(
                 let record = measured.record(config, &candidate, &fixture, model.graph.units)?;
                 sink(&record).map_err(io_error("writing a record"))?;
             }
-            std::fs::remove_dir_all(&dir)
+            shikumi_tree::remove_tree(&dir)
                 .map_err(io_error(format!("removing {}", dir.display())))?;
         }
     }

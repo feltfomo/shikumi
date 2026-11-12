@@ -189,7 +189,7 @@ impl Drop for Lent {
             if let Some(slot) = slot {
                 slot.end();
             }
-            let _ = shikumi_sandbox::remove_tree(&view);
+            let _ = shikumi_tree::remove_tree(&view);
             drop(claim);
         });
     }
@@ -460,7 +460,7 @@ impl Drop for Staging {
 /// they left it: one left behind by a failure here is scratch, never anything a later build reads.
 fn remove_dirs(dirs: &[PathBuf]) {
     for dir in dirs {
-        let _ = shikumi_sandbox::remove_tree(dir);
+        let _ = shikumi_tree::remove_tree(dir);
     }
 }
 
@@ -515,7 +515,7 @@ impl Owned {
             let copied = blocking(move || {
                 let parent = to.parent().expect("a released file is under its directory");
                 std::fs::create_dir_all(parent)?;
-                shikumi_sandbox::copy_out(&from, &relative, &to)
+                shikumi_tree::copy_out(&from, &relative, &to)
             })
             .await;
             if let Err(error) = copied {
@@ -678,7 +678,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 let (from, to) = (view.clone(), written.clone());
                 let name = path.base_name().to_owned();
                 let taken = blocking(move || {
-                    shikumi_sandbox::take_out(&from, std::ffi::OsStr::new(&name), &to)
+                    shikumi_tree::take_out(&from, std::ffi::OsStr::new(&name), &to)
                 })
                 .await;
                 // a program that wrote no output fails when its output is read, as its own.
@@ -1105,7 +1105,7 @@ mod tests {
         let stayed = view.exists();
         if stayed {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            let _ = shikumi_sandbox::remove_tree(&view);
+            let _ = shikumi_tree::remove_tree(&view);
         }
         assert!(
             ended,

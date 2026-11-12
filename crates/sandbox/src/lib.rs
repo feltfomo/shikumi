@@ -13,7 +13,6 @@ mod after_drop;
 mod cause;
 #[cfg(target_os = "linux")]
 mod linux;
-mod tree;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -21,7 +20,6 @@ use std::path::PathBuf;
 
 pub use after_drop::after_drop;
 pub use cause::{Cause, Setting, Setup};
-pub use tree::{copy_out, remove_tree, take_out};
 
 /// a host path the program sees at `target`, an absolute path inside the sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]

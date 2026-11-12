@@ -24,6 +24,7 @@ shikumi-rust.workspace = true
 shikumi-state.workspace = true
 shikumi-trace.workspace = true
 shikumi-transport.workspace = true
+shikumi-tree.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

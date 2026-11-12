@@ -659,6 +659,7 @@ dependencies = [
  "shikumi-testing",
  "shikumi-trace",
  "shikumi-transport",
+ "shikumi-tree",
  "tempfile",
  "tokio",
 ]
@@ -681,6 +682,7 @@ dependencies = [
  "shikumi-state",
  "shikumi-trace",
  "shikumi-transport",
+ "shikumi-tree",
  "tokio",
 ]
 
@@ -718,6 +720,7 @@ dependencies = [
  "shikumi-testing",
  "shikumi-trace",
  "shikumi-transport",
+ "shikumi-tree",
  "tempfile",
  "tokio",
 ]
@@ -784,6 +787,7 @@ dependencies = [
  "shikumi-lock",
  "shikumi-stat",
  "shikumi-testing",
+ "shikumi-tree",
  "tempfile",
  "unicode-width",
 ]
@@ -809,6 +813,7 @@ dependencies = [
  "shikumi-testing",
  "shikumi-trace",
  "shikumi-transport",
+ "shikumi-tree",
  "tempfile",
  "tokio",
 ]
@@ -828,6 +833,7 @@ dependencies = [
  "libc",
  "rustix",
  "shikumi-testing",
+ "shikumi-tree",
  "tempfile",
  "tokio",
 ]
@@ -889,6 +895,16 @@ dependencies = [
  "shikumi-testing",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "shikumi-tree"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "shikumi-testing",
+ "tempfile",
 ]
 
 [[package]]

@@ -752,7 +752,7 @@ impl<'a> Mountpoints<'a> {
 /// path's bytes rather than a path made and compared component by component. a program may have
 /// taken every permission off the directory, so it's emptied before anything else is read of it.
 fn clear(source: &Path, mountpoints: &Mountpoints<'_>, recorded: &Recorded) -> io::Result<()> {
-    crate::tree::empty(
+    shikumi_tree::empty(
         source,
         &|relative| mountpoints.at.contains(relative),
         &|relative| mountpoints.leading.contains(relative),

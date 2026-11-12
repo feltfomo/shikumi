@@ -218,11 +218,12 @@ impl Drop for Committer {
             return;
         }
         // the committer answers what's queued before it ends, each commit waiting for the disk,
-        // so on a runtime the wait goes to its blocking pool rather than holding a worker. the
-        // closed queue ends the committer's loop whether or not that wait ever runs, so the drain
-        // finishes either way. a write still queued here is one whose caller stopped waiting for
-        // its answer, and nothing waits on it: the adder adds an output only after its record's
-        // write has answered.
+        // so on a runtime the wait goes to its blocking pool rather than holding a worker. nothing
+        // awaits that join, and a runtime shutting down may drop it unstarted; losing it loses
+        // nothing, since the closed queue ends the committer's loop whether or not the wait ever
+        // runs, so the drain finishes either way. a write still queued here is one whose caller
+        // stopped waiting for its answer, and nothing waits on it: the adder adds an output only
+        // after its record's write has answered.
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn_blocking(move || thread.join());

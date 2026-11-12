@@ -174,8 +174,10 @@ pub(crate) async fn prepare<T: StoreTransport>(
         rooting,
     )
     .await?;
-    tokio::fs::remove_dir_all(worktrees.join("removed"))
+    let removed = worktrees.join("removed");
+    tokio::task::spawn_blocking(move || shikumi_tree::remove_tree(&removed))
         .await
+        .expect("removing a worktree doesn't panic")
         .map_err(|error| HarnessError::Usage(format!("removing a worktree: {error}")))?;
     const GENERATIONS: &str = "root-generations";
     rooted.expect(

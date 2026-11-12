@@ -1144,7 +1144,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path().join("secret"), root.join("a/config")).unwrap();
         git(root, &["init", "-q"]);
         git(root, &["add", "."]);
-        std::fs::remove_dir_all(root.join("a/sub")).unwrap();
+        shikumi_tree::remove_tree(&root.join("a/sub")).unwrap();
         std::os::unix::fs::symlink(outside.path(), root.join("a/sub")).unwrap();
         let (laid, _) = lay(root, &root.join("a"));
         assert_eq!(laid.rel, "a", "a symlink's target widened the source");

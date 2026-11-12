@@ -313,12 +313,7 @@ fn claim(run: &Path) -> io::Result<Owner> {
 fn finish_run(sessions: Option<&Path>, run: &Path, owner: Owner) -> io::Result<()> {
     give_back(sessions, run)?;
     for leftover in [beside(run, NAR), beside(run, RETIRED)] {
-        match fs::symlink_metadata(&leftover) {
-            Ok(meta) if meta.is_dir() => remove(&leftover)?,
-            Ok(_) => fs::remove_file(&leftover)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        shikumi_tree::remove_tree(&leftover)?;
     }
     fs::remove_file(&owner.lock)?;
     drop(owner);
@@ -348,14 +343,6 @@ impl<P, H> Context<'_, P, H> {
     }
 }
 
-/// removes a directory that may already be gone.
-fn remove(dir: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(dir) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
-}
-
 /// a file's contents, `None` when it isn't there; any other failure is an error.
 fn read_if_there(file: &Path) -> io::Result<Option<String>> {
     match fs::read_to_string(file) {
@@ -381,7 +368,7 @@ fn give_back(sessions: Option<&Path>, run: &Path) -> io::Result<()> {
         }
         drop(lock);
     }
-    remove(run)
+    shikumi_tree::remove_tree(run)
 }
 
 impl WarmStore {
@@ -466,8 +453,7 @@ pub(crate) fn sweep(sessions: &Path) -> io::Result<usize> {
                 // a run whose lock is already gone was finishing; whatever it left goes.
                 give_back(Some(sessions), &run)?;
                 for leftover in [beside(&run, NAR), beside(&run, RETIRED)] {
-                    let _ = fs::remove_file(&leftover);
-                    let _ = remove(&leftover);
+                    let _ = shikumi_tree::remove_tree(&leftover);
                 }
             }
         }
@@ -512,7 +498,7 @@ pub(crate) fn bound(
     let excess = stale.max(slots.len().saturating_sub(cap));
     for (_, key) in &slots[..excess] {
         let lock = lock(sessions, key)?;
-        remove(&sessions.join(key))?;
+        shikumi_tree::remove_tree(&sessions.join(key))?;
         // a taker that opened the lock file before this removes it finds it gone once it holds the
         // lock, and opens the new one, so no two hold a key's slot at once.
         let _ = fs::remove_file(sessions.join(format!("{key}{LOCK}")));
@@ -703,7 +689,7 @@ fn take(
         Err(error) => Err(format!("checking it: {error}")),
     };
     if let Err(why) = usable {
-        remove(run)?;
+        shikumi_tree::remove_tree(run)?;
         return Ok(Found::Unusable(why));
     }
     fs::write(run.join(KEY), key)?;
@@ -774,7 +760,7 @@ fn copy_slot(
                 )?));
             }
             Err(why) => {
-                remove(run)?;
+                shikumi_tree::remove_tree(run)?;
                 if identity(&slot)? != Some(before) {
                     continue;
                 }
@@ -790,7 +776,7 @@ fn copy_slot(
 /// removes a slot that can't be used, under its key's lock.
 fn drop_slot(sessions: &Path, key: &str) -> io::Result<()> {
     let lock = lock(sessions, key)?;
-    let removed = remove(&sessions.join(key));
+    let removed = shikumi_tree::remove_tree(&sessions.join(key));
     // removed while held, as [`bound`] removes one, so a waiting taker opens it again.
     let _ = fs::remove_file(sessions.join(format!("{key}{LOCK}")));
     drop(lock);
@@ -967,7 +953,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             )),
         }
         let session = dir.session();
-        if let Err(error) = blocking(move || remove(&session)).await {
+        if let Err(error) = blocking(move || shikumi_tree::remove_tree(&session)).await {
             context.warn(format!("clearing a snapshot it couldn't restore: {error}"));
         }
         false
@@ -1110,7 +1096,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 } else {
                     0
                 };
-                remove(&held)?;
+                shikumi_tree::remove_tree(&held)?;
                 let _ = fs::remove_file(run.join(KEY));
                 let digest = digest(&run.join(SESSION))?;
                 fs::write(run.join(DIGEST), digest.to_hex())?;

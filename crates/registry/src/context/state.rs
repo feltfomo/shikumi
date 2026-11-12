@@ -55,7 +55,7 @@ pub(super) fn of(store: &Path, temporary: &Path) -> io::Result<PathBuf> {
     std::fs::write(&fresh, directory.as_os_str().as_bytes())?;
     std::fs::rename(&fresh, store.join(RECORD)).inspect_err(|_| {
         let _ = std::fs::remove_file(&fresh);
-        let _ = super::remove_tree(&directory);
+        let _ = shikumi_tree::remove_tree(&directory);
     })?;
     Ok(directory)
 }
@@ -90,7 +90,7 @@ pub(super) fn sweep(temporary: &Path) {
             .and_then(|store| recorded(&store))
             .is_some_and(|recorded| recorded == directory);
         if !kept {
-            let _ = super::remove_tree(&directory);
+            let _ = shikumi_tree::remove_tree(&directory);
         }
     }
 }
@@ -113,7 +113,7 @@ fn belongs(directory: &Path) -> Option<PathBuf> {
 /// another's to remove.
 fn remove_if_its(store: &Path, directory: &Path) {
     if this_users(directory) && belongs(directory).as_deref() == Some(store) {
-        let _ = super::remove_tree(directory);
+        let _ = shikumi_tree::remove_tree(directory);
     }
 }
 
@@ -145,7 +145,7 @@ fn made(store: &Path, temporary: &Path) -> io::Result<PathBuf> {
     bytes.pop();
     let directory = PathBuf::from(std::ffi::OsString::from_vec(bytes));
     std::fs::write(directory.join(BELONGS), store.as_os_str().as_bytes()).inspect_err(|_| {
-        let _ = super::remove_tree(&directory);
+        let _ = shikumi_tree::remove_tree(&directory);
     })?;
     Ok(directory)
 }
@@ -185,7 +185,7 @@ mod tests {
         assert!(state.join(SOCKET).as_os_str().len() <= LONGEST_SOCKET);
         assert!(std::fs::symlink_metadata(&state).unwrap().is_dir());
         assert_eq!(of(&store, base.path()).unwrap(), state);
-        super::super::remove_tree(&state).unwrap();
+        shikumi_tree::remove_tree(&state).unwrap();
     }
 
     // a relocated state directory lives as long as its store does: the one a record stops naming,
@@ -214,7 +214,7 @@ mod tests {
         let forgotten = named("forgotten");
         of(&forgotten, temporary.path()).unwrap();
         forget(&forgotten);
-        super::super::remove_tree(&forgotten).unwrap();
+        shikumi_tree::remove_tree(&forgotten).unwrap();
 
         // made by a run that's gone, as the dead process's own name says, then removed by hand
         // with the cache it was in.
@@ -223,7 +223,7 @@ mod tests {
         let orphan = temporary.path().join(format!("{PREFIX}-{}-gone", i32::MAX));
         std::fs::rename(&state, &orphan).unwrap();
         std::fs::write(removed.join(RECORD), orphan.as_os_str().as_bytes()).unwrap();
-        super::super::remove_tree(&removed).unwrap();
+        shikumi_tree::remove_tree(&removed).unwrap();
 
         sweep(temporary.path());
         let left: Vec<PathBuf> = std::fs::read_dir(temporary.path())
@@ -242,11 +242,11 @@ mod tests {
         std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o777)).unwrap();
         let second = of(&store, base.path()).unwrap();
         assert_ne!(first, second);
-        super::super::remove_tree(&second).unwrap();
+        shikumi_tree::remove_tree(&second).unwrap();
         let third = of(&store, base.path()).unwrap();
         assert_ne!(second, third);
         for made in [&first, &third] {
-            let _ = super::super::remove_tree(made);
+            let _ = shikumi_tree::remove_tree(made);
         }
     }
 }

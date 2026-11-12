@@ -72,14 +72,14 @@ impl Twin {
                 match std::fs::rename(&staging, &target).map_err(io_at("mirroring", &target)) {
                     // another run mirrored the same copy first; either is the same tree.
                     Err(_) if target.exists() => {
-                        let _ = super::remove_tree(&staging);
+                        let _ = shikumi_tree::remove_tree(&staging);
                         Ok(())
                     }
                     other => other,
                 }
             });
             if mirrored.is_err() {
-                let _ = super::remove_tree(&staging);
+                let _ = shikumi_tree::remove_tree(&staging);
             }
             mirrored?;
         }
@@ -106,7 +106,7 @@ impl Twin {
                 continue;
             }
             if std::fs::symlink_metadata(store_directory(store).join(&name)).is_err() {
-                let _ = super::remove_tree(&entry.path());
+                let _ = shikumi_tree::remove_tree(&entry.path());
             }
         }
     }
@@ -114,7 +114,7 @@ impl Twin {
     /// removes the whole twin, with the store it mirrors.
     pub(crate) fn remove(&self) {
         if let Some(twin) = self.root.parent() {
-            let _ = super::remove_tree(twin);
+            let _ = shikumi_tree::remove_tree(twin);
         }
     }
 }
@@ -276,7 +276,7 @@ mod tests {
         twin.mirror(&store, &[&lost, &kept]).unwrap();
         let mirroring = store_directory(twin.root()).join(super::super::owned(".mirror"));
         std::fs::create_dir(&mirroring).unwrap();
-        super::super::remove_tree(&lost_copy).unwrap();
+        shikumi_tree::remove_tree(&lost_copy).unwrap();
         twin.prune(&store);
         let mut left: Vec<_> = std::fs::read_dir(store_directory(twin.root()))
             .unwrap()

@@ -628,7 +628,7 @@ impl Cache {
             for store in stores.filter_map(Result::ok) {
                 if store.path() != self.store && unused(&store.path().join(USED)) {
                     state::forget(&store.path());
-                    let _ = remove_tree(&store.path());
+                    let _ = shikumi_tree::remove_tree(&store.path());
                     self.twin_of(&store.path()).remove();
                 }
             }
@@ -715,7 +715,7 @@ fn sweep(directory: &Path) {
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name();
         if name.to_str().and_then(owner).is_some_and(|pid| !alive(pid)) {
-            let _ = remove_tree(&entry.path());
+            let _ = shikumi_tree::remove_tree(&entry.path());
         }
     }
 }
@@ -740,7 +740,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = remove_tree(&self.0);
+        let _ = shikumi_tree::remove_tree(&self.0);
     }
 }
 
@@ -757,20 +757,6 @@ pub(crate) struct Root(PathBuf);
 impl Drop for Root {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-/// removes a tree Shikumi made, the read-only directories a store copy has included, or a file.
-pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.is_dir() {
-        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-        for entry in std::fs::read_dir(path)? {
-            remove_tree(&entry?.path())?;
-        }
-        std::fs::remove_dir(path)
-    } else {
-        std::fs::remove_file(path)
     }
 }
 

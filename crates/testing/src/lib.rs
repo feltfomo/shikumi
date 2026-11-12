@@ -1,7 +1,7 @@
 //! what Shikumi's tests share, and only its tests: the static program that sandboxed units run, a
 //! runtime to drive async code with, a way to tell that every process a test started is gone,
-//! bounded waits, a test binary run again as one of its own ignored tests, the process's peak
-//! memory, and a file's mtime set by hand.
+//! bounded waits, a test binary run again as one of its own ignored tests and what it printed, the
+//! process's peak memory, and a file's mtime set by hand.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -124,6 +124,15 @@ pub fn only_ignored(name: &str) -> [&str; 5] {
         "--nocapture",
         "--test-threads=1",
     ]
+}
+
+/// the part of a child test's `stdout` from `prefix` on, in the first line that holds it. a child
+/// test's line can follow its own test header on one line: libtest writes the header before a
+/// test's output when it runs one test thread, as on one CPU.
+pub fn line_from<'a>(stdout: &'a str, prefix: &str) -> Option<&'a str> {
+    stdout
+        .lines()
+        .find_map(|line| line.find(prefix).map(|at| &line[at..]))
 }
 
 /// this test binary, set to run only its ignored test `name`.

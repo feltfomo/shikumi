@@ -61,7 +61,7 @@ fn lock_of(engines: &Path, name: &str) -> PathBuf {
 /// removes an engine's directory and, once that's gone, its lock: a lock is made first and
 /// removed last, so a directory is never left without one.
 fn remove_engine(dir: &Path, lock: &Path) {
-    if shikumi_sandbox::remove_tree(dir).is_ok() {
+    if shikumi_tree::remove_tree(dir).is_ok() {
         let _ = std::fs::remove_file(lock);
     }
 }

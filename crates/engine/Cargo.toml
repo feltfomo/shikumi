@@ -18,6 +18,7 @@ shikumi-sandbox.workspace = true
 shikumi-state.workspace = true
 shikumi-trace.workspace = true
 shikumi-transport.workspace = true
+shikumi-tree.workspace = true
 # Ctrl-C, which stops a build by dropping it, and the owned sandbox's jobserver FIFO.
 tokio = { workspace = true, features = ["net", "signal"] }
 

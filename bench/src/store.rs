@@ -423,7 +423,7 @@ pub async fn collect(
         .map_err(|e| e.to_string())?;
         write(&record)?;
         // the worktree goes, so the next iteration's first collection takes this one's units.
-        std::fs::remove_dir_all(&worktree)
+        shikumi_tree::remove_tree(&worktree)
             .map_err(|e| format!("removing {}: {e}", worktree.display()))?;
     }
     Ok(())
