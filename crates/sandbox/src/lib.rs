@@ -108,6 +108,48 @@ pub struct Ran {
     /// the end of what the program wrote to stdout and stderr together, at most [`LOG_TAIL`]
     /// bytes, for a failure's message.
     pub log: Vec<u8>,
+    /// the inotify limit the slot ran into on the way to this run, if it did.
+    pub unwatched: Option<WatchLimit>,
+}
+
+/// an inotify limit a slot's process ran into. it then looks up every bind a program could reach
+/// after every run, not only those it heard a change above: as safe, and slower the more a run
+/// binds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchLimit {
+    /// making the instance each slot holds failed with EMFILE, which is either the user's
+    /// instance limit or the process's open-file limit (Linux 5.12 and 7.3
+    /// fs/notify/inotify/inotify_user.c, `inotify_new_group`, then `anon_inode_getfd`).
+    Instances,
+    /// adding a watch failed with ENOSPC, the user's watch limit (the same file,
+    /// `inotify_new_watch`).
+    Watches,
+}
+
+impl WatchLimit {
+    /// the sysctl that sets the limit.
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::Instances => "fs.inotify.max_user_instances",
+            Self::Watches => "fs.inotify.max_user_watches",
+        }
+    }
+}
+
+impl fmt::Display for WatchLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let setting = self.setting();
+        let limit = match self {
+            Self::Instances => format!("this user's {setting} or the open-file limit"),
+            Self::Watches => format!("this user's {setting}"),
+        };
+        write!(
+            f,
+            "the owned sandbox's build slots reached {limit}, so after each run they looked up \
+             every input a program could reach rather than watching them, which is slower; a \
+             higher {setting} lets them watch"
+        )
+    }
 }
 
 /// how much of a program's output a run keeps.

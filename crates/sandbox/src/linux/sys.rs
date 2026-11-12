@@ -1,7 +1,9 @@
-//! the system calls the slot's processes make, each a safe function over one call. those
-//! processes share Shikumi's memory and may only make system calls on what was prepared before
-//! they use it, so every argument here is a reference to prepared memory or a plain value, and
-//! nothing here allocates. a call's failure is its return value; [`errno`] says why.
+//! the system calls the slot's processes make whose failure a setup step reports, each a safe
+//! function over one libc call. those processes share Shikumi's memory and may only make system
+//! calls on what was prepared before they use it, so every argument here is a reference to
+//! prepared memory or a plain value, and nothing here allocates. a call's failure is its return
+//! value; [`errno`] says why, and goes through the report pipe. the calls whose failure only
+//! decides what to look up go through rustix, at [`super::Changes`].
 
 use std::ffi::CStr;
 use std::os::fd::RawFd;

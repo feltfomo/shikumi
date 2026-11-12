@@ -2,47 +2,45 @@
 //! Bazel 9.3.2's linux-sandbox take them: namespaces, `setgroups` denied, the identity maps, then a
 //! private root and `pivot_root`.
 //!
-//! a slot is a process of its own, the first of a user and a PID namespace it's started in, that
-//! holds two mount namespaces in them for as long as the slot lives. the control namespace is a
-//! copy of the host's, so every host path a
-//! bind names resolves there. the run namespace is a copy of that, pivoted into the slot's root, a
-//! tmpfs the control namespace mounted at the root directory and shares with it, so every mount the
-//! control namespace makes under the root reaches the run namespace too, and the host's tree is
-//! nowhere in it. a run changes the root by the difference between its binds and the slot's last
-//! run's, which [`slot`] works out.
+//! a slot's process, its namespaces and what a run sees, outlives and ends with are in
+//! docs/explanation/architecture.md, under Execution. the run namespace is pivoted into the slot's
+//! root, a tmpfs the control namespace mounted at the root directory and shares with it, so every
+//! mount the control namespace makes under the root reaches the run namespace too, and the host's
+//! tree is nowhere in it. [`slot`] works out what a run changes there.
 //!
 //! a run is the slot's process taking a command, changing the root, and starting the run's first
-//! process into the run namespace, in a user, PID, network, IPC and UTS namespace of the run's own,
-//! where it's PID 1. that one maps itself and execs the program as a user with no capability over
-//! the slot's namespaces, so it can't change the slot's mounts. what a run sees, what outlives it
-//! and how a slot ends are in docs/explanation/architecture.md, under Execution.
+//! process into the run namespace, in namespaces of the run's own, where it's PID 1. that process
+//! maps itself and execs the program.
 //!
 //! neither process is a fork: each shares its parent's memory, as a `posix_spawn` child does, for
 //! the reason at [`spawn_and_wait`]. the slot's process never execs, so it shares Shikumi's memory
 //! for its whole life. so the two processes may only make system calls on memory prepared before
-//! they use it, through [`sys`], and write nothing but their own stacks and the slot's [`Life`].
+//! they use it, through [`sys`] or, in [`Changes`], rustix, and write nothing but their own
+//! stacks and the slot's [`Life`].
 //! the slot's setup is built when it starts, each run's when the run is sent, and both stay alive
 //! until the slot's process has ended. they report back through a pipe with fixed-size messages
 //! written in one call each. no signal handler of Shikumi's runs in them: every signal stays
 //! blocked and every handled one is reset before the first can arrive.
 //!
-//! it needs Linux 5.12 or later, for `mount_setattr` and `close_range`'s close-on-exec flag; an
-//! older kernel fails the probe, and every unit runs as a derivation.
+//! it needs Linux 5.12 or later, for `mount_setattr` and `close_range`'s close-on-exec flag.
 
 mod slot;
 mod sys;
 
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{AsFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
 
+use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::fs::inotify::{self, WatchFlags};
+use rustix::io::Errno;
 use tokio::io::AsyncReadExt;
 
-use crate::{Cause, LOG_TAIL, Setup, Watch};
+use crate::{Cause, LOG_TAIL, Setup, Watch, WatchLimit};
 
 pub(crate) use slot::{Slot, probe};
 
@@ -68,6 +66,9 @@ enum Message {
     /// a bind a program could reach isn't the one the slot made any more, so the slot's state is
     /// unknown; sent before the run's [`Message::Exited`].
     Changed,
+    /// the slot's process ran into an inotify limit, so it looked every bind up after the run;
+    /// sent before the run's [`Message::Exited`].
+    Unwatched(WatchLimit),
 }
 
 const FAILED: u8 = 1;
@@ -75,6 +76,7 @@ const READY: u8 = 2;
 const EXITED: u8 = 3;
 const EXEC_FAILED: u8 = 4;
 const CHANGED: u8 = 5;
+const UNWATCHED: u8 = 6;
 
 /// the longest message, its tag and its body.
 const LONGEST: usize = 17;
@@ -87,6 +89,7 @@ impl Message {
             READY => Some(16),
             EXEC_FAILED | EXITED => Some(4),
             CHANGED => Some(0),
+            UNWATCHED => Some(1),
             _ => None,
         }
     }
@@ -115,6 +118,13 @@ impl Message {
                 EXITED
             }
             Self::Changed => CHANGED,
+            Self::Unwatched(limit) => {
+                bytes[1] = match limit {
+                    WatchLimit::Instances => 0,
+                    WatchLimit::Watches => 1,
+                };
+                UNWATCHED
+            }
         };
         bytes[0] = tag;
         let size = Self::body_size(tag).expect("every message's tag has a body");
@@ -132,6 +142,11 @@ impl Message {
             EXEC_FAILED => Some(Self::ExecFailed(word(0))),
             EXITED => Some(Self::Exited(word(0))),
             CHANGED => Some(Self::Changed),
+            UNWATCHED => match body[0] {
+                0 => Some(Self::Unwatched(WatchLimit::Instances)),
+                1 => Some(Self::Unwatched(WatchLimit::Watches)),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -192,6 +207,24 @@ struct Check {
     identity: (u64, u64),
 }
 
+/// the binds of a run a program could reach the mountpoints of, and the directories whose
+/// entries decide where a lookup of one ends up. the slot's process looks up the binds the run
+/// made after it. the ones the slot kept it looks up only when [`Changes`] heard something, so a
+/// run's cost here follows what it bound differently, not its whole closure.
+#[derive(Default)]
+struct Reach {
+    made: Vec<Check>,
+    kept: Vec<Check>,
+    /// every directory above one of the binds, as the control namespace has it under the root:
+    /// first the `watched` ones, which the slot's process has watched since an earlier run and
+    /// which no bind made since has changed, then the ones this run has it start watching.
+    dirs: Vec<std::sync::Arc<CStr>>,
+    watched: usize,
+    /// whether a directory the slot's process watches isn't among `watched` any more, so it lets
+    /// go of every watch and takes `dirs` whole.
+    renew: bool,
+}
+
 /// the argument `mount_setattr` takes (`struct mount_attr` in Linux 5.12
 /// `include/uapi/linux/mount.h`), which the libc crate doesn't define.
 #[repr(C)]
@@ -234,6 +267,8 @@ const GID_MAP: &CStr = c"/proc/self/gid_map";
 const OWN_SETGROUPS: &CStr = c"self/setgroups";
 const OWN_UID_MAP: &CStr = c"self/uid_map";
 const OWN_GID_MAP: &CStr = c"self/gid_map";
+/// the slot's process's mounts, relative to `/proc`.
+const OWN_MOUNTS: &CStr = c"self/mountinfo";
 
 /// NUL-terminated strings and the null-terminated array of pointers to them that `execve` takes.
 struct Strings {
@@ -262,8 +297,9 @@ impl Strings {
     }
 }
 
-/// the defences a slot leaves out on purpose, each so an escape test can show it catches the
-/// leak that defence stops. only tests make a slot with any.
+/// what a test changes about a slot: the defences it leaves out, each so an escape test can show
+/// it catches the leak that defence stops, and a refusal it's made to meet. only tests make a slot
+/// with any.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Leaks {
     /// the run namespace's root stays writable.
@@ -283,6 +319,13 @@ pub(crate) struct Leaks {
     pub(crate) shared_keyrings: bool,
     /// the slot doesn't check, after a run, that the binds a program could reach are its own.
     pub(crate) unchecked_binds: bool,
+    /// the slot doesn't hear a name change in a directory above a bind it kept.
+    pub(crate) unheard_names: bool,
+    /// the slot doesn't hear a mount leave its control namespace.
+    pub(crate) unheard_mounts: bool,
+    /// the slot's process is refused its inotify instance, as at the user's instance limit. it
+    /// leaves no defence out: the slot then looks every bind up, and says which limit it met.
+    pub(crate) refused_watches: bool,
     /// the slot's process is in its caller's PID namespace, so a run's processes outlive it. a test
     /// that leaves this out drops its slot only once the run's program has exec'd: without the
     /// namespace, nothing keeps a starting first process from outliving the memory it runs on.
@@ -391,8 +434,8 @@ struct Run {
     /// the links standing for inputs that are links, each after the directories it needs, its
     /// target and what it says, made once every mount is.
     links: Vec<(Vec<CString>, CString, CString)>,
-    /// the binds checked once the run's processes are gone.
-    checks: Vec<Check>,
+    /// the binds a program could reach, checked once the run's processes are gone.
+    reach: Reach,
     hostname: Vec<u8>,
     cwd: CString,
     program: CString,
@@ -509,6 +552,167 @@ struct Held {
     root: RawFd,
 }
 
+/// what tells the slot's process, after a run, that a lookup of a bind it kept may end somewhere
+/// else than before the run. a lookup walks names and crosses mounts, so it hears both:
+///
+/// - `names`, an inotify instance watching every directory above such a bind for an entry moved
+///   out, moved in or removed, and for the directory itself moved or removed. a rename, an
+///   unlink or a rmdir reports to the inode of the directory it changes, whatever mount or
+///   namespace it came through (Linux 5.12 and 7.3 fs/namei.c, `vfs_rename`, `vfs_unlink` and
+///   `vfs_rmdir`, each calling `fsnotify_move` or `fsnotify_unlink` and `fsnotify_rmdir`, which
+///   7.3 reaches through `d_delete_notify`). an event the kernel couldn't queue, for want of
+///   room or memory, leaves an overflow event in its place (fs/notify/inotify/inotify_fsnotify.c,
+///   `inotify_handle_inode_event`), and any event at all counts here.
+/// - `mounts`, the control namespace's `mountinfo`, which polls as changed once a mount has
+///   left the namespace (fs/namespace.c, `umount_tree` calling `__touch_mnt_namespace`;
+///   fs/proc_namespace.c, `mounts_poll`). a mountpoint removed from any namespace takes its
+///   mounts out of every one that way (`__detach_mounts`). the poll compares the low 32 bits of
+///   a counter every mount change on the machine moves, so alone it could be wound back to
+///   where it stood; a program can only take a kept bind's mount away by removing its
+///   mountpoint's name, which `names` hears.
+///
+/// neither says what changed, only that the binds have to be looked up again. it lives on the
+/// slot's process's stack, the one memory that process may write. its calls go through rustix,
+/// whose raw system calls report failure in their return and leave errno alone, which that
+/// process shares with the thread it was cloned from.
+struct Changes {
+    /// none before the first run, and while no instance could be made.
+    names: Option<OwnedFd>,
+    /// none where `/proc` has no such file.
+    mounts: Option<OwnedFd>,
+    /// whether every directory of the last run's [`Reach`] is watched. while one isn't, every
+    /// bind is looked up after every run, and the next run takes the watches whole again.
+    whole: bool,
+    /// the inotify limit taking the watches up last ran into, which every run it holds for
+    /// reports.
+    limit: Option<WatchLimit>,
+}
+
+/// what a watch on a directory reports. the directory has to be one, reached without following
+/// a link at its name.
+const WATCHED: WatchFlags = WatchFlags::MOVED_FROM
+    .union(WatchFlags::MOVED_TO)
+    .union(WatchFlags::DELETE)
+    .union(WatchFlags::MOVE_SELF)
+    .union(WatchFlags::DELETE_SELF)
+    .union(WatchFlags::ONLYDIR)
+    .union(WatchFlags::DONT_FOLLOW);
+
+impl Changes {
+    /// opened in the control namespace, whose mounts `mountinfo` then follows wherever the
+    /// process goes. the first run makes the inotify instance.
+    fn open(proc: RawFd) -> Self {
+        let mounts = sys::openat(proc, OWN_MOUNTS, libc::O_RDONLY | libc::O_CLOEXEC, 0);
+        Self {
+            names: None,
+            // SAFETY: a descriptor openat just returned is open, and nothing else owns it.
+            mounts: (mounts >= 0).then(|| unsafe { OwnedFd::from_raw_fd(mounts) }),
+            whole: false,
+            limit: None,
+        }
+    }
+
+    /// watches each of `dirs`, and says whether every one is watched.
+    fn watch(&mut self, dirs: &[std::sync::Arc<CStr>]) -> bool {
+        let (Some(names), Some(_)) = (&self.names, &self.mounts) else {
+            return false;
+        };
+        for dir in dirs {
+            if let Err(error) = inotify::add_watch(names, &**dir, WATCHED) {
+                self.limit = (error == Errno::NOSPC).then_some(WatchLimit::Watches);
+                return false;
+            }
+        }
+        self.limit = None;
+        true
+    }
+
+    /// takes up a run's directories once its binds are made, then forgets what the slot's own
+    /// changes and Shikumi's emptying of the view made it hear, so only what happens from here
+    /// to the run's end is left to hear.
+    fn follow(&mut self, reach: &Reach, leaks: Leaks) {
+        let dirs = if reach.renew || !self.whole {
+            // the old instance goes first, so the slot never holds two against the user's limit.
+            self.names = None;
+            self.limit = None;
+            // a run with nothing to watch makes no instance, so it can't run into the limit.
+            if !reach.dirs.is_empty() {
+                let made = if leaks.refused_watches {
+                    Err(Errno::MFILE)
+                } else {
+                    inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)
+                };
+                match made {
+                    Ok(names) => self.names = Some(names),
+                    Err(error) => {
+                        self.limit = (error == Errno::MFILE).then_some(WatchLimit::Instances);
+                    }
+                }
+            }
+            &reach.dirs[..]
+        } else {
+            &reach.dirs[reach.watched..]
+        };
+        self.whole = self.watch(dirs);
+        let mut events = [0u8; EVENTS];
+        while let Some(names) = &self.names {
+            match rustix::io::read(names, &mut events) {
+                Ok(read) if read > 0 => {}
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => break,
+                Ok(_) | Err(_) => {
+                    self.whole = false;
+                    break;
+                }
+            }
+        }
+        // a poll also takes the event in: `mounts_poll` keeps the namespace's count as of each
+        // poll (Linux 5.12 and 7.3 fs/proc_namespace.c), so this one forgets the slot's own mount
+        // changes.
+        self.whole &= self.mounts.as_ref().and_then(exceptional).is_some();
+    }
+
+    /// whether anything was heard since the run's directories were taken up, or could have
+    /// gone unheard. it reads one buffer of events and leaves the rest for the next run to
+    /// forget, since one is enough to have every bind looked up.
+    fn heard(&self, leaks: Leaks) -> bool {
+        let names = || {
+            let mut events = [0u8; EVENTS];
+            self.names.as_ref().is_none_or(|names| {
+                !matches!(rustix::io::read(names, &mut events), Err(Errno::AGAIN))
+            })
+        };
+        let mounts = || self.mounts.as_ref().and_then(exceptional) != Some(false);
+        !self.whole || (!leaks.unheard_names && names()) || (!leaks.unheard_mounts && mounts())
+    }
+
+    /// watches a run's directories again, after a run that changed something there and left
+    /// every bind where it was: a directory the program put in another's place isn't watched
+    /// yet. every bind was just looked up without following a link, so each path names the
+    /// directory a lookup goes through.
+    fn renew(&mut self, reach: &Reach) {
+        self.whole = self.watch(&reach.dirs);
+    }
+}
+
+/// whether `fd` has anything but ordinary data to report right now, without waiting, or `None`
+/// if it couldn't be asked.
+fn exceptional(fd: &OwnedFd) -> Option<bool> {
+    let mut asked = [PollFd::new(fd, PollFlags::PRI)];
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    rustix::event::poll(&mut asked, Some(&now))
+        .ok()
+        .map(|_| !asked[0].revents().is_empty())
+}
+
+/// room for one read of the watch's events: one event with the longest name is well under it
+/// (`struct inotify_event`, 16 bytes, then a name of up to `NAME_MAX` and its NUL, in Linux 5.12
+/// and 7.3 include/uapi/linux/inotify.h).
+const EVENTS: usize = 4096;
+
 /// the slot's process, from its start in [`spawn_and_wait`] to its own end: it maps its user
 /// namespace, makes the slot's mount namespaces and root, then runs each command it's sent until
 /// the command socket closes. it runs only system calls on what was prepared, and never returns or
@@ -581,12 +785,13 @@ fn enter(p: &Prepared) -> ! {
         proc,
         root,
     };
+    let mut changes = Changes::open(proc);
     loop {
         let (pointer, log) = receive(p);
         // SAFETY: the run a command names stays alive until this process has ended, held by the
         // thread waiting for it, and nothing writes it once it's sent.
         let run = unsafe { &*(pointer as *const Run) };
-        apply(p, run, &held, log);
+        apply(p, run, &held, &mut changes, log);
     }
 }
 
@@ -690,9 +895,9 @@ fn bind(p: &Prepared, mount: &Mount) {
 }
 
 /// one run, in the slot's process: the root changed to the run's, its first process started in
-/// the run namespace, waited for, its scratch taken down and the binds a program could reach
-/// checked, then its end reported. a step that fails ends the slot, whose state is then unknown.
-fn apply(p: &Prepared, run: &Run, held: &Held, log: RawFd) {
+/// the run namespace, waited for, the binds a program could reach checked and its scratch taken
+/// down, then its end reported. a step that fails ends the slot, whose state is then unknown.
+fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd) {
     let start = now_ns();
     for unmount in &run.unmounts {
         if !sys::umount2(&unmount.target, libc::MNT_DETACH) {
@@ -745,6 +950,7 @@ fn apply(p: &Prepared, run: &Run, held: &Held, log: RawFd) {
             fail(p, Setup::Link);
         }
     }
+    changes.follow(&run.reach, p.leaks);
     let first = First {
         p,
         run,
@@ -787,15 +993,29 @@ fn apply(p: &Prepared, run: &Run, held: &Held, log: RawFd) {
         fail(p, Setup::FirstProcess);
     };
     // the first process was PID 1 of its namespace, so everything it started is gone, and nothing
-    // holds the scratch or changes a bind any more.
+    // holds the scratch or changes a bind any more. the scratch comes down after the mounts are
+    // listened to, since its unmount is a change to them.
+    let heard = changes.heard(p.leaks);
     let taken_down = p.leaks.scratch_taken_down();
     for (_, dir) in run.scratch.iter().rev().filter(|_| taken_down) {
         if !sys::umount2(dir, libc::MNT_DETACH) {
             fail(p, Setup::Scratch);
         }
     }
-    if run.checks.iter().any(|check| !intact(held.root, check)) {
+    let kept = run.reach.kept.iter().filter(|_| heard);
+    if run
+        .reach
+        .made
+        .iter()
+        .chain(kept)
+        .any(|check| !intact(held.root, check))
+    {
         say(p.report, Message::Changed);
+    } else if heard {
+        changes.renew(&run.reach);
+    }
+    if let Some(limit) = changes.limit {
+        say(p.report, Message::Unwatched(limit));
     }
     say(p.report, Message::Exited(status));
 }
@@ -1270,6 +1490,8 @@ mod tests {
             Message::Exited(0),
             Message::Exited(i32::MAX),
             Message::Changed,
+            Message::Unwatched(WatchLimit::Instances),
+            Message::Unwatched(WatchLimit::Watches),
         ];
         messages.extend(Setup::ALL.iter().map(|&step| Message::Failed(step, -1)));
         for message in messages {

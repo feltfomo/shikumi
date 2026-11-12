@@ -10,7 +10,7 @@ repository.workspace = true
 
 [dependencies]
 libc.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["event"] }
 shikumi-tree.workspace = true
 tokio.workspace = true
 

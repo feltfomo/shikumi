@@ -831,11 +831,17 @@ action index keys on.
   nothing it forked outlives it.
 - **What a program can still touch.** The store view is a writable directory its program owns, so
   from a mount namespace of its own, where an input's mountpoint is no mountpoint, the program can
-  remove or rename that mountpoint, which takes the bind away from the slot's namespaces too. After
-  every run the slot looks up each bind a program could reach that way and checks it's still its
-  bind of its source; when one isn't, the slot starts again with new namespaces and an emptied
-  view. Whatever Shikumi removes, copies or takes out of a tree a program wrote, it walks by
-  descriptor without following a link, so a link the program swapped in leads nowhere. Shikumi
+  remove or rename that mountpoint, which takes the bind away from the slot's namespaces too, and
+  rename any directory above an input as it is. After a run the slot looks up each such bind the
+  run made and checks it's still its bind of its source, and does the same for every one it kept
+  if it heard a change; when one isn't, the slot starts again with new namespaces and an emptied
+  view.
+- **Hearing a change.** The slot's process watches every directory above a bind a program could
+  reach for an entry renamed or removed, and its own namespace for a mount leaving. Where the
+  watch can't be had, it looks every bind up after every run, and at a user's inotify limit the
+  build says which setting to raise.
+- **Trees a program wrote.** Whatever Shikumi removes, copies or takes out of such a tree, it walks
+  by descriptor without following a link, so a link the program swapped in leads nowhere. Shikumi
   removes the trees it made itself the same way, apart from the Rust builder's own incremental
   sessions, which it prunes with std's remover because it's built from its own files and libc
   alone. The gate's `lint-removal` check holds both.
@@ -851,7 +857,8 @@ action index keys on.
   unit runs as a derivation.
 - **Why slots.** Every per-path bind takes the kernel's global mount lock, so binding a run's whole
   closure for every run would serialize every slot's setup on its reach. A slot takes the lock only
-  for what changed between its runs, and pays a lookup per path for the rest.
+  for what changed between its runs. For the rest it pays a comparison per path while working out
+  the run, and nothing in its process.
 - **What the program sees** is what a daemon's Linux sandbox shows the action's derivation's
   builder: the same arguments and environment with the output at the derivation's own output path,
   `/build` as its working directory, uid 1000 and gid 100, `localhost`, and the daemon's `/etc`

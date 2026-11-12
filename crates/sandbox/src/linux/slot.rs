@@ -1,8 +1,6 @@
 //! a slot as Shikumi holds it: what its last run had bound, the difference the next run makes to
 //! that, and the writable directories it empties between runs, so nothing a run leaves reaches the
-//! next. a slot whose process finds a bind changed after a run starts again with a new process and
-//! its directories emptied whole. the slot's process, which makes the changes, is the parent
-//! module's.
+//! next. the slot's process, which makes the changes, is the parent module's.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -18,10 +16,11 @@ use rustix::fs::{AtFlags, CWD, IFlags, Timestamps, XattrFlags};
 use rustix::io::Errno;
 
 use super::{
-    Check, Descriptors, Leaks, Life, Message, Mode, Mount, Prepared, Run, Stacks, Strings, Unmount,
-    cstr, diagnosed, id_map, next_message, now_ns, pipe, send, socket_pair, spawn_and_wait, tail,
+    Check, Descriptors, Leaks, Life, Message, Mode, Mount, Prepared, Reach, Run, Stacks, Strings,
+    Unmount, cstr, diagnosed, id_map, next_message, now_ns, pipe, send, socket_pair,
+    spawn_and_wait, tail,
 };
-use crate::{Bind, Cause, Exit, Ran, SandboxError, Setup, Spec, Times, Watch};
+use crate::{Bind, Cause, Exit, Ran, SandboxError, Setup, Spec, Times, Watch, WatchLimit};
 
 /// a path inside the sandbox in its one spelling: absolute, without `.` or `..`, and without
 /// repeated or trailing slashes. a target is made as the caller's user on the host's filesystem, so
@@ -148,6 +147,8 @@ struct Live {
     gid: u32,
     lasting: Lasting,
     written: Written,
+    /// the directories the slot's process watches, as of its last run.
+    watched: Watched,
     recorded: Records,
     /// how many runs the slot has made.
     runs: u64,
@@ -209,7 +210,7 @@ enum State {
     /// slot recorded of the directories it empties stays, so the next run empties them whole.
     Fresh(Records),
     /// the slot's process waits for the next run.
-    Idle(Live),
+    Idle(Box<Live>),
     /// the slot's process has ended, or a run holds it. a run takes it out for its whole length
     /// and puts it back only once it has ended cleanly, so a run that fails part way, or is
     /// dropped, leaves the slot ended and its process ends with the run.
@@ -456,6 +457,7 @@ fn plan(
     mode: Mode,
     leaks: Leaks,
     previous: Previous<'_>,
+    watched: &mut Watched,
 ) -> Result<Planned, SandboxError> {
     let previous_at = previous.lasting.by_target();
     let dirs = spec
@@ -514,12 +516,12 @@ fn plan(
         }
     }
     let lasting = Lasting::new(lasting);
-    let checks = if leaks.unchecked_binds {
-        Vec::new()
-    } else {
-        reachable(&lasting.list)
-    };
     let keep = kept_by(previous.lasting, &previous_at, &lasting);
+    let reach = if leaks.unchecked_binds {
+        Reach::default()
+    } else {
+        reach(root, &lasting.list, &keep, watched)?
+    };
     let staying = ByTarget::of(
         lasting
             .list
@@ -612,7 +614,7 @@ fn plan(
         fresh_scratch: leaks.fresh_scratch(previous.first),
         scratch_mounts: mounts(root, &per_run.iter().collect::<Vec<_>>())?,
         links: made_links,
-        checks,
+        reach,
         hostname: spec.hostname.as_bytes().to_vec(),
         cwd: c(&spec.cwd)?,
         program: c(&spec.program)?,
@@ -629,34 +631,118 @@ fn plan(
     })
 }
 
+/// the directories a slot's process watches, by their targets' bytes, each with its path under the
+/// root as that process is given it.
+type Watched = HashMap<Box<[u8]>, Arc<CStr>>;
+
 /// the binds of `lasting` whose mountpoints lie under a writable bind of it, which a program can
 /// remove or rename from a mount namespace of its own, where they're no mountpoints, taking the
 /// bind out of every namespace or moving it (Linux 7.3 fs/namei.c, `vfs_rmdir` and `vfs_rename`
-/// refuse only a mountpoint of the caller's own namespace). they're checked after every run, by
-/// a lookup each. a scratch directory's binds go with it after the run, so none of them is here.
-/// each bind made already has its target below the root, so working these out allocates only the
-/// list and the few writable targets.
-fn reachable(lasting: &[Applied]) -> Vec<Check> {
+/// refuse only a mountpoint of the caller's own namespace). a directory above one, which is no
+/// mountpoint anywhere, it can rename as it is. a scratch directory's binds go with it after the
+/// run, so none of them is here. a kept bind is never stacked on another bind's root, whose
+/// mountpoint's parent would be outside the watched path: two binds at one target make the list
+/// whole every run.
+///
+/// a directory counts as watched already only while a kept bind lies under it, since only then is
+/// its path sure to lead to the directory the process took up. when a watched directory has no
+/// kept bind under it any more, the process starts its watches over, so none outlives its binds.
+fn reach(
+    root: &Path,
+    lasting: &[Applied],
+    keep: &[bool],
+    watched: &mut Watched,
+) -> Result<Reach, SandboxError> {
     let writable: HashSet<&[u8]> = lasting
         .iter()
         .filter(|bind| bind.writable && bind.directory)
         .map(|bind| bind.target.key())
         .collect();
     if writable.is_empty() {
-        return Vec::new();
+        let renew = !watched.is_empty();
+        watched.clear();
+        return Ok(Reach {
+            renew,
+            ..Reach::default()
+        });
     }
-    lasting
-        .iter()
-        .filter(|bind| {
-            and_above(bind.target.key())
-                .skip(1)
-                .any(|above| writable.contains(above))
-        })
-        .map(|bind| Check {
+    let (mut made, mut kept) = (Vec::new(), Vec::new());
+    // each directory above a reached bind, in the order they come up, with whether a kept bind
+    // lies under it.
+    let mut dirs: Vec<(&[u8], bool)> = Vec::new();
+    let mut index: HashMap<&[u8], usize> = HashMap::new();
+    // the last bind's parent, whether binds under it are reached, and where it is in `dirs` once
+    // noted there: binds sharing a parent come together, so this spares each a lookup.
+    let mut beside: Option<(&[u8], bool, Option<usize>)> = None;
+    for (bind, &keep) in lasting.iter().zip(keep) {
+        let Some(parent) = and_above(bind.target.key()).nth(1) else {
+            continue;
+        };
+        let (reached, at) = match beside {
+            Some((last, reached, at)) if last == parent => (reached, at),
+            _ => {
+                let reached = and_above(parent).any(|above| writable.contains(above));
+                (reached, index.get(parent).copied())
+            }
+        };
+        beside = Some((parent, reached, at));
+        if !reached {
+            continue;
+        }
+        // a parent noted with a kept bind under it has every directory above it noted so.
+        if at.is_none_or(|at| keep && !dirs[at].1) {
+            let mut noted = None;
+            for dir in and_above(parent) {
+                let at = *index.entry(dir).or_insert_with(|| {
+                    dirs.push((dir, false));
+                    dirs.len() - 1
+                });
+                dirs[at].1 |= keep;
+                noted.get_or_insert(at);
+            }
+            beside = Some((parent, reached, noted));
+        }
+        let check = Check {
             target: bind.below_root.clone(),
             identity: bind.identity,
-        })
-        .collect()
+        };
+        if keep {
+            kept.push(check);
+        } else {
+            made.push(check);
+        }
+    }
+    let mut paths = Vec::with_capacity(dirs.len());
+    let mut taken_up = Vec::new();
+    for &(dir, kept_below) in &dirs {
+        match watched.get(dir).filter(|_| kept_below) {
+            Some(path) => paths.push(path.clone()),
+            None => taken_up.push(dir),
+        }
+    }
+    let still = paths.len();
+    let renew = still != watched.len();
+    if renew {
+        watched.retain(|dir, _| index.contains_key(&**dir));
+    }
+    for dir in taken_up {
+        let path = match watched.get(dir) {
+            Some(path) => path.clone(),
+            None => {
+                let path: Arc<CStr> = Arc::from(c_under(root, Path::new(OsStr::from_bytes(dir)))?);
+                watched.insert(dir.into(), path.clone());
+                path
+            }
+        };
+        paths.push(path);
+    }
+    Ok(Reach {
+        made,
+        kept,
+        dirs: paths,
+        watched: still,
+        renew,
+    })
 }
 
 /// a directory's extended attributes, by name, with their values.
@@ -871,6 +957,7 @@ impl Slot {
             gid,
             lasting: Lasting::default(),
             written: Written::default(),
+            watched: Watched::default(),
             recorded,
             runs: 0,
             thread: Some(thread),
@@ -893,7 +980,7 @@ impl Slot {
                     "the build slot's sandbox ended with an earlier run's failure",
                 )));
             }
-            State::Fresh(recorded) => self.start(spec.uid, spec.gid, recorded)?,
+            State::Fresh(recorded) => Box::new(self.start(spec.uid, spec.gid, recorded)?),
             State::Idle(live) => live,
         };
         if (live.uid, live.gid) != (spec.uid, spec.gid) {
@@ -978,21 +1065,24 @@ impl Live {
         let lasting = std::mem::take(&mut self.lasting);
         let written = std::mem::take(&mut self.written);
         let mut recorded = std::mem::take(&mut self.recorded);
-        let (planned, recorded) = tokio::task::spawn_blocking(move || {
+        let mut watched = std::mem::take(&mut self.watched);
+        let (planned, recorded, watched) = tokio::task::spawn_blocking(move || {
             let previous = Previous {
                 lasting: &lasting,
                 written: &written,
                 first,
             };
-            let planned = plan(&root, spec, mode, leaks, previous).and_then(|planned| {
-                prepare_cleared(&cleared, &lasting.list, &planned, &mut recorded)?;
-                Ok(planned)
-            });
-            (planned, recorded)
+            let planned =
+                plan(&root, spec, mode, leaks, previous, &mut watched).and_then(|planned| {
+                    prepare_cleared(&cleared, &lasting.list, &planned, &mut recorded)?;
+                    Ok(planned)
+                });
+            (planned, recorded, watched)
         })
         .await
         .map_err(joined)?;
         self.recorded = recorded;
+        self.watched = watched;
         let Planned {
             run,
             lasting,
@@ -1056,6 +1146,7 @@ impl Live {
                     exit_ns,
                 },
                 log: log.map_err(SandboxError::Run)?,
+                unwatched: reported.unwatched,
             })
         });
         Ok(Done { ran, next })
@@ -1071,6 +1162,7 @@ struct Reported {
     ready: Option<(u64, u64)>,
     exited: Option<libc::c_int>,
     changed: bool,
+    unwatched: Option<WatchLimit>,
 }
 
 impl Reported {
@@ -1095,6 +1187,10 @@ impl Reported {
             }
             Message::Changed => {
                 self.changed = true;
+                false
+            }
+            Message::Unwatched(limit) => {
+                self.unwatched = Some(limit);
                 false
             }
         }
@@ -1407,6 +1503,104 @@ mod tests {
             inverted_lists > 1000 && some_kept > 1000,
             "{inverted_lists} {some_kept}"
         );
+    }
+
+    /// what [`reach`] gives for `binds`, each with whether the slot keeps it: the targets looked
+    /// up after every run, the ones looked up once a change is heard, the directories watched
+    /// already and the ones taken up, and whether the watches start over.
+    fn reached(
+        binds: &[(Applied, bool)],
+        watched: &mut Watched,
+    ) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>, bool) {
+        let (lasting, keep): (Vec<Applied>, Vec<bool>) = binds.iter().cloned().unzip();
+        let reach = reach(Path::new("/root"), &lasting, &keep, watched).unwrap();
+        let text = |path: &Arc<CStr>| path.to_string_lossy().into_owned();
+        let targets = |checks: &[Check]| checks.iter().map(|check| text(&check.target)).collect();
+        (
+            targets(&reach.made),
+            targets(&reach.kept),
+            reach.dirs[..reach.watched].iter().map(text).collect(),
+            reach.dirs[reach.watched..].iter().map(text).collect(),
+            reach.renew,
+        )
+    }
+
+    // only binds under a writable one are looked up, kept apart from made, and the watches start
+    // over when a watched directory has no kept bind under it.
+    #[test]
+    fn the_binds_a_program_can_reach_are_watched_by_their_directories() {
+        let store = Applied {
+            writable: true,
+            ..bind("/nix/store", "/view")
+        };
+        let run = |keep: [bool; 5]| {
+            [
+                bind("/etc", "/s/etc"),
+                store.clone(),
+                bind("/nix/store/a", "/s/a"),
+                bind("/nix/store/b", "/s/b"),
+                bind("/nix/store/d/e", "/s/e"),
+            ]
+            .into_iter()
+            .zip(keep)
+            .collect::<Vec<_>>()
+        };
+        let all = || {
+            ["nix/store/a", "nix/store/b", "nix/store/d/e"]
+                .map(str::to_owned)
+                .to_vec()
+        };
+        let mut watched = Watched::default();
+        let (made, kept, already, taken_up, renew) = reached(&run([false; 5]), &mut watched);
+        assert_eq!((made, kept.len(), already.len()), (all(), 0, 0));
+        assert_eq!(
+            taken_up,
+            [
+                "/root/nix/store",
+                "/root/nix",
+                "/root/",
+                "/root/nix/store/d"
+            ]
+        );
+        assert!(!renew);
+
+        let (made, kept, already, taken_up, renew) = reached(&run([true; 5]), &mut watched);
+        assert_eq!(
+            (made.len(), kept, taken_up.len(), renew),
+            (0, all(), 0, false)
+        );
+        assert_eq!(already.len(), 4);
+
+        // one input made beside the kept ones: its directories stay watched through them.
+        let (made, kept, _, taken_up, renew) =
+            reached(&run([true, true, true, false, true]), &mut watched);
+        assert_eq!(made, ["nix/store/b"]);
+        assert_eq!((kept.len(), taken_up.len(), renew), (2, 0, false));
+
+        // the only input under a directory made again: that directory may be another one now.
+        let (made, _, already, taken_up, renew) =
+            reached(&run([true, true, true, true, false]), &mut watched);
+        assert_eq!(made, ["nix/store/d/e"]);
+        assert_eq!(
+            (already.len(), taken_up, renew),
+            (3, vec!["/root/nix/store/d".to_owned()], true)
+        );
+
+        // an input gone with its directory: the watch on it goes too.
+        let mut fewer = run([true; 5]);
+        fewer.pop();
+        let (_, kept, already, taken_up, renew) = reached(&fewer, &mut watched);
+        assert_eq!(
+            (kept.len(), already.len(), taken_up.len(), renew),
+            (2, 3, 0, true)
+        );
+        assert_eq!(watched.len(), 3);
+
+        // no writable bind above anything: nothing to look up or watch.
+        let (made, kept, already, taken_up, renew) =
+            reached(&[(bind("/nix/store/a", "/s/a"), true)], &mut watched);
+        assert!(made.is_empty() && kept.is_empty() && already.is_empty() && taken_up.is_empty());
+        assert!(renew && watched.is_empty());
     }
 
     // a bind under one whose source changed goes with it, since the old mount took it along.
@@ -2521,14 +2715,16 @@ mod tests {
         spec
     }
 
-    /// two probe runs in one slot with the input `aaaa-a`, `leaks` left out of it: the first
-    /// plants a tree at the input's name, the second reads the input; what the second read.
-    fn read_after_planting(leaks: Leaks) -> String {
+    /// probe runs in one slot with the input `aaaa-a`, `leaks` left out of it: one plants a tree
+    /// at the input's name, the next reads the input; what that one read. with `kept`, a run that
+    /// only reads comes first, so the planting run finds the input's bind kept, not made.
+    fn read_after_planting(leaks: Leaks, kept: bool) -> String {
         let world = World::new();
         shikumi_testing::runtime().block_on(async {
             let mut slot = Slot::leaky(world.root.clone(), vec![PathBuf::from("/store")], leaks);
             let mut logs = Vec::new();
-            for action in ["plant-input", "read-input"] {
+            let actions = ["read-input", "plant-input", "read-input"];
+            for action in &actions[usize::from(!kept)..] {
                 let ran = slot
                     .run(
                         store_probe_spec(&world, action, &["aaaa-a"]),
@@ -2539,12 +2735,13 @@ mod tests {
                     .unwrap_or_else(|error| panic!("the {action} run failed: {error}"));
                 logs.push(String::from_utf8_lossy(&ran.log).into_owned());
             }
+            let read = logs.pop().expect("the last run read");
+            let planted = logs.pop().expect("the run before it planted");
             assert!(
-                logs[0].contains("plant stopped at step 0"),
-                "the probe couldn't plant its tree, so the test can't fail: {}",
-                logs[0]
+                planted.contains("plant stopped at step 0"),
+                "the probe couldn't plant its tree, so the test can't fail: {planted}"
             );
-            logs.remove(1)
+            read
         })
     }
 
@@ -2552,19 +2749,218 @@ mod tests {
     // the next run with that input to read.
     #[test]
     fn a_run_can_t_plant_an_input_for_the_next_run() {
-        let read = read_after_planting(Leaks::default());
+        let read = read_after_planting(Leaks::default(), false);
         assert!(
             read.contains("aaaa-a") && !read.contains("planted"),
             "the next run read the tree the first left at its input: {read}"
         );
-        let leaked = read_after_planting(Leaks {
-            unchecked_binds: true,
-            ..Leaks::default()
-        });
+        let leaked = read_after_planting(
+            Leaks {
+                unchecked_binds: true,
+                ..Leaks::default()
+            },
+            false,
+        );
         assert!(
             leaked.contains("planted"),
             "the leaky control didn't leak, so the test can't fail: {leaked}"
         );
+    }
+
+    // the same against an input the slot kept from an earlier run, which it looks up only once
+    // it has heard a change. removing the mountpoint is heard twice, as a name gone from the
+    // store view and as a mount gone from the slot's namespace, and either alone is enough.
+    #[test]
+    fn a_run_can_t_plant_an_input_the_slot_kept() {
+        let names_only = Leaks {
+            unheard_mounts: true,
+            ..Leaks::default()
+        };
+        let mounts_only = Leaks {
+            unheard_names: true,
+            ..Leaks::default()
+        };
+        for leaks in [Leaks::default(), names_only, mounts_only] {
+            let read = read_after_planting(leaks, true);
+            assert!(
+                read.contains("aaaa-a") && !read.contains("planted"),
+                "the next run read the tree left at an input the slot kept, with {leaks:?}: {read}"
+            );
+        }
+        let leaked = read_after_planting(
+            Leaks {
+                unheard_names: true,
+                unheard_mounts: true,
+                ..Leaks::default()
+            },
+            true,
+        );
+        assert!(
+            leaked.contains("planted"),
+            "the leaky control didn't leak, so the test can't fail: {leaked}"
+        );
+    }
+
+    /// runs in one slot, `leaks` left out of it, the first with the input `first` and the rest
+    /// with the input `deep`, each below a directory of its own in the store view. the run before
+    /// last renames `deep`'s directory, which is no mountpoint, and leaves a tree of its own at
+    /// the input's path; what the last run read there, or why it couldn't run.
+    fn read_after_moving(leaks: Leaks, first: &str) -> String {
+        let bb = bb();
+        let world = World::new();
+        let mut slot = world.slot(leaks);
+        let at = |name: &str| Bind {
+            target: PathBuf::from(format!("/nix/store/{name}/in")),
+            ..world.input(name)
+        };
+        let attack = format!(
+            "{bb} mv /nix/store/deep /nix/store/moved && {bb} mkdir -p /nix/store/deep/in && \
+             echo planted > /nix/store/deep/in/f && echo moved"
+        );
+        let read = format!("{bb} cat /nix/store/deep/in/f");
+        let quiet = format!("{bb} true");
+        let runs = [
+            (&quiet, first),
+            (&quiet, "deep"),
+            (&attack, "deep"),
+            (&read, "deep"),
+        ];
+        shikumi_testing::runtime().block_on(async {
+            let mut logs = Vec::new();
+            for (script, input) in runs {
+                let ran = slot
+                    .run(world.spec(script, vec![at(input)]), Mode::Run, None)
+                    .await;
+                logs.push(match ran {
+                    Ok(ran) => String::from_utf8_lossy(&ran.log).into_owned(),
+                    Err(error) => format!("the run failed: {error}"),
+                });
+            }
+            assert!(
+                logs[2].contains("moved"),
+                "the program couldn't move the directory, so the test can't fail: {}",
+                logs[2]
+            );
+            logs.remove(3)
+        })
+    }
+
+    // a program can rename a directory above an input the slot kept, in the namespace it's given,
+    // and leave a tree of its own at the input's path. no mount changes, so only the name is
+    // heard. the directory is heard whether the slot has watched it since its first run or took
+    // it up later, having let go of another.
+    #[test]
+    fn a_run_can_t_move_an_input_the_slot_kept() {
+        let names_only = Leaks {
+            unheard_mounts: true,
+            ..Leaks::default()
+        };
+        for (leaks, first) in [
+            (Leaks::default(), "deep"),
+            (names_only, "deep"),
+            (Leaks::default(), "other"),
+        ] {
+            let read = read_after_moving(leaks, first);
+            assert_eq!(
+                read, "deep",
+                "the next run lost an input the slot kept, with {leaks:?} after {first}"
+            );
+        }
+        let leaked = read_after_moving(
+            Leaks {
+                unheard_names: true,
+                ..Leaks::default()
+            },
+            "deep",
+        );
+        assert!(
+            leaked.contains("planted"),
+            "the leaky control didn't leak, so the test can't fail: {leaked}"
+        );
+    }
+
+    // a slot whose process is refused its watches hears no name change, and a rename takes no
+    // mount away. it still catches the tree left at a kept input's path, since it then looks up
+    // every bind after every run, as a slot with no check at all doesn't.
+    #[test]
+    fn a_slot_refused_its_watches_still_catches_a_moved_input() {
+        let refused = Leaks {
+            refused_watches: true,
+            ..Leaks::default()
+        };
+        let read = read_after_moving(refused, "deep");
+        assert_eq!(read, "deep", "the next run lost an input the slot kept");
+        let leaked = read_after_moving(
+            Leaks {
+                unchecked_binds: true,
+                ..refused
+            },
+            "deep",
+        );
+        assert!(
+            leaked.contains("planted"),
+            "the leaky control didn't leak, so the test can't fail: {leaked}"
+        );
+    }
+
+    // a slot refused its inotify instance, as at the user's limit, says so with every run that
+    // falls back for it, and one that watches says nothing.
+    #[test]
+    fn a_slot_refused_its_watches_says_which_limit() {
+        let bb = bb();
+        let world = World::new();
+        let input = world.input("kept");
+        let read = format!("{bb} cat /nix/store/kept/f");
+        let refused = Leaks {
+            refused_watches: true,
+            ..Leaks::default()
+        };
+        for (leaks, said) in [
+            (refused, Some(WatchLimit::Instances)),
+            (Leaks::default(), None),
+        ] {
+            let mut slot = world.slot(leaks);
+            shikumi_testing::runtime().block_on(async {
+                for run in 0..2 {
+                    let ran = slot
+                        .run(world.spec(&read, vec![input.clone()]), Mode::Run, None)
+                        .await
+                        .unwrap_or_else(|error| panic!("run {run} failed: {error}"));
+                    assert!(ran.exit.success(), "{}", String::from_utf8_lossy(&ran.log));
+                    assert_eq!(ran.unwatched, said, "run {run} with {leaks:?}");
+                }
+            });
+        }
+    }
+
+    // a program that renames and removes files of its own in the store view is heard as well.
+    // the slot then finds every bind where it was and goes on with the same process.
+    #[test]
+    fn a_run_that_renames_its_own_files_keeps_its_slot() {
+        let bb = bb();
+        let world = World::new();
+        let mut slot = world.slot(Leaks::default());
+        let input = world.input("kept");
+        let own = format!(
+            "echo x > /nix/store/x && {bb} mv /nix/store/x /nix/store/y && {bb} rm /nix/store/y"
+        );
+        let read = format!("{bb} cat /nix/store/kept/f");
+        shikumi_testing::runtime().block_on(async {
+            let mut processes = Vec::new();
+            for script in [&read, &own, &own, &read] {
+                let ran = slot
+                    .run(world.spec(script, vec![input.clone()]), Mode::Run, None)
+                    .await
+                    .unwrap_or_else(|error| panic!("a run failed: {error}"));
+                assert!(ran.exit.success(), "{}", String::from_utf8_lossy(&ran.log));
+                processes.push(process(&slot));
+                if script == &read {
+                    assert_eq!(String::from_utf8_lossy(&ran.log), "kept");
+                }
+            }
+            processes.dedup();
+            assert_eq!(processes.len(), 1, "the slot started again: {processes:?}");
+        });
     }
 
     /// where a test holds a slot's threads once each has reaped its process, standing for a
