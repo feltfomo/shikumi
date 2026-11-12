@@ -87,7 +87,9 @@ const OUTPUT: usize = 32 << 20;
 
 // the store held in memory keeps its own copy of what's added, so what matters is what the build
 // held beyond that: an output read whole to be hashed and scanned, then sent from that copy, puts
-// a second output in memory beside the store's.
+// a second output in memory beside the store's. the store here keeps nothing on disk, as the other
+// engine tests' store does: no unit reads another's output, and writing a path out would add
+// allocations the count would take for the build's.
 #[test]
 fn an_output_is_addressed_and_added_without_being_held_whole() {
     let directory = tempfile::tempdir().unwrap();

@@ -1,7 +1,7 @@
-//! the owned sandbox's warm state, against a store held in memory: a unit is seeded from its
-//! worktree's own session first and the store's snapshot after, never from one that changed since
-//! it was kept or published, never across keys, and concurrent builds of one unit each publish a
-//! whole snapshot or none.
+//! the owned sandbox's warm state, against a store held in memory that keeps its paths on disk: a
+//! unit is seeded from its worktree's own session first and the store's snapshot after, never from
+//! one that changed since it was kept or published, never across keys, and concurrent builds of one
+//! unit each publish a whole snapshot or none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
@@ -9,13 +9,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use shikumi_action::{Action, Family, Program, Template, Work};
-use shikumi_derivation::{NarNode, References, Sha256, StoreDir, StoreName, StorePath};
+use shikumi_derivation::{NarNode, References, Sha256, StoreName, StorePath};
 use shikumi_engine::{Built, Choice, Config, Engine, Pair, Plan, Unit, Warm};
 use shikumi_state::Database;
-use shikumi_testing::{busybox, runtime};
+use shikumi_testing::runtime;
 use shikumi_trace::Trace;
 use shikumi_transport::{MemoryHold, MemoryStore, Operation, StoreTransport};
 use tokio::io::AsyncReadExt;
+
+mod common;
 
 /// where the unit finds its warm directory.
 const AT: &str = "/build/warm";
@@ -28,7 +30,7 @@ struct Warmed {
     units: Vec<Unit>,
     tag: String,
     key: Sha256,
-    package: StorePath,
+    store: common::Store,
     /// whether the output names the seed; a unit whose output mustn't change writes a constant.
     seen: bool,
     /// whether what an earlier run read suits this one's environment, as a changed variable the
@@ -42,9 +44,7 @@ struct Warmed {
 }
 
 impl Warmed {
-    fn new(tag: &str, key: u8, seen: bool) -> Self {
-        let dir = StoreDir::default();
-        let package = shikumi_testing::busybox_package();
+    fn new(store: &common::Store, tag: &str, key: u8, seen: bool) -> Self {
         Self {
             units: vec![Unit {
                 name: "warmed".to_owned(),
@@ -52,7 +52,7 @@ impl Warmed {
             }],
             tag: tag.to_owned(),
             key: Sha256::from_bytes([key; 32]),
-            package: dir.parse(&package.to_string_lossy()).unwrap(),
+            store: store.clone(),
             seen,
             fits: true,
             fails: false,
@@ -67,7 +67,7 @@ impl Plan for Warmed {
     }
 
     fn action(&self, _unit: usize, _inputs: &[StorePath]) -> Result<Action, String> {
-        let bb = busybox().to_string_lossy().into_owned();
+        let bb = self.store.busybox_program();
         let output = if self.seen {
             format!("{{ {bb} cat {AT}/state 2>/dev/null || echo none; }} > $out")
         } else {
@@ -99,7 +99,7 @@ impl Plan for Warmed {
             Work::Compile,
             "x86_64-linux",
             Program {
-                package: self.package.clone(),
+                package: self.store.busybox.clone(),
                 path: "bin/busybox".to_owned(),
             },
         )
@@ -135,7 +135,7 @@ impl Plan for Warmed {
 
 struct World {
     directory: tempfile::TempDir,
-    store: Arc<MemoryStore>,
+    store: common::Store,
     database: Database,
 }
 
@@ -143,14 +143,7 @@ impl World {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-        let store = Arc::new(MemoryStore::default());
-        let dir = StoreDir::default();
-        store.insert(
-            dir.parse(&shikumi_testing::busybox_package().to_string_lossy())
-                .unwrap(),
-            BTreeSet::new(),
-            b"busybox".to_vec(),
-        );
+        let store = common::Store::new();
         Self {
             directory,
             store,
@@ -168,10 +161,10 @@ impl World {
     async fn engine(&self, sessions: Option<PathBuf>) -> Engine<MemoryStore> {
         let work = tempfile::tempdir_in(self.directory.path()).unwrap().keep();
         let (engine, fallback) = Engine::new(
-            self.store.clone(),
+            self.store.shared(),
             self.database.clone(),
             Config {
-                dir: StoreDir::default(),
+                dir: self.store.dir().clone(),
                 work_dir: work,
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice: Choice::Edit,
@@ -252,17 +245,23 @@ fn a_build_seeds_from_its_worktrees_session_and_another_from_the_snapshot() {
     let world = World::new();
     runtime().block_on(async {
         let engine = world.engine(Some(world.sessions("a"))).await;
-        let (first, published) = world.build(&engine, Warmed::new("first", 1, true)).await;
+        let (first, published) = world
+            .build(&engine, Warmed::new(&world.store, "first", 1, true))
+            .await;
         assert_eq!(seeded_with(&first), "none");
         assert_eq!(published.len(), 1, "an empty start publishes its session");
-        let (second, published) = world.build(&engine, Warmed::new("second", 1, true)).await;
+        let (second, published) = world
+            .build(&engine, Warmed::new(&world.store, "second", 1, true))
+            .await;
         assert_eq!(seeded_with(&second), "first");
         assert!(
             published.is_empty(),
             "a build from its own session publishes nothing"
         );
         let other = world.engine(Some(world.sessions("b"))).await;
-        let (third, _) = world.build(&other, Warmed::new("third", 1, true)).await;
+        let (third, _) = world
+            .build(&other, Warmed::new(&world.store, "third", 1, true))
+            .await;
         assert_eq!(
             seeded_with(&third),
             "first",
@@ -277,8 +276,12 @@ fn a_session_is_never_seeded_across_keys() {
     let world = World::new();
     runtime().block_on(async {
         let engine = world.engine(Some(world.sessions("a"))).await;
-        world.build(&engine, Warmed::new("first", 1, true)).await;
-        let (other, _) = world.build(&engine, Warmed::new("second", 2, true)).await;
+        world
+            .build(&engine, Warmed::new(&world.store, "first", 1, true))
+            .await;
+        let (other, _) = world
+            .build(&engine, Warmed::new(&world.store, "second", 2, true))
+            .await;
         assert_eq!(seeded_with(&other), "none");
     });
 }
@@ -290,10 +293,12 @@ fn a_session_is_never_seeded_across_a_change_to_what_it_read() {
     let world = World::new();
     runtime().block_on(async {
         let engine = world.engine(Some(world.sessions("a"))).await;
-        world.build(&engine, Warmed::new("first", 1, true)).await;
+        world
+            .build(&engine, Warmed::new(&world.store, "first", 1, true))
+            .await;
         let changed = Warmed {
             fits: false,
-            ..Warmed::new("second", 1, true)
+            ..Warmed::new(&world.store, "second", 1, true)
         };
         let (second, _) = world.build(&engine, changed).await;
         assert_eq!(seeded_with(&second), "none");
@@ -308,10 +313,14 @@ fn a_session_changed_since_it_was_kept_is_never_seeded() {
     runtime().block_on(async {
         let sessions = world.sessions("a");
         let engine = world.engine(Some(sessions.clone())).await;
-        world.build(&engine, Warmed::new("first", 1, true)).await;
+        world
+            .build(&engine, Warmed::new(&world.store, "first", 1, true))
+            .await;
         let slot = sessions.join(Sha256::from_bytes([1; 32]).to_hex());
         std::fs::write(slot.join("session/state"), "tampered\n").unwrap();
-        let (second, _) = world.build(&engine, Warmed::new("second", 1, true)).await;
+        let (second, _) = world
+            .build(&engine, Warmed::new(&world.store, "second", 1, true))
+            .await;
         assert_ne!(
             seeded_with(&second),
             "tampered",
@@ -328,13 +337,17 @@ fn a_snapshot_changed_in_the_store_is_never_seeded() {
     let world = World::new();
     runtime().block_on(async {
         let engine = world.engine(None).await;
-        world.build(&engine, Warmed::new("first", 1, true)).await;
+        world
+            .build(&engine, Warmed::new(&world.store, "first", 1, true))
+            .await;
         let snapshot = world.snapshot(1).expect("the first build published");
         let changed = String::from_utf8_lossy(&world.nar(&snapshot).await)
             .replace("first\n", "tampd\n")
             .into_bytes();
         world.store.tamper(&snapshot, changed);
-        let (second, built) = world.built(&engine, Warmed::new("second", 1, true)).await;
+        let (second, built) = world
+            .built(&engine, Warmed::new(&world.store, "second", 1, true))
+            .await;
         assert_eq!(
             seeded_with(&second),
             "none",
@@ -364,7 +377,7 @@ fn concurrent_builds_each_publish_a_whole_snapshot_or_none() {
     let world = World::new();
     runtime().block_on(async {
         // the unit's output is in the store already, so the only add is the snapshot's.
-        let dir = StoreDir::default();
+        let dir = world.store.dir();
         let nar = NarNode::regular(false, b"constant\n".to_vec())
             .to_nar()
             .unwrap();
@@ -380,7 +393,7 @@ fn concurrent_builds_each_publish_a_whole_snapshot_or_none() {
             .insert(output.path().clone(), BTreeSet::new(), nar.bytes);
         let (a, b) = (world.engine(None).await, world.engine(None).await);
         let paused = world.store.pause(Operation::AddSources);
-        let first = world.build(&a, Warmed::new("first", 1, false));
+        let first = world.build(&a, Warmed::new(&world.store, "first", 1, false));
         let second = async {
             paused.entered.notified().await;
             // the first build is inside its add: nothing is recorded for it yet.
@@ -389,7 +402,8 @@ fn concurrent_builds_each_publish_a_whole_snapshot_or_none() {
                 None,
                 "a snapshot was recorded before it was added"
             );
-            let (_, published) = world.build(&b, Warmed::new("second", 1, false)).await;
+            let plan = Warmed::new(&world.store, "second", 1, false);
+            let (_, published) = world.build(&b, plan).await;
             let recorded = world.snapshot(1);
             assert_eq!(recorded.as_ref(), published.first());
             paused.release.notify_one();
@@ -415,8 +429,9 @@ fn concurrent_builds_each_publish_a_whole_snapshot_or_none() {
         let found = world.snapshot(1);
         let paused = world.store.pause(Operation::AddSources);
         let c = world.engine(None).await;
+        let third = Warmed::new(&world.store, "third", 1, false);
         tokio::select! {
-            _ = world.build(&c, Warmed::new("third", 1, false)) => panic!("the add didn't pause"),
+            _ = world.build(&c, third) => panic!("the add didn't pause"),
             () = paused.entered.notified() => {}
         }
         assert_eq!(
@@ -434,12 +449,16 @@ fn a_failed_compile_leaves_the_worktrees_session_to_the_next_build() {
     let world = World::new();
     runtime().block_on(async {
         let engine = world.engine(Some(world.sessions("a"))).await;
-        world.build(&engine, Warmed::new("first", 1, true)).await;
-        let (own, _) = world.build(&engine, Warmed::new("own", 1, true)).await;
+        world
+            .build(&engine, Warmed::new(&world.store, "first", 1, true))
+            .await;
+        let (own, _) = world
+            .build(&engine, Warmed::new(&world.store, "own", 1, true))
+            .await;
         assert_eq!(seeded_with(&own), "first");
         let broken = Warmed {
             fails: true,
-            ..Warmed::new("broken", 1, true)
+            ..Warmed::new(&world.store, "broken", 1, true)
         };
         assert!(
             engine
@@ -447,7 +466,9 @@ fn a_failed_compile_leaves_the_worktrees_session_to_the_next_build() {
                 .await
                 .is_err()
         );
-        let (fixed, built) = world.built(&engine, Warmed::new("second", 1, true)).await;
+        let (fixed, built) = world
+            .built(&engine, Warmed::new(&world.store, "second", 1, true))
+            .await;
         assert_eq!(
             seeded_with(&fixed),
             "own",
@@ -465,10 +486,12 @@ fn a_reads_file_that_cant_be_read_warns_and_gives_the_seed_back() {
     let world = World::new();
     runtime().block_on(async {
         let engine = world.engine(Some(world.sessions("a"))).await;
-        world.build(&engine, Warmed::new("first", 1, true)).await;
+        world
+            .build(&engine, Warmed::new(&world.store, "first", 1, true))
+            .await;
         let unreadable = Warmed {
             unreadable: true,
-            ..Warmed::new("own", 1, true)
+            ..Warmed::new(&world.store, "own", 1, true)
         };
         let (own, built) = world.built(&engine, unreadable).await;
         assert_eq!(seeded_with(&own), "first");
@@ -480,7 +503,9 @@ fn a_reads_file_that_cant_be_read_warns_and_gives_the_seed_back() {
             "a reads file that couldn't be read was taken as absent: {:?}",
             built.warnings
         );
-        let (next, _) = world.built(&engine, Warmed::new("second", 1, true)).await;
+        let (next, _) = world
+            .built(&engine, Warmed::new(&world.store, "second", 1, true))
+            .await;
         assert_eq!(
             seeded_with(&next),
             "first",
@@ -497,12 +522,11 @@ struct Paired {
     units: Vec<Unit>,
     pairs: Vec<Pair>,
     tag: String,
-    package: StorePath,
+    store: common::Store,
 }
 
 impl Paired {
-    fn new(tag: &str) -> Self {
-        let dir = StoreDir::default();
+    fn new(store: &common::Store, tag: &str) -> Self {
         Self {
             units: vec![
                 Unit {
@@ -521,9 +545,7 @@ impl Paired {
                 files: vec!["lib.rmeta".to_owned()],
             }],
             tag: tag.to_owned(),
-            package: dir
-                .parse(&shikumi_testing::busybox_package().to_string_lossy())
-                .unwrap(),
+            store: store.clone(),
         }
     }
 }
@@ -538,7 +560,7 @@ impl Plan for Paired {
     }
 
     fn action(&self, unit: usize, _inputs: &[StorePath]) -> Result<Action, String> {
-        let bb = busybox().to_string_lossy().into_owned();
+        let bb = self.store.busybox_program();
         let metadata = format!(
             "{bb} mkdir -p $out; {{ {bb} cat {AT}/state 2>/dev/null || echo none; }} > $out/lib.rmeta"
         );
@@ -557,7 +579,7 @@ impl Plan for Paired {
             Work::Compile,
             "x86_64-linux",
             Program {
-                package: self.package.clone(),
+                package: self.store.busybox.clone(),
                 path: "bin/busybox".to_owned(),
             },
         )
@@ -591,7 +613,7 @@ fn a_lone_metadata_unit_seeds_from_a_copy_and_keeps_nothing() {
     runtime().block_on(async {
         let sessions = world.sessions("a");
         let engine = world.engine(Some(sessions.clone())).await;
-        let (_, fused) = world.built(&engine, Paired::new("one")).await;
+        let (_, fused) = world.built(&engine, Paired::new(&world.store, "one")).await;
         assert_eq!(
             fused.snapshots.len(),
             1,
@@ -599,7 +621,7 @@ fn a_lone_metadata_unit_seeds_from_a_copy_and_keeps_nothing() {
         );
         let slot = sessions.join(Sha256::from_bytes([7; 32]).to_hex());
         let before = std::fs::read(slot.join("digest")).unwrap();
-        let (seen, alone) = world.built(&engine, Paired::new("two")).await;
+        let (seen, alone) = world.built(&engine, Paired::new(&world.store, "two")).await;
         assert_eq!(
             seeded_with(&seen),
             "first",
@@ -625,12 +647,11 @@ struct Many {
     tag: String,
     slow: Option<&'static str>,
     failing: Option<usize>,
-    package: StorePath,
+    store: common::Store,
 }
 
 impl Many {
-    fn new(keys: &[u8], tag: &str) -> Self {
-        let dir = StoreDir::default();
+    fn new(store: &common::Store, keys: &[u8], tag: &str) -> Self {
         Self {
             units: keys
                 .iter()
@@ -643,9 +664,7 @@ impl Many {
             tag: tag.to_owned(),
             slow: None,
             failing: None,
-            package: dir
-                .parse(&shikumi_testing::busybox_package().to_string_lossy())
-                .unwrap(),
+            store: store.clone(),
         }
     }
 }
@@ -656,7 +675,7 @@ impl Plan for Many {
     }
 
     fn action(&self, unit: usize, _inputs: &[StorePath]) -> Result<Action, String> {
-        let bb = busybox().to_string_lossy().into_owned();
+        let bb = self.store.busybox_program();
         let script = if self.failing == Some(unit) {
             format!("{bb} sleep 0.2; exit 1")
         } else {
@@ -677,7 +696,7 @@ impl Plan for Many {
             Work::Compile,
             "x86_64-linux",
             Program {
-                package: self.package.clone(),
+                package: self.store.busybox.clone(),
                 path: "bin/busybox".to_owned(),
             },
         )
@@ -720,12 +739,14 @@ fn a_sibling_s_failure_leaves_every_seeded_unit_its_session() {
     let world = World::new();
     runtime().block_on(async {
         let engine = world.engine(Some(world.sessions("a"))).await;
-        world.built(&engine, Many::new(&[1, 2], "first")).await;
+        world
+            .built(&engine, Many::new(&world.store, &[1, 2], "first"))
+            .await;
         // the engine runs two units at once, so the slow unit and the failing one run together.
         let broken = Many {
             slow: Some("5"),
             failing: Some(1),
-            ..Many::new(&[1, 9], "second")
+            ..Many::new(&world.store, &[1, 9], "second")
         };
         assert!(
             engine
@@ -733,7 +754,9 @@ fn a_sibling_s_failure_leaves_every_seeded_unit_its_session() {
                 .await
                 .is_err()
         );
-        let (_, again) = world.built(&engine, Many::new(&[1, 2], "third")).await;
+        let (_, again) = world
+            .built(&engine, Many::new(&world.store, &[1, 2], "third"))
+            .await;
         assert_eq!(
             seeds_of(&world, &again).await,
             ["first", "first"],
@@ -751,10 +774,12 @@ fn a_dropped_build_leaves_every_seeded_unit_its_session() {
     runtime().block_on(async {
         let sessions = world.sessions("a");
         let engine = world.engine(Some(sessions.clone())).await;
-        world.built(&engine, Many::new(&[1, 2], "first")).await;
+        world
+            .built(&engine, Many::new(&world.store, &[1, 2], "first"))
+            .await;
         let slow = Many {
             slow: Some("5"),
-            ..Many::new(&[1, 2], "second")
+            ..Many::new(&world.store, &[1, 2], "second")
         };
         let plan = Arc::new(slow);
         let trace = Arc::new(Trace::start());
@@ -777,7 +802,9 @@ fn a_dropped_build_leaves_every_seeded_unit_its_session() {
             }
         }
         assert!(back, "a dropped build didn't give its units' sessions back");
-        let (_, again) = world.built(&engine, Many::new(&[1, 2], "third")).await;
+        let (_, again) = world
+            .built(&engine, Many::new(&world.store, &[1, 2], "third"))
+            .await;
         assert_eq!(seeds_of(&world, &again).await, ["first", "first"]);
     });
 }
@@ -793,7 +820,9 @@ fn a_failed_build_returns_once_its_warm_work_is_done() {
         let nar = NarNode::regular(false, b"none\n".to_vec())
             .to_nar()
             .unwrap();
-        let output = StoreDir::default()
+        let output = world
+            .store
+            .dir()
             .source_address(
                 &StoreName::new("many-1".to_owned()).unwrap(),
                 nar.hash,
@@ -806,7 +835,7 @@ fn a_failed_build_returns_once_its_warm_work_is_done() {
         let paused = world.store.pause(Operation::AddSources);
         let failing = Many {
             failing: Some(1),
-            ..Many::new(&[1, 9], "first")
+            ..Many::new(&world.store, &[1, 9], "first")
         };
         let trace = Arc::new(Trace::start());
         let build = engine.build(Arc::new(failing), &trace);
@@ -833,11 +862,13 @@ fn alternating_selections_of_different_sizes_keep_each_other_s_sessions() {
     runtime().block_on(async {
         let engine = world.engine(Some(world.sessions("a"))).await;
         world
-            .built(&engine, Many::new(&[1, 2, 3, 4, 5], "first"))
+            .built(&engine, Many::new(&world.store, &[1, 2, 3, 4, 5], "first"))
             .await;
-        world.built(&engine, Many::new(&[9], "first")).await;
+        world
+            .built(&engine, Many::new(&world.store, &[9], "first"))
+            .await;
         let (_, large) = world
-            .built(&engine, Many::new(&[1, 2, 3, 4, 5], "second"))
+            .built(&engine, Many::new(&world.store, &[1, 2, 3, 4, 5], "second"))
             .await;
         assert_eq!(
             large.seeds.own, 5,

@@ -8,23 +8,20 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use shikumi_action::{Action, Family, Program, Template, Work};
-use shikumi_derivation::{Sha256, StoreDir, StoreName, StorePath};
+use shikumi_derivation::{Sha256, StoreName, StorePath};
 use shikumi_engine::{Built, Choice, Config, Engine, Pair, Plan, Unit};
 use shikumi_state::{Database, Provenance};
-use shikumi_testing::{busybox, runtime};
+use shikumi_testing::runtime;
 use shikumi_trace::{Outcome, Run, Trace};
 use shikumi_transport::{MemoryHold, MemoryStore};
 
-fn busybox_package() -> StorePath {
-    StoreDir::default()
-        .parse(&shikumi_testing::busybox_package().to_string_lossy())
-        .expect("busybox is in the store")
-}
+mod common;
 
 /// a unit that reads `read` and is given `exposed` beside it, which it never reads, as a compile
 /// is given its package's whole source; and a dependent of it. the unit records what it read in
 /// its output, as the Rust builder does.
 struct Exposing {
+    store: common::Store,
     units: Vec<Unit>,
     read: Mutex<String>,
     exposed: Mutex<String>,
@@ -33,8 +30,9 @@ struct Exposing {
 }
 
 impl Exposing {
-    fn new(say: bool) -> Self {
+    fn new(store: common::Store, say: bool) -> Self {
         Self {
+            store,
             units: vec![
                 Unit {
                     name: "exposing".to_owned(),
@@ -57,14 +55,16 @@ impl Exposing {
     }
 
     fn script(&self, unit: usize, input: Option<&StorePath>) -> String {
-        let bb = busybox().to_string_lossy().into_owned();
+        let bb = self.store.busybox_program();
         match unit {
             0 => {
                 format!("{bb} mkdir $out; echo $READ > $out/data; echo \"read $READ\" > $out/reads")
             }
             _ => format!(
                 "{bb} cat {}/data > $out",
-                StoreDir::default().display(input.expect("the dependent reads the unit"))
+                self.store
+                    .dir()
+                    .display(input.expect("the dependent reads the unit"))
             ),
         }
     }
@@ -82,7 +82,7 @@ impl Plan for Exposing {
             Work::Compile,
             "x86_64-linux",
             Program {
-                package: busybox_package(),
+                package: self.store.busybox.clone(),
                 path: "bin/busybox".to_owned(),
             },
         )
@@ -130,6 +130,7 @@ impl Plan for Exposing {
 struct World {
     _directory: tempfile::TempDir,
     engine: Engine<MemoryStore>,
+    store: common::Store,
 }
 
 impl World {
@@ -140,13 +141,12 @@ impl World {
     async fn with(choice: Choice) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-        let store = Arc::new(MemoryStore::default());
-        store.insert(busybox_package(), BTreeSet::new(), b"busybox".to_vec());
+        let store = common::Store::new();
         let (engine, fallback) = Engine::new(
-            store,
+            store.shared(),
             database,
             Config {
-                dir: StoreDir::default(),
+                dir: store.dir().clone(),
                 work_dir: directory.path().join("work"),
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice,
@@ -161,6 +161,7 @@ impl World {
         Self {
             _directory: directory,
             engine,
+            store,
         }
     }
 
@@ -187,7 +188,7 @@ fn ran(built: &Built<MemoryHold>) -> Vec<bool> {
 fn a_change_to_what_a_unit_doesnt_read_reuses_it_by_what_it_read() {
     runtime().block_on(async {
         let world = World::new().await;
-        let plan = Arc::new(Exposing::new(true));
+        let plan = Arc::new(Exposing::new(world.store.clone(), true));
         let first = world.build(&plan).await;
         assert_eq!(ran(&first), [true, true]);
         drop(first);
@@ -217,7 +218,7 @@ fn a_change_to_what_a_unit_doesnt_read_reuses_it_by_what_it_read() {
 fn a_run_that_says_nothing_of_its_reads_is_found_only_by_its_action() {
     runtime().block_on(async {
         let world = World::new().await;
-        let plan = Arc::new(Exposing::new(false));
+        let plan = Arc::new(Exposing::new(world.store.clone(), false));
         drop(world.build(&plan).await);
         plan.set("one", "b");
         let second = world.build(&plan).await;
@@ -227,6 +228,7 @@ fn a_run_that_says_nothing_of_its_reads_is_found_only_by_its_action() {
 
 /// a unit's action: busybox running `script`, given `env`, reading `inputs`.
 fn shell(
+    store: &common::Store,
     name: &str,
     script: String,
     env: &[(&str, String)],
@@ -238,7 +240,7 @@ fn shell(
         Work::Compile,
         "x86_64-linux",
         Program {
-            package: busybox_package(),
+            package: store.busybox.clone(),
             path: "bin/busybox".to_owned(),
         },
     )
@@ -264,18 +266,20 @@ const RELEASED: &str = "metadata written";
 /// unit's output with the dependent's. the metadata unit's runs say what they read and the
 /// codegen unit's don't, as an rlib that names its source's store path doesn't.
 struct Paired {
+    store: common::Store,
     units: Vec<Unit>,
     pairs: Vec<Pair>,
     exposed: Mutex<String>,
 }
 
 impl Paired {
-    fn new() -> Self {
+    fn new(store: common::Store) -> Self {
         let unit = |name: &str, inputs: &[usize]| Unit {
             name: name.to_owned(),
             inputs: inputs.to_vec(),
         };
         Self {
+            store,
             units: vec![
                 unit("meta", &[]),
                 unit("code", &[]),
@@ -303,8 +307,8 @@ impl Plan for Paired {
     }
 
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
-        let bb = busybox().to_string_lossy().into_owned();
-        let at = |input: usize| StoreDir::default().display(&inputs[input]);
+        let bb = self.store.busybox_program();
+        let at = |input: usize| self.store.dir().display(&inputs[input]);
         let metadata =
             format!("{bb} mkdir $out; echo $EXPOSED > $out/lib.rmeta; echo read > $out/reads");
         let (script, env) = match unit {
@@ -325,7 +329,7 @@ impl Plan for Paired {
         } else {
             Vec::new()
         };
-        shell(&self.units[unit].name, script, &env, inputs)
+        shell(&self.store, &self.units[unit].name, script, &env, inputs)
     }
 
     fn source_reads_key(&self, unit: usize, _: &[StorePath], _: &Action) -> Option<Sha256> {
@@ -358,7 +362,7 @@ impl Plan for Paired {
 fn a_pair_whose_one_side_is_found_by_its_reads_runs_as_one() {
     runtime().block_on(async {
         let world = World::new().await;
-        let plan = Arc::new(Paired::new());
+        let plan = Arc::new(Paired::new(world.store.clone()));
         let first = world.build(&plan).await;
         assert_eq!(ran(&first), [true; 4]);
         drop(first);
@@ -386,9 +390,11 @@ fn a_pair_whose_one_side_is_found_by_its_reads_runs_as_one() {
 
 /// a unit whose action exposes more than it reads, as [`Exposing`] is, and a dependent that's
 /// given what the unit doesn't read as well, as an integration test is given its package's whole
-/// source: a change to it rebuilds the dependent on top of the unit's found output. a store held
-/// in memory keeps no output on disk, so the unit says what it read from its action.
+/// source: a change to it rebuilds the dependent on top of the unit's found output. a derivation a
+/// store held in memory builds holds only its own path, so the unit says what it read from its
+/// action.
 struct Resting {
+    store: common::Store,
     units: Vec<Unit>,
     exposed: Mutex<String>,
 }
@@ -401,6 +407,7 @@ impl Plan for Resting {
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
         let exposed = vec![("EXPOSED", self.exposed.lock().unwrap().clone())];
         shell(
+            &self.store,
             &self.units[unit].name,
             format!("unit {unit}"),
             &exposed,
@@ -436,6 +443,7 @@ fn what_a_derivation_builds_on_an_output_found_by_its_reads_is_asserted() {
     runtime().block_on(async {
         let world = World::with(Choice::Derivations).await;
         let plan = Arc::new(Resting {
+            store: world.store.clone(),
             units: vec![
                 Unit {
                     name: "exposing".to_owned(),

@@ -600,8 +600,11 @@ Two executors run the same actions, and a language backend never knows which one
   run's mounts follow what changed and the rest of what it reads costs a lookup each. Nothing a run
   leaves, in the filesystem, the mount table, its inputs' binds, a process, an IPC object or a
   keyring, reaches the next run in its slot, and an output is taken whatever permissions its
-  program left on it. It needs unprivileged user namespaces and Linux 5.12 or later, and builds
-  against the local daemon's store.
+  program left on it. What a build keeps on disk of its outputs is bounded by its room for outputs
+  waiting for the store, its slots and the inputs of the units holding them, never by how many
+  units are ready or how wide a fan-in is, as
+  [the architecture](../explanation/architecture.md#execution) states. It needs unprivileged user
+  namespaces and Linux 5.12 or later, and builds against the local daemon's store.
 - **Where the sandbox can't start**, every unit runs as a derivation, and Shikumi says which
   restriction stopped it and what would lift it: Ubuntu's AppArmor restriction, on by default from
   24.04, `kernel.unprivileged_userns_clone`, `user.max_user_namespaces`, or a kernel without user

@@ -167,8 +167,6 @@ struct Build<T: StoreTransport, P> {
     plan: Arc<P>,
     /// each unit's name, checked once, as its spans and outcome name it.
     names: Arc<[UnitName]>,
-    /// how many units read each unit's output directly.
-    dependents: Arc<[usize]>,
     trace: Arc<Trace>,
     hold: Arc<T::Hold>,
     staging: Staging,
@@ -366,7 +364,6 @@ where
         counts: crate::warm::Counts::default(),
         plan,
         names,
-        dependents: graph.dependents.iter().map(Vec::len).collect(),
         trace: trace.clone(),
         hold,
         staging: Staging::new(core.owned.as_ref()),
@@ -777,14 +774,7 @@ where
         end: Option<End>,
         adds: mpsc::Sender<Adding>,
     ) -> Result<Done, EngineError> {
-        // the inputs' run directories stay while this unit may bind them, whatever it does.
-        let inputs_held = self.staging.start(&inputs);
-        let done = self
-            .clone()
-            .decide(unit, &inputs, rests, walked, end, &adds)
-            .await;
-        retire(self.staging.release(inputs_held)).await;
-        done
+        self.decide(unit, &inputs, rests, walked, end, &adds).await
     }
 
     /// the unit's output, reused or run. a paired unit's lookup here takes only the action index,
@@ -978,7 +968,11 @@ where
             Some(owned) => {
                 let fused = release.is_some();
                 let mut running = self.running(unit, action, drv);
-                // the backend may read the unit's inputs to say what its warm state is.
+                // the unit holds its slot now, and only now leases its inputs that are still
+                // staged: a unit waiting for a slot keeps no run directory, so what the build
+                // keeps on disk follows its slots, not how many units are ready. the backend may
+                // read the inputs to say what its warm state is, and the run binds them.
+                let (on_disk, inputs_held) = self.staging.lease(inputs, &core.dir);
                 let wanted = {
                     let (plan, inputs, action, env) = (
                         self.plan.clone(),
@@ -986,15 +980,8 @@ where
                         action.clone(),
                         running.env.clone(),
                     );
-                    let (staged, dir) = (self.staging.located(&inputs), core.dir.clone());
                     crate::blocking(move || {
-                        let on_disk = |path: &StorePath| {
-                            staged
-                                .get(path)
-                                .cloned()
-                                .unwrap_or_else(|| PathBuf::from(dir.display(path)))
-                        };
-                        plan.warm(unit, &inputs, &action, &env, &on_disk)
+                        plan.warm(unit, &inputs, &action, &env, &|path| on_disk.of(path))
                     })
                     .await
                 };
@@ -1024,6 +1011,7 @@ where
                         &self.trace,
                     )
                     .await;
+                retire(self.staging.release(inputs_held)).await;
                 let staged = match (ran, warm) {
                     (Ok(staged), Some(warm)) => {
                         self.warm_later(unit, warm, action.name().clone());
@@ -1040,10 +1028,7 @@ where
                     }
                 };
                 let path = staged.address.path().clone();
-                let on_disk = self
-                    .staging
-                    .located(std::slice::from_ref(&path))
-                    .remove(&path);
+                let on_disk = self.staging.located([&path], &self.core.dir).of(&path);
                 let reads = self
                     .reads(made, on_disk, staged.address.references().clone())
                     .await;
@@ -1074,7 +1059,7 @@ where
                 let output = derived.readdressed.address.path().clone();
                 // a store reached over ssh-ng isn't on this machine's disk, and its outputs say
                 // nothing here.
-                let on_disk = Some(PathBuf::from(core.dir.display(&output)));
+                let on_disk = PathBuf::from(core.dir.display(&output));
                 let reads = self
                     .reads(
                         made,
@@ -1126,7 +1111,6 @@ where
             unit: &self.names[unit],
             action,
             drv,
-            dependents: self.dependents[unit],
             warm: None,
             out,
             env,
@@ -1191,10 +1175,7 @@ where
             )
             .await?;
         let path = staged.address.path().clone();
-        let on_disk = self
-            .staging
-            .located(std::slice::from_ref(&path))
-            .remove(&path);
+        let on_disk = self.staging.located([&path], &self.core.dir).of(&path);
         let reads = self
             .reads(made, on_disk, staged.address.references().clone())
             .await;
@@ -1217,10 +1198,10 @@ where
     async fn reads(
         &self,
         made: Made<'_>,
-        on_disk: Option<PathBuf>,
+        on_disk: PathBuf,
         references: std::collections::BTreeSet<StorePath>,
     ) -> Option<(Sha256, String)> {
-        let (on_disk, key) = (on_disk?, made.key?);
+        let key = made.key?;
         let (plan, action, unit) = (self.plan.clone(), made.action.clone(), made.unit);
         crate::blocking(move || {
             plan.source_reads_of(unit, &action, &on_disk, &references)
@@ -1265,7 +1246,8 @@ where
 /// records and adds owned outputs as they come, a batch of everything waiting at a time: one
 /// transaction recording their provenance and action entries, then one hold over their addresses
 /// and one add of those that weren't valid. an output in the store stops being staged, and its
-/// directory goes once no running unit binds it. returns the NAR bytes sent for each address.
+/// directory goes once no unit holding a slot leases it. returns the NAR bytes sent for each
+/// address.
 async fn add<T, P>(
     shared: &Build<T, P>,
     mut pending: mpsc::Receiver<Adding>,
@@ -1329,7 +1311,6 @@ where
             .time_async(Step::Hold, None, core.store.hold(&shared.hold, &paths))
             .await?;
         let mut sources = Vec::new();
-        // each output's room is given back once the store has it, after the add below.
         let mut rooms = Vec::with_capacity(batch.len());
         for adding in batch.drain(..) {
             rooms.push(adding.room);
@@ -1355,8 +1336,10 @@ where
                 .time_async(Step::OutputAdd, None, core.store.add_sources(sources))
                 .await?;
         }
-        drop(rooms);
+        // an output's share of the room goes back only once its directory has gone, unless a unit
+        // holding a slot leases it, so the next output can't take the room while it's still there.
         retire(shared.staging.added(&paths)).await;
+        drop(rooms);
     }
     Ok(sent)
 }

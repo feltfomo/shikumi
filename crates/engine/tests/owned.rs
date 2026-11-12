@@ -1,6 +1,7 @@
-//! the engine driving the owned sandbox, against a store held in memory: the schedule, reuse,
-//! early cutoff, cancellation and the fallback's report. what a daemon's sandbox gives a
-//! derivation, and confirmation, are checked in the conformance VMs.
+//! the engine driving the owned sandbox, against a store held in memory that keeps its paths on
+//! disk, where a unit binds them as it would a daemon's: the schedule, reuse, early cutoff,
+//! cancellation, what the build keeps on disk, and the fallback's report. what a daemon's sandbox
+//! gives a derivation, and confirmation, are checked in the conformance VMs.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -13,29 +14,25 @@ use shikumi_derivation::{StoreDir, StoreName, StorePath};
 use shikumi_engine::layout::{ENGINES, JOBSERVER, LOCK, SLOTS, STAGING};
 use shikumi_engine::{Choice, Config, Engine, EngineError, Executor, Pair, Plan, Unit};
 use shikumi_state::{Database, Provenance};
-use shikumi_testing::{assert_all_gone, busybox, running, runtime};
+use shikumi_testing::{assert_all_gone, running, runtime};
 use shikumi_trace::{Line, Outcome, Run, Step, Trace};
 use shikumi_transport::{MemoryStore, StoreTransport};
 
-fn busybox_package(dir: &StoreDir) -> StorePath {
-    let package = shikumi_testing::busybox_package();
-    dir.parse(&package.to_string_lossy())
-        .expect("busybox is in the store")
-}
+mod common;
 
-/// a plan of shell units: each runs `script` with busybox, where `$out` is its output and
-/// `{input}` the output of its first input. each action is named after its unit unless
-/// [`Shells::named`] says otherwise.
+/// a plan of shell units over a world's store: each runs `script` with busybox, where `$out` is
+/// its output, `{bb}` busybox, `{input}` the output of its first input and `{store}` the store's
+/// directory. each action is named after its unit unless [`Shells::named`] says otherwise.
 struct Shells {
     units: Vec<Unit>,
     scripts: Vec<String>,
     names: Vec<String>,
-    package: StorePath,
+    store: common::Store,
     pairs: Vec<Pair>,
 }
 
 impl Shells {
-    fn new(units: &[(&str, &[usize], &str)]) -> Self {
+    fn new(world: &World, units: &[(&str, &[usize], &str)]) -> Self {
         Self {
             units: units
                 .iter()
@@ -52,7 +49,7 @@ impl Shells {
                 .iter()
                 .map(|(name, _, _)| (*name).to_owned())
                 .collect(),
-            package: busybox_package(&StoreDir::default()),
+            store: world.store.clone(),
             pairs: Vec::new(),
         }
     }
@@ -88,9 +85,11 @@ impl Plan for Shells {
     }
 
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
-        let dir = StoreDir::default();
-        let bb = busybox().to_string_lossy().into_owned();
-        let mut script = self.scripts[unit].replace("{bb}", &bb);
+        let dir = self.store.dir();
+        let bb = self.store.busybox_program();
+        let mut script = self.scripts[unit]
+            .replace("{bb}", &bb)
+            .replace("{store}", dir.as_str());
         if let Some(input) = inputs.first() {
             script = script.replace("{input}", &dir.display(input));
         }
@@ -100,7 +99,7 @@ impl Plan for Shells {
             Work::Compile,
             "x86_64-linux",
             Program {
-                package: self.package.clone(),
+                package: self.store.busybox.clone(),
                 path: "bin/busybox".to_owned(),
             },
         )
@@ -116,26 +115,27 @@ impl Plan for Shells {
 
 struct World {
     directory: tempfile::TempDir,
-    store: Arc<MemoryStore>,
+    store: common::Store,
     database: Database,
 }
 
 impl World {
     fn new() -> Self {
+        Self::over(common::Store::new())
+    }
+
+    /// a world over `store`, with a database and a work directory of its own.
+    fn over(store: common::Store) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-        let store = Arc::new(MemoryStore::default());
-        // the store knows busybox as it would a toolchain: valid, referring to nothing.
-        store.insert(
-            busybox_package(&StoreDir::default()),
-            BTreeSet::new(),
-            b"busybox".to_vec(),
-        );
         Self {
+            database: Database::open(&directory.path().join("state.sqlite")).unwrap(),
             directory,
             store,
-            database,
         }
+    }
+
+    fn shells(&self, units: &[(&str, &[usize], &str)]) -> Shells {
+        Shells::new(self, units)
     }
 
     fn work(&self) -> PathBuf {
@@ -149,10 +149,10 @@ impl World {
 
     async fn engine_with(&self, slots: NonZeroUsize, queued: NonZeroUsize) -> Engine<MemoryStore> {
         let (engine, fallback) = Engine::new(
-            self.store.clone(),
+            self.store.shared(),
             self.database.clone(),
             Config {
-                dir: StoreDir::default(),
+                dir: self.store.dir().clone(),
                 work_dir: self.work(),
                 slots,
                 choice: Choice::Edit,
@@ -211,7 +211,7 @@ fn spans<'a>(lines: &'a [Line], step: Step, unit: &str) -> Vec<&'a shikumi_trace
 #[test]
 fn a_chain_builds_with_asserted_outputs_and_a_valid_trace() {
     let world = World::new();
-    let plan = Arc::new(Shells::new(&[
+    let plan = Arc::new(world.shells(&[
         ("a", &[], "echo a > $out"),
         ("b", &[0], "{bb} cat {input} > $out; echo b >> $out"),
         ("c", &[1], "{bb} cat {input} > $out; echo c >> $out"),
@@ -266,7 +266,7 @@ fn a_chain_builds_with_asserted_outputs_and_a_valid_trace() {
 #[test]
 fn a_no_op_build_runs_nothing() {
     let world = World::new();
-    let plan = Arc::new(Shells::new(&[
+    let plan = Arc::new(world.shells(&[
         ("a", &[], "echo a > $out"),
         ("b", &[0], "{bb} cat {input} > $out"),
     ]));
@@ -300,7 +300,7 @@ fn a_no_op_build_runs_nothing() {
 #[test]
 fn an_output_found_valid_survives_a_collection_right_after() {
     let world = World::new();
-    let plan = Arc::new(Shells::new(&[
+    let plan = Arc::new(world.shells(&[
         ("a", &[], "echo a > $out"),
         ("b", &[0], "{bb} cat {input} > $out"),
     ]));
@@ -318,7 +318,7 @@ fn an_output_found_valid_survives_a_collection_right_after() {
             .await
             .unwrap();
         assert!(
-            !world.store.holds(&busybox_package(&StoreDir::default())),
+            !world.store.holds(&world.store.busybox),
             "the collection never ran"
         );
         assert!(
@@ -343,7 +343,7 @@ fn an_output_found_valid_survives_a_collection_right_after() {
 fn a_unit_starts_when_its_own_inputs_are_done_not_its_level() {
     let world = World::new();
     let marker = format!("shikumi-engine-dataflow-{}", std::process::id());
-    let plan = Arc::new(Shells::new(&[
+    let plan = Arc::new(world.shells(&[
         (
             "a",
             &[],
@@ -377,7 +377,7 @@ fn a_unit_starts_when_its_own_inputs_are_done_not_its_level() {
     assert_all_gone(&marker);
 }
 
-// a unit's output waits in memory, its whole NAR, until the store has taken it. when the store
+// a unit's output waits on disk, in its run directory, until the store has taken it. when the store
 // adds more slowly than units finish, the outputs waiting are held to the build's room, and units
 // past it wait with their slots: here the store's add is stopped and the room holds one output, so
 // beside the one in the stopped add, only the units in the two slots can have run.
@@ -391,7 +391,7 @@ fn a_slow_store_holds_the_outputs_waiting_for_it_to_the_build_s_room() {
         .iter()
         .map(|(name, inputs, script)| (name.as_str(), inputs.as_slice(), script.as_str()))
         .collect();
-    let plan = Arc::new(Shells::new(&units));
+    let plan = Arc::new(world.shells(&units));
     let paused = world.store.pause(shikumi_transport::Operation::AddSources);
     let work = world.work();
     let runs = || engine_entries(&work, STAGING).len();
@@ -429,16 +429,268 @@ fn a_slow_store_holds_the_outputs_waiting_for_it_to_the_build_s_room() {
     });
 }
 
+/// how many outputs the room test's fan-in has, and each one's size.
+const WIDE: usize = 64;
+const MIB: u64 = 1 << 20;
+
+/// the room test's plan: [`WIDE`] units writing a MiB each, a slow unit, and one unit reading them
+/// all. the slow unit's warm hook, which the engine calls before its run, waits until the store has
+/// every wide output and then measures the run directories' bytes, at the moment a build that
+/// kept them for the reader would hold them all and the reader still hasn't started.
+struct FanIn {
+    shells: Shells,
+    store: Arc<MemoryStore>,
+    work: PathBuf,
+    /// the run directories' bytes once every wide output was in the store.
+    at_gate: std::sync::Mutex<Option<u64>>,
+}
+
+impl Plan for FanIn {
+    fn units(&self) -> &[Unit] {
+        self.shells.units()
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        self.shells.action(unit, inputs)
+    }
+
+    fn warm(
+        &self,
+        unit: usize,
+        _: &[StorePath],
+        _: &Action,
+        _: &std::collections::BTreeMap<String, String>,
+        _: &dyn Fn(&StorePath) -> PathBuf,
+    ) -> Option<shikumi_engine::Warm> {
+        if unit == WIDE {
+            // busybox and the wide outputs; nothing else is added before the slow unit runs.
+            let added =
+                shikumi_testing::within(Duration::from_secs(120), || self.store.len() > WIDE);
+            assert!(added, "the wide outputs never all reached the store");
+            *self.at_gate.lock().unwrap() = Some(run_bytes(&self.work));
+        }
+        None
+    }
+}
+
+/// the bytes of every regular file in the run directories under the work directory `work`.
+fn run_bytes(work: &Path) -> u64 {
+    let mut bytes = 0;
+    let mut walking = engine_entries(work, STAGING);
+    while let Some(at) = walking.pop() {
+        let Ok(metadata) = std::fs::symlink_metadata(&at) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            walking.extend(
+                std::fs::read_dir(&at)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path()),
+            );
+        } else {
+            bytes += metadata.len();
+        }
+    }
+    bytes
+}
+
+// a build's run directories hold at most its room's outputs and the one each unit waiting for the
+// room has written, however many outputs wait for a reader that hasn't started: a reader that
+// starts after the store has an output binds it from there. here the fan-in is far wider than the
+// room, and the slow unit holds the one reader back until every wide output is in the store, where
+// a build keeping them for that reader would hold them all; the bytes are also sampled throughout
+// the build.
+#[test]
+fn a_wide_fan_in_keeps_its_run_directories_within_the_room() {
+    let world = World::new();
+    let wide: Vec<(String, Vec<usize>, String)> = (0..WIDE)
+        .map(|i| {
+            (
+                format!("wide{i}"),
+                Vec::new(),
+                format!("{{bb}} dd if=/dev/urandom of=$out bs={MIB} count=1 2>/dev/null"),
+            )
+        })
+        .chain([
+            ("slow".to_owned(), Vec::new(), "echo slow > $out".to_owned()),
+            (
+                "top".to_owned(),
+                (0..=WIDE).collect(),
+                "{bb} cat {input} > $out".to_owned(),
+            ),
+        ])
+        .collect();
+    let units: Vec<(&str, &[usize], &str)> = wide
+        .iter()
+        .map(|(name, inputs, script)| (name.as_str(), inputs.as_slice(), script.as_str()))
+        .collect();
+    let slots = 4;
+    let room = 2 * MIB;
+    let plan = Arc::new(FanIn {
+        shells: world.shells(&units),
+        store: world.store.shared(),
+        work: world.work(),
+        at_gate: std::sync::Mutex::new(None),
+    });
+    let sampled = runtime().block_on(async {
+        let engine = world
+            .engine_with(
+                NonZeroUsize::new(slots).unwrap(),
+                NonZeroUsize::new(room as usize).unwrap(),
+            )
+            .await;
+        let trace = Arc::new(Trace::start());
+        let build = engine.build(plan.clone(), &trace);
+        tokio::pin!(build);
+        let mut most = 0;
+        let built = tokio::time::timeout(Duration::from_secs(300), async {
+            loop {
+                tokio::select! {
+                    built = &mut build => break built,
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {
+                        most = most.max(run_bytes(&world.work()));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the fan-in's build never finished");
+        let built = built.expect("the fan-in's build failed");
+        assert!(world.store.holds(&built.units[WIDE + 1].output));
+        most
+    });
+    let at_gate = plan
+        .at_gate
+        .lock()
+        .unwrap()
+        .expect("the slow unit never ran");
+    // the room, and an output written by each slot's unit while it waits for the room.
+    let bound = room + slots as u64 * MIB;
+    assert!(
+        at_gate <= bound,
+        "the run directories held {at_gate} bytes once every wide output was in the store, past \
+         the {bound} the room and the slots allow"
+    );
+    assert!(
+        sampled <= bound,
+        "the run directories held {sampled} bytes during the build, past the {bound} the room \
+         and the slots allow"
+    );
+}
+
+/// the plan of the test below: `a`, then `holder`, which holds the one slot and, from its warm
+/// hook, waits for `a`'s run directory to go, and `reader`, which reads `a`.
+struct SlotWait {
+    shells: Shells,
+    store: common::Store,
+    work: PathBuf,
+    /// set once the engine has made the reader's action, which it does before the reader waits
+    /// for a slot.
+    reader_made: std::sync::atomic::AtomicBool,
+    /// whether `a`'s run directory went while the reader waited, once the holder looked.
+    gone: std::sync::Mutex<Option<bool>>,
+}
+
+impl Plan for SlotWait {
+    fn units(&self) -> &[Unit] {
+        self.shells.units()
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        if unit == 2 {
+            self.reader_made
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.shells.action(unit, inputs)
+    }
+
+    fn warm(
+        &self,
+        unit: usize,
+        _: &[StorePath],
+        _: &Action,
+        _: &std::collections::BTreeMap<String, String>,
+        _: &dyn Fn(&StorePath) -> PathBuf,
+    ) -> Option<shikumi_engine::Warm> {
+        if unit == 1 {
+            let added = shikumi_testing::within(Duration::from_secs(60), || self.store.len() > 1);
+            assert!(added, "a's output never reached the store");
+            let gone = shikumi_testing::within(Duration::from_secs(10), || {
+                run_bytes(&self.work) == 0 && engine_entries(&self.work, STAGING).is_empty()
+            });
+            *self.gone.lock().unwrap() = Some(gone);
+        }
+        None
+    }
+}
+
+// a unit that's ready but waiting for a slot holds no lease: its inputs' run directories go once
+// the store has them, and it binds them from there when it runs. otherwise every ready unit
+// queued behind the slots keeps its inputs on disk, and a build with more ready readers than
+// slots keeps far more than its room. here the one slot goes to `a`, then to `holder`; `a`'s add
+// waits until the engine has made the reader, which then waits for the slot `holder` keeps until
+// `a`'s directory is gone.
+#[test]
+fn a_reader_waiting_for_a_slot_keeps_no_run_directory() {
+    let world = World::new();
+    let plan = Arc::new(SlotWait {
+        shells: world.shells(&[
+            ("a", &[], "echo a > $out"),
+            ("holder", &[], "echo holder > $out"),
+            ("reader", &[0], "{bb} cat {input} > $out"),
+        ]),
+        store: world.store.clone(),
+        work: world.work(),
+        reader_made: std::sync::atomic::AtomicBool::new(false),
+        gone: std::sync::Mutex::new(None),
+    });
+    let paused = world.store.pause(shikumi_transport::Operation::AddSources);
+    runtime().block_on(async {
+        let engine = world
+            .engine_with(NonZeroUsize::MIN, shikumi_engine::QUEUED)
+            .await;
+        let trace = Arc::new(Trace::start());
+        let build = engine.build(plan.clone(), &trace);
+        tokio::pin!(build);
+        let gated = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::select! {
+                ended = &mut build => panic!("the build ended early: {}", ended.is_ok()),
+                () = paused.entered.notified() => {}
+            }
+            while !plan.reader_made.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::select! {
+                    ended = &mut build => panic!("the build ended early: {}", ended.is_ok()),
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(gated.is_ok(), "a's add or the reader never came");
+        paused.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(120), &mut build)
+            .await
+            .expect("the build never finished")
+            .expect("the build failed");
+    });
+    let gone = plan.gone.lock().unwrap().expect("the holder never looked");
+    assert!(
+        gone,
+        "a's run directory stayed while its reader only waited for a slot"
+    );
+}
+
 // early cutoff: a changed unit whose bytes come out the same lands on the address it had, so its
 // dependent's action is the one already built, and the dependent is reused.
 #[test]
 fn a_changed_unit_with_the_same_bytes_stops_the_rebuild_there() {
     let world = World::new();
-    let first = Arc::new(Shells::new(&[
+    let first = Arc::new(world.shells(&[
         ("a", &[], "echo same > $out"),
         ("b", &[0], "{bb} cat {input} > $out; echo b >> $out"),
     ]));
-    let changed = Arc::new(Shells::new(&[
+    let changed = Arc::new(world.shells(&[
         (
             "a",
             &[],
@@ -502,12 +754,12 @@ fn a_confirmation_beside_a_build_shares_the_machine_s_cores_with_it() {
     confine_to_two_cores();
     let world = World::new();
     let marker = format!("shikumi-engine-shared-cores-{}", std::process::id());
-    let asserting = Shells::new(&[("asserted", &[], "echo asserted > $out")]);
+    let asserting = world.shells(&[("asserted", &[], "echo asserted > $out")]);
     let sleeping = format!(
         "{}={marker} {{bb}} sleep 1; echo $0 > $out",
         shikumi_testing::MARKER
     );
-    let beside = Arc::new(Shells::new(&[
+    let beside = Arc::new(world.shells(&[
         ("one", &[], &sleeping),
         ("two", &[], &sleeping),
         ("three", &[], &sleeping),
@@ -523,7 +775,8 @@ fn a_confirmation_beside_a_build_shares_the_machine_s_cores_with_it() {
             .units[0]
             .output
             .clone();
-        let action = Shells::new(&[("asserted", &[], "echo asserted > $out")])
+        let action = world
+            .shells(&[("asserted", &[], "echo asserted > $out")])
             .action(0, &[])
             .unwrap();
         let building = world.store.pause(shikumi_transport::Operation::Build);
@@ -558,27 +811,32 @@ fn a_confirmation_beside_a_build_shares_the_machine_s_cores_with_it() {
     assert!(most >= 1, "no program of the build was seen running");
 }
 
-/// a store path this test didn't declare, from the environment it runs in.
-fn undeclared_store_path() -> String {
-    std::env::var("PATH")
-        .unwrap()
-        .split(':')
-        .find(|entry| entry.starts_with("/nix/store/") && Path::new(entry).exists())
-        .expect("the test runs with a store path on its PATH")
-        .to_owned()
-}
-
 // the owned sandbox's invariant, through the engine: a unit that reads a store path it didn't
 // declare fails, since only its declared inputs' closure is there to read.
 #[test]
 fn a_unit_that_reads_an_undeclared_store_path_fails() {
     let world = World::new();
-    let undeclared = undeclared_store_path();
-    let plan = Arc::new(Shells::new(&[(
-        "reader",
-        &[],
-        &format!("{{bb}} ls {undeclared} > $out"),
-    )]));
+    // valid in the store and on its disk, as a toolchain the unit doesn't declare would be.
+    let dir = world.store.dir();
+    let undeclared = dir
+        .parse(&format!(
+            "{}/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-undeclared",
+            dir.as_str()
+        ))
+        .unwrap();
+    let nar = shikumi_derivation::NarNode::regular(false, b"undeclared\n".to_vec());
+    world.store.insert(
+        undeclared.clone(),
+        BTreeSet::new(),
+        nar.to_nar().unwrap().bytes,
+    );
+    let undeclared = dir.display(&undeclared);
+    assert!(
+        Path::new(&undeclared).exists(),
+        "the undeclared path isn't on disk"
+    );
+    let plan =
+        Arc::new(world.shells(&[("reader", &[], &format!("{{bb}} cat {undeclared} > $out"))]));
     runtime().block_on(async {
         let engine = world.engine().await;
         let error = engine
@@ -598,7 +856,7 @@ fn a_unit_that_reads_an_undeclared_store_path_fails() {
 fn dropping_a_build_leaves_no_process_and_no_hold() {
     let world = World::new();
     let marker = format!("shikumi-engine-drop-{}", std::process::id());
-    let plan = Arc::new(Shells::new(&[
+    let plan = Arc::new(world.shells(&[
         ("quick", &[], "echo quick > $out"),
         (
             "slow",
@@ -717,7 +975,7 @@ fn an_engine_that_cant_sandbox_says_why_and_falls_back() {
 #[test]
 fn a_unit_the_walk_made_is_not_made_again_when_it_starts() {
     let world = World::new();
-    let plan = Arc::new(Shells::new(&[
+    let plan = Arc::new(world.shells(&[
         ("a", &[], "echo a > $out"),
         ("b", &[], "echo b > $out"),
         ("c", &[0], "{bb} cat {input} > $out"),
@@ -734,14 +992,14 @@ fn a_unit_the_walk_made_is_not_made_again_when_it_starts() {
     });
 }
 
-// a build's disk doesn't keep every output it has made: once a's output is in the store and b,
-// its one reader, has started and ended, a's run directory goes while the build still runs. here c
-// never ends, so the build can't be what cleaned it.
+// a build's disk doesn't keep every output it has made: once a's output is in the store and no
+// running unit leases it, a's run directory goes while the build still runs. here c never ends, so
+// the build can't be what cleaned it.
 #[test]
 fn a_run_s_directory_goes_once_its_output_is_added_and_unbound() {
     let world = World::new();
     let marker = format!("shikumi-engine-staging-{}", std::process::id());
-    let plan = Arc::new(Shells::new(&[
+    let plan = Arc::new(world.shells(&[
         ("a", &[], "echo a > $out"),
         ("b", &[0], "{bb} cat {input} > $out"),
         (
@@ -785,21 +1043,22 @@ fn a_run_s_directory_goes_once_its_output_is_added_and_unbound() {
 }
 
 // two units of one build whose actions differ but whose outputs have the same name and bytes
-// share one address. the run that staged it second has its directory removed at once, and its
-// output, and the add of it, are the first run's directory's. that directory has to stay until
-// the output is in the store and the unit reading both has let it go: c can't start before both
-// are staged, so the second always finds the first's directory kept.
+// share one address. a run that stages it while the first's directory is kept has its own removed
+// at once, and its output, and the add of it, are the first run's directory's; one that stages it
+// once the store has it adds nothing, since the store already holds it. either way the bytes are
+// sent once, and c reads them from wherever they are when it starts.
 #[test]
-fn two_units_with_the_same_output_add_it_once_from_the_directory_kept() {
+fn two_units_with_the_same_output_send_it_to_the_store_once() {
     let world = World::new();
     let plan = Arc::new(
-        Shells::new(&[
-            ("a", &[], "echo same > $out"),
-            ("b", &[], "printf 'same\\n' > $out"),
-            ("c", &[0, 1], "{bb} cat {input} > $out; echo c >> $out"),
-        ])
-        .named(0, "same")
-        .named(1, "same"),
+        world
+            .shells(&[
+                ("a", &[], "echo same > $out"),
+                ("b", &[], "printf 'same\\n' > $out"),
+                ("c", &[0, 1], "{bb} cat {input} > $out; echo c >> $out"),
+            ])
+            .named(0, "same")
+            .named(1, "same"),
     );
     let work = world.work();
     runtime().block_on(async {
@@ -807,7 +1066,7 @@ fn two_units_with_the_same_output_add_it_once_from_the_directory_kept() {
         let built = engine
             .build(plan, &Arc::new(Trace::start()))
             .await
-            .expect("a build whose units share an output reads it while it's kept");
+            .expect("a build whose units share an output failed");
         let [a, b, c] = &built.units[..] else {
             panic!("three units were planned");
         };
@@ -845,8 +1104,8 @@ fn two_units_with_the_same_output_add_it_once_from_the_directory_kept() {
 
 /// a metadata unit writing its file, its codegen unit writing the same file, saying so, then
 /// running `tail` before its own file, and a unit reading the metadata.
-fn pair_plan(tail: &str) -> Shells {
-    Shells::new(&[
+fn pair_plan(world: &World, tail: &str) -> Shells {
+    world.shells(&[
         ("meta", &[], "{bb} mkdir $out; echo interface > $out/lib.rmeta"),
         (
             "code",
@@ -873,7 +1132,7 @@ fn compile_window(lines: &[Line], unit: &str) -> (u64, u64) {
 #[test]
 fn a_fused_pair_runs_one_process_and_releases_its_metadata_early() {
     let world = World::new();
-    let plan = Arc::new(pair_plan("{bb} sleep 2"));
+    let plan = Arc::new(pair_plan(&world, "{bb} sleep 2"));
     let (built, lines) = runtime().block_on(async {
         let engine = world.engine().await;
         let trace = Arc::new(Trace::start());
@@ -905,8 +1164,10 @@ fn a_fused_pair_runs_one_process_and_releases_its_metadata_early() {
         "the metadata's reader waited for the whole codegen process"
     );
 
-    let alone = World::new();
-    let unpaired = Arc::new(Shells::new(&[(
+    // the same store, so the output's address can only match, under a database of its own, so the
+    // metadata unit's action isn't found and runs.
+    let alone = World::over(world.store.clone());
+    let unpaired = Arc::new(alone.shells(&[(
         "meta",
         &[],
         "{bb} mkdir $out; echo interface > $out/lib.rmeta",
@@ -931,7 +1192,7 @@ fn a_fused_pair_runs_one_process_and_releases_its_metadata_early() {
 #[test]
 fn a_fused_pair_holds_one_slot_from_its_start_to_its_process_s_exit() {
     let world = World::new();
-    let plan = Arc::new(pair_plan("{bb} sleep 1"));
+    let plan = Arc::new(pair_plan(&world, "{bb} sleep 1"));
     let lines = runtime().block_on(async {
         let engine = world
             .engine_with(NonZeroUsize::new(1).unwrap(), shikumi_engine::QUEUED)
@@ -966,10 +1227,10 @@ fn a_fused_pair_holds_one_slot_from_its_start_to_its_process_s_exit() {
 fn dropping_a_build_after_its_metadata_is_released_stops_the_fused_process() {
     let world = World::new();
     let marker = format!("shikumi-engine-fused-drop-{}", std::process::id());
-    let plan = Arc::new(pair_plan(&format!(
-        "{}={marker} {{bb}} sleep 1000",
-        shikumi_testing::MARKER
-    )));
+    let plan = Arc::new(pair_plan(
+        &world,
+        &format!("{}={marker} {{bb}} sleep 1000", shikumi_testing::MARKER),
+    ));
     runtime().block_on(async {
         let engine = world
             .engine_with(NonZeroUsize::new(1).unwrap(), shikumi_engine::QUEUED)
@@ -995,7 +1256,7 @@ fn dropping_a_build_after_its_metadata_is_released_stops_the_fused_process() {
         }
         // the dropped build's tasks end when the runtime next runs them, which this build lets
         // it do; it needs the one slot, which the fused process held.
-        let again = Arc::new(Shells::new(&[("after", &[], "echo after > $out")]));
+        let again = Arc::new(world.shells(&[("after", &[], "echo after > $out")]));
         tokio::time::timeout(
             Duration::from_secs(60),
             engine.build(again, &Arc::new(Trace::start())),
@@ -1014,7 +1275,7 @@ fn dropping_a_build_after_its_metadata_is_released_stops_the_fused_process() {
 fn an_entry_whose_built_output_was_collected_gives_way_to_the_next_run() {
     let world = World::new();
     // a unit whose bytes differ on every run, as one that isn't reproducible gives.
-    let plan = Arc::new(Shells::new(&[("unit", &[], "echo $$ $RANDOM > $out")]));
+    let plan = Arc::new(world.shells(&[("unit", &[], "echo $$ $RANDOM > $out")]));
     runtime().block_on(async {
         let engine = world.engine().await;
         let first = engine
@@ -1049,7 +1310,7 @@ fn an_entry_whose_built_output_was_collected_gives_way_to_the_next_run() {
         let drv = plan
             .action(0, &[])
             .unwrap()
-            .derivation(&StoreDir::default())
+            .derivation(world.store.dir())
             .unwrap()
             .path()
             .clone();
@@ -1073,11 +1334,11 @@ fn an_entry_whose_built_output_was_collected_gives_way_to_the_next_run() {
 #[test]
 fn a_slot_s_view_goes_with_its_build_whatever_its_program_left() {
     let world = World::new();
-    let plan = Arc::new(Shells::new(&[(
+    let plan = Arc::new(world.shells(&[(
         "locker",
         &[],
-        "{bb} mkdir -p /nix/store/left/inside && {bb} touch /nix/store/left/inside/f \
-         && {bb} chmod 500 /nix/store/left/inside && echo out > $out",
+        "{bb} mkdir -p {store}/left/inside && {bb} touch {store}/left/inside/f \
+         && {bb} chmod 500 {store}/left/inside && echo out > $out",
     )]));
     let runtime = runtime();
     runtime.block_on(async {
@@ -1122,7 +1383,7 @@ fn an_ended_engine_s_leftovers_go_with_the_next_engine() {
     std::fs::File::create(lock(&ended_name)).unwrap();
     let holder = std::fs::File::create(lock("3-live")).unwrap();
     holder.lock_shared().unwrap();
-    let plan = Arc::new(Shells::new(&[("unit", &[], "echo built > $out")]));
+    let plan = Arc::new(world.shells(&[("unit", &[], "echo built > $out")]));
     runtime().block_on(async {
         world
             .engine()
@@ -1153,12 +1414,12 @@ fn an_ended_engine_s_leftovers_go_with_the_next_engine() {
 #[test]
 fn an_output_its_program_locked_is_taken_and_read() {
     let world = World::new();
-    let plan = Arc::new(Shells::new(&[
+    let plan = Arc::new(world.shells(&[
         (
             "locked",
             &[],
             "{bb} mkdir -p $out/d && echo inside > $out/d/f && {bb} chmod 0 $out/d/f && \
-             {bb} chmod 0 $out/d && {bb} chmod a-w $out && {bb} chmod 0 /nix/store",
+             {bb} chmod 0 $out/d && {bb} chmod a-w $out && {bb} chmod 0 {store}",
         ),
         ("reader", &[0], "{bb} cat {input}/d/f > $out"),
     ]));
@@ -1179,23 +1440,24 @@ fn a_released_link_doesnt_copy_a_host_file() {
     let secret = world.directory.path().join("secret");
     std::fs::write(&secret, "host secret\n").unwrap();
     let plan = Arc::new(
-        Shells::new(&[
-            (
-                "meta",
-                &[],
-                "{bb} mkdir $out; echo interface > $out/lib.rmeta",
-            ),
-            (
-                "code",
-                &[],
-                &format!(
-                    "{{bb}} mkdir $out; {{bb}} ln -s {} $out/lib.rmeta; echo '{RELEASED}'; \
-                     echo code > $out/lib.rlib",
-                    secret.display()
+        world
+            .shells(&[
+                (
+                    "meta",
+                    &[],
+                    "{bb} mkdir $out; echo interface > $out/lib.rmeta",
                 ),
-            ),
-        ])
-        .paired(0, 1),
+                (
+                    "code",
+                    &[],
+                    &format!(
+                        "{{bb}} mkdir $out; {{bb}} ln -s {} $out/lib.rmeta; echo '{RELEASED}'; \
+                     echo code > $out/lib.rlib",
+                        secret.display()
+                    ),
+                ),
+            ])
+            .paired(0, 1),
     );
     let built = runtime().block_on(async {
         world
@@ -1219,7 +1481,7 @@ fn an_output_that_s_a_link_shows_its_readers_no_host_file() {
     let host = world.directory.path().join("host");
     std::fs::create_dir(&host).unwrap();
     std::fs::write(host.join("secret"), "host secret\n").unwrap();
-    let plan = Arc::new(Shells::new(&[
+    let plan = Arc::new(world.shells(&[
         (
             "linker",
             &[],
@@ -1265,7 +1527,7 @@ fn an_output_that_s_a_link_shows_its_readers_no_host_file() {
 #[test]
 fn an_engine_that_ends_cleanly_leaves_nothing_behind() {
     let world = World::new();
-    let plan = Arc::new(Shells::new(&[("unit", &[], "echo built > $out")]));
+    let plan = Arc::new(world.shells(&[("unit", &[], "echo built > $out")]));
     let runtime = runtime();
     runtime.block_on(async {
         let engine = world.engine().await;
@@ -1302,7 +1564,7 @@ fn an_engine_that_ends_cleanly_leaves_nothing_behind() {
 fn two_engines_with_one_pid_build_side_by_side() {
     let world = World::new();
     let plan = || {
-        Arc::new(Shells::new(&[
+        Arc::new(world.shells(&[
             ("first", &[], "{bb} sleep 1; echo first > $out"),
             ("second", &[0], "echo second > $out"),
         ]))

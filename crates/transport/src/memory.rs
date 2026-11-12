@@ -5,9 +5,14 @@
 //! registering each output it's asked for, with the derivation's path as its only content, so a
 //! test can drive one derivation per unit without a sandbox. it's behind the `memory` feature,
 //! which only tests turn on.
+//!
+//! one made [`MemoryStore::on_disk`] also keeps every path it holds in a store directory of its
+//! own, as a daemon's store has it there, so a test reads or binds a valid path where production
+//! would. what it holds and what's on disk change together under one lock, so a path collected or
+//! removed is gone from both, and the directory goes with the store.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,6 +45,24 @@ pub struct MemoryStore {
     told: Mutex<BTreeSet<Option<Told>>>,
     /// set by [`MemoryStore::elsewhere`].
     elsewhere: AtomicBool,
+    /// where every path it holds is on disk too, when it was made with one.
+    disk: Option<Disk>,
+}
+
+/// a store directory of a [`MemoryStore`]'s own, inside a temporary directory, removed with it.
+#[derive(Debug)]
+struct Disk {
+    /// the store directory, `store` inside `_root`.
+    dir: PathBuf,
+    _root: tempfile::TempDir,
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        // a store path's directories are read-only, as a daemon leaves them, which the temporary
+        // directory's own removal can't empty; it removes only what's left once this has gone.
+        let _ = shikumi_tree::remove_tree(&self.dir);
+    }
 }
 
 /// an operation a test can count, slow down or stop part way, so it can force the interleaving it
@@ -92,6 +115,79 @@ impl Drop for Held {
 }
 
 impl MemoryStore {
+    /// a store that keeps every path it holds on disk too, in a store directory of its own, which
+    /// [`MemoryStore::dir`] names.
+    pub fn on_disk() -> std::io::Result<Self> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("store");
+        std::fs::create_dir(&dir)?;
+        let named = dir
+            .to_str()
+            .and_then(|dir| StoreDir::new(dir).ok())
+            .ok_or_else(|| {
+                std::io::Error::other(format!("{} can't be a store directory", dir.display()))
+            })?;
+        Ok(Self {
+            dir: named,
+            disk: Some(Disk { dir, _root: root }),
+            ..Self::default()
+        })
+    }
+
+    /// the store directory its paths are named under.
+    pub fn dir(&self) -> &StoreDir {
+        &self.dir
+    }
+
+    /// inserts the tree at `host`, a path of another store such as the host's, under its own name
+    /// in this one, with its bytes and no references, and returns its path here: how a test gives
+    /// its store a program whose closure is itself, such as a static busybox.
+    pub fn insert_copy(&self, host: &Path) -> StorePath {
+        let name = host
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_else(|| panic!("{} names no store path", host.display()));
+        let path = self
+            .dir
+            .parse(&format!("{}/{name}", self.dir.as_str()))
+            .unwrap_or_else(|error| panic!("{} isn't a store path: {error}", host.display()));
+        let nar = shikumi_derivation::dump(host)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", host.display()));
+        self.insert(path.clone(), BTreeSet::new(), nar);
+        path
+    }
+
+    /// puts `path`'s bytes where its name says, replacing what was there, read-only as a daemon's
+    /// store leaves a path, when the store is on disk; the caller holds the paths' lock, so the
+    /// disk changes with what's held.
+    fn write(&self, path: &StorePath, nar: &[u8]) {
+        let Some(disk) = &self.disk else {
+            return;
+        };
+        let at = disk.dir.join(path.base_name());
+        shikumi_tree::remove_tree(&at)
+            .and_then(|()| shikumi_derivation::restore(&mut &nar[..], &at))
+            .and_then(|()| match std::fs::symlink_metadata(&at) {
+                Ok(metadata) if metadata.is_dir() => shikumi_tree::canonical_within(&at),
+                Ok(_) => Ok(()),
+                Err(error) => Err(error),
+            })
+            .and_then(|()| shikumi_tree::canonical(&at))
+            .unwrap_or_else(|error| {
+                panic!("a store on disk writes its path {}: {error}", at.display())
+            });
+    }
+
+    /// removes `path` from disk, when the store is on disk.
+    fn erase(&self, path: &StorePath) {
+        if let Some(disk) = &self.disk {
+            let at = disk.dir.join(path.base_name());
+            shikumi_tree::remove_tree(&at).unwrap_or_else(|error| {
+                panic!("a store on disk removes its path {}: {error}", at.display())
+            });
+        }
+    }
+
     pub fn insert(&self, path: StorePath, references: BTreeSet<StorePath>, nar: Vec<u8>) {
         self.insert_built(path, references, None, nar);
     }
@@ -111,31 +207,36 @@ impl MemoryStore {
             references,
             deriver,
         };
-        self.paths
+        let mut paths = self
+            .paths
             .lock()
-            .expect("the store's lock is never poisoned")
-            .insert(path, (info, nar));
+            .expect("the store's lock is never poisoned");
+        self.write(&path, &nar);
+        paths.insert(path, (info, nar));
     }
 
     /// replaces a path's bytes and leaves what the store recorded for it, as a file changed in a
     /// real store's directory would: a reader held to the recorded hash refuses them.
     pub fn tamper(&self, path: &StorePath, nar: Vec<u8>) {
-        if let Some((_, held)) = self
+        let mut paths = self
             .paths
             .lock()
-            .expect("the store's lock is never poisoned")
-            .get_mut(path)
-        {
+            .expect("the store's lock is never poisoned");
+        if let Some((_, held)) = paths.get_mut(path) {
+            self.write(path, &nar);
             *held = nar;
         }
     }
 
     /// drops a path as something other than a collection would, such as another user's.
     pub fn remove(&self, path: &StorePath) {
-        self.paths
+        let mut paths = self
+            .paths
             .lock()
-            .expect("the store's lock is never poisoned")
-            .remove(path);
+            .expect("the store's lock is never poisoned");
+        if paths.remove(path).is_some() {
+            self.erase(path);
+        }
     }
 
     /// makes the next validity query or hold collect garbage right after it answers, as another
@@ -333,6 +434,9 @@ impl MemoryStore {
             .cloned()
             .collect();
         paths.retain(|path, _| live.contains(path));
+        for path in &dead {
+            self.erase(path);
+        }
         dead
     }
 }
@@ -355,11 +459,12 @@ impl StoreTransport for MemoryStore {
         self.called(Operation::AddDerivations).await;
         let mut added = Vec::with_capacity(derivations.len());
         for drv in derivations {
-            self.insert(
-                drv.path().clone(),
-                drv.references(),
-                drv.aterm().as_bytes().to_vec(),
-            );
+            // a `.drv` is a regular file holding its ATerm, and its NAR is that file's.
+            let nar = NarNode::regular(false, drv.aterm().as_bytes().to_vec())
+                .to_nar()
+                .expect("a regular file serializes")
+                .bytes;
+            self.insert(drv.path().clone(), drv.references(), nar);
             self.derivations
                 .lock()
                 .expect("the store's lock is never poisoned")
@@ -552,5 +657,72 @@ impl StoreTransport for MemoryStore {
             .expect("the store's lock is never poisoned")
             .extend(links);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    /// every entry below `root`, by its path from there, with its type, mode and mtime, a link's
+    /// own included.
+    fn listing(root: &Path) -> Vec<(PathBuf, u32, i64)> {
+        let mut found = Vec::new();
+        let mut walking = vec![root.to_owned()];
+        while let Some(at) = walking.pop() {
+            let metadata = std::fs::symlink_metadata(&at).unwrap();
+            found.push((
+                at.strip_prefix(root).unwrap().to_owned(),
+                metadata.mode(),
+                metadata.mtime(),
+            ));
+            if metadata.is_dir() {
+                walking.extend(std::fs::read_dir(&at).unwrap().map(|e| e.unwrap().path()));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    // a path a store on disk holds is laid out as the daemon's store lays out the same NAR, with
+    // its modes and times, since a test binds it where production binds the daemon's; a path
+    // collected or removed goes from the disk with it, and the directory goes with the store.
+    #[test]
+    fn a_store_on_disk_holds_each_path_as_a_daemon_s_store_does() {
+        let host = shikumi_testing::busybox_package();
+        let store = MemoryStore::on_disk().unwrap();
+        let dir = store.dir().clone();
+        let path = store.insert_copy(&host);
+        let on_disk = PathBuf::from(dir.display(&path));
+        assert_eq!(listing(&on_disk), listing(&host));
+        let other = dir
+            .parse(&format!(
+                "{}/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-other",
+                dir.as_str()
+            ))
+            .unwrap();
+        let file = NarNode::regular(false, b"x".to_vec())
+            .to_nar()
+            .unwrap()
+            .bytes;
+        store.insert(other.clone(), BTreeSet::new(), file);
+        assert!(Path::new(&dir.display(&other)).exists());
+        store.remove(&other);
+        assert!(
+            !Path::new(&dir.display(&other)).exists(),
+            "a removed path stayed"
+        );
+        let collected = store.collect_garbage();
+        assert!(collected.contains(&path));
+        assert!(!on_disk.exists(), "a collected path stayed on disk");
+        store.insert(
+            other,
+            BTreeSet::new(),
+            shikumi_derivation::dump(&host).unwrap(),
+        );
+        let root = PathBuf::from(dir.as_str());
+        drop(store);
+        assert!(!root.exists(), "the store's directory outlived it");
     }
 }

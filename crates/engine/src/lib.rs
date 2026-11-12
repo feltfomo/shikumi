@@ -69,8 +69,8 @@ pub struct Config {
     /// a unit whose output doesn't fit waits, holding its slot, until the store has taken earlier
     /// ones, so a slow store slows the build rather than piling up outputs it hasn't taken; an
     /// output waits on disk, never in memory. it bounds the outputs not yet in the store, beside
-    /// the one each waiting unit has written, not the run directories kept after their outputs are
-    /// in the store for readers that haven't started. [`QUEUED`] suits a build.
+    /// the one each waiting unit has written; what that makes of the build's run directories is
+    /// in docs/explanation/architecture.md, under Execution. [`QUEUED`] suits a build.
     pub queued: NonZeroUsize,
     /// what the client's Nix configuration says, which every derivation build tells the daemon
     /// beside its cores.

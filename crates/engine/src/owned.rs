@@ -12,9 +12,10 @@
 //! else before its next run.
 //!
 //! until the build's adder has added an output, a dependent binds it from the directory it was
-//! written in, at the content-addressed path it's being added under. [`Staging`] owns those
-//! directories. when a view and a run directory go is in docs/explanation/architecture.md, under
-//! Execution.
+//! written in, at the content-addressed path it's being added under; once the store has it, a
+//! dependent that starts binds it from the store. [`Staging`] owns those directories. when a view
+//! and a run directory go, and what bounds the run directories' bytes, is in
+//! docs/explanation/architecture.md, under Execution.
 //!
 //! it also runs a fused pair's codegen unit with a [`Release`], and keeps the engine's jobserver.
 
@@ -64,8 +65,6 @@ pub(crate) struct Running<'a> {
     pub(crate) unit: &'a UnitName,
     pub(crate) action: &'a Action,
     pub(crate) drv: &'a StoreDerivation,
-    /// how many units read its output directly.
-    pub(crate) dependents: usize,
     /// the warm directory the program keeps, bound at its fixed path, if it keeps one.
     pub(crate) warm: Option<&'a WarmDir>,
     /// the program's output path, the derivation's own.
@@ -224,10 +223,10 @@ impl Slots {
 }
 
 /// the run directories of one build's owned units, and the outputs in them that dependents bind.
-/// a directory goes once its output is in the store, every unit that reads it directly has
-/// started, and no unit binds it any more, or at once when its unit fails; whatever's left when
-/// the build is dropped goes with it. a unit leases its inputs as it starts, so one never finds
-/// an input's directory gone and has to bind the output from the store instead.
+/// a directory goes once its output is in the store and no unit holding a slot leases it, or at
+/// once when its unit fails; whatever's left when the build is dropped goes with it. a unit leases
+/// the inputs still staged once it holds its slot, and binds the rest from the store, so a
+/// directory is never kept for a reader that hasn't got one.
 #[derive(Debug, Default)]
 pub(crate) struct Staging {
     state: Mutex<StagingState>,
@@ -247,18 +246,17 @@ struct StagingState {
 #[derive(Debug)]
 struct Run {
     dir: PathBuf,
-    /// the output inside it, once the program wrote one.
-    output: Option<PathBuf>,
+    /// the output staged from it and where it is inside `dir`, once the program wrote one and it
+    /// was addressed; [`StagingState::outputs`] names this run for that path for as long.
+    staged: Option<(StorePath, PathBuf)>,
     /// units binding the output now.
     leases: usize,
-    /// units reading the output directly that haven't started yet.
-    waiting: usize,
     added: bool,
 }
 
 impl Run {
     fn needed(&self) -> bool {
-        !self.added || self.leases > 0 || self.waiting > 0
+        !self.added || self.leases > 0
     }
 }
 
@@ -281,6 +279,23 @@ pub(crate) struct Lease {
     runs: Vec<u64>,
 }
 
+/// where outputs' bytes are on disk: a staged output's in its run directory, every other's in the
+/// store.
+#[derive(Debug)]
+pub(crate) struct OnDisk {
+    staged: HashMap<StorePath, PathBuf>,
+    dir: StoreDir,
+}
+
+impl OnDisk {
+    pub(crate) fn of(&self, path: &StorePath) -> PathBuf {
+        self.staged
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from(self.dir.display(path)))
+    }
+}
+
 impl Staging {
     /// the run directories of a build on `owned`, or of one that runs nothing in the owned sandbox.
     pub(crate) fn new(owned: Option<&Owned>) -> Self {
@@ -299,68 +314,63 @@ impl Staging {
             number,
             Run {
                 dir,
-                output: None,
+                staged: None,
                 leases: 0,
-                waiting: 0,
                 added: false,
             },
         );
     }
 
-    /// a unit starting with `inputs`: it leases those that are staged until it ends, and no
-    /// longer counts as waiting for them.
-    pub(crate) fn start(&self, inputs: &[StorePath]) -> Lease {
-        let mut state = self.lock();
-        let StagingState { runs, outputs } = &mut *state;
-        let mut lease = Lease::default();
-        for input in inputs {
-            if let Some(&number) = outputs.get(input) {
-                let run = runs
-                    .get_mut(&number)
-                    .expect("a staged output's run is kept");
-                // a reader that wasn't counted is one whose input was reused, with the same bytes
-                // as this staged output; the store has those already.
-                run.waiting = run.waiting.saturating_sub(1);
-                run.leases += 1;
-                lease.runs.push(number);
-            }
-        }
-        lease
-    }
-
-    /// where each of `paths` that's staged is on disk now. a unit's inputs are held by its own
-    /// lease while it runs, so their directories stay while it reads them.
-    pub(crate) fn located(&self, paths: &[StorePath]) -> HashMap<StorePath, PathBuf> {
+    /// where each of `paths` is on disk now, in the store `dir` unless it's staged. a unit's
+    /// inputs are held by its own lease while it runs, so their directories stay while it reads
+    /// them.
+    pub(crate) fn located<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a StorePath>,
+        dir: &StoreDir,
+    ) -> OnDisk {
         let state = self.lock();
-        paths
-            .iter()
-            .filter_map(|path| {
-                let run = state.runs.get(state.outputs.get(path)?)?;
-                Some((path.clone(), run.output.clone()?))
-            })
-            .collect()
+        let staged = paths
+            .into_iter()
+            .filter_map(|path| Some((path.clone(), state.staged_at(path)?.1.clone())))
+            .collect();
+        OnDisk {
+            staged,
+            dir: dir.clone(),
+        }
     }
 
-    /// leases whichever of `paths` are staged, returning where each is.
-    fn lease(&self, paths: &BTreeSet<StorePath>) -> (HashMap<StorePath, PathBuf>, Lease) {
+    /// leases whichever of `paths` are staged until the lease is given back, and says where each
+    /// of them is: a unit that holds its slot leases its inputs, and its run the closure it binds.
+    /// what isn't staged is read from the store.
+    pub(crate) fn lease<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a StorePath>,
+        dir: &StoreDir,
+    ) -> (OnDisk, Lease) {
         let mut state = self.lock();
-        let StagingState { runs, outputs } = &mut *state;
-        let mut sources = HashMap::new();
+        let mut staged = HashMap::new();
         let mut lease = Lease::default();
         for path in paths {
-            let Some(&number) = outputs.get(path) else {
+            let Some((number, output)) = state
+                .staged_at(path)
+                .map(|(number, output)| (number, output.clone()))
+            else {
                 continue;
             };
-            let run = runs
+            state
+                .runs
                 .get_mut(&number)
-                .expect("a staged output's run is kept");
-            if let Some(output) = &run.output {
-                run.leases += 1;
-                lease.runs.push(number);
-                sources.insert(path.clone(), output.clone());
-            }
+                .expect("a staged output's run is kept")
+                .leases += 1;
+            lease.runs.push(number);
+            staged.insert(path.clone(), output);
         }
-        (sources, lease)
+        let on_disk = OnDisk {
+            staged,
+            dir: dir.clone(),
+        };
+        (on_disk, lease)
     }
 
     /// gives a lease back, and returns the directories nothing needs any more.
@@ -377,21 +387,13 @@ impl Staging {
         retired
     }
 
-    /// stages a run's output for its `dependents`, the units that read it directly, to bind. an
-    /// output another run of the build already staged has the same bytes, so dependents bind that
-    /// one, and this run's directory is returned to be removed, with where the kept output is.
-    fn stage(&self, number: u64, path: StorePath, output: PathBuf, dependents: usize) -> Stage {
+    /// stages a run's output for the units that read it to bind until the store has it. an output
+    /// another run of the build already staged has the same bytes, so dependents bind that one,
+    /// and this run's directory is returned to be removed, with where the kept output is.
+    fn stage(&self, number: u64, path: StorePath, output: PathBuf) -> Stage {
         let mut state = self.lock();
-        if let Some(&staged) = state.outputs.get(&path) {
-            let run = state
-                .runs
-                .get_mut(&staged)
-                .expect("a staged output's run is kept");
-            run.waiting += dependents;
-            let kept = run
-                .output
-                .clone()
-                .expect("a staged output's run has its output");
+        if let Some((_, kept)) = state.staged_at(&path) {
+            let kept = kept.clone();
             return Stage::Same {
                 kept,
                 retired: state.retire(number),
@@ -401,8 +403,7 @@ impl Staging {
             .runs
             .get_mut(&number)
             .expect("a run is begun before it's staged");
-        run.output = Some(output);
-        run.waiting = dependents;
+        run.staged = Some((path.clone(), output));
         state.outputs.insert(path, number);
         Stage::New
     }
@@ -434,9 +435,18 @@ impl Staging {
 }
 
 impl StagingState {
+    /// the run `path` is staged from, and where its output is.
+    fn staged_at(&self, path: &StorePath) -> Option<(u64, &PathBuf)> {
+        let number = *self.outputs.get(path)?;
+        let (_, output) = self.runs.get(&number)?.staged.as_ref()?;
+        Some((number, output))
+    }
+
     fn retire(&mut self, number: u64) -> Option<PathBuf> {
         let run = self.runs.remove(&number)?;
-        self.outputs.retain(|_, staged| *staged != number);
+        if let Some((path, _)) = run.staged {
+            self.outputs.remove(&path);
+        }
         Some(run.dir)
     }
 }
@@ -547,7 +557,6 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             unit,
             action,
             drv,
-            dependents,
             warm,
             out,
             env,
@@ -578,20 +587,17 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 return Err(error);
             }
         };
-        let (sources, lease) = staging.lease(&closure);
+        let (sources, lease) = staging.lease(closure.iter(), dir);
         let mut binds = Vec::with_capacity(closure.len() + owned.devices.len() + 1);
         binds.push(Bind {
             source: lent.view.clone(),
             target: PathBuf::from(dir.as_str()),
             writable: true,
         });
-        binds.extend(closure.iter().map(|input| {
-            let at = PathBuf::from(dir.display(input));
-            Bind {
-                source: sources.get(input).cloned().unwrap_or_else(|| at.clone()),
-                target: at,
-                writable: false,
-            }
+        binds.extend(closure.iter().map(|input| Bind {
+            source: sources.of(input),
+            target: PathBuf::from(dir.display(input)),
+            writable: false,
         }));
         binds.extend(owned.devices.iter().cloned());
         binds.push(Bind {
@@ -729,7 +735,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             Err(error) => Err(error),
         };
         match staged {
-            Ok(staged) => Ok(stage(staging, number, staged, dependents).await),
+            Ok(staged) => Ok(stage(staging, number, staged).await),
             Err(error) => {
                 retire(staging.abandon(number)).await;
                 Err(error)
@@ -761,11 +767,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         trace: &Trace,
     ) -> Result<Staged, EngineError> {
         let Running {
-            unit,
-            action,
-            drv,
-            dependents,
-            ..
+            unit, action, drv, ..
         } = running;
         let path = drv
             .output(OUTPUT)
@@ -787,7 +789,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 .await
         };
         match adopted.await {
-            Ok(staged) => Ok(stage(staging, number, staged, dependents).await),
+            Ok(staged) => Ok(stage(staging, number, staged).await),
             Err(error) => {
                 retire(staging.abandon(number)).await;
                 Err(error)
@@ -970,13 +972,11 @@ fn address(
     })
 }
 
-/// stages a run's addressed output for its `dependents`. an output another run already staged has
-/// the same bytes, so this run's directory goes, and the adder reads the bytes from the one kept.
-async fn stage(staging: &Staging, number: u64, mut staged: Staged, dependents: usize) -> Staged {
+/// stages a run's addressed output. an output another run already staged has the same bytes, so
+/// this run's directory goes, and the adder reads the bytes from the one kept.
+async fn stage(staging: &Staging, number: u64, mut staged: Staged) -> Staged {
     let path = staged.address.path().clone();
-    if let Stage::Same { kept, retired } =
-        staging.stage(number, path, staged.written.clone(), dependents)
-    {
+    if let Stage::Same { kept, retired } = staging.stage(number, path, staged.written.clone()) {
         staged.written = kept;
         retire(retired.into_iter().collect()).await;
     }
@@ -991,30 +991,36 @@ mod tests {
         StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).unwrap()
     }
 
-    // the adder can add an output before the unit that reads it has started. the output's
-    // directory has to stay until that unit has started and let it go: gone earlier, the reader
-    // would bind the output from the store, which a store held only in memory doesn't have on disk.
+    // an output's directory is kept for the units running with it, never for a reader that hasn't
+    // started: one that starts after the store has the output binds it from there. a leased
+    // output added meanwhile stays until the last lease on it is given back.
     #[test]
-    fn an_output_added_before_its_reader_starts_stays_until_the_reader_is_done() {
+    fn an_added_output_stays_only_while_a_running_unit_leases_it() {
         let staging = Staging::default();
         let (a, b) = (path("a"), path("b"));
         staging.begin(0, PathBuf::from("/run/0"));
         staging.begin(1, PathBuf::from("/run/1"));
         assert_eq!(
-            staging.stage(0, a.clone(), PathBuf::from("/run/0/a"), 1),
+            staging.stage(0, a.clone(), PathBuf::from("/run/0/a")),
             Stage::New
         );
         assert_eq!(
-            staging.stage(1, b.clone(), PathBuf::from("/run/1/b"), 0),
+            staging.stage(1, b.clone(), PathBuf::from("/run/1/b")),
             Stage::New
         );
-        // b has no reader, so it goes once it's added; a's reader hasn't started.
+        let dir = StoreDir::default();
+        let (_, reading) = staging.lease([&a], &dir);
+        let (sources, lease) = staging.lease([&a], &dir);
+        assert_eq!(sources.of(&a), PathBuf::from("/run/0/a"));
+        // b's readers haven't started, so it goes once it's added; a's reader is running.
         assert_eq!(staging.added([&a, &b]), vec![PathBuf::from("/run/1")]);
-        let reading = staging.start(std::slice::from_ref(&a));
-        let (sources, lease) = staging.lease(&BTreeSet::from([a.clone()]));
-        assert_eq!(sources.get(&a), Some(&PathBuf::from("/run/0/a")));
         assert!(staging.release(lease).is_empty());
         assert_eq!(staging.release(reading), vec![PathBuf::from("/run/0")]);
+        // a reader that starts now finds nothing staged, and binds both from the store.
+        let (located, later) = staging.lease([&a, &b], &dir);
+        assert_eq!(located.of(&a), PathBuf::from(dir.display(&a)));
+        assert!(later.runs.is_empty());
+        assert!(staging.release(later).is_empty());
     }
 
     /// what [`survivor_probe`] does, when the test below runs this test binary as a slot's program:

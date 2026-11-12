@@ -893,6 +893,7 @@ dependencies = [
  "shikumi-derivation",
  "shikumi-parallel",
  "shikumi-testing",
+ "shikumi-tree",
  "tempfile",
  "tokio",
 ]

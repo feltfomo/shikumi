@@ -15,12 +15,14 @@ sha2.workspace = true
 shikumi-contract.workspace = true
 shikumi-derivation.workspace = true
 shikumi-parallel.workspace = true
+shikumi-tree = { workspace = true, optional = true }
 tempfile.workspace = true
 tokio.workspace = true
 
 [features]
-# an in-memory store with roots and a collector, for other crates' tests.
-memory = ["tokio/time"]
+# an in-memory store with roots and a collector, for other crates' tests, which can keep its paths
+# in a store directory on disk too.
+memory = ["tokio/time", "dep:shikumi-tree"]
 # the requests the conformance harness sends to record each daemon's trust answers.
 trust-probes = []
 

@@ -885,13 +885,22 @@ the store or the database's commit. An output is hashed and scanned for referenc
 from its run directory through a buffer, and streamed from there again to the store, so no output is
 ever whole in memory. Every build can record a [trace](#contracts) of where its time went.
 
-A run's directory goes once its output is in the store and every unit that reads it directly has
-started and let it go. The build's room for waiting outputs bounds the outputs not yet in the store,
-beside one written output per slot whose unit waits for room. It doesn't bound the directories kept
-after their outputs are in the store for readers that haven't started, so a wide fan-in keeps one
-for every output whose readers it hasn't finished. Each path's references are asked of the store
-once, by whichever unit needs them first, and kept; a unit's closure is walked over them from its
-inputs when it starts, with units walking side by side.
+A run's directory goes once its output is in the store, unless a unit holding a slot leases it. A
+unit leases its inputs still staged only once it holds its slot, and binds the rest from the store,
+as it does any input another build made; a unit that's ready but waiting for a slot leases
+nothing. The room is given back only once the directories it covered have gone. So a build's run
+directories hold, at any moment:
+
+- the outputs waiting for the store, within the build's room for waiting outputs;
+- one written output per slot whose unit waits for room;
+- the outputs the store has taken that a unit holding a slot leased while they waited. Each was
+  among the first two when its unit took its slot, and goes when the last unit leasing it ends, so
+  this is never more than the inputs of the units holding slots.
+
+However many readers an output has, and however long they wait to start, its directory doesn't
+wait for them. Each path's references are asked of the store once, by whichever unit needs them
+first, and kept; a unit's closure is walked over them from its inputs when it starts, with units
+walking side by side.
 
 Each engine's run directories, slot views and jobservers are in a directory of its own in the work
 directory, named for that engine alone, since a pid is reused and repeats across PID namespaces. A
