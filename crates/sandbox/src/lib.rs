@@ -9,15 +9,19 @@
 //! so there [`Sandbox::probe`] says it's unavailable and every unit runs as a derivation. what a
 //! run sees and what outlives it are in docs/explanation/architecture.md, under Execution.
 
+mod after_drop;
 mod cause;
 #[cfg(target_os = "linux")]
 mod linux;
+mod tree;
 
 use std::ffi::OsString;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+pub use after_drop::after_drop;
 pub use cause::{Cause, Setting, Setup};
+pub use tree::{copy_out, remove_tree, take_out};
 
 /// a host path the program sees at `target`, an absolute path inside the sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,26 +200,8 @@ impl Sandbox {
     }
 }
 
-/// removes the tree at `path` that a program left, or a run's directory holding one: the
-/// directories it made unreadable or unwritable included, without following a symlink out of it.
-/// whatever owns such a tree removes it with this, so what a program can do to a directory is
-/// undone the same way everywhere.
-pub fn remove_tree(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.is_dir() {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-        for entry in std::fs::read_dir(path)? {
-            remove_tree(&entry?.path())?;
-        }
-        std::fs::remove_dir(path)
-    } else {
-        std::fs::remove_file(path)
-    }
-}
-
 /// a build slot's sandbox; see [`Sandbox::slot`]. dropping it ends its namespaces and every process
-/// in them.
+/// in them, which the kernel finishes after the drop; [`Slot::end`] waits for it.
 #[derive(Debug)]
 pub struct Slot {
     #[cfg(target_os = "linux")]
@@ -239,5 +225,13 @@ impl Slot {
             let _ = (spec, watch);
             Err(SandboxError::Setup(Cause::Platform))
         }
+    }
+
+    /// ends the slot as dropping it does, and waits until every process its runs started is gone,
+    /// so whatever they could write can then be removed. it blocks, so async code calls it off the
+    /// runtime's workers.
+    pub fn end(self) {
+        #[cfg(target_os = "linux")]
+        self.inner.end();
     }
 }

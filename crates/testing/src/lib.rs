@@ -1,6 +1,7 @@
 //! what Shikumi's tests share, and only its tests: the static program that sandboxed units run, a
-//! runtime to drive async code with, a way to tell that every process a test started is gone, the
-//! process's peak memory, and a file's mtime set by hand.
+//! runtime to drive async code with, a way to tell that every process a test started is gone,
+//! bounded waits, a test binary run again as one of its own ignored tests, the process's peak
+//! memory, and a file's mtime set by hand.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -62,18 +63,95 @@ fn carries(environ: &[u8], marker: &str) -> bool {
         .any(|candidate| candidate == entry.as_bytes())
 }
 
+/// how often a bounded wait looks again.
+const POLL: Duration = Duration::from_millis(20);
+
+/// whether `done` holds within `limit`, looked at every 20 ms.
+pub fn within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let tries = limit.as_millis() / POLL.as_millis();
+    (0..tries.max(1)).any(|_| {
+        std::thread::sleep(POLL);
+        done()
+    })
+}
+
+/// drives `run` until `done` holds, looking every 20 ms, and fails if `run` ends first: a test
+/// that acts on a run while it's under way waits for it this way.
+pub async fn while_running<F>(mut run: std::pin::Pin<&mut F>, mut done: impl FnMut() -> bool)
+where
+    F: std::future::Future,
+    F::Output: std::fmt::Debug,
+{
+    while !done() {
+        tokio::select! {
+            ended = &mut run => panic!("the run ended before the test could act on it: {ended:?}"),
+            () = tokio::time::sleep(POLL) => {}
+        }
+    }
+}
+
 /// waits up to ten seconds for every process carrying `marker` to be gone, and fails naming the
 /// ones that outlived what should have ended them.
 pub fn assert_all_gone(marker: &str) {
-    let gone = (0..500).any(|_| {
-        std::thread::sleep(Duration::from_millis(20));
-        running(marker).is_empty()
-    });
+    let gone = within(Duration::from_secs(10), || running(marker).is_empty());
     assert!(
         gone,
         "processes outlived their owner: {:?}",
         running(marker)
     );
+}
+
+/// whether a process carrying `marker` is still there after `limit`, as one that outlives what
+/// should have ended it is; any still there are killed, and must then go.
+pub fn outlived(marker: &str, limit: Duration) -> bool {
+    let gone = within(limit, || running(marker).is_empty());
+    for pid in running(marker) {
+        // SAFETY: kill takes plain values; the pid carries the test's own marker.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+    assert_all_gone(marker);
+    !gone
+}
+
+/// the arguments that make a libtest binary run only its ignored test `name`, alone on one thread
+/// and printing what it prints: how a test runs part of itself in a process of its own, or as a
+/// sandboxed program.
+pub fn only_ignored(name: &str) -> [&str; 5] {
+    [
+        "--exact",
+        name,
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ]
+}
+
+/// this test binary, set to run only its ignored test `name`.
+pub fn rerun(name: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(
+        std::env::current_exe().expect("a test binary knows where it is"),
+    );
+    command.args(only_ignored(name));
+    command
+}
+
+/// set in a test binary's environment once it has execed itself; see [`exec_again`].
+const EXECED: &str = "SHIKUMI_TEST_EXECED_AGAIN";
+
+/// execs `exe`, this test binary, again with the arguments it was run with, once, and returns in
+/// the process that did. a death signal belongs to the thread a program was execed as, and libtest
+/// runs a test on another of its threads, so a test that has to be the thread its process runs as,
+/// such as a probe that clears a death signal, execs itself from there.
+pub fn exec_again(exe: &std::ffi::OsStr) {
+    if std::env::var_os(EXECED).is_some() {
+        return;
+    }
+    let error = std::os::unix::process::CommandExt::exec(
+        std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .env(EXECED, "1"),
+    );
+    panic!("the test binary couldn't exec itself again: {error}");
 }
 
 /// the most memory this process has held at once, in bytes. it says something about one test only

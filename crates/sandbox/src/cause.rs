@@ -40,7 +40,7 @@ macro_rules! setup {
 }
 
 setup! {
-    /// creating the slot's user and mount namespaces.
+    /// creating the slot's user, PID and mount namespaces.
     Unshare => "creating its namespaces",
     /// creating a run's own user, PID, network, IPC and UTS namespaces, nested in the slot's.
     RunNamespaces => "creating a run's namespaces",
@@ -64,14 +64,16 @@ setup! {
     Remount => "making an input read-only",
     /// taking down a bind the slot's previous run had and this one doesn't.
     Unmount => "taking down an input the run no longer has",
+    /// making the link an input is when it's a link itself.
+    Link => "making an input that's a link",
     /// mounting a run's own empty directory, such as `/build`, and taking it down after.
     Scratch => "mounting a run's scratch directory",
     /// making the root read-only, so a run can't leave anything in it for the next.
     ReadOnlyRoot => "making its root read-only",
     /// starting the run's first process in its PID namespace.
     FirstProcess => "starting its first process",
-    /// tying that process's life to the sandbox's own process.
-    DeathSignal => "tying its first process to its own",
+    /// tying the slot's process's life to Shikumi's.
+    DeathSignal => "tying its process to Shikumi's",
     /// switching to the private root and detaching the host's.
     Pivot => "switching to its root",
     WorkingDirectory => "entering its working directory",
@@ -86,18 +88,18 @@ setup! {
 pub enum Setting {
     /// Ubuntu 24.04 and later set `kernel.apparmor_restrict_unprivileged_userns = 1`, in the
     /// apparmor package's `/usr/lib/sysctl.d/10-apparmor.conf` (4.0.0-beta3-0ubuntu3 in 24.04;
-    /// 23.10's 4.0.0~alpha2-0ubuntu5 sets 0). `unshare(CLONE_NEWUSER)` still succeeds, but the
-    /// process lands in AppArmor's `unprivileged_userns` profile, which denies capabilities, so
-    /// the identity maps and mounts that follow fail.
+    /// 23.10's 4.0.0~alpha2-0ubuntu5 sets 0). creating a user namespace, by `clone` or `unshare`,
+    /// still succeeds, but the process lands in AppArmor's `unprivileged_userns` profile, which
+    /// denies capabilities, so the identity maps and mounts that follow fail.
     AppArmor,
-    /// Debian's `kernel.unprivileged_userns_clone = 0` makes `unshare(CLONE_NEWUSER)` itself fail
+    /// Debian's `kernel.unprivileged_userns_clone = 0` makes creating a user namespace itself fail
     /// with EPERM (`add-sysctl-to-disallow-unprivileged-CLONE_NEWUSER-by-default.patch` at Debian
     /// kernel 6.12.96-1, which defaults it to 1; Debian 10's 4.19 defaulted it to 0).
     /// linux-hardened 6.12.99-hardened1 carries the same check with `CONFIG_USER_NS_UNPRIVILEGED`
     /// off by default, so the setting starts at 0 there.
     UnprivilegedClone,
     /// `user.max_user_namespaces = 0`, or a limit already reached at any ancestor namespace, makes
-    /// `unshare(CLONE_NEWUSER)` fail with ENOSPC (`kernel/ucount.c` and `kernel/user_namespace.c`
+    /// creating a user namespace fail with ENOSPC (`kernel/ucount.c` and `kernel/user_namespace.c`
     /// at Linux 6.12).
     MaxUserNamespaces,
 }
@@ -134,8 +136,8 @@ pub enum Cause {
     NamespacesDisabled,
     /// the user namespace limit is reached, by the setting or by nesting depth.
     NamespaceLimit,
-    /// the kernel was built without user namespaces, `CONFIG_USER_NS`, so `unshare(CLONE_NEWUSER)`
-    /// fails with EINVAL.
+    /// the kernel was built without user namespaces, `CONFIG_USER_NS`, so creating one fails with
+    /// EINVAL.
     NoUserNamespaces,
     /// a step failed for a reason none of the known restrictions explains.
     Refused { step: Setup, errno: i32 },

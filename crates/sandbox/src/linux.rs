@@ -2,8 +2,9 @@
 //! Bazel 9.3.2's linux-sandbox take them: namespaces, `setgroups` denied, the identity maps, then a
 //! private root and `pivot_root`.
 //!
-//! a slot is a process of its own that holds a user namespace and two mount namespaces in it for
-//! as long as the slot lives. the control namespace is a copy of the host's, so every host path a
+//! a slot is a process of its own, the first of a user and a PID namespace it's started in, that
+//! holds two mount namespaces in them for as long as the slot lives. the control namespace is a
+//! copy of the host's, so every host path a
 //! bind names resolves there. the run namespace is a copy of that, pivoted into the slot's root, a
 //! tmpfs the control namespace mounted at the root directory and shares with it, so every mount the
 //! control namespace makes under the root reaches the run namespace too, and the host's tree is
@@ -12,10 +13,9 @@
 //!
 //! a run is the slot's process taking a command, changing the root, and starting the run's first
 //! process into the run namespace, in a user, PID, network, IPC and UTS namespace of the run's own,
-//! where it's PID 1. that one ties its life to the slot's process with `PR_SET_PDEATHSIG`, maps
-//! itself, and execs the program as a user with no capability over the slot's namespaces, so it
-//! can't change the slot's mounts, and its PID namespace dies with it. what a run sees and what
-//! outlives it are in docs/explanation/architecture.md, under Execution.
+//! where it's PID 1. that one maps itself and execs the program as a user with no capability over
+//! the slot's namespaces, so it can't change the slot's mounts. what a run sees, what outlives it
+//! and how a slot ends are in docs/explanation/architecture.md, under Execution.
 //!
 //! neither process is a fork: each shares its parent's memory, as a `posix_spawn` child does, for
 //! the reason at [`spawn_and_wait`]. the slot's process never execs, so it shares Shikumi's memory
@@ -34,7 +34,7 @@ mod sys;
 
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Mutex;
@@ -65,12 +65,16 @@ enum Message {
     ExecFailed(i32),
     /// the run's first process ended: its wait status.
     Exited(libc::c_int),
+    /// a bind a program could reach isn't the one the slot made any more, so the slot's state is
+    /// unknown; sent before the run's [`Message::Exited`].
+    Changed,
 }
 
 const FAILED: u8 = 1;
 const READY: u8 = 2;
 const EXITED: u8 = 3;
 const EXEC_FAILED: u8 = 4;
+const CHANGED: u8 = 5;
 
 /// the longest message, its tag and its body.
 const LONGEST: usize = 17;
@@ -82,6 +86,7 @@ impl Message {
             FAILED => Some(5),
             READY => Some(16),
             EXEC_FAILED | EXITED => Some(4),
+            CHANGED => Some(0),
             _ => None,
         }
     }
@@ -109,6 +114,7 @@ impl Message {
                 bytes[1..5].copy_from_slice(&status.to_le_bytes());
                 EXITED
             }
+            Self::Changed => CHANGED,
         };
         bytes[0] = tag;
         let size = Self::body_size(tag).expect("every message's tag has a body");
@@ -125,6 +131,7 @@ impl Message {
             READY => Some(Self::Ready(long(0), long(8))),
             EXEC_FAILED => Some(Self::ExecFailed(word(0))),
             EXITED => Some(Self::Exited(word(0))),
+            CHANGED => Some(Self::Changed),
             _ => None,
         }
     }
@@ -175,6 +182,14 @@ struct Mount {
 struct Unmount {
     target: CString,
     directory: bool,
+}
+
+/// a bind a program could reach the mountpoint of, through a writable bind above it: its target
+/// below the slot's root, shared with the slot's record of the bind, and the device and inode of
+/// its source, which looking the target up there finds while the bind is the slot's.
+struct Check {
+    target: std::sync::Arc<CStr>,
+    identity: (u64, u64),
 }
 
 /// the argument `mount_setattr` takes (`struct mount_attr` in Linux 5.12
@@ -266,6 +281,14 @@ pub(crate) struct Leaks {
     pub(crate) shared_ipc: bool,
     /// a run shares the slot's user namespace and session keyring, and with them its keyrings.
     pub(crate) shared_keyrings: bool,
+    /// the slot doesn't check, after a run, that the binds a program could reach are its own.
+    pub(crate) unchecked_binds: bool,
+    /// the slot's process is in its caller's PID namespace, so a run's processes outlive it. a test
+    /// that leaves this out drops its slot only once the run's program has exec'd: without the
+    /// namespace, nothing keeps a starting first process from outliving the memory it runs on.
+    pub(crate) shared_slot_pid: bool,
+    /// the slot's process has no death signal, so it outlives the process holding it.
+    pub(crate) undying_slot: bool,
 }
 
 impl Leaks {
@@ -304,6 +327,15 @@ impl Leaks {
     /// whether a run's scratch directories are taken down after it.
     fn scratch_taken_down(self) -> bool {
         !self.shared_scratch
+    }
+
+    /// the namespaces the slot's process is cloned into.
+    fn slot_namespaces(self) -> libc::c_int {
+        if self.shared_slot_pid {
+            libc::CLONE_NEWUSER
+        } else {
+            libc::CLONE_NEWUSER | libc::CLONE_NEWPID
+        }
     }
 
     /// the identities the slot's user namespace maps to the caller's: the run's, or root's in a
@@ -356,6 +388,11 @@ struct Run {
     /// decides.
     fresh_scratch: bool,
     scratch_mounts: Vec<Mount>,
+    /// the links standing for inputs that are links, each after the directories it needs, its
+    /// target and what it says, made once every mount is.
+    links: Vec<(Vec<CString>, CString, CString)>,
+    /// the binds checked once the run's processes are gone.
+    checks: Vec<Check>,
     hostname: Vec<u8>,
     cwd: CString,
     program: CString,
@@ -463,20 +500,22 @@ fn open_own(p: &Prepared, path: &CStr, flags: libc::c_int, step: Setup) -> RawFd
     fd
 }
 
-/// what the slot's process holds between runs: its two mount namespaces and the control
-/// namespace's `/proc`, each a descriptor.
+/// what the slot's process holds between runs: its two mount namespaces, the control
+/// namespace's `/proc` and the slot's root as the control namespace has it, each a descriptor.
 struct Held {
     control: RawFd,
     run: RawFd,
     proc: RawFd,
+    root: RawFd,
 }
 
-/// the slot's process, from its start in [`spawn_and_wait`] to its own end: it makes the slot's
-/// namespaces and root, then runs each command it's sent until the command socket closes. it runs
-/// only system calls on what was prepared, and never returns or execs.
-fn enter(p: &Prepared, life: &Life) -> ! {
+/// the slot's process, from its start in [`spawn_and_wait`] to its own end: it maps its user
+/// namespace, makes the slot's mount namespaces and root, then runs each command it's sent until
+/// the command socket closes. it runs only system calls on what was prepared, and never returns or
+/// execs.
+fn enter(p: &Prepared) -> ! {
     close_all_but(p, [p.report, p.commands]);
-    if !sys::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) {
+    if !sys::unshare(libc::CLONE_NEWNS) {
         fail(p, Setup::Unshare);
     }
     if !write_file(libc::AT_FDCWD, SETGROUPS, b"deny\n", libc::O_WRONLY) {
@@ -509,6 +548,7 @@ fn enter(p: &Prepared, life: &Life) -> ! {
     }
     let control = open_own(p, MOUNT_NAMESPACE, libc::O_RDONLY, Setup::Switch);
     let proc = open_own(p, PROC, libc::O_PATH | libc::O_DIRECTORY, Setup::Switch);
+    let root = open_own(p, &p.root, libc::O_PATH | libc::O_DIRECTORY, Setup::Root);
     if !sys::unshare(libc::CLONE_NEWNS) {
         fail(p, Setup::Unshare);
     }
@@ -535,13 +575,18 @@ fn enter(p: &Prepared, life: &Life) -> ! {
     if !sys::setns(control, libc::CLONE_NEWNS) {
         fail(p, Setup::Switch);
     }
-    let held = Held { control, run, proc };
+    let held = Held {
+        control,
+        run,
+        proc,
+        root,
+    };
     loop {
         let (pointer, log) = receive(p);
         // SAFETY: the run a command names stays alive until this process has ended, held by the
         // thread waiting for it, and nothing writes it once it's sent.
         let run = unsafe { &*(pointer as *const Run) };
-        apply(p, run, &held, log, life);
+        apply(p, run, &held, log);
     }
 }
 
@@ -643,9 +688,9 @@ fn bind(p: &Prepared, mount: &Mount) {
 }
 
 /// one run, in the slot's process: the root changed to the run's, its first process started in
-/// the run namespace, waited for, and its scratch taken down, then its end reported. a step that
-/// fails ends the slot, whose state is then unknown.
-fn apply(p: &Prepared, run: &Run, held: &Held, log: RawFd, life: &Life) {
+/// the run namespace, waited for, its scratch taken down and the binds a program could reach
+/// checked, then its end reported. a step that fails ends the slot, whose state is then unknown.
+fn apply(p: &Prepared, run: &Run, held: &Held, log: RawFd) {
     let start = now_ns();
     for unmount in &run.unmounts {
         if !sys::umount2(&unmount.target, libc::MNT_DETACH) {
@@ -689,20 +734,21 @@ fn apply(p: &Prepared, run: &Run, held: &Held, log: RawFd, life: &Life) {
     for mount in &run.scratch_mounts {
         bind(p, mount);
     }
-    // the run's first process reads the end of this pipe the slot's process holds open: if that
-    // process dies before the first one has asked for its death signal, the read sees the pipe
-    // close and the first process ends, rather than outliving it unwatched.
-    let Some([life_read, life_write]) = sys::pipe2(libc::O_CLOEXEC) else {
-        fail(p, Setup::FirstProcess);
-    };
+    for (ancestors, target, text) in &run.links {
+        make_dirs(p, ancestors);
+        if !sys::unlink(target) && sys::errno() != libc::ENOENT {
+            fail(p, Setup::Link);
+        }
+        if !sys::symlink(text, target) {
+            fail(p, Setup::Link);
+        }
+    }
     let first = First {
         p,
         run,
         proc: held.proc,
         log,
         start,
-        life_read,
-        life_write,
     };
     // the first process starts in the run namespace, whose root it then has; the slot's process
     // goes back to the control namespace, where every host path still resolves.
@@ -710,13 +756,10 @@ fn apply(p: &Prepared, run: &Run, held: &Held, log: RawFd, life: &Life) {
         fail(p, Setup::Switch);
     }
     // CLONE_VFORK holds this process until the first one has exec'd or ended, so nothing writes
-    // the memory they share meanwhile but the first process, on its own stack. a run dropped
-    // meanwhile doesn't kill this process, see [`Life`]; it's told instead, and ends once the
-    // first process no longer uses Shikumi's memory.
-    let me = sys::getpid();
-    if life.mark(me, -me).is_err() {
-        sys::exit(127);
-    }
+    // the memory they share meanwhile but the first process, on its own stack. killed meanwhile,
+    // this process can't be reaped before the first one has ended: it's the init of the PID
+    // namespace the first one is in, and the kernel reaps an init only once every process in its
+    // namespace is gone (Linux 5.12 kernel/pid_namespace.c, `zap_pid_ns_processes`).
     let flags = libc::CLONE_VM | libc::CLONE_VFORK | p.leaks.run_namespaces() | libc::SIGCHLD;
     // SAFETY: the first process runs `first_process` on the upper of the prepared stacks, which
     // nothing else uses, with `first`, a live local this process doesn't touch until the clone
@@ -730,11 +773,6 @@ fn apply(p: &Prepared, run: &Run, held: &Held, log: RawFd, life: &Life) {
         )
     };
     let cloned = sys::errno();
-    if life.mark(-me, me).is_err() {
-        // the run was dropped while the first process started. if it execs, its death signal
-        // ends it with this process.
-        sys::exit(127);
-    }
     if !sys::setns(held.control, libc::CLONE_NEWNS) {
         fail(p, Setup::Switch);
     }
@@ -742,33 +780,47 @@ fn apply(p: &Prepared, run: &Run, held: &Held, log: RawFd, life: &Life) {
         sys::set_errno(cloned);
         fail(p, Setup::RunNamespaces);
     }
-    sys::close(life_read);
     sys::close(log);
     let Some(status) = sys::wait(pid) else {
         fail(p, Setup::FirstProcess);
     };
-    sys::close(life_write);
     // the first process was PID 1 of its namespace, so everything it started is gone, and nothing
-    // holds the scratch.
+    // holds the scratch or changes a bind any more.
     let taken_down = p.leaks.scratch_taken_down();
     for (_, dir) in run.scratch.iter().rev().filter(|_| taken_down) {
         if !sys::umount2(dir, libc::MNT_DETACH) {
             fail(p, Setup::Scratch);
         }
     }
+    if run.checks.iter().any(|check| !intact(held.root, check)) {
+        say(p.report, Message::Changed);
+    }
     say(p.report, Message::Exited(status));
 }
 
+/// whether the target of a bind is still the slot's bind of its source: looked up from the slot's
+/// root without following a link anywhere on the way, it's the source's own directory or file. a
+/// link a program put on the way makes the lookup fail, where following it in the control
+/// namespace, where host paths resolve, could find the source somewhere else. no two live inodes on
+/// a device share a number, and the source is live while the slot binds it.
+fn intact(root: RawFd, check: &Check) -> bool {
+    let fd = sys::open_beneath(root, &check.target);
+    if fd < 0 {
+        return false;
+    }
+    let found = sys::fstat(fd).is_some_and(|stat| (stat.st_dev, stat.st_ino) == check.identity);
+    sys::close(fd);
+    found
+}
+
 /// what the first process is started with: the slot and the run, the control namespace's `/proc`,
-/// the program's output, when the run started, and the life pipe's ends.
+/// the program's output, and when the run started.
 struct First<'a> {
     p: &'a Prepared,
     run: &'a Run,
     proc: RawFd,
     log: RawFd,
     start: u64,
-    life_read: RawFd,
-    life_write: RawFd,
 }
 
 /// the run's first process, PID 1 of its namespace, until it execs the program. it runs on its own
@@ -779,15 +831,6 @@ extern "C" fn first_process(arg: *mut libc::c_void) -> libc::c_int {
     // is held until this one execs or ends.
     let first = unsafe { &*(arg as *const First<'_>) };
     let (p, run) = (first.p, first.run);
-    sys::close(first.life_write);
-    if !sys::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) {
-        fail(p, Setup::DeathSignal);
-    }
-    if sys::readable(first.life_read) {
-        // the slot's process is gone, so nothing would ever reap this one.
-        sys::exit(127);
-    }
-    sys::close(first.life_read);
     // the run's own user namespace, which owns its other namespaces: a run's keyrings and
     // everything else a user namespace keeps start empty, and the program runs as the same ids it
     // would in the slot's, with no capability over the slot's mounts.
@@ -841,20 +884,32 @@ extern "C" fn first_process(arg: *mut libc::c_void) -> libc::c_int {
     sys::exit(127)
 }
 
-/// what the slot's process is started with.
+/// what the slot's process is started with: its PID as its caller sees it, which the kernel
+/// writes before the process runs, since in its own PID namespace it's 1.
 struct Start<'a> {
     p: &'a Prepared,
     life: &'a Life,
+    outer: AtomicI32,
 }
 
-/// the slot's process from its first instruction: it publishes its PID, unless the slot was
-/// dropped before it started, takes its standard streams, resets every signal handler, and
-/// enters the slot.
+/// the slot's process from its first instruction: it ties its life to the thread holding it,
+/// publishes its PID, unless the slot was dropped before it started, takes its standard streams,
+/// resets every signal handler, and enters the slot.
 extern "C" fn slot_process(arg: *mut libc::c_void) -> libc::c_int {
     // SAFETY: `arg` is the `Start` the spawning thread passed, which stays alive since that thread
     // is held until this process ends.
-    let Start { p, life } = unsafe { &*(arg as *const Start<'_>) };
-    if life.mark(NOT_STARTED, sys::getpid()).is_err() {
+    let Start { p, life, outer } = unsafe { &*(arg as *const Start<'_>) };
+    // the thread that started it is held until it ends, so its death signal comes only when
+    // Shikumi's process dies, killed or crashed. one that died before this was set has closed the
+    // command socket, which ends this process at its first command, before any run.
+    if !p.leaks.undying_slot && !sys::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong)
+    {
+        fail(p, Setup::DeathSignal);
+    }
+    if life
+        .mark(NOT_STARTED, outer.load(Ordering::SeqCst))
+        .is_err()
+    {
         sys::exit(127);
     }
     // the slot's own standard streams hold nothing of Shikumi's; each run's first process points
@@ -867,32 +922,26 @@ extern "C" fn slot_process(arg: *mut libc::c_void) -> libc::c_int {
     // default, as `posix_spawn` does for the same reason. SIGPIPE, which Rust ignores, goes back
     // too, so the program starts with it as any spawned process does.
     sys::reset_signal_handlers();
-    enter(p, life)
+    enter(p)
 }
 
 /// the slot's process hasn't started.
 const NOT_STARTED: libc::pid_t = 0;
 /// the slot was dropped before its process started, which then ends at once.
-const CANCELLED: libc::pid_t = libc::pid_t::MIN;
-/// the slot was dropped while a first process shared Shikumi's memory; the slot's process ends
-/// once it no longer does.
-const CANCEL_ONCE_STARTED: libc::pid_t = libc::pid_t::MIN + 1;
+const CANCELLED: libc::pid_t = -1;
 /// the slot's process has ended, and it's being reaped or was.
-const ENDED: libc::pid_t = libc::pid_t::MIN + 2;
-/// the slot was dropped while its process could be killed, and it was.
-const KILLED: libc::pid_t = libc::pid_t::MIN + 3;
+const ENDED: libc::pid_t = -2;
+/// the slot was dropped while its process ran, and it was killed.
+const KILLED: libc::pid_t = -3;
 
-/// a [`Life`]'s state, read from the one integer the slot's process may change. a PID is never as
-/// low as the constants above, so each value is one state.
+/// a [`Life`]'s state, read from the one integer the slot's process may change. a PID is never
+/// below 1, so each value is one state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     NotStarted,
-    /// the process's PID, while it may be killed.
+    /// the process's PID, as Shikumi sees it.
     Running(libc::pid_t),
-    /// the process's PID, while a run's first process shares Shikumi's memory and it may not be.
-    Starting(libc::pid_t),
     Cancelled,
-    CancelOnceStarted,
     Ended,
     Killed,
 }
@@ -902,24 +951,19 @@ impl State {
         match raw {
             NOT_STARTED => Self::NotStarted,
             CANCELLED => Self::Cancelled,
-            CANCEL_ONCE_STARTED => Self::CancelOnceStarted,
             ENDED => Self::Ended,
             KILLED => Self::Killed,
             pid if pid > 0 => Self::Running(pid),
-            negated => Self::Starting(-negated),
+            other => unreachable!("a slot's life holds no state {other}"),
         }
     }
 }
 
 /// the life of a slot's process, which the slot, the thread that started it and the process itself
-/// share: [`NOT_STARTED`], then the process's PID while it may be killed, its negated PID while a
-/// run's first process shares Shikumi's memory and it may not, and in the end [`ENDED`], or
-/// [`CANCELLED`], [`KILLED`] or [`CANCEL_ONCE_STARTED`] when the slot was dropped.
-///
-/// killed while the first process shares the memory, the slot's process would free its starting
-/// thread, which would free the first process's stack and everything it reads while it still
-/// runs. so a dropped slot kills its process only while that can't happen, and otherwise leaves
-/// it to end itself once the first process has exec'd.
+/// share: [`NOT_STARTED`], then the process's PID, and in the end [`ENDED`], or [`CANCELLED`] or
+/// [`KILLED`] when the slot was dropped. the process may be killed at any moment it runs, a run's
+/// first process's start included: the kernel ends that one, which shares Shikumi's memory until
+/// it execs, before the slot's process can be reaped and its thread can free that memory.
 #[derive(Debug, Default)]
 struct Life {
     state: AtomicI32,
@@ -943,25 +987,19 @@ impl Life {
             .map(drop)
     }
 
-    /// ends the slot's processes as soon as that's safe, for a slot that was dropped.
+    /// ends the slot's processes, for a slot that was dropped.
     fn cancel(&self) {
         let _reap = self.lock();
         let mut raw = self.state.load(Ordering::SeqCst);
         loop {
-            let state = State::of(raw);
-            let to = match state {
+            let to = match State::of(raw) {
                 State::NotStarted => CANCELLED,
-                // marked before the kill, so the process can't start a first one after it was
-                // told to die: it finds the mark changed and ends instead.
                 State::Running(_) => KILLED,
-                State::Starting(_) => CANCEL_ONCE_STARTED,
-                State::Cancelled | State::CancelOnceStarted | State::Ended | State::Killed => {
-                    return;
-                }
+                State::Cancelled | State::Ended | State::Killed => return,
             };
             match self.mark(raw, to) {
                 Ok(()) => {
-                    if let State::Running(pid) = state {
+                    if let State::Running(pid) = State::of(raw) {
                         // SAFETY: kill takes plain values; the process isn't reaped while the lock
                         // is held, so the PID is still its.
                         unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -973,70 +1011,91 @@ impl Life {
         }
     }
 
-    /// marks the process ended, before it's reaped, and returns the state it ended in.
-    fn end(&self) -> State {
+    /// marks the process ended, before it's reaped.
+    fn end(&self) {
         let _reap = self.lock();
-        State::of(self.state.swap(ENDED, Ordering::SeqCst))
+        self.state.store(ENDED, Ordering::SeqCst);
     }
-}
-
-/// how the slot's process ended.
-struct Ended {
-    /// whether a first process may still run on memory this thread was keeping for it: only when
-    /// something else killed the slot's process while the first one started.
-    abandoned: bool,
 }
 
 /// starts the slot's process and waits for it to end. it shares this thread's memory, as a
 /// `posix_spawn` child does, so no copy of Shikumi's page tables is made or torn down for it, and
 /// nothing Shikumi writes while a program runs faults on a page it shares. CLONE_VFORK holds this
-/// thread until the process ends, which keeps everything the process reads alive and leaves it the
-/// only writer of this thread's state.
-fn spawn_and_wait(p: &Prepared, life: &Life) -> io::Result<Ended> {
-    let start = Start { p, life };
+/// thread until the process lets go of its memory as it exits, which leaves it the only writer of
+/// this thread's state meanwhile; a starting first process can still run on that memory after,
+/// until the kernel has ended it, so nothing the processes read is freed before the slot's process
+/// has been waited for. a clone the kernel refuses is reported as the slot's first step failing,
+/// which is where a restriction on user namespaces shows.
+fn spawn_and_wait(p: &Prepared, life: &Life) -> io::Result<()> {
+    let start = Start {
+        p,
+        life,
+        outer: AtomicI32::new(0),
+    };
     let before = sys::set_signal_mask(&sys::full_signal_set());
-    let flags = libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD;
+    let flags = libc::CLONE_VM
+        | libc::CLONE_VFORK
+        | libc::CLONE_PARENT_SETTID
+        | p.leaks.slot_namespaces()
+        | libc::SIGCHLD;
     // SAFETY: the slot's process runs `slot_process` on the lower of the prepared stacks, which
     // nothing else uses, with `start`, a live local that outlives it, since CLONE_VFORK holds this
-    // thread until the process ends.
+    // thread until the process ends; the kernel writes the process's PID into `start.outer` before
+    // the process runs.
     let pid = unsafe {
         libc::clone(
             slot_process,
             p.stacks.slot_top(),
             flags,
             &start as *const Start as *mut libc::c_void,
+            start.outer.as_ptr(),
         )
     };
     let cloned = io::Error::last_os_error();
     sys::set_signal_mask(&before);
     if pid < 0 {
+        say(
+            p.report,
+            Message::Failed(Setup::Unshare, cloned.raw_os_error().unwrap_or(0)),
+        );
         return Err(cloned);
     }
-    // the process has ended; it's marked so, under the lock a kill takes, before it's reaped.
-    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // the process has ended once a wait says so; it's marked so, under the lock a kill takes,
+    // before it's reaped.
+    let waited = exited(pid, || {});
+    life.end();
+    waited?;
+    let pid = rustix::process::Pid::from_raw(pid).expect("a cloned process has a PID");
     loop {
-        let flags = libc::WEXITED | libc::WNOWAIT;
-        // SAFETY: waitid writes one siginfo into a live local; WNOWAIT leaves the process unreaped.
-        let waited =
-            unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, info.as_mut_ptr(), flags) };
-        if waited == 0 {
-            break;
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
+        match rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty()) {
+            Err(rustix::io::Errno::INTR) => {}
+            reaped => return reaped.map(drop).map_err(Into::into),
         }
     }
-    let state = life.end();
-    let status = sys::wait(pid).ok_or_else(io::Error::last_os_error)?;
-    let abandoned = match state {
-        State::Starting(_) => true,
-        State::CancelOnceStarted => libc::WIFSIGNALED(status),
-        State::NotStarted | State::Running(_) | State::Cancelled | State::Ended | State::Killed => {
-            false
+}
+
+/// waits until the slot's process `pid` has ended, leaving it to be reaped. a starting first
+/// process that hasn't ended yet runs on this thread's thread-local storage, errno included, and
+/// can leave there what its own calls failed with; so why a wait failed is read from the call's
+/// own return, which rustix gives without errno, never from errno. `failed` runs after each wait
+/// that fails, before why is looked at: where a test has another clone sharing errno write it.
+fn exited(pid: libc::pid_t, mut failed: impl FnMut()) -> io::Result<()> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let pid = Pid::from_raw(pid).expect("a cloned process has a PID");
+    loop {
+        match waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                failed();
+                if error != rustix::io::Errno::INTR {
+                    return Err(error.into());
+                }
+            }
         }
-    };
-    Ok(Ended { abandoned })
+    }
 }
 
 /// reads the next message, or `None` once the slot's process has ended and the pipe closed.
@@ -1065,61 +1124,36 @@ async fn next_message(
 }
 
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let [read, write] = sys::pipe2(libc::O_CLOEXEC).ok_or_else(io::Error::last_os_error)?;
-    // SAFETY: pipe2 just opened both, and each is owned once.
-    Ok(unsafe { (OwnedFd::from_raw_fd(read), OwnedFd::from_raw_fd(write)) })
+    Ok(rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?)
 }
 
 /// a connected pair of sequenced-packet sockets, which keep each command whole.
 fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0; 2];
-    let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
-    // SAFETY: socketpair writes two descriptors into the array.
-    if unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: socketpair just opened both, and each is owned once.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    use rustix::net::{AddressFamily, SocketFlags, SocketType};
+    let flags = SocketFlags::CLOEXEC;
+    Ok(rustix::net::socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        flags,
+        None,
+    )?)
 }
 
 /// sends a command: `pointer`, the address of the run, and `log`, the descriptor the program
 /// writes to, which the slot's process gets a copy of.
 fn send(commands: &OwnedFd, pointer: usize, log: &OwnedFd) -> io::Result<()> {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
     let bytes = pointer.to_le_bytes();
-    let mut control = [0u64; 4];
-    let mut io = libc::iovec {
-        iov_base: bytes.as_ptr() as *mut libc::c_void,
-        iov_len: bytes.len(),
-    };
-    let descriptor = std::mem::size_of::<RawFd>() as libc::c_uint;
-    // SAFETY: msghdr is plain data, and a zeroed one is a valid empty message, filled in below.
-    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-    message.msg_iov = &mut io;
-    message.msg_iovlen = 1;
-    message.msg_control = control.as_mut_ptr().cast();
-    // SAFETY: CMSG_SPACE only computes a size.
-    message.msg_controllen = unsafe { libc::CMSG_SPACE(descriptor) } as _;
-    // SAFETY: the message names its control buffer, a live local with room for the header.
-    let header = unsafe { libc::CMSG_FIRSTHDR(&message) };
-    // SAFETY: CMSG_LEN only computes a size.
-    let length = unsafe { libc::CMSG_LEN(descriptor) };
-    let filled = libc::cmsghdr {
-        cmsg_len: length as _,
-        cmsg_level: libc::SOL_SOCKET,
-        cmsg_type: libc::SCM_RIGHTS,
-    };
-    // SAFETY: the header is the first in the control buffer, which is aligned for it.
-    unsafe { header.write(filled) };
-    // SAFETY: the header is in the control buffer, and its data follows it there.
-    let data = unsafe { libc::CMSG_DATA(header) };
-    // SAFETY: the control buffer has room for one descriptor at the data, which needn't be
-    // aligned.
-    unsafe { std::ptr::write_unaligned(data as *mut RawFd, log.as_raw_fd()) };
-    // SAFETY: every buffer the message names is a live local of the size it gives.
-    let sent = unsafe { libc::sendmsg(commands.as_raw_fd(), &message, libc::MSG_NOSIGNAL) };
-    if sent < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    let descriptors = [log.as_fd()];
+    control.push(SendAncillaryMessage::ScmRights(&descriptors));
+    rustix::net::sendmsg(
+        commands,
+        &[std::io::IoSlice::new(&bytes)],
+        &mut control,
+        SendFlags::NOSIGNAL,
+    )?;
     Ok(())
 }
 
@@ -1198,6 +1232,8 @@ fn diagnosed(step: Setup, errno: i32) -> Cause {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
 
     // a pipe hands output over in whatever pieces it has, so the watched line can arrive split
     // across reads and still has to be seen once it's whole.
@@ -1231,6 +1267,7 @@ mod tests {
             Message::ExecFailed(i32::MIN),
             Message::Exited(0),
             Message::Exited(i32::MAX),
+            Message::Changed,
         ];
         messages.extend(Setup::ALL.iter().map(|&step| Message::Failed(step, -1)));
         for message in messages {
@@ -1245,20 +1282,127 @@ mod tests {
         }
     }
 
+    /// the signal the test below interrupts a wait with: its handler does nothing, and doesn't ask
+    /// for the call to be restarted, so the wait fails with EINTR.
+    extern "C" fn interrupted(_: libc::c_int) {}
+
+    /// what the clone in the test below runs, sharing its thread's memory and errno: a call that
+    /// fails with EBADF, over and over, each one counted once it's made.
+    extern "C" fn clobber(made: *mut libc::c_void) -> libc::c_int {
+        // SAFETY: `made` is the counter the thread passed, alive until it has killed this clone.
+        let made = unsafe { &*(made as *const AtomicU64) };
+        loop {
+            // SAFETY: close takes a plain value, and -1 is no descriptor.
+            unsafe { libc::syscall(libc::SYS_close, -1) };
+            made.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // a starting first process shares the slot's thread's errno, and can write it between the
+    // thread's wait failing and the thread looking at why, as can any clone of that thread: the
+    // wait still ends only once the slot's process has. here the wait is interrupted by a signal,
+    // and a clone sharing the thread's errno has written it again before the wait looks at it.
+    #[test]
+    fn a_wait_ends_with_its_process_whatever_a_clone_writes_in_errno_meanwhile() {
+        let mut process = std::process::Command::new(shikumi_testing::busybox())
+            .args(["sleep", "1000"])
+            .spawn()
+            .unwrap();
+        let pid = process.id() as libc::pid_t;
+        let signal = libc::SIGRTMAX() - 1;
+        // SAFETY: a zeroed sigaction is a valid one, with no flags and an empty mask.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = interrupted as *const () as libc::sighandler_t;
+        // SAFETY: the new action is a live local, and the old one isn't asked for.
+        assert_eq!(
+            unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) },
+            0
+        );
+        let (failures, ended) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (tid_sender, tid) = std::sync::mpsc::channel();
+        let waiter = {
+            let (failures, ended) = (failures.clone(), ended.clone());
+            std::thread::spawn(move || {
+                // SAFETY: gettid takes nothing.
+                let _ = tid_sender.send(unsafe { libc::gettid() });
+                let made = AtomicU64::new(0);
+                let mut stack = vec![0u8; 64 * 1024];
+                let top = (stack.as_mut_ptr() as usize + stack.len()) & !15;
+                // SAFETY: the clone runs `clobber` on `stack`, which nothing else uses, with
+                // `made`; both outlive it, since this thread kills and reaps it before either goes.
+                let clone = unsafe {
+                    libc::clone(
+                        clobber,
+                        top as *mut libc::c_void,
+                        libc::CLONE_VM | libc::SIGCHLD,
+                        &made as *const AtomicU64 as *mut libc::c_void,
+                    )
+                };
+                let waited = (clone > 0).then(|| {
+                    exited(pid, || {
+                        failures.fetch_add(1, Ordering::SeqCst);
+                        // the clone makes its call again after this, so errno is what it left.
+                        let from = made.load(Ordering::SeqCst);
+                        while made.load(Ordering::SeqCst) < from + 2 {
+                            std::hint::spin_loop();
+                        }
+                    })
+                });
+                let after_its_end = ended.load(Ordering::SeqCst);
+                if clone > 0 {
+                    // SAFETY: kill and waitpid take plain values and a live local; the clone is
+                    // this thread's own child.
+                    unsafe { libc::kill(clone, libc::SIGKILL) };
+                    let mut status = 0;
+                    // SAFETY: as above.
+                    unsafe { libc::waitpid(clone, &mut status, libc::__WALL) };
+                }
+                drop(stack);
+                (
+                    waited.map(|waited| waited.map_err(|e| e.to_string())),
+                    after_its_end,
+                )
+            })
+        };
+        let tid = tid.recv().unwrap();
+        // the wait is interrupted until it has failed twice, or has ended at its first failure.
+        let interrupting = std::time::Instant::now();
+        while failures.load(Ordering::SeqCst) < 2
+            && !waiter.is_finished()
+            && interrupting.elapsed() < std::time::Duration::from_secs(30)
+        {
+            // SAFETY: tgkill takes plain values; the thread is this test's own.
+            unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, signal) };
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        ended.store(true, Ordering::SeqCst);
+        process.kill().unwrap();
+        let (waited, after_its_end) = waiter.join().unwrap();
+        let _ = process.wait();
+        assert!(
+            failures.load(Ordering::SeqCst) > 0,
+            "the wait was never interrupted, so the test can't fail"
+        );
+        assert!(
+            matches!(waited, Some(Ok(()))) && after_its_end,
+            "the wait ended before its process did: {waited:?}"
+        );
+    }
+
     // each value the slot's process can leave in its life reads as one state, so the end of a
-    // slot is told apart from a run's start, which a range of raw values once mixed up.
+    // slot is never taken for a running process to kill.
     #[test]
     fn every_life_reads_as_one_state() {
         let cases = [
             (NOT_STARTED, State::NotStarted),
             (CANCELLED, State::Cancelled),
-            (CANCEL_ONCE_STARTED, State::CancelOnceStarted),
             (ENDED, State::Ended),
             (KILLED, State::Killed),
             (1, State::Running(1)),
             (4_194_304, State::Running(4_194_304)),
-            (-1, State::Starting(1)),
-            (-4_194_304, State::Starting(4_194_304)),
         ];
         for (raw, state) in cases {
             assert_eq!(State::of(raw), state, "{raw}");

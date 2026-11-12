@@ -2,4 +2,5 @@
 
 mod common;
 mod escape;
+mod remove;
 mod run;

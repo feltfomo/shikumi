@@ -75,6 +75,12 @@ pub(super) fn unlink(path: &CStr) -> bool {
     ok(unsafe { libc::unlink(path.as_ptr()) })
 }
 
+/// makes a link at `path` that says `text`.
+pub(super) fn symlink(text: &CStr, path: &CStr) -> bool {
+    // SAFETY: both strings are NUL-terminated.
+    ok(unsafe { libc::symlink(text.as_ptr(), path.as_ptr()) })
+}
+
 pub(super) fn chdir(path: &CStr) -> bool {
     // SAFETY: the path is NUL-terminated.
     ok(unsafe { libc::chdir(path.as_ptr()) })
@@ -147,18 +153,6 @@ pub(super) fn move_mount(from: RawFd, from_path: &CStr, to: &CStr, flags: libc::
     status == 0
 }
 
-/// a pipe's two ends, reading first.
-pub(super) fn pipe2(flags: libc::c_int) -> Option<[RawFd; 2]> {
-    let mut ends = [0; 2];
-    // SAFETY: pipe2 writes two descriptors into the array.
-    ok(unsafe { libc::pipe2(ends.as_mut_ptr(), flags) }).then_some(ends)
-}
-
-pub(super) fn getpid() -> libc::pid_t {
-    // SAFETY: getpid takes no memory.
-    unsafe { libc::getpid() }
-}
-
 /// the wait status of `pid`, a child, once it has ended, waiting through interruptions.
 pub(super) fn wait(pid: libc::pid_t) -> Option<libc::c_int> {
     let mut status = 0;
@@ -178,15 +172,34 @@ pub(super) fn prctl(option: libc::c_int, value: libc::c_ulong) -> bool {
     ok(unsafe { libc::prctl(option, value, 0, 0, 0) })
 }
 
-/// whether `fd` has something to read, or has closed, right now.
-pub(super) fn readable(fd: RawFd) -> bool {
-    let mut watch = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
+/// a descriptor naming what's at `path` under `at`, found without following a link at any
+/// component of the path, its last included, or -1 (`openat2` with `RESOLVE_NO_SYMLINKS`, Linux
+/// 5.6).
+pub(super) fn open_beneath(at: RawFd, path: &CStr) -> RawFd {
+    // SAFETY: open_how is plain data, and a zeroed one asks for nothing, filled in below.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: the path is NUL-terminated, and the how is a live struct of the size given.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            at,
+            path.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of::<libc::open_how>(),
+        )
     };
-    // SAFETY: poll reads and writes one pollfd in a live local.
-    unsafe { libc::poll(&mut watch, 1, 0) != 0 }
+    fd as RawFd
+}
+
+/// what `fd` holds, read into a stat on the caller's stack, or `None`.
+pub(super) fn fstat(fd: RawFd) -> Option<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: fstat writes one stat into the live local.
+    let status = unsafe { libc::fstat(fd, stat.as_mut_ptr()) };
+    // SAFETY: fstat filled it, and a zeroed stat is a valid one anyway.
+    ok(status).then(|| unsafe { stat.assume_init() })
 }
 
 /// a new anonymous session keyring for the caller, given no name; the keyring's serial or -1.

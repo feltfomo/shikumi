@@ -1,9 +1,11 @@
 //! a slot as Shikumi holds it: what its last run had bound, the difference the next run makes to
 //! that, and the writable directories it empties between runs, so nothing a run leaves reaches the
-//! next. the slot's process, which makes the changes, is the parent module's.
+//! next. a slot whose process finds a bind changed after a run starts again with a new process and
+//! its directories emptied whole. the slot's process, which makes the changes, is the parent
+//! module's.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::{CString, OsStr, OsString};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io;
 use std::ops::Bound;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -12,20 +14,110 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use rustix::fs::{AtFlags, CWD, IFlags, Timestamps, XattrFlags};
+use rustix::io::Errno;
+
 use super::{
-    Descriptors, Ended, Leaks, Life, Message, Mode, Mount, Prepared, Run, Stacks, Strings, Unmount,
+    Check, Descriptors, Leaks, Life, Message, Mode, Mount, Prepared, Run, Stacks, Strings, Unmount,
     cstr, diagnosed, id_map, next_message, now_ns, pipe, send, socket_pair, spawn_and_wait, tail,
 };
 use crate::{Bind, Cause, Exit, Ran, SandboxError, Setup, Spec, Times, Watch};
 
+/// a path inside the sandbox in its one spelling: absolute, without `.` or `..`, and without
+/// repeated or trailing slashes. a target is made as the caller's user on the host's filesystem, so
+/// one that climbed out with `..` would make files beside the root; and the slot's lookups key a
+/// target by its bytes, so two spellings of one path would be two targets.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Target(PathBuf);
+
+impl Target {
+    fn new(path: PathBuf) -> Result<Self, SandboxError> {
+        let mut components = path.components();
+        let plain = components.next() == Some(std::path::Component::RootDir)
+            && components.all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !plain {
+            return Err(invalid(
+                &path,
+                "a sandbox target has to be an absolute path without `.` or `..`",
+            ));
+        }
+        // a target already spelled once, as every one the engine makes is, is taken as it is.
+        let bytes = path.as_os_str().as_bytes();
+        let spelled_once = !bytes.windows(2).any(|pair| pair == b"//")
+            && (bytes.len() <= 1 || bytes.last() != Some(&b'/'));
+        Ok(Self(if spelled_once {
+            path
+        } else {
+            path.components().collect()
+        }))
+    }
+
+    /// the target's bytes, which the slot's lookups key it by: hashing them once costs a fraction
+    /// of hashing a path component by component, and a run looks up its whole closure.
+    fn key(&self) -> &[u8] {
+        self.0.as_os_str().as_bytes()
+    }
+
+    /// each directory above the target but `/`, outermost first.
+    fn above(&self) -> impl Iterator<Item = &Path> {
+        let bytes = self.key();
+        (1..bytes.len())
+            .filter(|&at| bytes[at] == b'/')
+            .map(|at| Path::new(OsStr::from_bytes(&bytes[..at])))
+    }
+}
+
+impl std::ops::Deref for Target {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Target {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// where `path`, a target or a directory above one, lies in the control namespace, under the root.
+fn under(root: &Path, path: &Path) -> PathBuf {
+    root.join(path.strip_prefix("/").expect("a target is absolute"))
+}
+
 /// a bind as a slot has it made: what it's checked against when the next run asks for one at the
-/// same target.
+/// same target, the device and inode of its source, which the bind shows at its target, and its
+/// target below the root, which the slot's process looks it up by after a run. a bind made again,
+/// under one that changed, keeps the last two; only a new one has them looked up and made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Applied {
-    target: PathBuf,
+    target: Target,
     source: PathBuf,
     writable: bool,
     directory: bool,
+    identity: (u64, u64),
+    below_root: Arc<CStr>,
+}
+
+/// a slot's lasting binds, in the order they're made, and whether one of them comes before one
+/// it lies under, as [`inverted`] says.
+#[derive(Debug, Default)]
+struct Lasting {
+    list: Vec<Applied>,
+    inverted: bool,
+}
+
+impl Lasting {
+    fn new(list: Vec<Applied>) -> Self {
+        let inverted = inverted(&list);
+        Self { list, inverted }
+    }
+
+    /// the binds by target, for working out a run against them.
+    fn by_target(&self) -> ByTarget<'_> {
+        ByTarget::of(&self.list)
+    }
 }
 
 /// what the owner of a writable directory can change about it beyond its entries, as it was when
@@ -34,9 +126,9 @@ struct Applied {
 #[derive(Debug)]
 struct Recorded {
     mode: u32,
-    times: [libc::timespec; 2],
+    times: Timestamps,
     attributes: Vec<(CString, Vec<u8>)>,
-    flags: Option<libc::c_long>,
+    flags: Option<IFlags>,
 }
 
 /// what the slot's process and the thread that waits for it share: the slot's setup and the run it
@@ -54,40 +146,68 @@ struct Live {
     reports: tokio::net::unix::pipe::Receiver,
     uid: u32,
     gid: u32,
-    applied: Vec<Applied>,
-    /// whether `applied` has a bind before one it lies under, as [`inverted`] says.
-    inverted: bool,
-    files: BTreeMap<PathBuf, Vec<u8>>,
-    recorded: BTreeMap<PathBuf, Recorded>,
+    lasting: Lasting,
+    written: Written,
+    recorded: Records,
     /// how many runs the slot has made.
     runs: u64,
-    /// the thread held for the slot's process's life, joined once that's ended.
+    /// the thread held for the slot's process's life, handed to `ending` when the process is
+    /// ended.
     thread: Option<std::thread::JoinHandle<()>>,
+    ending: Arc<Ending>,
+}
+
+/// what a slot recorded of each writable directory it empties, by its host path, kept across the
+/// slot's processes.
+type Records = BTreeMap<PathBuf, Recorded>;
+
+/// the threads of a slot's processes that were ended, which come back once the kernel has ended
+/// every process of theirs. a process is ended wherever its `Live` is dropped, inside a run's
+/// future among other places, so its thread is kept here for the slot to wait for.
+#[derive(Debug, Default)]
+struct Ending(Mutex<Vec<std::thread::JoinHandle<()>>>);
+
+impl Ending {
+    fn threads(&self) -> std::sync::MutexGuard<'_, Vec<std::thread::JoinHandle<()>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn push(&self, thread: std::thread::JoinHandle<()>) {
+        let mut threads = self.threads();
+        threads.retain(|thread| !thread.is_finished());
+        threads.push(thread);
+    }
+
+    /// waits for every thread handed over so far.
+    fn join(&self) {
+        for thread in std::mem::take(&mut *self.threads()) {
+            let _ = thread.join();
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.threads().is_empty()
+    }
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
-        // its runs' processes die with it, by their death signal, and its namespaces with them.
+        // the process is killed, and the kernel ends every process its runs started before it
+        // can be reaped, which its thread waits for.
         self.life.cancel();
         if let Some(thread) = self.thread.take() {
-            // the process was just killed, or ends itself once a starting first process has
-            // exec'd, but the thread comes back only once the kernel has taken down the slot's
-            // namespaces and every mount of its last closure in them. so a slot dropped on the
-            // runtime, as a build's slots are at its end, is joined on the blocking pool rather
-            // than holding a worker; with no runtime, as at exit, it's joined here.
-            let join = move || drop(thread.join());
-            match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => drop(runtime.spawn_blocking(join)),
-                Err(_) => join(),
-            }
+            self.ending.push(thread);
         }
     }
 }
 
 /// where a slot is in its life.
 enum State {
-    /// no run has started the slot's process yet.
-    Fresh,
+    /// no process of the slot's runs: none has run yet, or the last found a bind changed. what the
+    /// slot recorded of the directories it empties stays, so the next run empties them whole.
+    Fresh(Records),
     /// the slot's process waits for the next run.
     Idle(Live),
     /// the slot's process has ended, or a run holds it. a run takes it out for its whole length
@@ -100,16 +220,34 @@ enum State {
 /// run until it's dropped, which ends them and everything in them.
 pub(crate) struct Slot {
     root: PathBuf,
-    /// the targets of writable directories emptied before each run but the first.
+    /// the targets of writable directories emptied before each run but the first, as given.
     cleared: Vec<PathBuf>,
     state: State,
     leaks: Leaks,
+    ending: Arc<Ending>,
+    /// where a test holds each of the slot's threads once it has reaped the slot's process, to
+    /// stand for a kernel slow to end the slot's namespaces.
+    #[cfg(test)]
+    hold: Option<Arc<tests::Hold>>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.state = State::Ended;
+        // a thread comes back only once the kernel has taken down the slot's namespaces and every
+        // mount of its last closure in them, so it's waited for off the runtime's workers. a slot
+        // that was ended has nothing left to wait for.
+        if !self.ending.is_empty() {
+            let ending = self.ending.clone();
+            crate::after_drop(move || ending.join());
+        }
+    }
 }
 
 impl std::fmt::Debug for Slot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = match self.state {
-            State::Fresh => "fresh",
+            State::Fresh(_) => "fresh",
             State::Idle(_) => "idle",
             State::Ended => "ended",
         };
@@ -133,49 +271,7 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> SandboxError + use<> {
     move |source| SandboxError::Io { path, source }
 }
 
-/// refuses a target that isn't a plain absolute path. a target is made as the caller's user on the
-/// host's filesystem, so one that climbed out with `..` would make files beside the root.
-fn plain(target: &Path) -> Result<(), SandboxError> {
-    let mut components = target.components();
-    let plain = components.next() == Some(std::path::Component::RootDir)
-        && components.all(|c| matches!(c, std::path::Component::Normal(_)));
-    if plain {
-        Ok(())
-    } else {
-        Err(invalid(
-            target,
-            "a sandbox target has to be an absolute path without `.` or `..`",
-        ))
-    }
-}
-
-/// where `target`, a path inside the sandbox, lies in the control namespace, under the root.
-fn inside(root: &Path, target: &Path) -> Result<PathBuf, SandboxError> {
-    plain(target)?;
-    Ok(root.join(target.strip_prefix("/").expect("an absolute path")))
-}
-
-/// `target` in its one spelling, without repeated or trailing slashes, which the slot's lookups
-/// need: they key a target by its bytes, so two spellings of one path would be two targets. a
-/// target already spelled that way, as every one the engine makes is, is taken as it is.
-fn canonical(target: PathBuf) -> PathBuf {
-    let bytes = target.as_os_str().as_bytes();
-    let spelled_once = !bytes.windows(2).any(|pair| pair == b"//")
-        && (bytes.len() <= 1 || bytes.last() != Some(&b'/'));
-    if spelled_once {
-        target
-    } else {
-        target.components().collect()
-    }
-}
-
-/// a canonical target's bytes, which the slot's lookups key it by: hashing them once costs a
-/// fraction of hashing a path component by component, and a run looks up its whole closure.
-fn key(target: &Path) -> &[u8] {
-    target.as_os_str().as_bytes()
-}
-
-/// a canonical target and each directory above it, by their bytes, nearest first, up to `/`.
+/// a target's bytes and each directory above it, by their bytes, nearest first, up to `/`.
 fn and_above(target: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::successors(Some(target), |path| {
         match path.iter().rposition(|&b| b == b'/') {
@@ -193,7 +289,7 @@ impl<'a> ByTarget<'a> {
     fn of(binds: impl IntoIterator<Item = &'a Applied>) -> Self {
         let mut at: HashMap<&[u8], Vec<&Applied>> = HashMap::new();
         for bind in binds {
-            at.entry(key(&bind.target)).or_default().push(bind);
+            at.entry(bind.target.key()).or_default().push(bind);
         }
         Self(at)
     }
@@ -203,12 +299,17 @@ impl<'a> ByTarget<'a> {
     }
 
     fn holds(&self, bind: &Applied) -> bool {
-        self.at(key(&bind.target)).contains(&bind)
+        self.at(bind.target.key()).contains(&bind)
     }
 }
 
 fn c(path: &Path) -> Result<CString, SandboxError> {
     cstr(path).map_err(at(path))
+}
+
+/// `path` under the root as the control namespace has it.
+fn c_under(root: &Path, path: &Path) -> Result<CString, SandboxError> {
+    c(&under(root, path))
 }
 
 fn nul_free(bytes: Vec<u8>, what: &str) -> Result<CString, SandboxError> {
@@ -233,6 +334,12 @@ fn unmade<'a>(path: &'a Path, made: &mut BTreeSet<PathBuf>) -> Vec<&'a Path> {
     missing
 }
 
+/// the directories above `target`, every one, under the root, outermost first: for what's made
+/// each run whatever the last made, since a directory the slot empties took it along.
+fn every_above(root: &Path, target: &Target) -> Result<Vec<CString>, SandboxError> {
+    target.above().map(|above| c_under(root, above)).collect()
+}
+
 /// the mounts that make `binds`, in order, with the directories each needs made first. within one
 /// run, a directory is made once, unless a later mount hides it: then a target there makes its
 /// ancestors again, inside the mount. one made by an earlier run is still there, and making it
@@ -244,13 +351,13 @@ fn mounts(root: &Path, binds: &[&Applied]) -> Result<Vec<Mount>, SandboxError> {
         let mut ancestors = Vec::new();
         if let Some(parent) = bind.target.parent() {
             for ancestor in unmade(parent, &mut made) {
-                ancestors.push(c(&inside(root, ancestor)?)?);
+                ancestors.push(c_under(root, ancestor)?);
             }
         }
         // paths order by component, so the ones the mount hides are those from the target up to
         // its first path that isn't below it.
         while let Some(hidden) = made
-            .range::<Path, _>((Bound::Included(bind.target.as_path()), Bound::Unbounded))
+            .range::<Path, _>((Bound::Included(&*bind.target), Bound::Unbounded))
             .next()
             .filter(|made| made.starts_with(&bind.target))
             .cloned()
@@ -259,7 +366,7 @@ fn mounts(root: &Path, binds: &[&Applied]) -> Result<Vec<Mount>, SandboxError> {
         }
         mounts.push(Mount {
             source: c(&bind.source)?,
-            target: c(&inside(root, &bind.target)?)?,
+            target: c_under(root, &bind.target)?,
             ancestors,
             directory: bind.directory,
             read_only: !bind.writable,
@@ -276,48 +383,42 @@ fn mounts(root: &Path, binds: &[&Applied]) -> Result<Vec<Mount>, SandboxError> {
 fn inverted(binds: &[Applied]) -> bool {
     let mut last: HashMap<&[u8], usize> = HashMap::with_capacity(binds.len());
     for (i, bind) in binds.iter().enumerate() {
-        last.insert(key(&bind.target), i);
+        last.insert(bind.target.key(), i);
     }
     binds.iter().enumerate().any(|(i, bind)| {
-        and_above(key(&bind.target)).any(|at| last.get(at).is_some_and(|&later| later > i))
+        and_above(bind.target.key()).any(|at| last.get(at).is_some_and(|&later| later > i))
     })
-}
-
-/// a slot's binds, with what [`inverted`] says of them and each one by its target.
-struct Binds<'a> {
-    list: &'a [Applied],
-    inverted: bool,
-    at: ByTarget<'a>,
 }
 
 /// which of `next` the slot keeps from `previous`, given by target: one that's the same bind,
 /// under binds that are all kept too, in `previous` and in `next`. a bind under one that changes
 /// goes with it. neither list is inverted, so every bind enclosing one comes before it, and each
 /// bind looks only at the binds at the directories above its target, as [`inverted`] does.
-fn kept_by(previous: &Binds<'_>, next: &[Applied], next_inverted: bool) -> Vec<bool> {
-    if previous.inverted || next_inverted {
-        return vec![false; next.len()];
+fn kept_by(previous: &Lasting, at: &ByTarget<'_>, next: &Lasting) -> Vec<bool> {
+    if previous.inverted || next.inverted {
+        return vec![false; next.list.len()];
     }
     // the binds of `next` worked out so far, at each target, and whether each is kept.
-    let mut seen_at: HashMap<&[u8], Vec<(&Applied, bool)>> = HashMap::with_capacity(next.len());
-    let mut kept = Vec::with_capacity(next.len());
-    for bind in next {
-        let enclosing = || and_above(key(&bind.target)).skip(1);
-        let keep = previous.at.holds(bind)
-            && enclosing().all(|at| {
+    let mut seen_at: HashMap<&[u8], Vec<(&Applied, bool)>> =
+        HashMap::with_capacity(next.list.len());
+    let mut kept = Vec::with_capacity(next.list.len());
+    for bind in &next.list {
+        let enclosing = || and_above(bind.target.key()).skip(1);
+        let keep = at.holds(bind)
+            && enclosing().all(|above| {
                 seen_at
-                    .get(at)
+                    .get(above)
                     .is_none_or(|seen| seen.iter().all(|&(_, kept)| kept))
             })
-            && enclosing().all(|at| {
-                previous.at.at(at).iter().all(|other| {
-                    seen_at.get(at).is_some_and(|seen| {
+            && enclosing().all(|above| {
+                at.at(above).iter().all(|other| {
+                    seen_at.get(above).is_some_and(|seen| {
                         seen.iter().any(|&(again, kept)| kept && again == *other)
                     })
                 })
             });
         seen_at
-            .entry(key(&bind.target))
+            .entry(bind.target.key())
             .or_default()
             .push((bind, keep));
         kept.push(keep);
@@ -328,53 +429,83 @@ fn kept_by(previous: &Binds<'_>, next: &[Applied], next_inverted: bool) -> Vec<b
 /// a run's changes to the slot, and the binds the slot then has.
 struct Planned {
     run: Run,
-    applied: Vec<Applied>,
-    /// whether `applied` is inverted, so the next run needn't work it out again.
-    inverted: bool,
-    files: BTreeMap<PathBuf, Vec<u8>>,
+    lasting: Lasting,
+    written: Written,
 }
 
-/// works out a run of `spec` on a slot that last had `previous` and `files`.
+/// what a slot wrote into its root rather than bound: the spec's files, by their targets, and
+/// the links standing for inputs that are links themselves, by their targets, with what they say.
+#[derive(Debug, Default)]
+struct Written {
+    files: BTreeMap<Target, Vec<u8>>,
+    links: BTreeMap<Target, PathBuf>,
+}
+
+/// what a slot's last run left that the next is worked out against.
+struct Previous<'a> {
+    lasting: &'a Lasting,
+    written: &'a Written,
+    /// whether the slot hasn't made a run since its process started.
+    first: bool,
+}
+
+/// works out a run of `spec` on a slot whose last run left `previous`.
 fn plan(
     root: &Path,
     spec: Spec,
     mode: Mode,
-    fresh_scratch: bool,
-    previous: (&[Applied], bool),
-    files: &BTreeMap<PathBuf, Vec<u8>>,
+    leaks: Leaks,
+    previous: Previous<'_>,
 ) -> Result<Planned, SandboxError> {
-    let scratch_of = |target: &Path| spec.dirs.iter().any(|dir| target.starts_with(dir));
-    let previous = Binds {
-        list: previous.0,
-        inverted: previous.1,
-        at: ByTarget::of(previous.0),
-    };
+    let previous_at = previous.lasting.by_target();
+    let dirs = spec
+        .dirs
+        .into_iter()
+        .map(Target::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    let scratch_of = |target: &Path| dirs.iter().any(|dir| target.starts_with(dir));
     let mut lasting = Vec::with_capacity(spec.binds.len());
     let mut per_run = Vec::new();
+    let mut links = BTreeMap::new();
     for Bind {
         source,
         target,
         writable,
     } in spec.binds
     {
-        plain(&target)?;
-        let target = canonical(target);
+        let target = Target::new(target)?;
         // a bind the slot holds already shows what its source was when it was made, so only a
         // new one is looked up on the host: a run's cost on this side follows what changed.
-        let held = previous
-            .at
-            .at(key(&target))
+        let held = previous_at
+            .at(target.key())
             .iter()
             .find(|bind| bind.source == source && bind.writable == writable);
-        let directory = match held {
-            Some(bind) => bind.directory,
-            None => std::fs::metadata(&source).map_err(at(&source))?.is_dir(),
+        let (directory, identity, below_root) = match held {
+            Some(bind) => (bind.directory, bind.identity, bind.below_root.clone()),
+            None => {
+                let metadata = std::fs::symlink_metadata(&source).map_err(at(&source))?;
+                // a source that's a link is shown as that link, as a daemon's sandbox shows an
+                // input that's one: a bind would follow it in the control namespace, where host
+                // paths resolve, and show the program whatever on the host it names.
+                if metadata.is_symlink() {
+                    links.insert(target, std::fs::read_link(&source).map_err(at(&source))?);
+                    continue;
+                }
+                let below_root = c(target.strip_prefix("/").expect("a target is absolute"))?;
+                (
+                    metadata.is_dir(),
+                    (metadata.dev(), metadata.ino()),
+                    Arc::from(below_root),
+                )
+            }
         };
         let applied = Applied {
             target,
             source,
             writable,
             directory,
+            identity,
+            below_root,
         };
         if scratch_of(&applied.target) {
             per_run.push(applied);
@@ -382,37 +513,60 @@ fn plan(
             lasting.push(applied);
         }
     }
-    let lasting_inverted = inverted(&lasting);
-    let keep = kept_by(&previous, &lasting, lasting_inverted);
+    let lasting = Lasting::new(lasting);
+    let checks = if leaks.unchecked_binds {
+        Vec::new()
+    } else {
+        reachable(&lasting.list)
+    };
+    let keep = kept_by(previous.lasting, &previous_at, &lasting);
     let staying = ByTarget::of(
         lasting
+            .list
             .iter()
             .zip(&keep)
             .filter(|(_, kept)| **kept)
             .map(|(bind, _)| bind),
     );
     let unmounts = previous
+        .lasting
         .list
         .iter()
         .rev()
         .filter(|bind| !staying.holds(bind))
         .map(|bind| {
             Ok(Unmount {
-                target: c(&inside(root, &bind.target)?)?,
+                target: c_under(root, &bind.target)?,
                 directory: bind.directory,
             })
         })
         .collect::<Result<_, SandboxError>>()?;
     let added: Vec<&Applied> = lasting
+        .list
         .iter()
         .zip(&keep)
         .filter(|(_, kept)| !**kept)
         .map(|(bind, _)| bind)
         .collect();
-    let next_files: BTreeMap<PathBuf, Vec<u8>> = spec.files.iter().cloned().collect();
+    let next_files = spec
+        .files
+        .into_iter()
+        .map(|(path, contents)| Ok((Target::new(path)?, contents)))
+        .collect::<Result<BTreeMap<_, _>, SandboxError>>()?;
+    let files = &previous.written.files;
     let mut stale_files = Vec::new();
     for path in files.keys().filter(|path| !next_files.contains_key(*path)) {
-        stale_files.push(c(&inside(root, path)?)?);
+        stale_files.push(c_under(root, path)?);
+    }
+    for path in previous.written.links.keys() {
+        if !links.contains_key(path) {
+            stale_files.push(c_under(root, path)?);
+        }
+    }
+    // every link is made afresh each run: one in a directory the slot empties went with it.
+    let mut made_links = Vec::with_capacity(links.len());
+    for (target, text) in &links {
+        made_links.push((every_above(root, target)?, c_under(root, target)?, c(text)?));
     }
     let mut made = BTreeSet::new();
     let mut file_dirs = Vec::new();
@@ -423,22 +577,14 @@ fn plan(
         }
         if let Some(parent) = path.parent() {
             for ancestor in unmade(parent, &mut made) {
-                file_dirs.push(c(&inside(root, ancestor)?)?);
+                file_dirs.push(c_under(root, ancestor)?);
             }
         }
-        written.push((c(&inside(root, path)?)?, contents.clone()));
+        written.push((c_under(root, path)?, contents.clone()));
     }
-    let mut scratch = Vec::with_capacity(spec.dirs.len());
-    for dir in &spec.dirs {
-        let mut ancestors = Vec::new();
-        if let Some(parent) = dir.parent() {
-            for ancestor in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
-                if ancestor != Path::new("/") {
-                    ancestors.push(c(&inside(root, ancestor)?)?);
-                }
-            }
-        }
-        scratch.push((ancestors, c(&inside(root, dir)?)?));
+    let mut scratch = Vec::with_capacity(dirs.len());
+    for dir in &dirs {
+        scratch.push((every_above(root, dir)?, c_under(root, dir)?));
     }
     let argv = std::iter::once(&spec.arg0)
         .chain(&spec.args)
@@ -463,8 +609,10 @@ fn plan(
         files: written,
         mounts: mounts(root, &added)?,
         scratch,
-        fresh_scratch,
+        fresh_scratch: leaks.fresh_scratch(previous.first),
         scratch_mounts: mounts(root, &per_run.iter().collect::<Vec<_>>())?,
+        links: made_links,
+        checks,
         hostname: spec.hostname.as_bytes().to_vec(),
         cwd: c(&spec.cwd)?,
         program: c(&spec.program)?,
@@ -473,89 +621,88 @@ fn plan(
     };
     Ok(Planned {
         run,
-        applied: lasting,
-        inverted: lasting_inverted,
-        files: next_files,
+        lasting,
+        written: Written {
+            files: next_files,
+            links,
+        },
     })
 }
 
+/// the binds of `lasting` whose mountpoints lie under a writable bind of it, which a program can
+/// remove or rename from a mount namespace of its own, where they're no mountpoints, taking the
+/// bind out of every namespace or moving it (Linux 7.3 fs/namei.c, `vfs_rmdir` and `vfs_rename`
+/// refuse only a mountpoint of the caller's own namespace). they're checked after every run, by
+/// a lookup each. a scratch directory's binds go with it after the run, so none of them is here.
+/// each bind made already has its target below the root, so working these out allocates only the
+/// list and the few writable targets.
+fn reachable(lasting: &[Applied]) -> Vec<Check> {
+    let writable: HashSet<&[u8]> = lasting
+        .iter()
+        .filter(|bind| bind.writable && bind.directory)
+        .map(|bind| bind.target.key())
+        .collect();
+    if writable.is_empty() {
+        return Vec::new();
+    }
+    lasting
+        .iter()
+        .filter(|bind| {
+            and_above(bind.target.key())
+                .skip(1)
+                .any(|above| writable.contains(above))
+        })
+        .map(|bind| Check {
+            target: bind.below_root.clone(),
+            identity: bind.identity,
+        })
+        .collect()
+}
+
 /// a directory's extended attributes, by name, with their values.
-fn attributes(path: &CString) -> io::Result<Vec<(CString, Vec<u8>)>> {
-    // SAFETY: the path is NUL-terminated, and a null buffer asks only for the size.
-    let size = unsafe { libc::llistxattr(path.as_ptr(), std::ptr::null_mut(), 0) };
-    if size < 0 {
-        let error = io::Error::last_os_error();
-        return match error.raw_os_error() {
-            Some(libc::ENOTSUP) => Ok(Vec::new()),
-            _ => Err(error),
-        };
-    }
-    let mut names = vec![0u8; size as usize];
-    // SAFETY: the path is NUL-terminated, and the buffer is valid for its length.
-    let size = unsafe { libc::llistxattr(path.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
-    if size < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    names.truncate(size as usize);
+fn attributes(path: &Path) -> io::Result<Vec<(CString, Vec<u8>)>> {
+    let size = match rustix::fs::llistxattr_query(path) {
+        Ok(size) => size,
+        Err(Errno::NOTSUP) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut names = vec![0u8; size];
+    let size = rustix::fs::llistxattr(path, &mut names[..])?;
+    names.truncate(size);
     let mut found = Vec::new();
     for name in names
         .split(|byte| *byte == 0)
         .filter(|name| !name.is_empty())
     {
         let name = CString::new(name).expect("a split on NUL leaves none");
-        // SAFETY: both strings are NUL-terminated, and a null buffer asks only for the size.
-        let size =
-            unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
-        if size < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut value = vec![0u8; size as usize];
-        // SAFETY: both strings are NUL-terminated, and the buffer is valid for its length.
-        let size = unsafe {
-            libc::lgetxattr(
-                path.as_ptr(),
-                name.as_ptr(),
-                value.as_mut_ptr().cast(),
-                value.len(),
-            )
-        };
-        if size < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        value.truncate(size as usize);
+        let mut value = vec![0u8; rustix::fs::lgetxattr_query(path, &name)?];
+        let size = rustix::fs::lgetxattr(path, &name, &mut value[..])?;
+        value.truncate(size);
         found.push((name, value));
     }
     Ok(found)
 }
 
 /// a directory's inode flags, or `None` where its filesystem has none.
-fn flags(directory: &std::fs::File) -> io::Result<Option<libc::c_long>> {
-    let mut flags: libc::c_long = 0;
-    // SAFETY: FS_IOC_GETFLAGS writes one long into a live local.
-    if unsafe { libc::ioctl(directory.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } != 0 {
-        let error = io::Error::last_os_error();
-        return match error.raw_os_error() {
-            Some(libc::ENOTTY | libc::ENOTSUP | libc::EINVAL) => Ok(None),
-            _ => Err(error),
-        };
+fn flags(directory: &std::fs::File) -> io::Result<Option<IFlags>> {
+    match rustix::fs::ioctl_getflags(directory) {
+        Ok(flags) => Ok(Some(flags)),
+        Err(Errno::NOTTY | Errno::NOTSUP | Errno::INVAL) => Ok(None),
+        Err(error) => Err(error.into()),
     }
-    Ok(Some(flags))
 }
 
 fn record(path: &Path) -> io::Result<Recorded> {
     let metadata = std::fs::symlink_metadata(path)?;
     let directory = std::fs::File::open(path)?;
-    let at = |seconds: i64, nanos: i64| libc::timespec {
-        tv_sec: seconds,
-        tv_nsec: nanos,
-    };
+    let at = |tv_sec, tv_nsec| rustix::fs::Timespec { tv_sec, tv_nsec };
     Ok(Recorded {
         mode: metadata.mode() & 0o7777,
-        times: [
-            at(metadata.atime(), metadata.atime_nsec()),
-            at(metadata.mtime(), metadata.mtime_nsec()),
-        ],
-        attributes: attributes(&cstr(path)?)?,
+        times: Timestamps {
+            last_access: at(metadata.atime(), metadata.atime_nsec()),
+            last_modification: at(metadata.mtime(), metadata.mtime_nsec()),
+        },
+        attributes: attributes(path)?,
         flags: flags(&directory)?,
     })
 }
@@ -563,20 +710,22 @@ fn record(path: &Path) -> io::Result<Recorded> {
 /// the paths under a cleared directory that the slot has binds at, relative to it, by their bytes,
 /// and the directories on the way to them.
 struct Mountpoints<'a> {
-    at: std::collections::HashSet<&'a [u8]>,
-    leading: std::collections::HashSet<&'a [u8]>,
+    at: HashSet<&'a [u8]>,
+    leading: HashSet<&'a [u8]>,
 }
 
 impl<'a> Mountpoints<'a> {
     /// the binds of `binds` strictly under `directory`.
-    fn under(directory: &Path, binds: &'a [Applied]) -> Self {
-        let directory = key(directory);
+    fn under(directory: &Target, binds: &'a [Applied]) -> Self {
+        let directory = directory.key();
         let mut mountpoints = Self {
-            at: Default::default(),
-            leading: Default::default(),
+            at: HashSet::new(),
+            leading: HashSet::new(),
         };
         for bind in binds {
-            let Some(relative) = key(&bind.target)
+            let Some(relative) = bind
+                .target
+                .key()
                 .strip_prefix(directory)
                 .and_then(|rest| rest.strip_prefix(b"/"))
                 .filter(|rest| !rest.is_empty())
@@ -600,77 +749,30 @@ impl<'a> Mountpoints<'a> {
 /// says it was. the mountpoints are empty on the host, since the binds are made in the slot's
 /// namespaces only, and the slot's process takes down any it no longer needs. the directory holds
 /// a mountpoint for every path of the last run's closure, so each entry costs one lookup of its
-/// path's bytes, built in one buffer, rather than a path made and compared component by component.
+/// path's bytes rather than a path made and compared component by component. a program may have
+/// taken every permission off the directory, so it's emptied before anything else is read of it.
 fn clear(source: &Path, mountpoints: &Mountpoints<'_>, recorded: &Recorded) -> io::Result<()> {
-    let mut relative = Vec::new();
-    clear_below(source, &mut relative, mountpoints)?;
-    let path = cstr(source)?;
+    crate::tree::empty(
+        source,
+        &|relative| mountpoints.at.contains(relative),
+        &|relative| mountpoints.leading.contains(relative),
+    )?;
     let directory = std::fs::File::open(source)?;
     if let Some(flags) = recorded.flags
-        && let Some(current) = self::flags(&directory).ok().flatten()
-        && current != flags
+        && self::flags(&directory)? != Some(flags)
     {
-        // SAFETY: FS_IOC_SETFLAGS reads one long from a live local.
-        if unsafe { libc::ioctl(directory.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        rustix::fs::ioctl_setflags(&directory, flags)?;
     }
-    for (name, _) in attributes(&path)? {
+    for (name, _) in attributes(source)? {
         if !recorded.attributes.iter().any(|(kept, _)| *kept == name) {
-            // SAFETY: both strings are NUL-terminated.
-            if unsafe { libc::lremovexattr(path.as_ptr(), name.as_ptr()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            rustix::fs::lremovexattr(source, &name)?;
         }
     }
     for (name, value) in &recorded.attributes {
-        // SAFETY: the strings are NUL-terminated and the value is valid for its length.
-        if unsafe {
-            libc::lsetxattr(
-                path.as_ptr(),
-                name.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        rustix::fs::lsetxattr(source, name, value, XattrFlags::empty())?;
     }
     std::fs::set_permissions(source, std::fs::Permissions::from_mode(recorded.mode))?;
-    // SAFETY: the path is NUL-terminated and the times are a live array of two.
-    if unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), recorded.times.as_ptr(), 0) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn clear_below(
-    source: &Path,
-    relative: &mut Vec<u8>,
-    mountpoints: &Mountpoints<'_>,
-) -> io::Result<()> {
-    let directory = source.join(OsStr::from_bytes(relative));
-    let depth = relative.len();
-    for entry in std::fs::read_dir(&directory)? {
-        let entry = entry?;
-        relative.truncate(depth);
-        if depth > 0 {
-            relative.push(b'/');
-        }
-        relative.extend_from_slice(entry.file_name().as_bytes());
-        if mountpoints.at.contains(relative.as_slice()) {
-            continue;
-        }
-        // a directory on the way to a mountpoint stays, emptied of everything else.
-        if mountpoints.leading.contains(relative.as_slice()) && entry.file_type()?.is_dir() {
-            clear_below(source, relative, mountpoints)?;
-        } else {
-            crate::remove_tree(&entry.path())?;
-        }
-    }
-    relative.truncate(depth);
+    rustix::fs::utimensat(CWD, source, &recorded.times, AtFlags::empty())?;
     Ok(())
 }
 
@@ -678,30 +780,40 @@ impl Slot {
     pub(crate) fn new(root: PathBuf, cleared: Vec<PathBuf>) -> Self {
         Self {
             root,
-            cleared: cleared.into_iter().map(canonical).collect(),
-            state: State::Fresh,
+            cleared,
+            state: State::Fresh(Records::new()),
             leaks: Leaks::default(),
+            ending: Arc::default(),
+            #[cfg(test)]
+            hold: None,
         }
     }
 
     /// a slot without the defences `leaks` names, for an escape test's control.
     #[cfg(test)]
     pub(crate) fn leaky(root: PathBuf, cleared: Vec<PathBuf>, leaks: Leaks) -> Self {
-        Self {
-            leaks,
-            ..Self::new(root, cleared)
-        }
+        let mut slot = Self::new(root, cleared);
+        slot.leaks = leaks;
+        slot
+    }
+
+    /// ends the slot's process, if it has one, and waits until every process the slot has had,
+    /// and every process their runs started, are gone, a run's whose future was dropped included.
+    /// it blocks for as long as the kernel takes to end them.
+    pub(crate) fn end(mut self) {
+        self.state = State::Ended;
+        self.ending.join();
     }
 
     /// starts the slot's process, for a first run as `uid` and `gid`.
-    fn start(&self, uid: u32, gid: u32) -> Result<Live, SandboxError> {
+    fn start(&self, uid: u32, gid: u32, recorded: Records) -> Result<Live, SandboxError> {
         let failed = SandboxError::Run;
         let (report_read, report_write) = pipe().map_err(failed)?;
         let (commands, theirs) = socket_pair().map_err(failed)?;
         let null = Path::new("/dev/null");
         let stdin = OwnedFd::from(std::fs::File::open(null).map_err(at(null))?);
-        // SAFETY: geteuid and getegid take no arguments and touch no memory.
-        let (caller_uid, caller_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let caller_uid = rustix::process::geteuid().as_raw();
+        let caller_gid = rustix::process::getegid().as_raw();
         let (slot_uid, slot_gid) = self.leaks.slot_identity(uid, gid);
         let prepared = Prepared {
             report: report_write.as_raw_fd(),
@@ -725,6 +837,8 @@ impl Slot {
             run: Mutex::new(None),
         });
         let life = Arc::new(Life::default());
+        #[cfg(test)]
+        let hold = self.hold.clone();
         let thread = {
             let (shared, life) = (shared.clone(), life.clone());
             // the thread is held for the slot's whole life, see [`spawn_and_wait`]; dropping the
@@ -735,18 +849,15 @@ impl Slot {
             std::thread::Builder::new()
                 .name("shikumi-slot".to_owned())
                 .spawn(move || {
-                    let ended = spawn_and_wait(&shared.prepared, &life);
-                    drop(descriptors);
-                    if let Ok(Ended {
-                        abandoned: true, ..
-                    }) = ended
-                    {
-                        // a first process may still be running on its stack and reading what
-                        // was prepared, so they're left to it: freed, they could be reused under
-                        // it. this happens only when something else kills the slot's process
-                        // during a first process's start.
-                        std::mem::forget(shared);
+                    // a failure here has reported itself to the slot, or ended its process,
+                    // which closes the pipes the slot reads.
+                    let _ = spawn_and_wait(&shared.prepared, &life);
+                    #[cfg(test)]
+                    if let Some(hold) = hold {
+                        hold.wait();
                     }
+                    drop(descriptors);
+                    drop(shared);
                 })
                 .map_err(SandboxError::Run)?
         };
@@ -758,12 +869,12 @@ impl Slot {
                 .map_err(failed)?,
             uid,
             gid,
-            applied: Vec::new(),
-            inverted: false,
-            files: BTreeMap::new(),
-            recorded: BTreeMap::new(),
+            lasting: Lasting::default(),
+            written: Written::default(),
+            recorded,
             runs: 0,
             thread: Some(thread),
+            ending: self.ending.clone(),
         })
     }
 
@@ -782,7 +893,7 @@ impl Slot {
                     "the build slot's sandbox ended with an earlier run's failure",
                 )));
             }
-            State::Fresh => self.start(spec.uid, spec.gid)?,
+            State::Fresh(recorded) => self.start(spec.uid, spec.gid, recorded)?,
             State::Idle(live) => live,
         };
         if (live.uid, live.gid) != (spec.uid, spec.gid) {
@@ -795,7 +906,10 @@ impl Slot {
         let cleared = if self.leaks.kept_view {
             Vec::new()
         } else {
-            self.cleared.clone()
+            self.cleared
+                .iter()
+                .map(|target| Target::new(target.clone()))
+                .collect::<Result<_, _>>()?
         };
         let asked = Asked {
             root: self.root.clone(),
@@ -806,14 +920,15 @@ impl Slot {
             watch,
             prepare_ns,
         };
-        match live.run(asked).await {
-            Ok(Done { ran, kept: true }) => {
-                self.state = State::Idle(live);
-                ran
-            }
-            Ok(Done { ran, kept: false }) => ran,
-            Err(error) => Err(error),
+        let Done { ran, next } = live.run(asked).await?;
+        match next {
+            Next::Idle => self.state = State::Idle(live),
+            // the slot's binds aren't what it holds them to be, so it starts again, and the next
+            // run empties its directories whole. the process ends as `live` is dropped.
+            Next::Fresh => self.state = State::Fresh(std::mem::take(&mut live.recorded)),
+            Next::Ended => {}
         }
+        ran
     }
 }
 
@@ -821,7 +936,7 @@ impl Slot {
 struct Asked {
     root: PathBuf,
     /// the writable directories to empty before it, none in a slot that keeps its view.
-    cleared: Vec<PathBuf>,
+    cleared: Vec<Target>,
     leaks: Leaks,
     spec: Spec,
     mode: Mode,
@@ -829,11 +944,20 @@ struct Asked {
     prepare_ns: u64,
 }
 
-/// a run that reached its end: how it went, and whether the slot is as the run left it, to run
-/// again.
+/// a run that reached its end: how it went, and what the slot is after it.
 struct Done {
     ran: Result<Ran, SandboxError>,
-    kept: bool,
+    next: Next,
+}
+
+/// what a slot is after a run that reached its end.
+enum Next {
+    /// as the run left it, to run again.
+    Idle,
+    /// to start again, since a bind a program could reach changed.
+    Fresh,
+    /// ended, since a step failed and its state is unknown.
+    Ended,
 }
 
 impl Live {
@@ -850,21 +974,18 @@ impl Live {
         } = asked;
         let joined = |e: tokio::task::JoinError| SandboxError::Run(io::Error::other(e));
         // what the previous run left goes before this one is worked out, on the blocking pool.
-        let fresh_scratch = leaks.fresh_scratch(self.runs == 0);
-        let (applied, inverted) = (std::mem::take(&mut self.applied), self.inverted);
-        let files = std::mem::take(&mut self.files);
+        let first = self.runs == 0;
+        let lasting = std::mem::take(&mut self.lasting);
+        let written = std::mem::take(&mut self.written);
         let mut recorded = std::mem::take(&mut self.recorded);
         let (planned, recorded) = tokio::task::spawn_blocking(move || {
-            let planned = plan(
-                &root,
-                spec,
-                mode,
-                fresh_scratch,
-                (&applied, inverted),
-                &files,
-            );
-            let planned = planned.and_then(|planned| {
-                prepare_cleared(&cleared, &applied, &planned, &mut recorded)?;
+            let previous = Previous {
+                lasting: &lasting,
+                written: &written,
+                first,
+            };
+            let planned = plan(&root, spec, mode, leaks, previous).and_then(|planned| {
+                prepare_cleared(&cleared, &lasting.list, &planned, &mut recorded)?;
                 Ok(planned)
             });
             (planned, recorded)
@@ -874,9 +995,8 @@ impl Live {
         self.recorded = recorded;
         let Planned {
             run,
-            applied,
-            inverted,
-            files,
+            lasting,
+            written,
         } = planned?;
         let (log_read, log_write) = pipe().map_err(SandboxError::Run)?;
         let run = Arc::new(run);
@@ -911,12 +1031,17 @@ impl Live {
         let (log, reported) = tokio::join!(tail(log_read, watch), reported);
         let exit_ns = now_ns();
         let reported = reported.map_err(SandboxError::Run)?;
-        let kept = reported.clean();
-        if kept {
+        let next = if !reported.clean() {
+            Next::Ended
+        } else if reported.changed {
+            Next::Fresh
+        } else {
+            Next::Idle
+        };
+        if !matches!(next, Next::Ended) {
             self.runs += 1;
-            self.applied = applied;
-            self.inverted = inverted;
-            self.files = files;
+            self.lasting = lasting;
+            self.written = written;
         }
         let program = Path::new(OsStr::from_bytes(run.program.as_bytes()));
         let ran = reported.outcome(mode, program).and_then(|(exit, setup)| {
@@ -933,7 +1058,7 @@ impl Live {
                 log: log.map_err(SandboxError::Run)?,
             })
         });
-        Ok(Done { ran, kept })
+        Ok(Done { ran, next })
     }
 }
 
@@ -945,6 +1070,7 @@ struct Reported {
     exec_failed: Option<i32>,
     ready: Option<(u64, u64)>,
     exited: Option<libc::c_int>,
+    changed: bool,
 }
 
 impl Reported {
@@ -966,6 +1092,10 @@ impl Reported {
             Message::Exited(status) => {
                 self.exited = Some(status);
                 true
+            }
+            Message::Changed => {
+                self.changed = true;
+                false
             }
         }
     }
@@ -1008,28 +1138,31 @@ impl Reported {
     }
 }
 
-/// empties each writable directory in `cleared` the slot kept from its last run, and records each
-/// one this run binds for the first time, as it is before any program has written it.
+/// empties each writable directory in `cleared` this run binds that the slot has bound before, but
+/// for the binds the slot still has in it, and records each one this run binds for the first
+/// time, as it is before any program has written it.
 fn prepare_cleared(
-    cleared: &[PathBuf],
+    cleared: &[Target],
     previous: &[Applied],
     planned: &Planned,
-    recorded: &mut BTreeMap<PathBuf, Recorded>,
+    recorded: &mut Records,
 ) -> Result<(), SandboxError> {
     for target in cleared {
         let Some(bind) = planned
-            .applied
+            .lasting
+            .list
             .iter()
             .find(|bind| &bind.target == target && bind.writable && bind.directory)
         else {
             continue;
         };
-        if previous.contains(bind) {
-            let was = recorded
-                .get(&bind.source)
-                .expect("a cleared directory is recorded when it's first bound");
-            clear(&bind.source, &Mountpoints::under(target, previous), was)
-                .map_err(at(&bind.source))?;
+        if let Some(was) = recorded.get(&bind.source) {
+            let mountpoints = if previous.contains(bind) {
+                Mountpoints::under(target, previous)
+            } else {
+                Mountpoints::under(target, &[])
+            };
+            clear(&bind.source, &mountpoints, was).map_err(at(&bind.source))?;
         } else {
             recorded.insert(
                 bind.source.clone(),
@@ -1079,14 +1212,28 @@ pub(crate) async fn probe(root: &Path) -> Result<(), Cause> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Condvar;
+    use std::time::Duration;
 
     fn kept(previous: &[Applied], next: &[Applied]) -> Vec<bool> {
-        let previous = Binds {
-            list: previous,
-            inverted: inverted(previous),
-            at: ByTarget::of(previous),
-        };
-        kept_by(&previous, next, inverted(next))
+        let previous = Lasting::new(previous.to_vec());
+        kept_by(
+            &previous,
+            &previous.by_target(),
+            &Lasting::new(next.to_vec()),
+        )
+    }
+
+    fn applied(target: &str, source: &str, writable: bool) -> Applied {
+        let target = Target::new(PathBuf::from(target)).unwrap();
+        Applied {
+            below_root: Arc::from(c(target.strip_prefix("/").unwrap()).unwrap()),
+            target,
+            source: PathBuf::from(source),
+            writable,
+            directory: true,
+            identity: (0, 0),
+        }
     }
 
     // the lookups walk a target's directories by its bytes, so the walk has to give what
@@ -1123,12 +1270,8 @@ mod tests {
             bind("/other/w", "/s/w"),
         ];
         let recorded = record(&view).unwrap();
-        clear(
-            &view,
-            &Mountpoints::under(Path::new("/store"), &binds),
-            &recorded,
-        )
-        .unwrap();
+        let store = Target::new(PathBuf::from("/store")).unwrap();
+        clear(&view, &Mountpoints::under(&store, &binds), &recorded).unwrap();
         let mut left: Vec<String> = walk(&view);
         left.sort();
         assert_eq!(left, ["x", "y", "y/z"]);
@@ -1156,22 +1299,14 @@ mod tests {
     #[test]
     fn a_target_has_one_spelling() {
         for spelling in ["/nix//store/a", "/nix/store/a/", "/nix/store//a//"] {
-            assert_eq!(
-                canonical(PathBuf::from(spelling)),
-                Path::new("/nix/store/a"),
-                "{spelling}"
-            );
+            let target = Target::new(PathBuf::from(spelling)).unwrap();
+            assert_eq!(&*target, Path::new("/nix/store/a"), "{spelling}");
         }
-        assert_eq!(canonical(PathBuf::from("/")), Path::new("/"));
+        assert_eq!(&*Target::new(PathBuf::from("/")).unwrap(), Path::new("/"));
     }
 
     fn bind(target: &str, source: &str) -> Applied {
-        Applied {
-            target: PathBuf::from(target),
-            source: PathBuf::from(source),
-            writable: false,
-            directory: true,
-        }
+        applied(target, source, false)
     }
 
     // a run whose inputs differ from the last run's in one path changes only that path: the store
@@ -1245,11 +1380,10 @@ mod tests {
         };
         let mut list = |length: u64| -> Vec<Applied> {
             (0..length)
-                .map(|_| Applied {
-                    target: PathBuf::from(TARGETS[next_random(7) as usize]),
-                    source: PathBuf::from(if next_random(2) == 0 { "/one" } else { "/two" }),
-                    writable: next_random(4) == 0,
-                    directory: true,
+                .map(|_| {
+                    let target = TARGETS[next_random(7) as usize];
+                    let source = if next_random(2) == 0 { "/one" } else { "/two" };
+                    applied(target, source, next_random(4) == 0)
                 })
                 .collect()
         };
@@ -1298,7 +1432,12 @@ mod tests {
 
     impl World {
         fn new() -> Self {
-            let directory = tempfile::tempdir().unwrap();
+            Self::in_dir(&std::env::temp_dir())
+        }
+
+        /// a world in a temporary directory under `parent`.
+        fn in_dir(parent: &Path) -> Self {
+            let directory = tempfile::tempdir_in(parent).unwrap();
             let root = directory.path().join("root");
             let view = directory.path().join("view");
             let store = directory.path().join("inputs");
@@ -1472,6 +1611,71 @@ mod tests {
         );
     }
 
+    // a program owns its store directory, as under a daemon, and may take every permission off it;
+    // the next run in its slot, another unit's, runs as if it hadn't.
+    #[test]
+    fn a_store_directory_its_program_locked_doesnt_fail_the_next_run() {
+        let bb = bb();
+        let world = World::new();
+        let mut slot = world.slot(Leaks::default());
+        shikumi_testing::runtime().block_on(async {
+            for script in [
+                format!("echo x > /nix/store/left; {bb} chmod 0 /nix/store"),
+                format!("{bb} ls -a /nix/store; {bb} stat -c 'mode-%a' /nix/store"),
+            ] {
+                let ran = slot
+                    .run(world.spec(&script, Vec::new()), Mode::Run, None)
+                    .await;
+                let ran = ran.unwrap_or_else(|error| {
+                    panic!("a run after one that locked its store directory failed: {error}")
+                });
+                assert!(ran.exit.success(), "{}", String::from_utf8_lossy(&ran.log));
+                let log = String::from_utf8_lossy(&ran.log);
+                assert!(!log.contains("left") && !log.contains("mode-0\n"), "{log}");
+            }
+        });
+    }
+
+    // a program can rename a directory on the way to an input below its store directory, which is
+    // no mountpoint, and put a link to anywhere at its name; the next run with that input still
+    // reads it, and the link leads the slot's check of its binds nowhere.
+    #[test]
+    fn a_link_on_the_way_to_an_input_doesn_t_hide_its_loss() {
+        let bb = bb();
+        let world = World::new();
+        let mut slot = world.slot(Leaks::default());
+        let input = world.input("deep");
+        let deep = Bind {
+            target: PathBuf::from("/nix/store/a/deep"),
+            ..input
+        };
+        let attack = format!(
+            "{bb} mv /nix/store/a /nix/store/moved && {bb} ln -s {} /nix/store/a && echo linked",
+            world.store.display()
+        );
+        let read = format!("{bb} cat /nix/store/a/deep/f");
+        shikumi_testing::runtime().block_on(async {
+            let mut logs = Vec::new();
+            for script in [&attack, &read] {
+                let ran = slot
+                    .run(world.spec(script, vec![deep.clone()]), Mode::Run, None)
+                    .await
+                    .unwrap_or_else(|error| panic!("a run failed: {error}"));
+                logs.push(String::from_utf8_lossy(&ran.log).into_owned());
+            }
+            assert!(
+                logs[0].contains("linked"),
+                "the program couldn't link: {}",
+                logs[0]
+            );
+            assert_eq!(
+                logs[1], "deep",
+                "the next run lost its input after a link on its way: {}",
+                logs[1]
+            );
+        });
+    }
+
     // a run's program can't change the slot's mount table, by itself or in a namespace of its own.
     #[test]
     fn the_mount_table_doesnt_reach_the_next_run() {
@@ -1572,7 +1776,7 @@ mod tests {
     fn live(slot: &Slot) -> &Live {
         match &slot.state {
             State::Idle(live) => live,
-            State::Fresh | State::Ended => panic!("the slot isn't between runs"),
+            State::Fresh(_) | State::Ended => panic!("the slot isn't between runs"),
         }
     }
 
@@ -1591,10 +1795,7 @@ mod tests {
     /// waits, bounded, until `marker`'s processes and the slot's are all gone.
     fn all_gone(marker: &str, pid: libc::pid_t) {
         shikumi_testing::assert_all_gone(marker);
-        let ended = (0..500).any(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            gone(pid)
-        });
+        let ended = shikumi_testing::within(Duration::from_secs(10), || gone(pid));
         assert!(ended, "the slot's process {pid} outlived the slot");
     }
 
@@ -1629,10 +1830,8 @@ mod tests {
             shared
         });
         // the slot's thread lets go once it has reaped the slot's process.
-        let released = (0..500).any(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            shared.upgrade().is_none()
-        });
+        let released =
+            shikumi_testing::within(Duration::from_secs(10), || shared.upgrade().is_none());
         assert!(released, "an ended slot kept its setup and its last run");
     }
 
@@ -1644,15 +1843,7 @@ mod tests {
     // that kept going would see an input the failed run had been about to take away.
     #[test]
     fn a_run_that_fails_to_set_up_ends_its_slot() {
-        let exe = std::env::current_exe().unwrap();
-        let output = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "linux::slot::tests::limited_run",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
+        let output = shikumi_testing::rerun("linux::slot::tests::limited_run")
             .env(LIMITED, "1")
             .output()
             .unwrap();
@@ -1792,20 +1983,17 @@ mod tests {
                 .unwrap();
             let pid = process(&slot);
             let script = format!("{bb} sleep 1000 & {bb} sleep 1000");
-            let run = slot.run(world.spec(&script, Vec::new()), Mode::Run, None);
-            let started = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let started = {
+                let run = slot.run(world.spec(&script, Vec::new()), Mode::Run, None);
                 tokio::pin!(run);
-                loop {
-                    tokio::select! {
-                        ended = &mut run => panic!("the run ended by itself: {ended:?}"),
-                        () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
-                    }
-                    if shikumi_testing::running(&world.marker).len() >= 2 {
-                        break;
-                    }
-                }
-            })
-            .await;
+                tokio::time::timeout(
+                    Duration::from_secs(30),
+                    shikumi_testing::while_running(run, || {
+                        shikumi_testing::running(&world.marker).len() >= 2
+                    }),
+                )
+                .await
+            };
             assert!(started.is_ok(), "the program never started");
             all_gone(&world.marker, pid);
             drop(slot);
@@ -1813,7 +2001,7 @@ mod tests {
     }
 
     // a slot's process killed from outside ends the run it was making, and every process the run
-    // started, by their death signal.
+    // started, since it's the init of their PID namespaces.
     #[test]
     fn a_killed_slot_ends_its_run_and_its_processes() {
         let world = World::new();
@@ -1847,52 +2035,188 @@ mod tests {
     const PROBE: &str = "SHIKUMI_ESCAPE_PROBE";
 
     /// this test binary, run in a slot as the escape probe doing `action`, with the host's store
-    /// bound read-only for its libraries and `out`, a directory the slot empties, at `/out`.
+    /// bound read-only for its libraries and `out`, a directory the slot empties, at `/out`. the
+    /// binary's directory is bound too, unless the store holds it, as in a VM that copied the
+    /// binary there: two binds at one target make the slot make its whole list again every run.
     fn probe_spec(out: &Path, action: &str) -> Spec {
         let exe = std::env::current_exe().unwrap();
         let directory = exe.parent().unwrap().to_owned();
+        let store = Bind {
+            source: PathBuf::from("/nix/store"),
+            target: PathBuf::from("/nix/store"),
+            writable: false,
+        };
+        let mut binds = vec![store];
+        if !directory.starts_with("/nix/store") {
+            binds.push(Bind {
+                source: directory.clone(),
+                target: directory,
+                writable: false,
+            });
+        }
+        binds.extend([
+            Bind {
+                source: out.to_owned(),
+                target: PathBuf::from("/out"),
+                writable: true,
+            },
+            Bind {
+                source: PathBuf::from("/dev/null"),
+                target: PathBuf::from("/dev/null"),
+                writable: true,
+            },
+        ]);
         Spec {
             program: exe.clone(),
             arg0: OsString::from("probe"),
-            args: [
-                "--exact",
-                "linux::slot::tests::escape_probe",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ]
-            .iter()
-            .map(OsString::from)
-            .collect(),
+            args: shikumi_testing::only_ignored("linux::slot::tests::escape_probe")
+                .iter()
+                .map(OsString::from)
+                .collect(),
             env: vec![(OsString::from(PROBE), OsString::from(action))],
-            binds: vec![
-                Bind {
-                    source: PathBuf::from("/nix/store"),
-                    target: PathBuf::from("/nix/store"),
-                    writable: false,
-                },
-                Bind {
-                    source: directory.clone(),
-                    target: directory,
-                    writable: false,
-                },
-                Bind {
-                    source: out.to_owned(),
-                    target: PathBuf::from("/out"),
-                    writable: true,
-                },
-                Bind {
-                    source: PathBuf::from("/dev/null"),
-                    target: PathBuf::from("/dev/null"),
-                    writable: true,
-                },
-            ],
+            binds,
             files: Vec::new(),
             dirs: vec![PathBuf::from("/build")],
             cwd: PathBuf::from("/build"),
             hostname: "localhost".to_owned(),
             uid: 1000,
             gid: 100,
+        }
+    }
+
+    /// what [`killed_owner`] does when the test below runs it in a process of its own: the
+    /// directory it works in, and the marker its run carries, which the owner itself mustn't.
+    const OWNER: &str = "SHIKUMI_SLOT_OWNER";
+    const OWNER_MARKER: &str = "SHIKUMI_SLOT_OWNER_MARKER";
+    /// set when the owner's slot leaves out its death signal, for the control.
+    const OWNER_UNDYING: &str = "SHIKUMI_SLOT_OWNER_UNDYING";
+
+    /// whether a run outlives the process holding its slot, killed outright, by a second; the
+    /// slot leaves out its death signal if `undying`.
+    fn outlives_its_owner(undying: bool) -> bool {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = format!("shikumi-slot-owner-{}-{undying}", std::process::id());
+        let mut command = shikumi_testing::rerun("linux::slot::tests::killed_owner");
+        command
+            .env(OWNER, directory.path())
+            .env(OWNER_MARKER, &marker)
+            .stdout(std::process::Stdio::piped());
+        if undying {
+            command.env(OWNER_UNDYING, "1");
+        }
+        let mut owner = command.spawn().unwrap();
+        let mut lines =
+            std::io::BufRead::lines(std::io::BufReader::new(owner.stdout.take().unwrap()));
+        let running = lines.any(|line| line.is_ok_and(|line| line.contains("owner: running")));
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        assert!(running, "the owner's run never started");
+        shikumi_testing::outlived(&marker, Duration::from_secs(1))
+    }
+
+    // the process that holds a slot can be killed outright, as an engine is by SIGKILL or the
+    // OOM killer, while a run's program is still working; the program ends with it rather than
+    // running on to its own end.
+    #[test]
+    fn a_run_ends_with_the_process_that_holds_its_slot() {
+        assert!(
+            !outlives_its_owner(false),
+            "a run outlived the process holding its slot"
+        );
+        assert!(
+            outlives_its_owner(true),
+            "the leaky control didn't leak, so the test can't fail"
+        );
+    }
+
+    /// starts a run of a long sleep in a slot, says so once it's running, and waits to be killed.
+    #[test]
+    #[ignore = "a child process of a_run_ends_with_the_process_that_holds_its_slot"]
+    fn killed_owner() {
+        let (Some(directory), Ok(marker)) = (std::env::var_os(OWNER), std::env::var(OWNER_MARKER))
+        else {
+            return;
+        };
+        let world = World {
+            marker,
+            ..World::in_dir(Path::new(&directory))
+        };
+        let mut slot = world.slot(Leaks {
+            undying_slot: std::env::var_os(OWNER_UNDYING).is_some(),
+            ..Leaks::default()
+        });
+        let spec = world.spec(&format!("{} sleep 1000", bb()), Vec::new());
+        shikumi_testing::runtime().block_on(async {
+            let run = slot.run(spec, Mode::Run, None);
+            tokio::pin!(run);
+            shikumi_testing::while_running(run.as_mut(), || {
+                !shikumi_testing::running(&world.marker).is_empty()
+            })
+            .await;
+            println!("owner: running");
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            tokio::time::sleep(Duration::from_secs(1000)).await;
+        });
+    }
+
+    /// where the probe finds itself to exec again, since a sandbox has no `/proc`.
+    const EXE: &str = "SHIKUMI_ESCAPE_PROBE_EXE";
+
+    /// whether the probe, which clears its death signal, outlives its slot, `leaks` left out of
+    /// it, by a second once the slot is dropped.
+    fn outlives_its_slot(leaks: Leaks) -> bool {
+        let world = World::new();
+        let mut spec = probe_spec(&world.view, "orphan");
+        let exe = std::env::current_exe().unwrap();
+        spec.env.push((OsString::from(EXE), exe.into_os_string()));
+        spec.env.push((
+            OsString::from(shikumi_testing::MARKER),
+            OsString::from(&world.marker),
+        ));
+        let ready = world.view.join("ready");
+        shikumi_testing::runtime().block_on(async {
+            let mut slot = Slot::leaky(world.root.clone(), vec![PathBuf::from("/out")], leaks);
+            let run = slot.run(spec, Mode::Run, None);
+            tokio::pin!(run);
+            let started = tokio::time::timeout(
+                Duration::from_secs(30),
+                shikumi_testing::while_running(run, || ready.exists()),
+            )
+            .await;
+            assert!(started.is_ok(), "the probe never cleared its death signal");
+        });
+        shikumi_testing::outlived(&world.marker, Duration::from_secs(1))
+    }
+
+    // a program can clear any death signal it was started with, which is all that would tie it to
+    // its slot otherwise; it ends with its slot anyway, since the slot's process is the init of
+    // every process its runs start.
+    #[test]
+    fn a_program_that_clears_its_death_signal_ends_with_its_slot() {
+        assert!(
+            !outlives_its_slot(Leaks::default()),
+            "a program outlived its dropped slot"
+        );
+        assert!(
+            outlives_its_slot(Leaks {
+                shared_slot_pid: true,
+                ..Leaks::default()
+            }),
+            "the leaky control didn't leak, so the test can't fail"
+        );
+    }
+
+    /// the probe that outlives its slot if it can: it execs itself so the thread it runs on, which
+    /// has no death signal, is its process's own, then says it's ready and keeps writing its
+    /// directory until it's killed.
+    fn orphan() -> ! {
+        shikumi_testing::exec_again(&std::env::var_os(EXE).expect("the probe is told where it is"));
+        std::fs::write("/out/ready", "").unwrap();
+        let mut written = 0u64;
+        loop {
+            let _ = std::fs::write(format!("/out/alive-{}", written % 64), "");
+            written += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
@@ -2052,10 +2376,7 @@ mod tests {
                 // `nodump`, a flag the owner may set, where the filesystem keeps flags.
                 let directory = std::fs::File::open("/out").unwrap();
                 if let Some(flags) = flags(&directory).unwrap() {
-                    let flags = flags | FS_NODUMP_FL;
-                    let fd = directory.as_raw_fd();
-                    // SAFETY: FS_IOC_SETFLAGS reads one long from a live local.
-                    assert_eq!(unsafe { libc::ioctl(fd, libc::FS_IOC_SETFLAGS, &flags) }, 0);
+                    rustix::fs::ioctl_setflags(&directory, flags | IFlags::NODUMP).unwrap();
                     println!("flagged");
                 }
             }
@@ -2072,22 +2393,395 @@ mod tests {
                 let directory = std::fs::File::open("/out").unwrap();
                 if flags(&directory)
                     .unwrap()
-                    .is_some_and(|flags| flags & FS_NODUMP_FL != 0)
+                    .is_some_and(|flags| flags.contains(IFlags::NODUMP))
                 {
                     println!("found-meta-flag");
                 }
+            }
+            "plant-input" => plant_input(),
+            "orphan" => orphan(),
+            "read-input" => {
+                println!(
+                    "{}",
+                    std::fs::read_to_string("/store/aaaa-a/f").unwrap_or_default()
+                );
             }
             other => panic!("no probe action {other}"),
         }
         println!("probed");
     }
 
+    /// what a program making its own system calls can do to its store view: in a user and mount
+    /// namespace of its own, it keeps the view as its working directory, pivots into a tmpfs and
+    /// lets go of the slot's tree, so the input's mountpoint is no mountpoint of its namespace. it
+    /// can then remove that directory, which takes the input's bind from every namespace (Linux
+    /// fs/namespace.c, `detach_mounts`), and leave a tree of its own at the input's name. a user
+    /// namespace takes a process with one thread, so the steps run in a forked child, with system
+    /// calls only, and its exit code is the step it stopped at.
+    fn plant_input() {
+        // SAFETY: fork takes no memory; the child makes only system calls on static strings and
+        // its own stack, as a child of a threaded process may.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            plant_input_child();
+        }
+        assert!(child > 0, "{}", io::Error::last_os_error());
+        let mut status = 0;
+        // SAFETY: waitpid writes the status into a live local.
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        let code = libc::WEXITSTATUS(status);
+        println!("plant stopped at step {} errno {}", code / 32, code % 32);
+    }
+
+    /// [`plant_input`]'s forked child, which never returns: its exit code is the step it stopped
+    /// at and the errno that stopped it.
+    fn plant_input_child() -> ! {
+        let failed = |step: libc::c_int| -> ! {
+            let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            // SAFETY: _exit takes a plain value and ends the child without running anything of
+            // the parent's.
+            unsafe { libc::_exit(step * 32 + errno.min(31)) }
+        };
+        // SAFETY: the path is a NUL-terminated static string.
+        if unsafe { libc::chdir(c"/store".as_ptr()) } != 0 {
+            failed(1);
+        }
+        // SAFETY: unshare takes plain values.
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+            failed(2);
+        }
+        let new = c"/build/new".as_ptr();
+        // SAFETY: the path is a NUL-terminated static string.
+        if unsafe { libc::mkdir(new, 0o755) } != 0 {
+            failed(3);
+        }
+        let bind = libc::MS_BIND | libc::MS_REC;
+        let none = std::ptr::null();
+        // SAFETY: source and target are a NUL-terminated static string, and a bind reads neither
+        // a type nor data, so both are null.
+        if unsafe { libc::mount(new, new, none, bind, none.cast()) } != 0 {
+            failed(3);
+        }
+        // SAFETY: the path is a NUL-terminated static string.
+        if unsafe { libc::mkdir(c"/build/new/old".as_ptr(), 0o755) } != 0 {
+            failed(4);
+        }
+        let old = c"/build/new/old".as_ptr();
+        // SAFETY: both paths are NUL-terminated static strings.
+        if unsafe { libc::syscall(libc::SYS_pivot_root, new, old) } != 0 {
+            failed(4);
+        }
+        // SAFETY: the path is a NUL-terminated static string.
+        if unsafe { libc::umount2(c"/old".as_ptr(), libc::MNT_DETACH) } != 0 {
+            failed(5);
+        }
+        // SAFETY: the path is a NUL-terminated static string.
+        if unsafe { libc::rmdir(c"aaaa-a".as_ptr()) } != 0 {
+            failed(6);
+        }
+        // SAFETY: the path is a NUL-terminated static string.
+        if unsafe { libc::mkdir(c"aaaa-a".as_ptr(), 0o755) } != 0 {
+            failed(7);
+        }
+        let flags = libc::O_WRONLY | libc::O_CREAT;
+        // SAFETY: the path is a NUL-terminated static string, and the mode is a plain value.
+        let file = unsafe { libc::open(c"aaaa-a/f".as_ptr(), flags, 0o644) };
+        if file < 0 {
+            failed(7);
+        }
+        // SAFETY: the buffer is a static string at least as long as the count.
+        if unsafe { libc::write(file, c"planted".as_ptr().cast(), 7) } != 7 {
+            failed(7);
+        }
+        // SAFETY: _exit takes a plain value and ends the child without running anything of the
+        // parent's.
+        unsafe { libc::_exit(0) }
+    }
+
     /// the keyrings `add_key` and `keyctl` name by these numbers (`include/uapi/linux/keyctl.h`).
     const KEY_SPEC_SESSION_KEYRING: libc::c_long = -3;
     const KEY_SPEC_USER_KEYRING: libc::c_long = -4;
     const KEYCTL_SEARCH: libc::c_long = 10;
-    /// the `nodump` inode flag (`include/uapi/linux/fs.h`).
-    const FS_NODUMP_FL: libc::c_long = 0x40;
+
+    /// the probe run with `action`, its store view at `/store` with `inputs` in it, which the slot
+    /// empties, the host's store bound read-only for the probe's libraries.
+    fn store_probe_spec(world: &World, action: &str, inputs: &[&str]) -> Spec {
+        let mut spec = probe_spec(&world.view, action);
+        for bind in &mut spec.binds {
+            if bind.target == Path::new("/out") {
+                bind.target = PathBuf::from("/store");
+            }
+        }
+        for name in inputs {
+            let Bind { source, .. } = world.input(name);
+            spec.binds.push(Bind {
+                source,
+                target: PathBuf::from(format!("/store/{name}")),
+                writable: false,
+            });
+        }
+        spec
+    }
+
+    /// two probe runs in one slot with the input `aaaa-a`, `leaks` left out of it: the first
+    /// plants a tree at the input's name, the second reads the input; what the second read.
+    fn read_after_planting(leaks: Leaks) -> String {
+        let world = World::new();
+        shikumi_testing::runtime().block_on(async {
+            let mut slot = Slot::leaky(world.root.clone(), vec![PathBuf::from("/store")], leaks);
+            let mut logs = Vec::new();
+            for action in ["plant-input", "read-input"] {
+                let ran = slot
+                    .run(
+                        store_probe_spec(&world, action, &["aaaa-a"]),
+                        Mode::Run,
+                        None,
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("the {action} run failed: {error}"));
+                logs.push(String::from_utf8_lossy(&ran.log).into_owned());
+            }
+            assert!(
+                logs[0].contains("plant stopped at step 0"),
+                "the probe couldn't plant its tree, so the test can't fail: {}",
+                logs[0]
+            );
+            logs.remove(1)
+        })
+    }
+
+    // a run's program can't take an input's mount away and leave a tree of its own at its name for
+    // the next run with that input to read.
+    #[test]
+    fn a_run_can_t_plant_an_input_for_the_next_run() {
+        let read = read_after_planting(Leaks::default());
+        assert!(
+            read.contains("aaaa-a") && !read.contains("planted"),
+            "the next run read the tree the first left at its input: {read}"
+        );
+        let leaked = read_after_planting(Leaks {
+            unchecked_binds: true,
+            ..Leaks::default()
+        });
+        assert!(
+            leaked.contains("planted"),
+            "the leaky control didn't leak, so the test can't fail: {leaked}"
+        );
+    }
+
+    /// where a test holds a slot's threads once each has reaped its process, standing for a
+    /// kernel slow to end the slot's namespaces, until it lets them go.
+    #[derive(Debug, Default)]
+    pub(super) struct Hold {
+        /// how many threads have come to it, and whether they've been let go.
+        state: Mutex<(usize, bool)>,
+        changed: Condvar,
+    }
+
+    impl Hold {
+        fn state(&self) -> std::sync::MutexGuard<'_, (usize, bool)> {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        pub(super) fn wait(&self) {
+            let mut state = self.state();
+            state.0 += 1;
+            self.changed.notify_all();
+            while !state.1 {
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+
+        /// waits, bounded, until a thread has come to the hold.
+        fn reached(&self) -> bool {
+            let state = self.state();
+            let (state, _) = self
+                .changed
+                .wait_timeout_while(state, Duration::from_secs(30), |state| state.0 == 0)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.0 > 0
+        }
+
+        fn release(&self) {
+            self.state().1 = true;
+            self.changed.notify_all();
+        }
+    }
+
+    /// calls `waiting`, which may wait for the hold, while a thread lets the hold go once
+    /// `waiting` has returned or two seconds have passed; whether `waiting` returned while the
+    /// slot's thread was still held, which no wait for that thread can.
+    fn returned_while_held(hold: &Arc<Hold>, waiting: impl FnOnce()) -> bool {
+        let (returned, told) = std::sync::mpsc::channel::<()>();
+        let releaser = {
+            let hold = hold.clone();
+            std::thread::spawn(move || {
+                let early = told.recv_timeout(Duration::from_secs(2)).is_ok();
+                hold.release();
+                early
+            })
+        };
+        waiting();
+        let _ = returned.send(());
+        releaser.join().unwrap()
+    }
+
+    /// a slot in `world` whose runs' threads come to `hold`, with a run of a long sleep started in
+    /// it and its future dropped once the sleep runs, which ends the slot's process inside it.
+    fn slot_with_a_dropped_run(world: &World, hold: &Arc<Hold>) -> Slot {
+        let mut slot = world.slot(Leaks::default());
+        slot.hold = Some(hold.clone());
+        let spec = world.spec(&format!("{} sleep 1000", bb()), Vec::new());
+        shikumi_testing::runtime().block_on(async {
+            let run = slot.run(spec, Mode::Run, None);
+            tokio::pin!(run);
+            shikumi_testing::while_running(run, || {
+                !shikumi_testing::running(&world.marker).is_empty()
+            })
+            .await;
+        });
+        assert!(hold.reached(), "the slot's thread never reaped its process");
+        slot
+    }
+
+    // a run's future can be dropped before its slot is, as a build that's dropped drops its units'
+    // runs first: the slot's process is ended inside that future, and ending the slot afterwards
+    // still waits for that process's thread, so nothing a run started is left once it returns.
+    #[test]
+    fn ending_a_slot_waits_for_a_process_ended_inside_a_dropped_run() {
+        let world = World::new();
+        let hold = Arc::new(Hold::default());
+        let slot = slot_with_a_dropped_run(&world, &hold);
+        assert!(
+            !returned_while_held(&hold, || slot.end()),
+            "ending the slot didn't wait for the process ended inside the dropped run"
+        );
+    }
+
+    // a slot dropped while its runtime shuts down, as a build's slots are when the runtime that ran
+    // the build ends first, still waits for its processes' threads: the runtime drops blocking
+    // work it hasn't started, and a wait dropped that way would leave them to no one.
+    #[test]
+    fn a_slot_dropped_as_its_runtime_shuts_down_still_waits_for_its_processes() {
+        let world = World::new();
+        let hold = Arc::new(Hold::default());
+        let slot = slot_with_a_dropped_run(&world, &hold);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let _entered = handle.enter();
+        assert!(
+            !returned_while_held(&hold, || drop(slot)),
+            "a slot dropped as its runtime shut down left its processes' threads to no one"
+        );
+    }
+
+    /// what [`unreadable_flags_run`] does when the test below runs it in a process of its own.
+    const UNREADABLE_FLAGS: &str = "SHIKUMI_SLOT_UNREADABLE_FLAGS";
+
+    // a cleared directory's inode flags can fail to be read when the slot empties it, as a
+    // filesystem served from elsewhere's can: the slot can't then tell whether a flag a run set is
+    // still there, so the next run fails rather than running with it. a seccomp filter makes the
+    // read fail, set in a process of its own once the slot's process has started.
+    #[test]
+    fn a_cleared_directory_whose_flags_cant_be_read_fails_the_next_run() {
+        let output = shikumi_testing::rerun("linux::slot::tests::unreadable_flags_run")
+            .env(UNREADABLE_FLAGS, "1")
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let refused = printed.contains("next run failed") || printed.contains("keeps no flags");
+        assert!(
+            output.status.success() && refused && !printed.contains("found-meta-flag"),
+            "a run set a flag the next run kept: {printed}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// two probe runs in one slot, the first setting an inode flag on the directory the slot
+    /// empties, the second after this process stops being able to read inode flags: prints how
+    /// the second went. it changes this process for good, so it runs only in a process of its own.
+    #[test]
+    #[ignore = "run by a_cleared_directory_whose_flags_cant_be_read_fails_the_next_run alone"]
+    fn unreadable_flags_run() {
+        if std::env::var_os(UNREADABLE_FLAGS).is_none() {
+            return;
+        }
+        let world = World::new();
+        shikumi_testing::runtime().block_on(async {
+            let mut slot = world.slot(Leaks::default());
+            slot.cleared = vec![PathBuf::from("/out")];
+            let spec = |action| probe_spec(&world.view, action);
+            let first = slot.run(spec("meta-leave"), Mode::Run, None).await.unwrap();
+            if !String::from_utf8_lossy(&first.log).contains("flagged") {
+                println!("the test directory's filesystem keeps no flags");
+                return;
+            }
+            refuse_reading_flags();
+            match slot.run(spec("meta-find"), Mode::Run, None).await {
+                Ok(ran) => println!("next run: {}", String::from_utf8_lossy(&ran.log)),
+                Err(error) => println!("next run failed: {error}"),
+            }
+        });
+    }
+
+    /// makes every `FS_IOC_GETFLAGS` any thread of this process makes from now on fail with EIO,
+    /// through a seccomp filter: the call's number, then the low half of its second argument, the
+    /// request (`struct seccomp_data` in Linux 5.12 include/uapi/linux/seccomp.h).
+    fn refuse_reading_flags() {
+        let load = |at: u32| libc::sock_filter {
+            code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+            jt: 0,
+            jf: 0,
+            k: at,
+        };
+        let unless = |value: u32, skip: u8| libc::sock_filter {
+            code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+            jt: 0,
+            jf: skip,
+            k: value,
+        };
+        let give = |value: u32| libc::sock_filter {
+            code: (libc::BPF_RET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k: value,
+        };
+        let mut filter = [
+            load(0),
+            unless(libc::SYS_ioctl as u32, 3),
+            load(24),
+            unless(libc::FS_IOC_GETFLAGS as u32, 1),
+            give(libc::SECCOMP_RET_ERRNO | libc::EIO as u32),
+            give(libc::SECCOMP_RET_ALLOW),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        // SAFETY: PR_SET_NO_NEW_PRIVS takes plain values.
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
+            0
+        );
+        // SAFETY: the program points at the live filter, of the length it gives.
+        let set = unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                libc::SECCOMP_SET_MODE_FILTER,
+                libc::SECCOMP_FILTER_FLAG_TSYNC,
+                &program as *const libc::sock_fprog,
+            )
+        };
+        assert_eq!(set, 0, "{}", io::Error::last_os_error());
+    }
 
     // a bind made before one that covers it is hidden by order, so such a list is made whole.
     #[test]

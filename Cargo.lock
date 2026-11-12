@@ -826,6 +826,7 @@ name = "shikumi-sandbox"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustix",
  "shikumi-testing",
  "tempfile",
  "tokio",
