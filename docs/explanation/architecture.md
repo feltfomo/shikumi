@@ -328,10 +328,12 @@ how it evaluates. A hit skips the evaluator.
   can't hide behind an unchanged stat, even one made between the run's read of a file and its write
   of the cache. That moment stays with the entry, whichever run writes the cache next, so a command
   that sees only part of the keyed set and keeps the rest never vouches for an entry it didn't hash.
-  It's the time the marker beside the cache took when that run's load wrote it, and the marker may
-  be on another file system than the checkout: the rule rests on both taking their times from one
-  clock, the kernel's, as local file systems do, and a network file system that stamps files from
-  its server's clock can break it. Git judges an entry against when its index was
+  It's the time a file of the run's own took when its load wrote it beside the cache, never a file
+  another run writes too, whose later write would move the moment past an edit this run hasn't
+  seen. That file may be on another file system than the checkout: the rule rests on both taking
+  their times from one clock, the kernel's, as local file systems do, and a network file system
+  that stamps files from its server's clock can break it. Git judges an entry against when its
+  index was
   written instead, and compares whole seconds and mtime alone unless built with `USE_NSEC` (Git
   2.56.1 `read-cache.c`, `is_racy_timestamp`), so a same-size rewrite in the tick Git read the file,
   with the index written a tick later, keeps a stale digest there; it can't here. A cache also holds

@@ -1,14 +1,15 @@
 //! the stat cache: each file's digest, and what a reader made of its bytes on the way, kept beside
 //! what `lstat` said of the file when it was hashed, so a later run rehashes only the files whose
-//! stat changed. the registry's context cache keys evaluations with it and the Rust backend its
-//! sources. which entries are trusted, and why that's sound, is in
+//! stat changed. which entries are trusted, and why that's sound, is in
 //! docs/explanation/architecture.md, under the context cache.
 //!
+//! it also owns what any cache that trusts a stat shares with it: [`Stat`] and its rule for a
+//! change made in the tick a run began, [`replace`], which writes a cache file whole, [`clock`],
+//! which takes a run's start, and [`sweep`], which removes what a killed process left of either.
+//!
 //! one cache per checkout, since inode numbers and times belong to one checkout's files. where a
-//! cache lives, and which entries outlive a run, are its caller's; writing it into place is its
-//! own, through a temporary file named for the writing process, which a later load of the cache
-//! removes once that process is gone. a file is read through a fixed buffer, so a large one is
-//! never whole in memory.
+//! cache lives, and which entries outlive a run, are its caller's. a file is read through a fixed
+//! buffer, so a large one is never whole in memory.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
@@ -29,10 +30,11 @@ pub fn nanos(seconds: i64, nanos: i64) -> i128 {
 /// how much of a file is in memory at once while it's hashed.
 const BUFFER: usize = 64 << 10;
 
-/// what `lstat` says of a file that a change to it has to change.
+/// what a stat says of a file that a change to it has to change. whether the stat follows a
+/// symlink is its caller's choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Stat {
+pub struct Stat {
     size: u64,
     mtime: i128,
     ctime: i128,
@@ -42,7 +44,7 @@ struct Stat {
 }
 
 impl Stat {
-    fn of(metadata: &std::fs::Metadata) -> Self {
+    pub fn of(metadata: &std::fs::Metadata) -> Self {
         Self {
             size: metadata.size(),
             mtime: nanos(metadata.mtime(), metadata.mtime_nsec()),
@@ -53,10 +55,11 @@ impl Stat {
         }
     }
 
-    /// whether the file could have changed while, or after, it was hashed without its stat
-    /// showing it: it was changed no earlier than `hashed`, when the run that hashed it began.
-    fn racy(&self, hashed: Option<i128>) -> bool {
-        hashed.is_none_or(|hashed| self.mtime >= hashed || self.ctime >= hashed)
+    /// whether the file could have changed while, or after, it was read without its stat
+    /// showing it: it was changed no earlier than `began`, when the run that read it began, or
+    /// that moment isn't known.
+    pub fn racy(&self, began: Option<i128>) -> bool {
+        began.is_none_or(|began| self.mtime >= began || self.ctime >= began)
     }
 }
 
@@ -127,8 +130,8 @@ struct Written<A> {
 #[derive(Debug)]
 pub struct StatCache<R: Reader> {
     path: PathBuf,
-    /// when this run began: the time the marker beside the cache took when this run's load wrote
-    /// it, before anything was stat'ed, which every entry it hashes records.
+    /// when this run began, from [`clock`] as its load started, before anything was stat'ed,
+    /// which every entry it hashes records.
     began: Option<i128>,
     cached: Written<R::Out>,
 }
@@ -145,16 +148,13 @@ where
     R::Out: Clone + Serialize + DeserializeOwned + Send + Sync,
 {
     /// the cache at `path` for the checkout at `root`. a cache that's missing, unreadable, for
-    /// another root or for another reader starts empty: it only ever saves work. loading marks it
-    /// used beside it, which is also when this run began, and removes temporary files beside it
+    /// another root or for another reader starts empty: it only ever saves work. loading takes
+    /// when this run began, marks the cache used beside it, and removes temporary files beside it
     /// that a process that's gone left.
     pub fn load(path: PathBuf, root: &str) -> Self {
         sweep(&path);
-        let used = used(&path);
-        let began = std::fs::write(&used, [])
-            .and_then(|()| std::fs::metadata(&used))
-            .ok()
-            .map(|metadata| Stat::of(&metadata).mtime);
+        let began = clock(&path).ok();
+        let _ = std::fs::write(used(&path), []);
         let read = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Written<R::Out>>(&bytes).ok());
@@ -343,36 +343,69 @@ pub fn used(path: &Path) -> PathBuf {
 
 static WRITES: AtomicUsize = AtomicUsize::new(0);
 
-/// what a temporary file of `path`'s is named before its process: `<name>.tmp-`.
-fn temporary_prefix(path: &Path) -> String {
+mod temporary {
+    shikumi_contract::closed_set! {
+        /// a kind of temporary file kept beside a path, each named for the process that writes
+        /// it, which [`super::sweep`] removes once that process is gone.
+        Temporary {
+            Replace = "tmp": "what `replace` writes, then renames over the path",
+            Clock = "clock": "what `clock` writes for its time and removes",
+        }
+    }
+}
+
+use temporary::Temporary;
+
+/// what a temporary file of `path`'s of `kind` is named before its process: `<name>.<kind>-`.
+fn temporary_prefix(path: &Path, kind: Temporary) -> String {
     let name = path
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    format!("{name}.tmp-")
+    format!("{name}.{kind}-")
+}
+
+/// a file beside `path` named for this process and this write, `<name>.<kind>-<pid>-<n>`.
+fn temporary(path: &Path, kind: Temporary) -> PathBuf {
+    let count = WRITES.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(
+        "{}{}-{count}",
+        temporary_prefix(path, kind),
+        std::process::id()
+    ))
 }
 
 /// writes `bytes` to `path` whole: to a file beside it named for this process and write,
 /// `<name>.tmp-<pid>-<n>`, then renamed over it, so a reader in another process sees the old file
 /// or the new one and never part of either. one left by a killed process is removed by [`sweep`].
 pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let count = WRITES.fetch_add(1, Ordering::Relaxed);
-    let temporary = path.with_file_name(format!(
-        "{}{}-{count}",
-        temporary_prefix(path),
-        std::process::id()
-    ));
+    let temporary = temporary(path, Temporary::Replace);
     std::fs::write(&temporary, bytes)?;
     std::fs::rename(&temporary, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&temporary);
     })
 }
 
-/// removes every temporary file of `path`'s that [`replace`] left in a process that's gone.
+/// the time now on the clock of the file system `path` is on: the mtime of a file written beside
+/// it, under a name only this write uses, and removed. one left by a killed process is removed
+/// by [`sweep`].
+pub fn clock(path: &Path) -> io::Result<i128> {
+    let own = temporary(path, Temporary::Clock);
+    std::fs::write(&own, [])?;
+    let metadata = std::fs::metadata(&own);
+    let _ = std::fs::remove_file(&own);
+    Ok(Stat::of(&metadata?).mtime)
+}
+
+/// removes every temporary file of `path`'s that [`replace`] or [`clock`] left in a process
+/// that's gone.
 pub fn sweep(path: &Path) {
     let Some(directory) = path.parent() else {
         return;
     };
-    let prefix = temporary_prefix(path);
+    let prefixes: Vec<String> = Temporary::ALL
+        .iter()
+        .map(|&kind| temporary_prefix(path, kind))
+        .collect();
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
@@ -380,9 +413,10 @@ pub fn sweep(path: &Path) {
         let name = entry.file_name();
         let owner = name
             .to_str()
-            .and_then(|name| name.strip_prefix(&prefix))
+            .and_then(|name| prefixes.iter().find_map(|prefix| name.strip_prefix(prefix)))
             .and_then(|rest| rest.split_once('-'))
-            .and_then(|(pid, _)| pid.parse::<libc::pid_t>().ok());
+            .and_then(|(pid, _)| pid.parse::<i32>().ok())
+            .and_then(rustix::process::Pid::from_raw);
         if owner.is_some_and(|pid| !alive(pid)) {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -391,10 +425,11 @@ pub fn sweep(path: &Path) {
 
 /// whether a process is running: signal 0 checks it exists without sending anything, and a
 /// process of another user's still exists, though it refuses the signal.
-fn alive(pid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 sends nothing; `kill` only checks the process.
-    let sent = unsafe { libc::kill(pid, 0) };
-    sent == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+fn alive(pid: rustix::process::Pid) -> bool {
+    match rustix::process::test_kill_process(pid) {
+        Ok(()) => true,
+        Err(error) => error == rustix::io::Errno::PERM,
+    }
 }
 
 #[cfg(test)]
@@ -418,6 +453,51 @@ mod tests {
             .unwrap()
             .as_nanos();
         i128::try_from(now).unwrap() + i128::from(offset) * 1_000_000_000
+    }
+
+    // a run's start comes from a file of its own. the marker beside the cache is shared, and a
+    // run writing it after this one's write and before this one reads it back would move this
+    // run's start past changes it hasn't seen. the marker here is a FIFO, so this load's write of
+    // it can't finish until the other side opens it to read, which it does only after setting
+    // the marker's time an hour ahead: that ordering, not timing, puts the other run's write in
+    // between.
+    #[test]
+    fn a_run_s_start_is_its_own_whatever_another_run_writes_beside_it() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cache.json");
+        let marker = used(&path);
+        let name = CString::new(marker.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let ahead = libc::timespec {
+            tv_sec: libc::time_t::try_from(now_nanos(3600) / 1_000_000_000).unwrap(),
+            tv_nsec: 0,
+        };
+        let other = std::thread::spawn({
+            let marker = marker.clone();
+            move || {
+                let times = [ahead, ahead];
+                // SAFETY: `name` is a NUL-terminated path and `times` two timespecs, both alive
+                // for the call; utimensat sets times by path without opening the FIFO.
+                let set =
+                    unsafe { libc::utimensat(libc::AT_FDCWD, name.as_ptr(), times.as_ptr(), 0) };
+                assert_eq!(set, 0, "{}", io::Error::last_os_error());
+                let mut drained = Vec::new();
+                std::fs::File::open(&marker)
+                    .unwrap()
+                    .read_to_end(&mut drained)
+                    .unwrap();
+            }
+        });
+        let cache = StatCache::<Nothing>::load(path, "/");
+        other.join().unwrap();
+        let began = cache.began.expect("the load found when it began");
+        assert!(
+            began < now_nanos(60),
+            "the run took its start from a marker another run wrote: {began}"
+        );
     }
 
     /// rewrites the cache at `path` as if the run that hashed every entry began `began` seconds
