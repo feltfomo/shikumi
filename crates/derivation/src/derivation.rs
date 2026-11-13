@@ -305,7 +305,7 @@ impl StoreDir {
     pub fn synthesize(&self, mut drv: Derivation) -> Result<StoreDerivation, DerivationError> {
         drv.check()?;
         let name = drv.name.as_str().to_owned();
-        // the three writes below share one buffer; the last one's text is the `.drv` itself.
+        // the writes below share one buffer; the last one's text is the `.drv` itself.
         let mut buf = String::with_capacity(1024);
         let (outputs, modulo) = match &drv.outputs {
             Outputs::Fixed(hash) => {
@@ -313,7 +313,7 @@ impl StoreDir {
                 let modulo = self.fixed_modulo(hash, &path);
                 drv.env.insert("out".to_owned(), self.display(&path));
                 let out = OutputName("out".to_owned());
-                (BTreeMap::from([(out, path)]), modulo)
+                (BTreeMap::from([(out, path)]), Some(modulo))
             }
             Outputs::InputAddressed(names) => {
                 // the masked form an output path is hashed from has every output variable empty.
@@ -336,21 +336,28 @@ impl StoreDir {
                     self.write_path(value, path);
                 }
                 // dependents see this derivation through its unmasked hash, with its real output
-                // paths, while its own inputs still stand in as their hashes.
-                buf.clear();
-                write_aterm(
-                    &mut buf,
-                    self,
-                    &drv,
-                    Some(&outputs),
-                    Inputs::Modulo(&inputs),
-                );
-                (outputs, Sha256::digest(buf.as_bytes()))
+                // paths, while its own inputs still stand in as their hashes. with no input
+                // derivation that text is the `.drv` itself, so its hash is taken from there:
+                // a unit's derivation lists every path it declares, and each form written costs
+                // a pass over them.
+                let modulo = (!drv.input_drvs.is_empty()).then(|| {
+                    buf.clear();
+                    write_aterm(
+                        &mut buf,
+                        self,
+                        &drv,
+                        Some(&outputs),
+                        Inputs::Modulo(&inputs),
+                    );
+                    Sha256::digest(buf.as_bytes())
+                });
+                (outputs, modulo)
             }
         };
         buf.clear();
         write_aterm(&mut buf, self, &drv, Some(&outputs), Inputs::Paths);
         let aterm_hash = Sha256::digest(buf.as_bytes());
+        let modulo = modulo.unwrap_or(aterm_hash);
         let path = self.drv_path(&name, &aterm_hash, &drv.input_srcs, drv.input_drvs.keys());
         Ok(StoreDerivation {
             derivation: drv,
@@ -687,6 +694,25 @@ mod tests {
             above.output("out").unwrap().base_name(),
             "xppgx1f8azdxhwbcj3rfr740cv0c2rjw-above"
         );
+    }
+
+    // a derivation's dependents hash it through its text with its input derivations as their own
+    // hashes: its own text where it has none, which `above`'s pinned path in
+    // `derivations_with_inputs_keep_their_paths` rests on, and another text where it has one.
+    #[test]
+    fn a_derivation_without_input_derivations_stands_in_as_its_own_text() {
+        let dir = StoreDir::default();
+        let hello = dir.synthesize(hello()).unwrap();
+        assert_eq!(hello.modulo, Sha256::digest(hello.aterm().as_bytes()));
+        let mut top = Derivation::new(
+            StoreName::new("top").unwrap(),
+            outputs(&["out"]),
+            "x86_64-linux",
+            "/bin/sh",
+        );
+        top.input_derivation(&hello, ["out"]).unwrap();
+        let top = dir.synthesize(top).unwrap();
+        assert_ne!(top.modulo, Sha256::digest(top.aterm().as_bytes()));
     }
 
     #[test]

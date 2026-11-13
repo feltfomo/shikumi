@@ -20,6 +20,11 @@ pub use path::{
 };
 pub use references::{ReferenceScanner, scan_references};
 
+/// `bytes` in Nix's own base 32, as it prints a hash and names what it keeps by one.
+pub fn nix32(bytes: &[u8]) -> String {
+    base32::encode(bytes)
+}
+
 /// Nix's name for the platform this was built for, such as `x86_64-linux`, which a derivation
 /// built here names as its `system`.
 pub fn system() -> String {
