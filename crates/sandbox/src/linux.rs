@@ -202,6 +202,7 @@ struct Unmount {
 /// a bind a program could reach the mountpoint of, through a writable bind above it: its target
 /// below the slot's root, shared with the slot's record of the bind, and the device and inode of
 /// its source, which looking the target up there finds while the bind is the slot's.
+#[derive(Debug, Clone)]
 struct Check {
     target: std::sync::Arc<CStr>,
     identity: (u64, u64),
@@ -209,12 +210,15 @@ struct Check {
 
 /// the binds of a run a program could reach the mountpoints of, and the directories whose
 /// entries decide where a lookup of one ends up. the slot's process looks up the binds the run
-/// made after it. the ones the slot kept it looks up only when [`Changes`] heard something, so a
-/// run's cost here follows what it bound differently, not its whole closure.
+/// made after it. the ones the slot kept, and its entries, it looks up only when [`Changes`] heard
+/// something, so a run's cost here follows what it bound differently, not its whole closure.
 #[derive(Default)]
 struct Reach {
     made: Vec<Check>,
     kept: Vec<Check>,
+    /// every entry the slot has bound, shared with the slot's record of them, which changes it
+    /// only between runs.
+    entries: std::sync::Arc<Vec<Check>>,
     /// every directory above one of the binds, as the control namespace has it under the root:
     /// first the `watched` ones, which the slot's process has watched since an earlier run and
     /// which no bind made since has changed, then the ones this run has it start watching.
@@ -1002,7 +1006,12 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
             fail(p, Setup::Scratch);
         }
     }
-    let kept = run.reach.kept.iter().filter(|_| heard);
+    let kept = run
+        .reach
+        .kept
+        .iter()
+        .chain(run.reach.entries.iter())
+        .filter(|_| heard);
     if run
         .reach
         .made

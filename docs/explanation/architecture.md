@@ -860,8 +860,13 @@ action index keys on.
   unit runs as a derivation.
 - **Why slots.** Every per-path bind takes the kernel's global mount lock, so binding a run's whole
   closure for every run would serialize every slot's setup on its reach. A slot takes the lock only
-  for what changed between its runs. For the rest it pays a comparison per path while working out
-  the run, and nothing in its process.
+  for what changed between its runs. The engine hands it a unit's closure as its entries, the
+  difference from the closure the slot's last run had, which it finds by comparing the two in
+  order, a path at a time; the slot works out the run from that difference alone, and refuses one
+  handed against any run but its last. Clearing what the last run left in the view still reads
+  each name there, about 213 ns a name on btrfs, since that listing is what finds anything a run
+  left: a watch could say where to look, but then what the next run sees would rest on the watch
+  having heard every change.
 - **What the program sees** is what a daemon's Linux sandbox shows the action's derivation's
   builder: the same arguments and environment with the output at the derivation's own output path,
   `/build` as its working directory, uid 1000 and gid 100, `localhost`, and the daemon's `/etc`
@@ -1200,10 +1205,12 @@ Shikumi is designed for repositories of 100k source files, a few thousand crates
   at 3000 projects and 6002 tracked `.nix` files and 281 ms at 10000 projects and 20002 files, on 16
   cores: it grows with the document, which a shell needs only part of.
 - **Closures:** a build keeps each path's references once, so its table is linear in the paths
-  and references its units read. A unit's closure is a walk of those, linear in the closure. Its
-  build slot compares that many paths with its last run's, a lookup each, and mounts and unmounts
-  only the difference, so the kernel's serialized mount work follows what changed between a
-  slot's runs rather than a unit's reach. After a run its process looks up each bind the run made,
+  and references its units read. A unit's closure is a walk of those, linear in the closure. The
+  engine compares it in order with the closure its build slot's last run had, a comparison per
+  path, and hands the slot only the difference, which the slot works out and mounts and unmounts
+  alone, so the slot's work and the kernel's serialized mount work follow what changed between a
+  slot's runs rather than a unit's reach. Clearing the slot's view reads each name in it, a lookup
+  by name each. After a run its process looks up each bind the run made,
   and the ones it kept only when it heard a change. It holds an inotify watch for each directory
   above a bind a program could reach, so a slot's watches grow with the directories its reach
   spans, against the user's `fs.inotify.max_user_watches`, and each slot holds one instance

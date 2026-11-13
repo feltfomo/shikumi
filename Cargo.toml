@@ -33,6 +33,8 @@ repository = "https://github.com/feltfomo/shikumi"
 
 [workspace.dependencies]
 clap = { version = "4.6", features = ["derive", "env"] }
+# a build slot's entries by name, in the order its process reads their checks.
+indexmap = "2.14"
 libc = "0.2"
 pulldown-cmark = { version = "0.13", default-features = false }
 # the one data-parallel pool for CPU-bound batch work, owned by shikumi-parallel.

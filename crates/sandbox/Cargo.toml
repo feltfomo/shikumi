@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+indexmap.workspace = true
 libc.workspace = true
 rustix = { workspace = true, features = ["event"] }
 shikumi-tree.workspace = true

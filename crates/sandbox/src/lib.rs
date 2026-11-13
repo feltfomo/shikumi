@@ -40,10 +40,11 @@ pub struct Spec {
     /// the whole environment; nothing of the caller's leaks in.
     pub env: Vec<(OsString, OsString)>,
     /// mounted in order, each target made right before its mount, so a bind whose target is
-    /// under an earlier bind's lands inside that one: a writable host directory bound at the
-    /// store's directory, then each input bound into it, gives a program a store it can write its
-    /// output into with nothing in it but its inputs.
+    /// under an earlier bind's lands inside that one.
     pub binds: Vec<Bind>,
+    /// what's bound read-only by name into one of `binds`, given as what changed since the slot's
+    /// last run, so a run's work on it follows that change rather than how many there are.
+    pub entries: Option<Entries>,
     /// files created in the sandbox's root with these contents, such as `/etc/passwd`.
     pub files: Vec<(PathBuf, Vec<u8>)>,
     /// directories created in the root that aren't bind targets, such as `/build`.
@@ -54,6 +55,36 @@ pub struct Spec {
     /// the user and group the program runs as inside, which the caller's own map to.
     pub uid: u32,
     pub gid: u32,
+}
+
+/// host paths bound read-only into a writable directory bind of a [`Spec`], each at its name
+/// there, handed as the difference from the entries the slot's last run had: a writable
+/// directory bound at the store's directory with a run's inputs as its entries gives a program a
+/// store it can write its output into with nothing in it but its inputs. a slot keeps every
+/// entry it was handed until a later run removes it, and a run that gives no entries has none.
+/// none may share another bind's target or lie under one, and no other bind may lie under the
+/// directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entries {
+    /// the target of the writable directory bind they're in, the same for every run of a slot.
+    pub within: PathBuf,
+    /// how many runs of the slot have taken entries before this one. the slot refuses a run
+    /// handed against any other count, since the difference would then be from entries it
+    /// doesn't have, and an entry the caller thinks gone could stay.
+    pub after: u64,
+    /// the names that go, each one the slot has.
+    pub removed: Vec<OsString>,
+    /// the entries that come, each by a name the slot doesn't have once `removed` have gone. one
+    /// whose source changed is removed and added again.
+    pub added: Vec<Entry>,
+}
+
+/// one of [`Entries`]: a host path shown at `name` in their directory, as a link if it's one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// a name directly in their directory, as one component of a target is.
+    pub name: OsString,
+    pub source: PathBuf,
 }
 
 /// a line to look for in what a program writes, and where to say once it's been written whole: a

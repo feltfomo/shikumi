@@ -40,6 +40,7 @@ pub(crate) fn spec(args: &[&str], mut binds: Vec<Bind>) -> Spec {
         args: args.iter().map(OsString::from).collect(),
         env: vec![(OsString::from("PATH"), OsString::from("/path-not-set"))],
         binds,
+        entries: None,
         files: Vec::new(),
         dirs: vec![PathBuf::from("/build")],
         cwd: PathBuf::from("/build"),

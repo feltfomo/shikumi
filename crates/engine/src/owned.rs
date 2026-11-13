@@ -30,7 +30,7 @@ use shikumi_derivation::{
     Hashing, ReferenceScanner, References, Sha256, SourceAddress, StoreDerivation, StoreDir,
     StorePath,
 };
-use shikumi_sandbox::{Bind, Sandbox, Slot, Spec, Watch, WatchLimit};
+use shikumi_sandbox::{Bind, Entries, Entry, Sandbox, Slot, Spec, Watch, WatchLimit};
 use shikumi_trace::{Step, Trace, UnitName, monotonic_ns};
 use shikumi_transport::StoreTransport;
 use tokio::sync::oneshot;
@@ -171,6 +171,61 @@ pub(crate) struct Lent {
     slot: Option<Slot>,
     view: PathBuf,
     claim: Arc<Claim>,
+    handed: Handed,
+}
+
+/// what a slot's next entries are the difference from: the closure its runs were last handed,
+/// where each staged path of it was bound from, and how many runs took entries. a slot whose run
+/// failed goes with its lent slot, so this is only ever what the slot has.
+#[derive(Debug, Default)]
+struct Handed {
+    closure: Arc<BTreeSet<StorePath>>,
+    staged: HashMap<StorePath, PathBuf>,
+    runs: u64,
+}
+
+impl Handed {
+    /// the entries that make `closure`, bound from `sources`, of what the slot has. a run whose
+    /// closure is the last one's compares nothing. a path bound from another place than before,
+    /// as one the store has taken since, goes and comes again.
+    fn entries(&self, closure: &Arc<BTreeSet<StorePath>>, sources: &OnDisk) -> Entries {
+        let (mut removed, mut added): (Vec<&StorePath>, Vec<&StorePath>) = (Vec::new(), Vec::new());
+        if !Arc::ptr_eq(&self.closure, closure) {
+            removed.extend(self.closure.difference(closure));
+            added.extend(closure.difference(&self.closure));
+        }
+        let moved = self
+            .staged
+            .iter()
+            .filter(|(path, was)| sources.staged.get(*path) != Some(*was))
+            .map(|(path, _)| path)
+            .chain(
+                sources
+                    .staged
+                    .keys()
+                    .filter(|path| !self.staged.contains_key(*path)),
+            )
+            .filter(|path| self.closure.contains(*path) && closure.contains(*path));
+        for path in moved {
+            removed.push(path);
+            added.push(path);
+        }
+        Entries {
+            within: PathBuf::from(sources.dir.as_str()),
+            after: self.runs,
+            removed: removed
+                .into_iter()
+                .map(|path| OsString::from(path.base_name()))
+                .collect(),
+            added: added
+                .into_iter()
+                .map(|path| Entry {
+                    name: OsString::from(path.base_name()),
+                    source: sources.of(path),
+                })
+                .collect(),
+        }
+    }
 }
 
 impl Lent {
@@ -213,6 +268,7 @@ impl Slots {
             slot: Some(owned.sandbox.slot(vec![PathBuf::from(store)])),
             view,
             claim: owned.work.claim(),
+            handed: Handed::default(),
         })
     }
 
@@ -595,17 +651,13 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             }
         };
         let (sources, lease) = staging.lease(closure.iter(), dir);
-        let mut binds = Vec::with_capacity(closure.len() + owned.devices.len() + 1);
+        let entries = lent.handed.entries(&closure, &sources);
+        let mut binds = Vec::with_capacity(owned.devices.len() + 3);
         binds.push(Bind {
             source: lent.view.clone(),
             target: PathBuf::from(dir.as_str()),
             writable: true,
         });
-        binds.extend(closure.iter().map(|input| Bind {
-            source: sources.of(input),
-            target: PathBuf::from(dir.display(input)),
-            writable: false,
-        }));
         binds.extend(owned.devices.iter().cloned());
         binds.push(Bind {
             source: jobserver.path().to_owned(),
@@ -630,6 +682,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 .map(|(name, value)| (OsString::from(name), OsString::from(value)))
                 .collect(),
             binds,
+            entries: Some(entries),
             files: owned.files.clone(),
             dirs: vec![PathBuf::from(builder::BUILD_DIR)],
             cwd: PathBuf::from(builder::BUILD_DIR),
@@ -706,6 +759,11 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                         })
                     }
                     _ => {
+                        lent.handed = Handed {
+                            closure: Arc::clone(&closure),
+                            staged: sources.staged,
+                            runs: lent.handed.runs + 1,
+                        };
                         slots.give_back(lent);
                         Ok(ran)
                     }
@@ -1132,6 +1190,58 @@ mod tests {
         StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).unwrap()
     }
 
+    // a run is handed what changed since its slot's last: the paths that came and went, and a
+    // path bound from another place than before, which goes and comes again. a run with the last
+    // one's closure and sources is handed nothing, and every run counts the ones before it.
+    #[test]
+    fn a_run_is_handed_what_changed_since_its_slot_s_last() {
+        let dir = StoreDir::default();
+        let names = |names: &[OsString]| -> Vec<String> {
+            names
+                .iter()
+                .map(|name| {
+                    let base = name.to_str().expect("a store path's base name is UTF-8");
+                    StorePath::from_base_name(base).unwrap().name().to_owned()
+                })
+                .collect()
+        };
+        let closure = |paths: &[&str]| Arc::new(paths.iter().map(|name| path(name)).collect());
+        let on_disk = |staged: &[(&str, &str)]| OnDisk {
+            staged: staged
+                .iter()
+                .map(|(name, at)| (path(name), PathBuf::from(at)))
+                .collect(),
+            dir: dir.clone(),
+        };
+        let added = |entries: &Entries| -> Vec<String> {
+            let named: Vec<OsString> = entries.added.iter().map(|e| e.name.clone()).collect();
+            names(&named)
+        };
+        let mut handed = Handed::default();
+        let first = closure(&["a", "b", "c"]);
+        let all = handed.entries(&first, &on_disk(&[("b", "/run/0/b")]));
+        assert_eq!((all.after, all.removed.len()), (0, 0));
+        assert_eq!(added(&all), ["a", "b", "c"]);
+        assert_eq!(all.added[1].source, PathBuf::from("/run/0/b"));
+        handed = Handed {
+            closure: Arc::clone(&first),
+            staged: on_disk(&[("b", "/run/0/b")]).staged,
+            runs: 1,
+        };
+        let same = handed.entries(&first, &on_disk(&[("b", "/run/0/b")]));
+        assert!(same.removed.is_empty() && same.added.is_empty() && same.after == 1);
+        // `b` is in the store now, `a` went and `d` came.
+        let next = closure(&["b", "c", "d"]);
+        let changed = handed.entries(&next, &on_disk(&[]));
+        assert_eq!(names(&changed.removed), ["a", "b"]);
+        assert_eq!(added(&changed), ["d", "b"]);
+        assert_eq!(
+            changed.added[1].source,
+            PathBuf::from(dir.display(&path("b")))
+        );
+        assert_eq!(changed.within, PathBuf::from(dir.as_str()));
+    }
+
     // an output's directory is kept for the units running with it, never for a reader that hasn't
     // started: one that starts after the store has the output binds it from there. a leased
     // output added meanwhile stays until the last lease on it is given back.
@@ -1210,6 +1320,7 @@ mod tests {
                 bind(&view, "/view", true),
                 bind(std::path::Path::new("/dev/null"), "/dev/null", true),
             ],
+            entries: None,
             files: Vec::new(),
             dirs: vec![PathBuf::from("/build")],
             cwd: PathBuf::from("/build"),
@@ -1222,6 +1333,7 @@ mod tests {
             slot: Some(Sandbox::new(root).slot(vec![PathBuf::from("/view")])),
             view: view.clone(),
             claim: work.claim(),
+            handed: Handed::default(),
         };
         let ready = view.join("ready");
         shikumi_testing::runtime().block_on(async {

@@ -7,20 +7,24 @@ use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io;
 use std::ops::Bound;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use indexmap::IndexMap;
 use rustix::fs::{AtFlags, CWD, IFlags, Timestamps, XattrFlags};
 use rustix::io::Errno;
+use shikumi_tree::Keep;
 
 use super::{
     Check, Descriptors, Leaks, Life, Message, Mode, Mount, Prepared, Reach, Run, Stacks, Strings,
     Unmount, cstr, diagnosed, id_map, next_message, now_ns, pipe, send, socket_pair,
     spawn_and_wait, tail,
 };
-use crate::{Bind, Cause, Exit, Ran, SandboxError, Setup, Spec, Times, Watch, WatchLimit};
+use crate::{
+    Bind, Cause, Entries, Entry, Exit, Ran, SandboxError, Setup, Spec, Times, Watch, WatchLimit,
+};
 
 /// a path inside the sandbox in its one spelling: absolute, without `.` or `..`, and without
 /// repeated or trailing slashes. a target is made as the caller's user on the host's filesystem, so
@@ -31,6 +35,15 @@ struct Target(PathBuf);
 
 impl Target {
     fn new(path: PathBuf) -> Result<Self, SandboxError> {
+        // a target already spelled once, as every one the engine makes is, is taken as it is.
+        let bytes = path.as_os_str().as_bytes();
+        let spelled_once = bytes == b"/"
+            || bytes
+                .strip_prefix(b"/")
+                .is_some_and(|below| below.split(|&b| b == b'/').all(one_name));
+        if spelled_once {
+            return Ok(Self(path));
+        }
         let mut components = path.components();
         let plain = components.next() == Some(std::path::Component::RootDir)
             && components.all(|c| matches!(c, std::path::Component::Normal(_)));
@@ -40,21 +53,26 @@ impl Target {
                 "a sandbox target has to be an absolute path without `.` or `..`",
             ));
         }
-        // a target already spelled once, as every one the engine makes is, is taken as it is.
-        let bytes = path.as_os_str().as_bytes();
-        let spelled_once = !bytes.windows(2).any(|pair| pair == b"//")
-            && (bytes.len() <= 1 || bytes.last() != Some(&b'/'));
-        Ok(Self(if spelled_once {
-            path
-        } else {
-            path.components().collect()
-        }))
+        Ok(Self(path.components().collect()))
     }
 
-    /// the target's bytes, which the slot's lookups key it by: hashing them once costs a fraction
-    /// of hashing a path component by component, and a run looks up its whole closure.
+    /// the target's bytes, which the slot compares targets by.
     fn key(&self) -> &[u8] {
         self.0.as_os_str().as_bytes()
+    }
+
+    /// the target below the root, as the slot's process looks it up there and the slot's
+    /// lookups key it.
+    fn below_root(&self) -> Result<Arc<CStr>, SandboxError> {
+        let below = CString::new(&self.key()[1..]).map_err(|nul| at(self)(nul.into()))?;
+        Ok(Arc::from(below))
+    }
+
+    /// whether the target is `other` or lies below it.
+    fn within(&self, other: &Target) -> bool {
+        self.key()
+            .strip_prefix(other.key())
+            .is_some_and(|rest| rest.is_empty() || rest[0] == b'/' || other.key() == b"/")
     }
 
     /// each directory above the target but `/`, outermost first.
@@ -99,23 +117,312 @@ struct Applied {
     below_root: Arc<CStr>,
 }
 
-/// a slot's lasting binds, in the order they're made, and whether one of them comes before one
-/// it lies under, as [`inverted`] says.
+impl Applied {
+    /// whether it's a writable directory: the kind a slot empties between runs, a program can
+    /// reach the binds under, and entries are bound into.
+    fn writable_directory(&self) -> bool {
+        self.writable && self.directory
+    }
+}
+
+/// a slot's lasting binds, in the order they're made. a run has a handful, since its closure
+/// goes as its entries, so each is found by looking through them.
 #[derive(Debug, Default)]
 struct Lasting {
     list: Vec<Applied>,
+    /// whether a bind comes before one it lies under, so a later mount hides it: such a list is
+    /// made whole each run, since changing one of its binds changes what the others show. a bind
+    /// lies under another when its target, or a directory above it, is the other's target.
     inverted: bool,
 }
 
 impl Lasting {
-    fn new(list: Vec<Applied>) -> Self {
-        let inverted = inverted(&list);
-        Self { list, inverted }
+    fn with_capacity(binds: usize) -> Self {
+        Self {
+            list: Vec::with_capacity(binds),
+            inverted: false,
+        }
     }
 
-    /// the binds by target, for working out a run against them.
-    fn by_target(&self) -> ByTarget<'_> {
-        ByTarget::of(&self.list)
+    #[cfg(test)]
+    fn new(list: Vec<Applied>) -> Self {
+        let mut lasting = Self::with_capacity(list.len());
+        for bind in list {
+            lasting.push(bind);
+        }
+        lasting
+    }
+
+    /// adds a bind after the ones it has.
+    fn push(&mut self, bind: Applied) {
+        self.inverted |= self
+            .list
+            .iter()
+            .any(|earlier| earlier.target.within(&bind.target));
+        self.list.push(bind);
+    }
+
+    /// what emptying a view does with the entry at `path`, by its bytes: a bind's target stays
+    /// whole, and a directory above one is the way to it.
+    fn keeps(&self, path: &[u8]) -> Keep {
+        let mut keep = Keep::No;
+        for bind in &self.list {
+            let key = bind.target.key();
+            if key == path {
+                return Keep::Whole;
+            }
+            if key
+                .strip_prefix(path)
+                .is_some_and(|rest| rest.first() == Some(&b'/'))
+            {
+                keep = Keep::Way;
+            }
+        }
+        keep
+    }
+
+    /// where the binds at `target` are, in the list's order.
+    fn at<'a>(&'a self, target: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+        self.list
+            .iter()
+            .enumerate()
+            .filter(move |(_, bind)| bind.target.key() == target)
+            .map(|(index, _)| index)
+    }
+
+    /// where the first bind that's `bind` is.
+    fn find(&self, bind: &Applied) -> Option<usize> {
+        self.list.iter().position(|had| had == bind)
+    }
+}
+
+/// the entries a slot has, from the first run that handed any until one hands none, changed by
+/// what each run hands it, so working a run out costs what changed, not how many there are. an
+/// entry is bound in the directory they're in, or stands there as a link if its source is one.
+#[derive(Debug, Default)]
+struct Members {
+    /// the target of the directory bind they're in.
+    within: Option<Target>,
+    /// how many runs have taken entries.
+    taken: u64,
+    /// the bound entries by name, in the order of `checks`, which removing one by a swap with
+    /// the last keeps.
+    bound: IndexMap<Box<[u8]>, Member>,
+    /// each bound entry's check, which the slot's process reads after a run; it's changed between
+    /// runs, when the process holds no run.
+    checks: Arc<Vec<Check>>,
+    /// the entries whose sources are links, by name, with what each says.
+    links: BTreeMap<Box<[u8]>, PathBuf>,
+}
+
+/// a bound entry's source, and whether it's a directory, which its mountpoint is made as.
+#[derive(Debug)]
+struct Member {
+    source: PathBuf,
+    directory: bool,
+}
+
+/// what a run does with a slot's entries.
+#[derive(Debug)]
+enum Handoff {
+    /// it hands them, as the difference from those the slot has.
+    Given(Entries),
+    /// it hands none, so those the slot has go.
+    Dropped,
+}
+
+/// whether the slot's process has a slot's entries bound as a run starts, which decides what the
+/// run binds of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mounted {
+    /// no, since the process is new, so the run binds every one.
+    New,
+    /// yes, and the bind they're in stays, so the run binds and takes down what changed.
+    Kept,
+    /// yes, but the bind they're in is made again, which takes them along, so the run takes every
+    /// one down and binds them all again.
+    Lost,
+    /// no, since they're in a scratch directory, which takes them down after every run, so the
+    /// run binds every one once the scratch is made and looks none up after it.
+    Scratch,
+}
+
+/// what taking a run's entries changes: the entries the slot's process takes down, those it binds
+/// and looks up after the run, and the links that go.
+#[derive(Default)]
+struct Taken {
+    unmounts: Vec<Unmount>,
+    mounts: Vec<Mount>,
+    made: Vec<Check>,
+    stale: Vec<CString>,
+}
+
+/// whether `name` is one name in a directory: not empty, not `.` or `..`, and without a `/`.
+fn one_name(name: &[u8]) -> bool {
+    !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/')
+}
+
+impl Members {
+    fn is_empty(&self) -> bool {
+        self.bound.is_empty() && self.links.is_empty()
+    }
+
+    fn has(&self, name: &[u8]) -> bool {
+        self.bound.contains_key(name) || self.links.contains_key(name)
+    }
+
+    /// the target of the entry named `name`, a name in its one spelling.
+    fn target(within: &Target, name: &[u8]) -> Target {
+        Target(within.join(OsStr::from_bytes(name)))
+    }
+
+    /// takes the directory a run's entries are in, which a slot with entries keeps.
+    fn locate(&mut self, within: PathBuf) -> Result<Target, SandboxError> {
+        let within = Target::new(within)?;
+        match &self.within {
+            Some(had) if *had != within && !self.is_empty() => Err(invalid(
+                &within,
+                "a build slot's entries stay in the directory its first run bound them in",
+            )),
+            _ => {
+                self.within = Some(within.clone());
+                Ok(within)
+            }
+        }
+    }
+
+    /// takes `handoff` into the slot's record of its entries in `within`, and says what the slot's
+    /// process changes for it.
+    fn take(
+        &mut self,
+        root: &Path,
+        within: &Target,
+        handoff: Handoff,
+        mounted: Mounted,
+    ) -> Result<Taken, SandboxError> {
+        match handoff {
+            Handoff::Given(entries) => self.change(root, within, entries, mounted),
+            Handoff::Dropped => {
+                let mut taken = Taken::default();
+                if matches!(mounted, Mounted::Kept | Mounted::Lost) {
+                    taken.unmounts = self.unmounts(root, within)?;
+                }
+                for name in std::mem::take(&mut self.links).into_keys() {
+                    taken
+                        .stale
+                        .push(c_under(root, &Self::target(within, &name))?);
+                }
+                self.bound.clear();
+                self.checks = Arc::default();
+                Ok(taken)
+            }
+        }
+    }
+
+    /// takes every bound entry down, the last first.
+    fn unmounts(&self, root: &Path, within: &Target) -> Result<Vec<Unmount>, SandboxError> {
+        self.bound
+            .iter()
+            .rev()
+            .map(|(name, member)| {
+                Ok(Unmount {
+                    target: c_under(root, &Self::target(within, name))?,
+                    directory: member.directory,
+                })
+            })
+            .collect()
+    }
+
+    /// takes `entries`, the difference from what the slot has.
+    fn change(
+        &mut self,
+        root: &Path,
+        within: &Target,
+        entries: Entries,
+        mounted: Mounted,
+    ) -> Result<Taken, SandboxError> {
+        let Entries {
+            after,
+            removed,
+            added,
+            ..
+        } = entries;
+        if after != self.taken {
+            return Err(invalid(
+                within,
+                "a run's entries were handed against another run than its slot's last",
+            ));
+        }
+        self.taken += 1;
+        let mut taken = Taken::default();
+        if mounted == Mounted::Lost {
+            taken.unmounts = self.unmounts(root, within)?;
+        }
+        for name in removed {
+            let name = name.into_vec();
+            let target = Self::target(within, &name);
+            if let Some((index, _, member)) = self.bound.swap_remove_full(&*name) {
+                Arc::make_mut(&mut self.checks).swap_remove(index);
+                if mounted == Mounted::Kept {
+                    taken.unmounts.push(Unmount {
+                        target: c_under(root, &target)?,
+                        directory: member.directory,
+                    });
+                }
+            } else if self.links.remove(&*name).is_some() {
+                taken.stale.push(c_under(root, &target)?);
+            } else {
+                return Err(invalid(
+                    &target,
+                    "a run removed an entry its slot doesn't have",
+                ));
+            }
+        }
+        let new = match mounted {
+            Mounted::Kept => self.bound.len(),
+            Mounted::New | Mounted::Lost | Mounted::Scratch => 0,
+        };
+        for Entry { name, source } in added {
+            let name = name.into_vec().into_boxed_slice();
+            let target = Self::target(within, &name);
+            if !one_name(&name) {
+                return Err(invalid(
+                    &target,
+                    "an entry's name is one name, not `.` or `..`",
+                ));
+            }
+            if self.has(&name) {
+                return Err(invalid(
+                    &target,
+                    "a run added an entry its slot has already",
+                ));
+            }
+            let metadata = std::fs::symlink_metadata(&source).map_err(at(&source))?;
+            // a link is shown as that link, as a daemon's sandbox shows an input that's one.
+            if metadata.is_symlink() {
+                let text = std::fs::read_link(&source).map_err(at(&source))?;
+                self.links.insert(name, text);
+                continue;
+            }
+            Arc::make_mut(&mut self.checks).push(Check {
+                target: target.below_root()?,
+                identity: (metadata.dev(), metadata.ino()),
+            });
+            let directory = metadata.is_dir();
+            self.bound.insert(name, Member { source, directory });
+        }
+        for ((name, member), check) in self.bound.iter().zip(self.checks.iter()).skip(new) {
+            taken.mounts.push(Mount {
+                source: c(&member.source)?,
+                target: c_under(root, &Self::target(within, name))?,
+                // the directory they're in is bound before them.
+                ancestors: Vec::new(),
+                directory: member.directory,
+                read_only: true,
+            });
+            taken.made.push(check.clone());
+        }
+        Ok(taken)
     }
 }
 
@@ -150,6 +457,7 @@ struct Live {
     /// the directories the slot's process watches, as of its last run.
     watched: Watched,
     recorded: Records,
+    members: Members,
     /// how many runs the slot has made.
     runs: u64,
     /// the thread held for the slot's process's life, handed to `ending` when the process is
@@ -207,8 +515,9 @@ impl Drop for Live {
 /// where a slot is in its life.
 enum State {
     /// no process of the slot's runs: none has run yet, or the last found a bind changed. what the
-    /// slot recorded of the directories it empties stays, so the next run empties them whole.
-    Fresh(Records),
+    /// slot recorded of the directories it empties stays, so the next run empties them whole, and
+    /// so do its entries, which the next run binds whole.
+    Fresh(Records, Members),
     /// the slot's process waits for the next run.
     Idle(Box<Live>),
     /// the slot's process has ended, or a run holds it. a run takes it out for its whole length
@@ -248,7 +557,7 @@ impl Drop for Slot {
 impl std::fmt::Debug for Slot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = match self.state {
-            State::Fresh(_) => "fresh",
+            State::Fresh(..) => "fresh",
             State::Idle(_) => "idle",
             State::Ended => "ended",
         };
@@ -272,6 +581,11 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> SandboxError + use<> {
     move |source| SandboxError::Io { path, source }
 }
 
+/// the directory a target is in, by its bytes, or `None` for `/`.
+fn parent(target: &[u8]) -> Option<&[u8]> {
+    and_above(target).nth(1)
+}
+
 /// a target's bytes and each directory above it, by their bytes, nearest first, up to `/`.
 fn and_above(target: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::successors(Some(target), |path| {
@@ -281,27 +595,6 @@ fn and_above(target: &[u8]) -> impl Iterator<Item = &[u8]> {
             Some(slash) => Some(&path[..slash]),
         }
     })
-}
-
-/// binds by target, each target's in their order in the list.
-struct ByTarget<'a>(HashMap<&'a [u8], Vec<&'a Applied>>);
-
-impl<'a> ByTarget<'a> {
-    fn of(binds: impl IntoIterator<Item = &'a Applied>) -> Self {
-        let mut at: HashMap<&[u8], Vec<&Applied>> = HashMap::new();
-        for bind in binds {
-            at.entry(bind.target.key()).or_default().push(bind);
-        }
-        Self(at)
-    }
-
-    fn at(&self, target: &[u8]) -> &[&'a Applied] {
-        self.0.get(target).map_or(&[], Vec::as_slice)
-    }
-
-    fn holds(&self, bind: &Applied) -> bool {
-        self.at(bind.target.key()).contains(&bind)
-    }
 }
 
 fn c(path: &Path) -> Result<CString, SandboxError> {
@@ -376,53 +669,41 @@ fn mounts(root: &Path, binds: &[&Applied]) -> Result<Vec<Mount>, SandboxError> {
     Ok(mounts)
 }
 
-/// whether a bind comes before one it lies under, so a later mount hides it: such a list is made
-/// whole each run, since changing one of its binds changes what the others show. a bind lies under
-/// another when its target, or a directory above it, is the other's target, so each bind is
-/// checked against those few paths rather than against every other bind: a run binds its whole
-/// closure, thousands of paths for a crate deep in a workspace.
-fn inverted(binds: &[Applied]) -> bool {
-    let mut last: HashMap<&[u8], usize> = HashMap::with_capacity(binds.len());
-    for (i, bind) in binds.iter().enumerate() {
-        last.insert(bind.target.key(), i);
-    }
-    binds.iter().enumerate().any(|(i, bind)| {
-        and_above(bind.target.key()).any(|at| last.get(at).is_some_and(|&later| later > i))
-    })
+/// which binds a run keeps of the slot's.
+#[derive(Debug)]
+struct Kept {
+    /// for each bind of the run, whether the slot keeps it.
+    next: Vec<bool>,
+    /// for each bind the slot had, whether it stays for the run.
+    previous: Vec<bool>,
 }
 
-/// which of `next` the slot keeps from `previous`, given by target: one that's the same bind,
-/// under binds that are all kept too, in `previous` and in `next`. a bind under one that changes
-/// goes with it. neither list is inverted, so every bind enclosing one comes before it, and each
-/// bind looks only at the binds at the directories above its target, as [`inverted`] does.
-fn kept_by(previous: &Lasting, at: &ByTarget<'_>, next: &Lasting) -> Vec<bool> {
+/// which of `next` the slot keeps from `previous`: one that's the same bind, under binds that
+/// are all kept too, in `previous` and in `next`. a bind under one that changes goes with it.
+/// `held` says, for each bind of `next`, where `previous` has the same bind, if it has it.
+/// neither list is inverted, so no two binds share a target and every bind enclosing one comes
+/// before it.
+fn kept_by(previous: &Lasting, next: &Lasting, held: &[Option<usize>]) -> Kept {
+    let mut kept = Kept {
+        next: Vec::with_capacity(next.list.len()),
+        previous: vec![false; previous.list.len()],
+    };
     if previous.inverted || next.inverted {
-        return vec![false; next.list.len()];
+        kept.next.resize(next.list.len(), false);
+        return kept;
     }
-    // the binds of `next` worked out so far, at each target, and whether each is kept.
-    let mut seen_at: HashMap<&[u8], Vec<(&Applied, bool)>> =
-        HashMap::with_capacity(next.list.len());
-    let mut kept = Vec::with_capacity(next.list.len());
-    for bind in &next.list {
-        let enclosing = || and_above(bind.target.key()).skip(1);
-        let keep = at.holds(bind)
-            && enclosing().all(|above| {
-                seen_at
-                    .get(above)
-                    .is_none_or(|seen| seen.iter().all(|&(_, kept)| kept))
+    for (bind, &held) in next.list.iter().zip(held) {
+        let enclosing_kept = parent(bind.target.key()).is_none_or(|parent| {
+            and_above(parent).all(|above| match next.at(above).next() {
+                Some(again) => kept.next[again],
+                None => previous.at(above).next().is_none(),
             })
-            && enclosing().all(|above| {
-                at.at(above).iter().all(|other| {
-                    seen_at.get(above).is_some_and(|seen| {
-                        seen.iter().any(|&(again, kept)| kept && again == *other)
-                    })
-                })
-            });
-        seen_at
-            .entry(bind.target.key())
-            .or_default()
-            .push((bind, keep));
-        kept.push(keep);
+        });
+        let held = held.filter(|_| enclosing_kept);
+        if let Some(held) = held {
+            kept.previous[held] = true;
+        }
+        kept.next.push(held.is_some());
     }
     kept
 }
@@ -450,23 +731,63 @@ struct Previous<'a> {
     first: bool,
 }
 
-/// works out a run of `spec` on a slot whose last run left `previous`.
+/// what a slot keeps across its runs, and working one out changes.
+struct Carried<'a> {
+    members: &'a mut Members,
+    recorded: &'a mut Records,
+    watched: &'a mut Watched,
+}
+
+/// works out a run of `spec` on a slot whose last run left `previous`, and empties the
+/// directories in `cleared` it binds of what that run left.
 fn plan(
     root: &Path,
     spec: Spec,
     mode: Mode,
     leaks: Leaks,
+    cleared: &[Target],
     previous: Previous<'_>,
-    watched: &mut Watched,
+    carried: Carried<'_>,
 ) -> Result<Planned, SandboxError> {
-    let previous_at = previous.lasting.by_target();
+    let Carried {
+        members,
+        recorded,
+        watched,
+    } = carried;
+    // what the run does with the slot's entries, and the directory they're in: a run without
+    // entries takes down those the slot has.
+    let handoff = match spec.entries {
+        Some(entries) => Some((
+            members.locate(entries.within.clone())?,
+            Handoff::Given(entries),
+        )),
+        None => members
+            .within
+            .clone()
+            .filter(|_| !members.is_empty())
+            .map(|within| (within, Handoff::Dropped)),
+    };
+    let within = handoff.as_ref().map(|(within, _)| within.clone());
+    let given = handoff
+        .as_ref()
+        .filter(|(_, handoff)| matches!(handoff, Handoff::Given(_)))
+        .map(|(within, _)| within.clone());
+    // no bind or file may lie where an entry could be, which only the entries change.
+    let among_entries = |target: &Target| {
+        given
+            .as_ref()
+            .is_some_and(|within| target.within(within) && target != within)
+    };
     let dirs = spec
         .dirs
         .into_iter()
         .map(Target::new)
         .collect::<Result<Vec<_>, _>>()?;
-    let scratch_of = |target: &Path| dirs.iter().any(|dir| target.starts_with(dir));
-    let mut lasting = Vec::with_capacity(spec.binds.len());
+    let scratch_of = |target: &Target| dirs.iter().any(|dir| target.within(dir));
+    let had = previous.lasting;
+    let mut lasting = Lasting::with_capacity(spec.binds.len());
+    // for each lasting bind, where the slot has the same one already.
+    let mut held = Vec::with_capacity(spec.binds.len());
     let mut per_run = Vec::new();
     let mut links = BTreeMap::new();
     for Bind {
@@ -476,13 +797,18 @@ fn plan(
     } in spec.binds
     {
         let target = Target::new(target)?;
+        if among_entries(&target) {
+            return Err(invalid(
+                &target,
+                "a bind lies in the directory a run's entries are in",
+            ));
+        }
         // a bind the slot holds already shows what its source was when it was made, so only a
         // new one is looked up on the host: a run's cost on this side follows what changed.
-        let held = previous_at
-            .at(target.key())
-            .iter()
-            .find(|bind| bind.source == source && bind.writable == writable);
-        let (directory, identity, below_root) = match held {
+        let same = had.at(target.key()).find(|&index| {
+            had.list[index].source == source && had.list[index].writable == writable
+        });
+        let (directory, identity, below_root) = match same.map(|index| &had.list[index]) {
             Some(bind) => (bind.directory, bind.identity, bind.below_root.clone()),
             None => {
                 let metadata = std::fs::symlink_metadata(&source).map_err(at(&source))?;
@@ -493,11 +819,10 @@ fn plan(
                     links.insert(target, std::fs::read_link(&source).map_err(at(&source))?);
                     continue;
                 }
-                let below_root = c(target.strip_prefix("/").expect("a target is absolute"))?;
                 (
                     metadata.is_dir(),
                     (metadata.dev(), metadata.ino()),
-                    Arc::from(below_root),
+                    target.below_root()?,
                 )
             }
         };
@@ -513,50 +838,101 @@ fn plan(
             per_run.push(applied);
         } else {
             lasting.push(applied);
+            held.push(same);
         }
     }
-    let lasting = Lasting::new(lasting);
-    let keep = kept_by(previous.lasting, &previous_at, &lasting);
+    let kept = kept_by(had, &lasting, &held);
+    // the directory bind the entries are in: what takes them along when it's made again.
+    let holding = |within: &Target| {
+        lasting
+            .at(within.key())
+            .find(|&index| lasting.list[index].writable_directory())
+    };
+    let bound_in_scratch = |within: &Target| {
+        per_run
+            .iter()
+            .any(|bind| bind.target == *within && bind.writable_directory())
+    };
+    if let Some(within) = &given
+        && holding(within).is_none()
+        && !bound_in_scratch(within)
+    {
+        return Err(invalid(
+            within,
+            "a run's entries are in a writable directory the run binds",
+        ));
+    }
+    let mounted = within.as_ref().map(|within| {
+        if scratch_of(within) {
+            Mounted::Scratch
+        } else if previous.first {
+            Mounted::New
+        } else {
+            match holding(within) {
+                Some(index) if kept.next[index] => Mounted::Kept,
+                _ => Mounted::Lost,
+            }
+        }
+    });
+    let in_scratch = mounted == Some(Mounted::Scratch);
+    // the view is emptied while the last run's entries are still the slot's, which keeps their
+    // mountpoints.
+    let had_entries = (!previous.first).then_some(&*members);
+    prepare_cleared(cleared, had, &lasting, had_entries, recorded)?;
+    let mut taken = match handoff.zip(mounted) {
+        Some(((within, handoff), mounted)) => members.take(root, &within, handoff, mounted)?,
+        None => Taken::default(),
+    };
     let reach = if leaks.unchecked_binds {
         Reach::default()
+    } else if in_scratch {
+        reach(root, &lasting.list, &kept.next, None, watched)?
     } else {
-        reach(root, &lasting.list, &keep, watched)?
+        let held_entries = within
+            .as_ref()
+            .filter(|_| !members.bound.is_empty())
+            .map(|within| (within.key(), taken.made.len() < members.bound.len()));
+        let mut reach = reach(root, &lasting.list, &kept.next, held_entries, watched)?;
+        reach.made.append(&mut taken.made);
+        reach.entries = members.checks.clone();
+        reach
     };
-    let staying = ByTarget::of(
-        lasting
-            .list
-            .iter()
-            .zip(&keep)
-            .filter(|(_, kept)| **kept)
-            .map(|(bind, _)| bind),
-    );
-    let unmounts = previous
-        .lasting
+    let mut unmounts = taken.unmounts;
+    for (bind, _) in had
         .list
         .iter()
+        .zip(&kept.previous)
         .rev()
-        .filter(|bind| !staying.holds(bind))
-        .map(|bind| {
-            Ok(Unmount {
-                target: c_under(root, &bind.target)?,
-                directory: bind.directory,
-            })
-        })
-        .collect::<Result<_, SandboxError>>()?;
+        .filter(|(_, stays)| !**stays)
+    {
+        unmounts.push(Unmount {
+            target: c_under(root, &bind.target)?,
+            directory: bind.directory,
+        });
+    }
     let added: Vec<&Applied> = lasting
         .list
         .iter()
-        .zip(&keep)
+        .zip(&kept.next)
         .filter(|(_, kept)| !**kept)
         .map(|(bind, _)| bind)
         .collect();
     let next_files = spec
         .files
         .into_iter()
-        .map(|(path, contents)| Ok((Target::new(path)?, contents)))
+        .map(|(path, contents)| {
+            let target = Target::new(path)?;
+            if among_entries(&target) {
+                return Err(invalid(
+                    &target,
+                    "a file lies in the directory a run's entries are in",
+                ));
+            }
+            Ok((target, contents))
+        })
         .collect::<Result<BTreeMap<_, _>, SandboxError>>()?;
     let files = &previous.written.files;
-    let mut stale_files = Vec::new();
+    let mut stale_files = taken.stale;
     for path in files.keys().filter(|path| !next_files.contains_key(*path)) {
         stale_files.push(c_under(root, path)?);
     }
@@ -566,9 +942,30 @@ fn plan(
         }
     }
     // every link is made afresh each run: one in a directory the slot empties went with it.
-    let mut made_links = Vec::with_capacity(links.len());
-    for (target, text) in &links {
-        made_links.push((every_above(root, target)?, c_under(root, target)?, c(text)?));
+    let mut made_links = Vec::with_capacity(links.len() + members.links.len());
+    let entry_links = within.iter().flat_map(|within| {
+        members
+            .links
+            .iter()
+            .map(|(name, text)| (Members::target(within, name), text))
+    });
+    for (target, text) in links
+        .iter()
+        .map(|(target, text)| (target.clone(), text))
+        .chain(entry_links)
+    {
+        made_links.push((
+            every_above(root, &target)?,
+            c_under(root, &target)?,
+            c(text)?,
+        ));
+    }
+    let mut made_mounts = mounts(root, &added)?;
+    let mut scratch_mounts = mounts(root, &per_run.iter().collect::<Vec<_>>())?;
+    if in_scratch {
+        scratch_mounts.append(&mut taken.mounts);
+    } else {
+        made_mounts.append(&mut taken.mounts);
     }
     let mut made = BTreeSet::new();
     let mut file_dirs = Vec::new();
@@ -609,10 +1006,10 @@ fn plan(
         stale_files,
         file_dirs,
         files: written,
-        mounts: mounts(root, &added)?,
+        mounts: made_mounts,
         scratch,
         fresh_scratch: leaks.fresh_scratch(previous.first),
-        scratch_mounts: mounts(root, &per_run.iter().collect::<Vec<_>>())?,
+        scratch_mounts,
         links: made_links,
         reach,
         hostname: spec.hostname.as_bytes().to_vec(),
@@ -647,15 +1044,20 @@ type Watched = HashMap<Box<[u8]>, Arc<CStr>>;
 /// a directory counts as watched already only while a kept bind lies under it, since only then is
 /// its path sure to lead to the directory the process took up. when a watched directory has no
 /// kept bind under it any more, the process starts its watches over, so none outlives its binds.
-fn reach(
+///
+/// `entries` is the directory a slot's entries are in, which is a writable bind's, with whether
+/// the slot keeps any of them. their checks are the slot's to give; here their directory and
+/// those above it are noted once for them all.
+fn reach<'a>(
     root: &Path,
-    lasting: &[Applied],
+    lasting: &'a [Applied],
     keep: &[bool],
+    entries: Option<(&'a [u8], bool)>,
     watched: &mut Watched,
 ) -> Result<Reach, SandboxError> {
     let writable: HashSet<&[u8]> = lasting
         .iter()
-        .filter(|bind| bind.writable && bind.directory)
+        .filter(|bind| bind.writable_directory())
         .map(|bind| bind.target.key())
         .collect();
     if writable.is_empty() {
@@ -712,6 +1114,15 @@ fn reach(
             made.push(check);
         }
     }
+    if let Some((within, kept_among)) = entries {
+        for dir in and_above(within) {
+            let at = *index.entry(dir).or_insert_with(|| {
+                dirs.push((dir, false));
+                dirs.len() - 1
+            });
+            dirs[at].1 |= kept_among;
+        }
+    }
     let mut paths = Vec::with_capacity(dirs.len());
     let mut taken_up = Vec::new();
     for &(dir, kept_below) in &dirs {
@@ -742,6 +1153,7 @@ fn reach(
         dirs: paths,
         watched: still,
         renew,
+        ..Reach::default()
     })
 }
 
@@ -793,56 +1205,32 @@ fn record(path: &Path) -> io::Result<Recorded> {
     })
 }
 
-/// the paths under a cleared directory that the slot has binds at, relative to it, by their bytes,
-/// and the directories on the way to them.
-struct Mountpoints<'a> {
-    at: HashSet<&'a [u8]>,
-    leading: HashSet<&'a [u8]>,
-}
-
-impl<'a> Mountpoints<'a> {
-    /// the binds of `binds` strictly under `directory`.
-    fn under(directory: &Target, binds: &'a [Applied]) -> Self {
-        let directory = directory.key();
-        let mut mountpoints = Self {
-            at: HashSet::new(),
-            leading: HashSet::new(),
-        };
-        for bind in binds {
-            let Some(relative) = bind
-                .target
-                .key()
-                .strip_prefix(directory)
-                .and_then(|rest| rest.strip_prefix(b"/"))
-                .filter(|rest| !rest.is_empty())
-            else {
-                continue;
-            };
-            mountpoints.at.insert(relative);
-            let mut above = relative;
-            while let Some(slash) = above.iter().rposition(|&b| b == b'/') {
-                above = &above[..slash];
-                if !mountpoints.leading.insert(above) {
-                    break;
-                }
-            }
+/// empties the writable directory at `source`, bound at `directory`, but for the mountpoints of
+/// `mounted` and of `entries` under it and the directories on the way to them, and puts back what
+/// `recorded` says it was. the mountpoints are empty on the host, since the binds are made in the
+/// slot's namespaces only, and the slot's process takes down any it no longer needs. a mountpoint
+/// is known by its name, and nothing is asked of it. why the directory is listed whole is in
+/// docs/explanation/architecture.md, under Why slots. a program may have taken every permission
+/// off the directory, so it's emptied before anything else is read of it.
+fn clear(
+    source: &Path,
+    directory: &Target,
+    mounted: &Lasting,
+    entries: Option<&Members>,
+    recorded: &Recorded,
+) -> io::Result<()> {
+    let mut path = directory.key().to_vec();
+    path.push(b'/');
+    let below = path.len();
+    shikumi_tree::empty(source, &mut |relative| {
+        // an entry's name has no `/`, so only a name directly in the directory can be one.
+        if entries.is_some_and(|entries| entries.bound.contains_key(relative)) {
+            return Keep::Whole;
         }
-        mountpoints
-    }
-}
-
-/// empties the writable directory at `source` but for `mountpoints`, and puts back what `recorded`
-/// says it was. the mountpoints are empty on the host, since the binds are made in the slot's
-/// namespaces only, and the slot's process takes down any it no longer needs. the directory holds
-/// a mountpoint for every path of the last run's closure, so each entry costs one lookup of its
-/// path's bytes rather than a path made and compared component by component. a program may have
-/// taken every permission off the directory, so it's emptied before anything else is read of it.
-fn clear(source: &Path, mountpoints: &Mountpoints<'_>, recorded: &Recorded) -> io::Result<()> {
-    shikumi_tree::empty(
-        source,
-        &|relative| mountpoints.at.contains(relative),
-        &|relative| mountpoints.leading.contains(relative),
-    )?;
+        path.truncate(below);
+        path.extend_from_slice(relative);
+        mounted.keeps(&path)
+    })?;
     let directory = std::fs::File::open(source)?;
     if let Some(flags) = recorded.flags
         && self::flags(&directory)? != Some(flags)
@@ -867,7 +1255,7 @@ impl Slot {
         Self {
             root,
             cleared,
-            state: State::Fresh(Records::new()),
+            state: State::Fresh(Records::new(), Members::default()),
             leaks: Leaks::default(),
             ending: Arc::default(),
             #[cfg(test)]
@@ -891,8 +1279,14 @@ impl Slot {
         self.ending.join();
     }
 
-    /// starts the slot's process, for a first run as `uid` and `gid`.
-    fn start(&self, uid: u32, gid: u32, recorded: Records) -> Result<Live, SandboxError> {
+    /// starts the slot's process, for a first run as `uid` and `gid`, with what the slot recorded
+    /// of the directories it empties and the entries it has.
+    fn start(
+        &self,
+        uid: u32,
+        gid: u32,
+        (recorded, members): (Records, Members),
+    ) -> Result<Live, SandboxError> {
         let failed = SandboxError::Run;
         let (report_read, report_write) = pipe().map_err(failed)?;
         let (commands, theirs) = socket_pair().map_err(failed)?;
@@ -959,6 +1353,7 @@ impl Slot {
             written: Written::default(),
             watched: Watched::default(),
             recorded,
+            members,
             runs: 0,
             thread: Some(thread),
             ending: self.ending.clone(),
@@ -980,7 +1375,9 @@ impl Slot {
                     "the build slot's sandbox ended with an earlier run's failure",
                 )));
             }
-            State::Fresh(recorded) => Box::new(self.start(spec.uid, spec.gid, recorded)?),
+            State::Fresh(recorded, members) => {
+                Box::new(self.start(spec.uid, spec.gid, (recorded, members))?)
+            }
             State::Idle(live) => live,
         };
         if (live.uid, live.gid) != (spec.uid, spec.gid) {
@@ -1012,7 +1409,10 @@ impl Slot {
             Next::Idle => self.state = State::Idle(live),
             // the slot's binds aren't what it holds them to be, so it starts again, and the next
             // run empties its directories whole. the process ends as `live` is dropped.
-            Next::Fresh => self.state = State::Fresh(std::mem::take(&mut live.recorded)),
+            Next::Fresh => {
+                let recorded = std::mem::take(&mut live.recorded);
+                self.state = State::Fresh(recorded, std::mem::take(&mut live.members));
+            }
             Next::Ended => {}
         }
         ran
@@ -1066,23 +1466,31 @@ impl Live {
         let written = std::mem::take(&mut self.written);
         let mut recorded = std::mem::take(&mut self.recorded);
         let mut watched = std::mem::take(&mut self.watched);
-        let (planned, recorded, watched) = tokio::task::spawn_blocking(move || {
+        let mut members = std::mem::take(&mut self.members);
+        // the last run ended cleanly, so the slot's process reads it no more, and the entries'
+        // checks it shared change in place rather than as a copy.
+        *self
+            .shared
+            .run
+            .lock()
+            .expect("no panic holds the slot's run") = None;
+        let (planned, carried) = tokio::task::spawn_blocking(move || {
             let previous = Previous {
                 lasting: &lasting,
                 written: &written,
                 first,
             };
-            let planned =
-                plan(&root, spec, mode, leaks, previous, &mut watched).and_then(|planned| {
-                    prepare_cleared(&cleared, &lasting.list, &planned, &mut recorded)?;
-                    Ok(planned)
-                });
-            (planned, recorded, watched)
+            let carried = Carried {
+                members: &mut members,
+                recorded: &mut recorded,
+                watched: &mut watched,
+            };
+            let planned = plan(&root, spec, mode, leaks, &cleared, previous, carried);
+            (planned, (members, recorded, watched))
         })
         .await
         .map_err(joined)?;
-        self.recorded = recorded;
-        self.watched = watched;
+        (self.members, self.recorded, self.watched) = carried;
         let Planned {
             run,
             lasting,
@@ -1234,31 +1642,35 @@ impl Reported {
     }
 }
 
-/// empties each writable directory in `cleared` this run binds that the slot has bound before, but
-/// for the binds the slot still has in it, and records each one this run binds for the first
-/// time, as it is before any program has written it.
+/// empties each writable directory in `cleared` the `next` run binds that the slot has bound
+/// before, but for the binds and `entries` the slot still has in it, and records each one the run
+/// binds for the first time, as it is before any program has written it.
 fn prepare_cleared(
     cleared: &[Target],
-    previous: &[Applied],
-    planned: &Planned,
+    previous: &Lasting,
+    next: &Lasting,
+    entries: Option<&Members>,
     recorded: &mut Records,
 ) -> Result<(), SandboxError> {
+    let nothing = Lasting::default();
     for target in cleared {
-        let Some(bind) = planned
-            .lasting
-            .list
-            .iter()
-            .find(|bind| &bind.target == target && bind.writable && bind.directory)
+        let Some(bind) = next
+            .at(target.key())
+            .map(|index| &next.list[index])
+            .find(|bind| bind.writable_directory())
         else {
             continue;
         };
         if let Some(was) = recorded.get(&bind.source) {
-            let mountpoints = if previous.contains(bind) {
-                Mountpoints::under(target, previous)
-            } else {
-                Mountpoints::under(target, &[])
+            // a view the slot's process doesn't have bound holds no mountpoint of its.
+            let (mounted, entries) = match previous.find(bind) {
+                Some(_) => (
+                    previous,
+                    entries.filter(|entries| entries.within.as_ref() == Some(target)),
+                ),
+                None => (&nothing, None),
             };
-            clear(&bind.source, &mountpoints, was).map_err(at(&bind.source))?;
+            clear(&bind.source, target, mounted, entries, was).map_err(at(&bind.source))?;
         } else {
             recorded.insert(
                 bind.source.clone(),
@@ -1290,6 +1702,7 @@ pub(crate) async fn probe(root: &Path) -> Result<(), Cause> {
                 writable: true,
             },
         ],
+        entries: None,
         files: vec![(PathBuf::from("/etc/probe"), b"probe\n".to_vec())],
         dirs: vec![PathBuf::from("/build")],
         cwd: PathBuf::from("/build"),
@@ -1313,17 +1726,30 @@ mod tests {
 
     fn kept(previous: &[Applied], next: &[Applied]) -> Vec<bool> {
         let previous = Lasting::new(previous.to_vec());
-        kept_by(
-            &previous,
-            &previous.by_target(),
-            &Lasting::new(next.to_vec()),
-        )
+        let held: Vec<Option<usize>> = next.iter().map(|bind| previous.find(bind)).collect();
+        let kept = kept_by(&previous, &Lasting::new(next.to_vec()), &held);
+        // a bind of the last run stays exactly when the run has it again and keeps it.
+        let stays: Vec<bool> = previous
+            .list
+            .iter()
+            .map(|bind| {
+                next.iter()
+                    .zip(&kept.next)
+                    .any(|(again, &kept)| kept && again == bind)
+            })
+            .collect();
+        assert_eq!(kept.previous, stays, "{previous:?} -> {next:?}");
+        kept.next
+    }
+
+    fn inverted(binds: &[Applied]) -> bool {
+        Lasting::new(binds.to_vec()).inverted
     }
 
     fn applied(target: &str, source: &str, writable: bool) -> Applied {
         let target = Target::new(PathBuf::from(target)).unwrap();
         Applied {
-            below_root: Arc::from(c(target.strip_prefix("/").unwrap()).unwrap()),
+            below_root: target.below_root().unwrap(),
             target,
             source: PathBuf::from(source),
             writable,
@@ -1367,7 +1793,14 @@ mod tests {
         ];
         let recorded = record(&view).unwrap();
         let store = Target::new(PathBuf::from("/store")).unwrap();
-        clear(&view, &Mountpoints::under(&store, &binds), &recorded).unwrap();
+        clear(
+            &view,
+            &store,
+            &Lasting::new(binds.to_vec()),
+            None,
+            &recorded,
+        )
+        .unwrap();
         let mut left: Vec<String> = walk(&view);
         left.sort();
         assert_eq!(left, ["x", "y", "y/z"]);
@@ -1390,15 +1823,27 @@ mod tests {
         found
     }
 
-    // a target spelled with a doubled or trailing slash is the same path, and has to be the same
-    // key, or a bind spelled two ways would be made again every run.
+    // a target spelled with a doubled or trailing slash, or through `.`, is the same path, and has
+    // to be the same key, or a bind spelled two ways would be made again every run.
     #[test]
     fn a_target_has_one_spelling() {
-        for spelling in ["/nix//store/a", "/nix/store/a/", "/nix/store//a//"] {
+        for spelling in [
+            "/nix//store/a",
+            "/nix/store/a/",
+            "/nix/store//a//",
+            "/nix/./store/a",
+            "/nix/store/a/.",
+        ] {
             let target = Target::new(PathBuf::from(spelling)).unwrap();
-            assert_eq!(&*target, Path::new("/nix/store/a"), "{spelling}");
+            assert_eq!(target.key(), b"/nix/store/a", "{spelling}");
         }
-        assert_eq!(&*Target::new(PathBuf::from("/")).unwrap(), Path::new("/"));
+        for root in ["/", "//", "/."] {
+            assert_eq!(
+                Target::new(PathBuf::from(root)).unwrap().key(),
+                b"/",
+                "{root}"
+            );
+        }
     }
 
     fn bind(target: &str, source: &str) -> Applied {
@@ -1513,7 +1958,7 @@ mod tests {
         watched: &mut Watched,
     ) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>, bool) {
         let (lasting, keep): (Vec<Applied>, Vec<bool>) = binds.iter().cloned().unzip();
-        let reach = reach(Path::new("/root"), &lasting, &keep, watched).unwrap();
+        let reach = reach(Path::new("/root"), &lasting, &keep, None, watched).unwrap();
         let text = |path: &Arc<CStr>| path.to_string_lossy().into_owned();
         let targets = |checks: &[Check]| checks.iter().map(|check| text(&check.target)).collect();
         (
@@ -1652,16 +2097,34 @@ mod tests {
             Slot::leaky(self.root.clone(), vec![PathBuf::from("/nix/store")], leaks)
         }
 
-        /// an input at `/nix/store/<name>`, holding a file `f` that says its name.
-        fn input(&self, name: &str) -> Bind {
+        /// an input's directory on the host, holding a file `f` that says its name.
+        fn source(&self, name: &str) -> PathBuf {
             let source = self.store.join(name);
             std::fs::create_dir_all(&source).unwrap();
             std::fs::write(source.join("f"), name).unwrap();
+            source
+        }
+
+        /// an input bound at `/nix/store/<name>`.
+        fn input(&self, name: &str) -> Bind {
             Bind {
-                source,
+                source: self.source(name),
                 target: PathBuf::from(format!("/nix/store/{name}")),
                 writable: false,
             }
+        }
+
+        /// [`World::spec`] with busybox and `inputs` handed to the slot as its entries in the
+        /// store view, as the engine hands a unit's closure.
+        fn handed(&self, script: &str, handing: &mut Handing, inputs: &[&str]) -> Spec {
+            let busybox = shikumi_testing::busybox_package();
+            let name = busybox.file_name().unwrap().to_str().unwrap().to_owned();
+            let mut entries = vec![(name.as_str(), busybox.clone())];
+            entries.extend(inputs.iter().map(|name| (*name, self.source(name))));
+            let mut spec = self.spec(script, Vec::new());
+            spec.binds.retain(|bind| bind.source != busybox);
+            spec.entries = Some(handing.entries("/nix/store", &entries));
+            spec
         }
 
         /// busybox's shell running `script`, with the view as the store and `inputs` in it.
@@ -1697,6 +2160,7 @@ mod tests {
                     ),
                 ],
                 binds,
+                entries: None,
                 files: vec![(PathBuf::from("/etc/passwd"), b"root:x:0:0::/:/\n".to_vec())],
                 dirs: vec![PathBuf::from("/build")],
                 cwd: PathBuf::from("/build"),
@@ -1704,6 +2168,47 @@ mod tests {
                 uid: 1000,
                 gid: 100,
             }
+        }
+    }
+
+    /// what a test's runs handed one slot as its entries, so the next run's are the difference.
+    #[derive(Debug, Default)]
+    struct Handing {
+        had: BTreeMap<OsString, PathBuf>,
+        runs: u64,
+    }
+
+    impl Handing {
+        /// the entries that leave the slot with `inputs`, by name and source, once every run so
+        /// far took its own.
+        fn entries(&mut self, within: &str, inputs: &[(&str, PathBuf)]) -> Entries {
+            let next: BTreeMap<OsString, PathBuf> = inputs
+                .iter()
+                .map(|(name, source)| (OsString::from(name), source.clone()))
+                .collect();
+            let removed = self
+                .had
+                .iter()
+                .filter(|(name, source)| next.get(*name) != Some(*source))
+                .map(|(name, _)| name.clone())
+                .collect();
+            let added = next
+                .iter()
+                .filter(|(name, source)| self.had.get(*name) != Some(*source))
+                .map(|(name, source)| Entry {
+                    name: name.clone(),
+                    source: source.clone(),
+                })
+                .collect();
+            let entries = Entries {
+                within: PathBuf::from(within),
+                after: self.runs,
+                removed,
+                added,
+            };
+            self.had = next;
+            self.runs += 1;
+            entries
         }
     }
 
@@ -1942,12 +2447,16 @@ mod tests {
         );
         let busybox = shikumi_testing::busybox_package();
         let busybox = busybox.file_name().unwrap().to_string_lossy().into_owned();
+        let mut handing = Handing::default();
         shikumi_testing::runtime().block_on(async {
             let mut logs = Vec::new();
-            for inputs in [vec!["aaaa-a", "bbbb-b"], vec!["bbbb-b", "cccc-c"]] {
-                let binds = inputs.iter().map(|name| world.input(name)).collect();
+            for inputs in [["aaaa-a", "bbbb-b"], ["bbbb-b", "cccc-c"]] {
                 let ran = slot
-                    .run(world.spec(&script, binds), Mode::Run, None)
+                    .run(
+                        world.handed(&script, &mut handing, &inputs),
+                        Mode::Run,
+                        None,
+                    )
                     .await
                     .unwrap();
                 logs.push(String::from_utf8_lossy(&ran.log).into_owned());
@@ -1970,7 +2479,7 @@ mod tests {
     fn live(slot: &Slot) -> &Live {
         match &slot.state {
             State::Idle(live) => live,
-            State::Fresh(_) | State::Ended => panic!("the slot isn't between runs"),
+            State::Fresh(..) | State::Ended => panic!("the slot isn't between runs"),
         }
     }
 
@@ -2267,6 +2776,7 @@ mod tests {
                 .collect(),
             env: vec![(OsString::from(PROBE), OsString::from(action))],
             binds,
+            entries: None,
             files: Vec::new(),
             dirs: vec![PathBuf::from("/build")],
             cwd: PathBuf::from("/build"),
@@ -2697,21 +3207,23 @@ mod tests {
 
     /// the probe run with `action`, its store view at `/store` with `inputs` in it, which the slot
     /// empties, the host's store bound read-only for the probe's libraries.
-    fn store_probe_spec(world: &World, action: &str, inputs: &[&str]) -> Spec {
+    fn store_probe_spec(
+        world: &World,
+        action: &str,
+        handing: &mut Handing,
+        inputs: &[&str],
+    ) -> Spec {
         let mut spec = probe_spec(&world.view, action);
         for bind in &mut spec.binds {
             if bind.target == Path::new("/out") {
                 bind.target = PathBuf::from("/store");
             }
         }
-        for name in inputs {
-            let Bind { source, .. } = world.input(name);
-            spec.binds.push(Bind {
-                source,
-                target: PathBuf::from(format!("/store/{name}")),
-                writable: false,
-            });
-        }
+        let inputs: Vec<_> = inputs
+            .iter()
+            .map(|name| (*name, world.source(name)))
+            .collect();
+        spec.entries = Some(handing.entries("/store", &inputs));
         spec
     }
 
@@ -2722,15 +3234,13 @@ mod tests {
         let world = World::new();
         shikumi_testing::runtime().block_on(async {
             let mut slot = Slot::leaky(world.root.clone(), vec![PathBuf::from("/store")], leaks);
+            let mut handing = Handing::default();
             let mut logs = Vec::new();
             let actions = ["read-input", "plant-input", "read-input"];
             for action in &actions[usize::from(!kept)..] {
+                let spec = store_probe_spec(&world, action, &mut handing, &["aaaa-a"]);
                 let ran = slot
-                    .run(
-                        store_probe_spec(&world, action, &["aaaa-a"]),
-                        Mode::Run,
-                        None,
-                    )
+                    .run(spec, Mode::Run, None)
                     .await
                     .unwrap_or_else(|error| panic!("the {action} run failed: {error}"));
                 logs.push(String::from_utf8_lossy(&ran.log).into_owned());
@@ -2940,7 +3450,7 @@ mod tests {
         let bb = bb();
         let world = World::new();
         let mut slot = world.slot(Leaks::default());
-        let input = world.input("kept");
+        let mut handing = Handing::default();
         let own = format!(
             "echo x > /nix/store/x && {bb} mv /nix/store/x /nix/store/y && {bb} rm /nix/store/y"
         );
@@ -2949,7 +3459,11 @@ mod tests {
             let mut processes = Vec::new();
             for script in [&read, &own, &own, &read] {
                 let ran = slot
-                    .run(world.spec(script, vec![input.clone()]), Mode::Run, None)
+                    .run(
+                        world.handed(script, &mut handing, &["kept"]),
+                        Mode::Run,
+                        None,
+                    )
                     .await
                     .unwrap_or_else(|error| panic!("a run failed: {error}"));
                 assert!(ran.exit.success(), "{}", String::from_utf8_lossy(&ran.log));
@@ -3180,5 +3694,341 @@ mod tests {
     fn a_list_where_a_later_bind_covers_an_earlier_one_is_made_whole() {
         let next = [bind("/a/b/c", "/deep"), bind("/a", "/over")];
         assert_eq!(kept(&next, &next), [false, false]);
+    }
+
+    /// what a slot keeps between runs, for working runs out without a process.
+    #[derive(Default)]
+    struct Worked {
+        lasting: Lasting,
+        written: Written,
+        members: Members,
+        recorded: Records,
+        watched: Watched,
+        runs: u64,
+    }
+
+    impl Worked {
+        /// works `spec` out as the slot's next run, and keeps what the slot would after it.
+        fn plan(&mut self, spec: Spec) -> Result<Run, SandboxError> {
+            let previous = Previous {
+                lasting: &self.lasting,
+                written: &self.written,
+                first: self.runs == 0,
+            };
+            let carried = Carried {
+                members: &mut self.members,
+                recorded: &mut self.recorded,
+                watched: &mut self.watched,
+            };
+            let root = Path::new("/root");
+            let planned = plan(
+                root,
+                spec,
+                Mode::Run,
+                Leaks::default(),
+                &[],
+                previous,
+                carried,
+            )?;
+            self.lasting = planned.lasting;
+            self.written = planned.written;
+            self.runs += 1;
+            Ok(planned.run)
+        }
+    }
+
+    /// a spec binding `view` writable at `/nix/store`, then `binds`, with `entries`.
+    fn bare(view: &Path, binds: Vec<Bind>, entries: Option<Entries>) -> Spec {
+        let mut all = vec![Bind {
+            source: view.to_owned(),
+            target: PathBuf::from("/nix/store"),
+            writable: true,
+        }];
+        all.extend(binds);
+        Spec {
+            program: PathBuf::from("/bin/true"),
+            arg0: OsString::from("true"),
+            args: Vec::new(),
+            env: Vec::new(),
+            binds: all,
+            entries,
+            files: Vec::new(),
+            dirs: vec![PathBuf::from("/build")],
+            cwd: PathBuf::from("/build"),
+            hostname: "localhost".to_owned(),
+            uid: 1000,
+            gid: 100,
+        }
+    }
+
+    /// directories named `names` in `directory`, each with its name.
+    fn sources<'a>(directory: &Path, names: &[&'a str]) -> Vec<(&'a str, PathBuf)> {
+        names
+            .iter()
+            .map(|name| {
+                let source = directory.join(name);
+                std::fs::create_dir_all(&source).unwrap();
+                (*name, source)
+            })
+            .collect()
+    }
+
+    fn text(path: &CStr) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    fn mounted(run: &Run) -> Vec<String> {
+        run.mounts.iter().map(|mount| text(&mount.target)).collect()
+    }
+
+    fn unmounted(run: &Run) -> Vec<String> {
+        run.unmounts
+            .iter()
+            .map(|unmount| text(&unmount.target))
+            .collect()
+    }
+
+    // a run's work on its entries follows what changed. of a thousand entries the slot has, the
+    // run that adds one and removes one binds one, takes one down and looks up one, and the
+    // slot's process is given every entry's check to look up only once it hears a change. a run
+    // with no entries takes every one down.
+    #[test]
+    fn a_run_works_out_only_the_entries_that_changed() {
+        let directory = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..1001).map(|i| format!("{i:04}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let all = sources(directory.path(), &names);
+        let view = directory.path().join("view");
+        std::fs::create_dir(&view).unwrap();
+        let (mut worked, mut handing) = (Worked::default(), Handing::default());
+        let mut run = |inputs: Option<&[(&str, PathBuf)]>| {
+            let entries = inputs.map(|inputs| handing.entries("/nix/store", inputs));
+            worked.plan(bare(&view, Vec::new(), entries)).unwrap()
+        };
+        let first = run(Some(&all[..1000]));
+        assert_eq!(first.mounts.len(), 1001);
+        let next = run(Some(&all[1..]));
+        assert_eq!(mounted(&next), ["/root/nix/store/1000"]);
+        assert_eq!(unmounted(&next), ["/root/nix/store/0000"]);
+        let made: Vec<String> = next
+            .reach
+            .made
+            .iter()
+            .map(|check| text(&check.target))
+            .collect();
+        assert_eq!(made, ["nix/store/1000"]);
+        assert_eq!(next.reach.entries.len(), 1000);
+        assert!(next.reach.kept.is_empty());
+        let none = run(None);
+        assert!(none.mounts.is_empty());
+        assert_eq!(none.unmounts.len(), 1000);
+    }
+
+    // an entry whose source changed is taken down and bound again from the new one, and one
+    // whose source is a link stands as that link every run until it's removed.
+    #[test]
+    fn a_changed_entry_is_made_again_and_a_link_each_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let view = directory.path().join("view");
+        std::fs::create_dir(&view).unwrap();
+        let [one, two] = ["one", "two"].map(|name| sources(directory.path(), &[name]).remove(0).1);
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink("elsewhere", &link).unwrap();
+        let (mut worked, mut handing) = (Worked::default(), Handing::default());
+        let mut run = |inputs: &[(&str, PathBuf)]| {
+            let entries = handing.entries("/nix/store", inputs);
+            worked.plan(bare(&view, Vec::new(), Some(entries))).unwrap()
+        };
+        let links = |run: &Run| -> Vec<String> {
+            run.links
+                .iter()
+                .map(|(_, target, _)| text(target))
+                .collect()
+        };
+        let first = run(&[("a", one), ("l", link.clone())]);
+        assert_eq!(links(&first), ["/root/nix/store/l"]);
+        let moved = run(&[("a", two.clone()), ("l", link)]);
+        assert_eq!(unmounted(&moved), ["/root/nix/store/a"]);
+        assert_eq!(mounted(&moved), ["/root/nix/store/a"]);
+        assert_eq!(text(&moved.mounts[0].source), two.to_string_lossy());
+        assert_eq!(links(&moved), ["/root/nix/store/l"]);
+        let gone = run(&[("a", two)]);
+        assert!(gone.links.is_empty() && gone.mounts.is_empty());
+        let stale: Vec<String> = gone.stale_files.iter().map(|path| text(path)).collect();
+        assert_eq!(stale, ["/root/nix/store/l"]);
+    }
+
+    // a run whose entries the slot can't take as the difference from what it has is refused,
+    // which ends the slot: the caller would otherwise think an entry gone that the slot keeps.
+    #[test]
+    fn entries_the_slot_can_t_take_are_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let view = directory.path().join("view");
+        std::fs::create_dir(&view).unwrap();
+        let a = sources(directory.path(), &["a"]).remove(0).1;
+        let entry = |name: &str| Entry {
+            name: OsString::from(name),
+            source: a.clone(),
+        };
+        let change = |after, removed: &[&str], added: Vec<Entry>| Entries {
+            within: PathBuf::from("/nix/store"),
+            after,
+            removed: removed.iter().map(OsString::from).collect(),
+            added,
+        };
+        let inside = Bind {
+            source: a.clone(),
+            target: PathBuf::from("/nix/store/b"),
+            writable: false,
+        };
+        let refused = [
+            (
+                "a count from another run",
+                bare(&view, Vec::new(), Some(change(0, &[], Vec::new()))),
+            ),
+            (
+                "a name it doesn't have",
+                bare(&view, Vec::new(), Some(change(1, &["b"], Vec::new()))),
+            ),
+            (
+                "a name it has",
+                bare(&view, Vec::new(), Some(change(1, &[], vec![entry("a")]))),
+            ),
+            (
+                "a path for a name",
+                bare(&view, Vec::new(), Some(change(1, &[], vec![entry("b/c")]))),
+            ),
+            (
+                "a bind among them",
+                bare(&view, vec![inside], Some(change(1, &[], Vec::new()))),
+            ),
+            (
+                "another directory",
+                bare(
+                    &view,
+                    Vec::new(),
+                    Some(Entries {
+                        within: PathBuf::from("/elsewhere"),
+                        ..change(1, &[], Vec::new())
+                    }),
+                ),
+            ),
+        ];
+        for (what, spec) in refused {
+            let mut worked = Worked::default();
+            worked
+                .plan(bare(
+                    &view,
+                    Vec::new(),
+                    Some(change(0, &[], vec![entry("a")])),
+                ))
+                .unwrap();
+            assert!(worked.plan(spec).is_err(), "a run handing {what} was taken");
+        }
+        let mut worked = Worked::default();
+        let outside = Entries {
+            within: PathBuf::from("/build/store"),
+            ..change(0, &[], Vec::new())
+        };
+        assert!(
+            worked.plan(bare(&view, Vec::new(), Some(outside))).is_err(),
+            "entries outside a writable directory bind were taken"
+        );
+    }
+
+    // entries in a writable directory bound inside a scratch directory, as a store directory under
+    // `/build` is, go with the scratch after every run: each run binds every one of them after the
+    // scratch is made, and none is looked up after it, when the scratch is gone.
+    #[test]
+    fn entries_in_a_scratch_directory_are_bound_whole_each_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let view = directory.path().join("view");
+        std::fs::create_dir(&view).unwrap();
+        let all = sources(directory.path(), &["a", "b"]);
+        let store = Bind {
+            source: view.clone(),
+            target: PathBuf::from("/build/store"),
+            writable: true,
+        };
+        let spec = |entries| Spec {
+            binds: vec![store.clone()],
+            entries: Some(entries),
+            ..bare(&view, Vec::new(), None)
+        };
+        let (mut worked, mut handing) = (Worked::default(), Handing::default());
+        for inputs in [&all[..1], &all[..]] {
+            let run = worked
+                .plan(spec(handing.entries("/build/store", inputs)))
+                .unwrap();
+            let scratch: Vec<String> = run
+                .scratch_mounts
+                .iter()
+                .map(|mount| text(&mount.target))
+                .collect();
+            let mut wanted = vec!["/root/build/store".to_owned()];
+            wanted.extend(
+                inputs
+                    .iter()
+                    .map(|(name, _)| format!("/root/build/store/{name}")),
+            );
+            assert_eq!(scratch, wanted);
+            assert!(run.reach.made.is_empty() && run.reach.entries.is_empty());
+            assert!(run.unmounts.is_empty());
+        }
+    }
+
+    // binds stacked at one target are made whole every run, in the order given: which shows a
+    // program what depends on every one of them.
+    #[test]
+    fn binds_stacked_at_one_target_are_made_whole_in_order_each_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let view = directory.path().join("view");
+        std::fs::create_dir(&view).unwrap();
+        let made = sources(directory.path(), &["one", "other", "two", "below"]);
+        let source = |name: &str| {
+            made.iter()
+                .find(|(made, _)| *made == name)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let at = |target: &str, name: &str| Bind {
+            source: source(name),
+            target: PathBuf::from(target),
+            writable: false,
+        };
+        let binds = || {
+            vec![
+                at("/a", "one"),
+                at("/b", "other"),
+                at("/a", "two"),
+                at("/a/c", "below"),
+                at("/a", "one"),
+            ]
+        };
+        let made_by = |run: &Run| -> Vec<(String, String)> {
+            run.mounts
+                .iter()
+                .skip_while(|mount| text(&mount.target) == "/root/nix/store")
+                .map(|mount| (text(&mount.target), text(&mount.source)))
+                .collect()
+        };
+        let mut worked = Worked::default();
+        let first = made_by(&worked.plan(bare(&view, binds(), None)).unwrap());
+        let again = worked.plan(bare(&view, binds(), None)).unwrap();
+        let wanted: Vec<(String, String)> = binds()
+            .iter()
+            .map(|bind| {
+                let target = format!("/root{}", bind.target.display());
+                (target, bind.source.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(first, wanted);
+        assert_eq!(made_by(&again), wanted);
+        let mut taken_down = unmounted(&again);
+        taken_down.retain(|target| target != "/root/nix/store");
+        taken_down.reverse();
+        let targets: Vec<&String> = wanted.iter().map(|(target, _)| target).collect();
+        assert_eq!(taken_down.iter().collect::<Vec<_>>(), targets);
     }
 }

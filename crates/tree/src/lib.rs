@@ -114,17 +114,51 @@ fn open_dir_path(path: &Path) -> io::Result<(OwnedFd, Stat)> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no directory there"))
 }
 
-/// the names in an open directory but `.` and `..`, read whole.
-fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+/// what says, of an entry's path below a walk's top, whether the walk leaves it as it is or walks
+/// through it.
+type Stays<'f> = dyn FnMut(&[u8]) -> Keep + 'f;
+
+/// the names in an open directory but `.` and `..`, read whole, without the ones `stays` keeps
+/// whole by their path below the walk's top, each with whether `stays` called it the way to
+/// something kept. `relative` is the directory's own path there, and comes back as it was.
+fn names<'f>(
+    dir: &OwnedFd,
+    relative: &mut Vec<u8>,
+    mut stays: Option<&mut Stays<'f>>,
+) -> io::Result<Vec<(CString, bool)>> {
+    let depth = relative.len();
     let mut found = Vec::new();
     for entry in Dir::read_from(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name != c"." && name != c".." {
-            found.push(name.to_owned());
+        if name == c"." || name == c".." {
+            continue;
         }
+        let way = match stays.as_deref_mut() {
+            Some(stays) => {
+                below(relative, depth, name);
+                match stays(relative) {
+                    Keep::Whole => continue,
+                    Keep::Way => true,
+                    Keep::No => false,
+                }
+            }
+            None => false,
+        };
+        found.push((name.to_owned(), way));
     }
+    relative.truncate(depth);
     Ok(found)
+}
+
+/// makes `relative` the path of `name` in the directory whose own path is its first `depth`
+/// bytes.
+fn below(relative: &mut Vec<u8>, depth: usize, name: &CStr) {
+    relative.truncate(depth);
+    if depth > 0 {
+        relative.push(b'/');
+    }
+    relative.extend_from_slice(name.to_bytes());
 }
 
 fn unlink_at(at: BorrowedFd<'_>, name: &CStr, flags: AtFlags) -> io::Result<()> {
@@ -163,7 +197,7 @@ enum Leaving {
 /// a directory a walk is in: what it is, what's left of its names, and how to leave it.
 struct Frame {
     stat: Stat,
-    names: std::vec::IntoIter<CString>,
+    names: std::vec::IntoIter<(CString, bool)>,
     leaving: Leaving,
     /// how much of the relative path is this directory's.
     depth: usize,
@@ -171,16 +205,24 @@ struct Frame {
 
 /// walks the directory `top`, acting on each entry as `act` says, given the entry's path below
 /// `top`, by its bytes, and what it is; a directory that goes is emptied first, without asking
-/// about what's in it. a walk holds no more than a directory and one child open at once, whatever
-/// the tree's depth: it lists a directory whole, closes its parent, and comes back up through
-/// `..`, checking that's the directory it left, since a program can make a tree deeper than a
-/// process may hold descriptors.
-fn walk(top: OwnedFd, top_stat: &Stat, act: &mut dyn FnMut(&[u8], &Stat) -> Act) -> io::Result<()> {
+/// about what's in it. an entry `stays` keeps whole by that path is left as it is, whatever it
+/// is, and never looked at: a walk that keeps most of a large directory pays for a name there,
+/// not for a lookup. a directory `stays` calls the way to what's kept is walked into, whatever
+/// `act` says. a walk holds no more than a directory and one child open at once, whatever the
+/// tree's depth: it lists a directory whole, closes its parent, and comes back up through `..`,
+/// checking that's the directory it left, since a program can make a tree deeper than a process
+/// may hold descriptors.
+fn walk<'f>(
+    top: OwnedFd,
+    top_stat: &Stat,
+    mut stays: Option<&mut Stays<'f>>,
+    act: &mut dyn FnMut(&[u8], &Stat) -> Act,
+) -> io::Result<()> {
     let mut relative: Vec<u8> = Vec::new();
     let mut current = top;
     let mut frames = vec![Frame {
         stat: *top_stat,
-        names: names(&current)?.into_iter(),
+        names: names(&current, &mut relative, stays.as_deref_mut())?.into_iter(),
         leaving: Leaving::Top,
         depth: 0,
     }];
@@ -188,7 +230,7 @@ fn walk(top: OwnedFd, top_stat: &Stat, act: &mut dyn FnMut(&[u8], &Stat) -> Act)
         let frame = frames
             .last_mut()
             .expect("a walk is in a directory until it ends");
-        let Some(name) = frame.names.next() else {
+        let Some((name, way)) = frame.names.next() else {
             let done = frames.pop().expect("the frame just looked at");
             let gone = match done.leaving {
                 Leaving::Top => return Ok(()),
@@ -214,17 +256,15 @@ fn walk(top: OwnedFd, top_stat: &Stat, act: &mut dyn FnMut(&[u8], &Stat) -> Act)
             continue;
         };
         let (depth, removing) = (frame.depth, matches!(frame.leaving, Leaving::Remove(_)));
-        relative.truncate(depth);
-        if depth > 0 {
-            relative.push(b'/');
-        }
-        relative.extend_from_slice(name.to_bytes());
+        below(&mut relative, depth, &name);
         let Some(stat) = stat_at(current.as_fd(), &name)? else {
             continue;
         };
         let directory = kind(&stat) == FileType::Directory;
         let leaving = match if removing {
             Act::Remove
+        } else if way && directory {
+            Act::Enter
         } else {
             act(&relative, &stat)
         } {
@@ -253,9 +293,14 @@ fn walk(top: OwnedFd, top_stat: &Stat, act: &mut dyn FnMut(&[u8], &Stat) -> Act)
             }
             continue;
         };
+        // everything in a directory that goes does too, whatever it's named.
+        let listed = match leaving {
+            Leaving::Remove(_) => None,
+            _ => stays.as_deref_mut(),
+        };
         frames.push(Frame {
             stat: child_stat,
-            names: names(&child)?.into_iter(),
+            names: names(&child, &mut relative, listed)?.into_iter(),
             leaving,
             depth: relative.len(),
         });
@@ -280,29 +325,29 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
         return unlink_at(parent.as_fd(), &name, AtFlags::empty());
     }
     if let Some((top, stat)) = open_dir(parent.as_fd(), &name)? {
-        walk(top, &stat, &mut |_, _| Act::Remove)?;
+        walk(top, &stat, None, &mut |_, _| Act::Remove)?;
     }
     unlink_at(parent.as_fd(), &name, AtFlags::REMOVEDIR)
 }
 
-/// empties the directory at `path` of everything `keep` doesn't name, by its path below `path`,
-/// walking into the directories `lead` names, which stay, to reach what's kept below them. the
-/// directory's owner gets its permissions on it back first.
-pub fn empty(
-    path: &Path,
-    keep: &dyn Fn(&[u8]) -> bool,
-    lead: &dyn Fn(&[u8]) -> bool,
-) -> io::Result<()> {
+/// what emptying a directory does with an entry, which `keep` says once for each, by its path
+/// below the directory, as it's listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// it goes, a directory with everything in it.
+    No,
+    /// it stays as it is, and is never looked at.
+    Whole,
+    /// it stays if it's a directory, which is walked into to reach what's kept below it, and goes
+    /// if it's anything else.
+    Way,
+}
+
+/// empties the directory at `path` but for what `keep` keeps. the directory's owner gets its
+/// permissions on it back first.
+pub fn empty(path: &Path, keep: &mut dyn FnMut(&[u8]) -> Keep) -> io::Result<()> {
     let (top, stat) = open_dir_path(path)?;
-    walk(top, &stat, &mut |relative, stat| {
-        if keep(relative) {
-            Act::Keep
-        } else if kind(stat) == FileType::Directory && lead(relative) {
-            Act::Enter
-        } else {
-            Act::Remove
-        }
-    })
+    walk(top, &stat, Some(keep), &mut |_, _| Act::Remove)
 }
 
 /// the times Nix gives every entry of a store path, a link's own included: a modification time one
@@ -369,7 +414,7 @@ pub fn canonical(path: &Path) -> io::Result<()> {
 /// needs write on it for its `..`; [`canonical`] settles it after.
 pub fn canonical_within(path: &Path) -> io::Result<()> {
     let (top, stat) = open_dir_path(path)?;
-    walk(top, &stat, &mut |_, _| Act::Settle)
+    walk(top, &stat, None, &mut |_, _| Act::Settle)
 }
 
 /// gives the owner read on the regular file at `name` under `at`, opened without following a
@@ -390,7 +435,7 @@ fn readable(at: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
 /// gives the owner back read on every regular file and read, write and search on every directory
 /// below the open directory `top`, which opening it gave its own.
 fn grant_below(top: OwnedFd, stat: &Stat) -> io::Result<()> {
-    walk(top, stat, &mut |_, stat| match kind(stat) {
+    walk(top, stat, None, &mut |_, stat| match kind(stat) {
         FileType::Directory => Act::Enter,
         FileType::RegularFile if !Mode::from_raw_mode(stat.st_mode).contains(Mode::RUSR) => {
             Act::Readable
@@ -585,22 +630,36 @@ mod tests {
         remove_tree(&gone).unwrap();
     }
 
-    // emptying keeps what's named and the way to it, and nothing else, whatever its permissions.
+    // emptying keeps what's named and the way to it, and nothing else, whatever its permissions:
+    // a kept name is left whatever it is, and one below a directory that goes, goes with it.
     #[test]
     fn emptying_keeps_only_what_s_named_and_the_way_to_it() {
         let directory = tempfile::tempdir().unwrap();
         let top = directory.path().join("top");
-        for made in ["kept", "way/kept", "way/gone", "gone/below"] {
+        for made in ["kept", "way/kept", "way/gone", "gone/below", "gone/kept"] {
             std::fs::create_dir_all(top.join(made)).unwrap();
         }
         std::fs::write(top.join("way/file"), "x").unwrap();
+        std::fs::write(top.join("kept-file"), "x").unwrap();
+        std::os::unix::fs::symlink("nowhere", top.join("kept-link")).unwrap();
         mode(&top.join("way"), 0o100);
         mode(&top, 0);
-        empty(
-            &top,
-            &|relative| relative == b"kept" || relative == b"way/kept",
-            &|relative| relative == b"way",
-        )
+        let kept: [&[u8]; 5] = [
+            b"kept",
+            b"kept-file",
+            b"kept-link",
+            b"way/kept",
+            b"gone/kept",
+        ];
+        empty(&top, &mut |relative| {
+            if kept.contains(&relative) {
+                Keep::Whole
+            } else if relative == b"way" {
+                Keep::Way
+            } else {
+                Keep::No
+            }
+        })
         .unwrap();
         let mut left: Vec<String> = std::fs::read_dir(top.join("way"))
             .unwrap()
@@ -613,7 +672,7 @@ mod tests {
                 .map(|entry| entry.unwrap().file_name().into_string().unwrap()),
         );
         left.sort();
-        assert_eq!(left, ["kept", "kept", "way", "|"]);
+        assert_eq!(left, ["kept", "kept", "kept-file", "kept-link", "way", "|"]);
     }
 
     // an entry taken out of a directory the program locked, holding files and directories it
