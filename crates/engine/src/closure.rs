@@ -91,7 +91,9 @@ impl Closures {
     }
 
     /// every path `inputs` refer to, themselves included, asking the store only about paths no
-    /// unit has asked about before.
+    /// unit has asked about before. most units find every path under their inputs known, since
+    /// an earlier unit read it or the engine made it, so the table is walked first and the store
+    /// asked only when the walk comes on a path it doesn't know.
     pub(crate) async fn of<T: StoreTransport>(
         &self,
         store: &T,
@@ -99,22 +101,33 @@ impl Closures {
         trace: &Trace,
         unit: &UnitName,
     ) -> Result<Arc<BTreeSet<StorePath>>, EngineError> {
+        if let Some(closure) = self.walk(inputs) {
+            return Ok(Arc::new(closure));
+        }
         self.learn(store, inputs, trace, unit).await?;
+        let closure = self
+            .walk(inputs)
+            .expect("every path under a unit's inputs is known before its closure is made");
+        Ok(Arc::new(closure))
+    }
+
+    /// every path `inputs` refer to, themselves included, or `None` if the table doesn't know
+    /// one of them yet. a path is copied once, into the closure.
+    fn walk(&self, inputs: &BTreeSet<StorePath>) -> Option<BTreeSet<StorePath>> {
         let paths = self.read();
-        let mut closure = BTreeSet::new();
+        let mut seen: HashSet<&StorePath> = HashSet::with_capacity(inputs.len());
         // a walk, not recursion, since a store's reference chains can be thousands deep.
         let mut stack: Vec<&StorePath> = inputs.iter().collect();
         while let Some(at) = stack.pop() {
-            if closure.contains(at) {
+            if !seen.insert(at) {
                 continue;
             }
-            closure.insert(at.clone());
             let Some(Known::References(references)) = paths.get(at) else {
-                unreachable!("every path under a unit's inputs is known before its closure is made")
+                return None;
             };
-            stack.extend(references.iter().filter(|r| !closure.contains(*r)));
+            stack.extend(references.iter());
         }
-        Ok(Arc::new(closure))
+        Some(seen.into_iter().cloned().collect())
     }
 
     /// makes sure the references of every path under `inputs` are known.
