@@ -530,12 +530,15 @@ shikumi.lock/toolchain/nixpkgs.jsonl
   benchmark record's buckets name.
 - **Action index.** Each unit's derivation names the content-addressed output it gave, whichever
   executor ran it, so a build reuses an output without running anything once a hold says the store
-  still has it. A no-op build is one read of the index and one hold. A row whose output the store
+  still has it. A no-op build whose plan came from its cache, whose outputs are the worktree's
+  newest generation, rooted and on disk, asks the local daemon nothing and opens no connection to
+  it; any other build asks the store one query before it runs a unit. A row whose output the store
   has lost goes at the warm manifest's next refresh. The index is local; the cache side is a
   target.
 - **GC roots.** Each worktree's live outputs stay rooted through one manifest per build, kept as a
   bounded number of generations under the worktree's `.shikumi/roots/`. Concurrent writers in one
-  worktree never lose or tear a generation. Deleting a worktree releases what only it rooted to the
+  worktree never lose or tear a generation. A worktree moved or copied has its root registered
+  again by its next build. Deleting a worktree releases what only it rooted to the
   daemon's next collection. A large set is a tree of manifests, so a build that changes a few outputs
   re-adds little. Roots go through the local daemon only: a root is a link on the daemon's machine,
   so over `ssh-ng` it's refused. All of this is current, and `shikumi build` writes one generation per
@@ -681,6 +684,16 @@ the `shikumi` package ships, or the one `--toolchain` names. `--trace` writes th
 
 Running the tests it built belongs to the `test` verb, under [steps, verbs and
 tasks](#steps-verbs-and-tasks).
+
+| Capability                                                                         | Status  |
+| ---------------------------------------------------------------------------------- | ------- |
+| A plan taken from the plan cache when nothing Cargo's planning reads has changed   | Current |
+
+- **The plan cache.** A build whose plan's inputs all hold starts neither Cargo nor rustc. A
+  workspace whose plan can't be keyed, such as one with a config's `paths` overrides, a build
+  target set, an `@file` in rustflags or a `**` member pattern, is planned by Cargo every time, and
+  the build says why on stderr. The [architecture](../explanation/architecture.md#language-backends)
+  lists what the key holds.
 
 ### What a unit is built from
 

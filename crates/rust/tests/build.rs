@@ -1,11 +1,9 @@
 //! the Rust backend's plan for a workspace written for it: a library with a build script, a proc
-//! macro, and a member with a binary and an integration test, planned with the real toolchain
-//! against a store held in memory that knows the toolchain's closure. building it needs its
-//! sources on disk in a real store, which a store held in memory doesn't give.
+//! macro, and a member with a binary and an integration test, planned with the real toolchain.
+//! planning needs no store; building the plan needs its sources on disk in a real store.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use shikumi_derivation::{Sha256, StoreDir, StorePath};
 use shikumi_engine::Plan;
@@ -13,10 +11,9 @@ use shikumi_rust::{RustPlan, Selection, Toolchain};
 use shikumi_rust_builder::SOURCE_READS;
 use shikumi_testing::runtime;
 use shikumi_trace::Trace;
-use shikumi_transport::{MemoryHold, MemoryStore};
 
-/// the toolchain the flake links, and every path its tools reach with its references.
-fn toolchain() -> (Toolchain, Vec<(StorePath, BTreeSet<StorePath>)>) {
+/// the toolchain the flake links.
+fn toolchain() -> Toolchain {
     let root = PathBuf::from(
         std::env::var_os(shikumi_rust::TOOLCHAIN_VARIABLE).unwrap_or_else(|| {
             panic!(
@@ -25,23 +22,7 @@ fn toolchain() -> (Toolchain, Vec<(StorePath, BTreeSet<StorePath>)>) {
             )
         }),
     );
-    let dir = StoreDir::default();
-    let toolchain = Toolchain::from_links(&root, &dir).unwrap();
-    // exportReferencesGraph's format: a path, its deriver or an empty line, a count, and that
-    // many references, for each path.
-    let graph = std::fs::read_to_string(root.join("closure")).unwrap();
-    let mut lines = graph.lines();
-    let mut closure = Vec::new();
-    while let Some(path) = lines.next() {
-        let path = dir.parse(path).unwrap();
-        lines.next();
-        let count: usize = lines.next().unwrap().parse().unwrap();
-        let references = (0..count)
-            .map(|_| dir.parse(lines.next().unwrap()).unwrap())
-            .collect();
-        closure.push((path, references));
-    }
-    (toolchain, closure)
+    Toolchain::from_links(&root, &StoreDir::default()).unwrap()
 }
 
 fn write(root: &Path, files: &[(&str, &str)]) {
@@ -112,38 +93,29 @@ fn workspace(root: &Path) {
 
 struct World {
     directory: tempfile::TempDir,
-    store: Arc<MemoryStore>,
     toolchain: Toolchain,
 }
 
 impl World {
     fn new() -> Self {
-        let (toolchain, closure) = toolchain();
-        let store = Arc::new(MemoryStore::default());
-        for (path, references) in closure {
-            store.insert(path, references, Vec::new());
-        }
         let directory = tempfile::tempdir().unwrap();
         workspace(&directory.path().join("ws"));
         Self {
             directory,
-            store,
-            toolchain,
+            toolchain: toolchain(),
         }
     }
 
-    async fn plan(&self, hold: &MemoryHold) -> RustPlan {
-        self.plan_selected(Selection::Tests, hold).await
+    async fn plan(&self) -> RustPlan {
+        self.plan_selected(Selection::Tests).await
     }
 
-    async fn plan_selected(&self, selection: Selection, hold: &MemoryHold) -> RustPlan {
+    async fn plan_selected(&self, selection: Selection) -> RustPlan {
         shikumi_rust::plan(
-            &self.store,
             &StoreDir::default(),
             &self.toolchain,
             &self.directory.path().join("ws/Cargo.toml"),
             selection,
-            hold,
             &Trace::start(),
         )
         .await
@@ -157,8 +129,7 @@ impl World {
 #[test]
 fn the_plan_pairs_only_a_library_s_metadata_and_codegen() {
     let world = World::new();
-    let hold = MemoryHold::default();
-    let plan = runtime().block_on(world.plan(&hold));
+    let plan = runtime().block_on(world.plan());
     let units = plan.units();
     let paired: Vec<(&str, &str)> = plan
         .pairs()
@@ -192,11 +163,10 @@ fn the_plan_pairs_only_a_library_s_metadata_and_codegen() {
 #[test]
 fn the_default_selection_builds_no_test_harness_and_tests_add_only_harnesses() {
     let world = World::new();
-    let hold = MemoryHold::default();
     let (default, tests) = runtime().block_on(async {
         (
-            world.plan_selected(Selection::Default, &hold).await,
-            world.plan_selected(Selection::Tests, &hold).await,
+            world.plan_selected(Selection::Default).await,
+            world.plan_selected(Selection::Tests).await,
         )
     });
     let names = |plan: &RustPlan| -> BTreeSet<String> {
@@ -262,8 +232,7 @@ fn rebuilt(plan: &RustPlan, unit: usize) -> Vec<StorePath> {
 #[test]
 fn a_session_key_holds_across_new_input_paths_and_is_shared_by_a_pair() {
     let world = World::new();
-    let hold = MemoryHold::default();
-    let plan = runtime().block_on(world.plan(&hold));
+    let plan = runtime().block_on(world.plan());
     let mut keyed = 0;
     for unit in 0..plan.units().len() {
         let warm = |inputs: Vec<StorePath>| {
@@ -303,8 +272,7 @@ fn a_session_key_holds_across_new_input_paths_and_is_shared_by_a_pair() {
 #[test]
 fn a_library_s_two_units_run_one_command_and_differ_only_in_their_stage() {
     let world = World::new();
-    let hold = MemoryHold::default();
-    let plan = runtime().block_on(world.plan(&hold));
+    let plan = runtime().block_on(world.plan());
     for pair in plan.pairs() {
         let metadata = plan
             .action(pair.metadata, &built(&plan, pair.metadata))
@@ -331,8 +299,7 @@ fn a_library_s_two_units_run_one_command_and_differ_only_in_their_stage() {
 #[test]
 fn no_unit_is_given_rustc_bootstrap() {
     let world = World::new();
-    let hold = MemoryHold::default();
-    let plan = runtime().block_on(world.plan(&hold));
+    let plan = runtime().block_on(world.plan());
     let dir = StoreDir::default();
     for unit in 0..plan.units().len() {
         let action = plan.action(unit, &built(&plan, unit)).unwrap();
@@ -359,8 +326,7 @@ fn no_unit_is_given_rustc_bootstrap() {
 #[test]
 fn rust_project_json_carries_each_crate_s_build_facts() {
     let world = World::new();
-    let hold = MemoryHold::default();
-    let plan = runtime().block_on(world.plan(&hold));
+    let plan = runtime().block_on(world.plan());
     let outputs: Vec<StorePath> = (0..plan.units().len())
         .map(|unit| {
             StorePath::from_base_name(&format!("{:0>32}-{}", unit % 10, plan.units()[unit].name))
@@ -465,12 +431,11 @@ fn key(plan: &RustPlan, unit: usize) -> Option<Sha256> {
 #[test]
 fn a_readme_or_tests_edit_leaves_the_library_found_by_what_it_read() {
     let world = World::new();
-    let hold = MemoryHold::default();
     let ws = world.directory.path().join("ws");
     // a README that's there from the start: one that appears is the package's `readme`, which
     // Cargo gives every compile as `CARGO_PKG_README`.
     std::fs::write(ws.join("app/README.md"), "# app\n").unwrap();
-    let plan = runtime().block_on(world.plan(&hold));
+    let plan = runtime().block_on(world.plan());
     let (lib, test) = (
         unit(&plan, "app-0.1.0-codegen"),
         unit(&plan, "app-0.1.0-test-run"),
@@ -480,7 +445,7 @@ fn a_readme_or_tests_edit_leaves_the_library_found_by_what_it_read() {
     assert!(lib_key.is_some() && test_key.is_some());
 
     std::fs::write(ws.join("app/README.md"), "# app, edited\n").unwrap();
-    let readme = runtime().block_on(world.plan(&hold));
+    let readme = runtime().block_on(world.plan());
     assert_ne!(
         readme.action(lib, &built(&readme, lib)).unwrap().inputs(),
         plan.action(lib, &built(&plan, lib)).unwrap().inputs(),
@@ -498,7 +463,7 @@ fn a_readme_or_tests_edit_leaves_the_library_found_by_what_it_read() {
         "#[test]\nfn the_binary_is_named() {}\n",
     )
     .unwrap();
-    let tests = runtime().block_on(world.plan(&hold));
+    let tests = runtime().block_on(world.plan());
     assert!(
         tests.source_reads_hold(lib, &lib_reads),
         "a tests/ edit rebuilt the library"
@@ -522,11 +487,10 @@ fn ran_with(directives: &str) -> tempfile::TempDir {
 #[test]
 fn a_build_script_reruns_on_what_it_declared() {
     let world = World::new();
-    let hold = MemoryHold::default();
     let ws = world.directory.path().join("ws");
     std::fs::create_dir_all(ws.join("core/proto")).unwrap();
     std::fs::write(ws.join("core/proto/x.proto"), "message X {}\n").unwrap();
-    let plan = runtime().block_on(world.plan(&hold));
+    let plan = runtime().block_on(world.plan());
     let run = unit(&plan, "core-lib-0.1.0-build-run");
     let declared = "rerun-if-changed\tbuild.rs\nrerun-if-changed\tproto\n";
     let (_, declared_reads) = recorded(&plan, run, "directives", declared);
@@ -537,7 +501,7 @@ fn a_build_script_reruns_on_what_it_declared() {
         "include!(concat!(env!(\"OUT_DIR\"), \"/answer.rs\"));\n\n#[cfg(generated)]\npub fn answer() -> u32 {\n    ANSWER + 0\n}\n",
     )
     .unwrap();
-    let edited = runtime().block_on(world.plan(&hold));
+    let edited = runtime().block_on(world.plan());
     assert!(
         edited.source_reads_hold(run, &declared_reads),
         "an edit to src/lib.rs reran a script that declared its inputs"
@@ -551,7 +515,7 @@ fn a_build_script_reruns_on_what_it_declared() {
         "message X { int32 y = 1; }\n",
     )
     .unwrap();
-    let proto = runtime().block_on(world.plan(&hold));
+    let proto = runtime().block_on(world.plan());
     assert!(
         !proto.source_reads_hold(run, &declared_reads),
         "an edit to a declared file didn't rerun the script"
@@ -601,8 +565,7 @@ fn the_caller_s_environment_never_reaches_a_build_and_its_variables_are_named() 
 fn a_build_in_the_environment_its_parent_set() {
     let value = std::env::var(HOST_VARIABLE).expect("its parent test sets the variable");
     let world = World::new();
-    let hold = MemoryHold::default();
-    let plan = runtime().block_on(world.plan(&hold));
+    let plan = runtime().block_on(world.plan());
     let run = unit(&plan, "core-lib-0.1.0-build-run");
     let inputs = built(&plan, run);
     let before = plan.action(run, &inputs).unwrap();
@@ -670,11 +633,10 @@ fn a_build_in_the_environment_its_parent_set() {
 #[test]
 fn the_manifest_dir_holds_the_package_and_a_session_that_read_it_suits_the_next_edit() {
     let world = World::new();
-    let hold = MemoryHold::default();
     let ws = world.directory.path().join("ws");
     std::fs::create_dir_all(ws.join("app/tests")).unwrap();
     std::fs::write(ws.join("app/tests/data.json"), "{}").unwrap();
-    let plan = runtime().block_on(world.plan(&hold));
+    let plan = runtime().block_on(world.plan());
     let test = unit(&plan, "app-0.1.0-test-run");
     let env = |plan: &RustPlan, unit: usize| {
         plan.action(unit, &built(plan, unit))
@@ -702,7 +664,7 @@ fn the_manifest_dir_holds_the_package_and_a_session_that_read_it_suits_the_next_
     );
     let reads = format!("CARGO_MANIFEST_DIR={before}\n");
     std::fs::write(ws.join("app/src/main.rs"), "fn main() {}\n").unwrap();
-    let edited = runtime().block_on(world.plan(&hold));
+    let edited = runtime().block_on(world.plan());
     let after = env(&edited, test);
     assert_ne!(
         after["CARGO_MANIFEST_DIR"], before,

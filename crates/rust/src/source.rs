@@ -8,10 +8,9 @@
 //! doesn't track: the package's files Git tracks, less `target`, hidden entries and nested
 //! packages, and every existing file rustc can reach from the package's crate roots, wherever it
 //! is (see [`crate::scan`]), so a new module, included file or crate root is built before it's
-//! tracked. a directory Git doesn't know is
-//! listed whole, by the same rule. which of these files a unit actually read decides when it's
-//! built again, not the source's store path; how, and what hashing a source costs, is in
-//! docs/explanation/architecture.md, under Language backends.
+//! tracked. a directory Git doesn't know is listed whole, by the same rule. which of these files a
+//! unit actually read decides when it's built again, not the source's store path; how, and what
+//! hashing a source costs, is in docs/explanation/architecture.md, under Language backends.
 //!
 //! a package inside the workspace is laid out from the workspace's root, holding only its own
 //! files at their places there, so a path a crate builds from `CARGO_MANIFEST_DIR`, such as a
@@ -27,11 +26,11 @@ use shikumi_derivation::{
     Derivation, FixedHash, Hashing, Ingestion, Leaf, Outputs, References, Sha256, SourceAddress,
     StoreDir, StoreName, StorePath, dump_tree,
 };
+use shikumi_engine::Input;
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_rust_builder::{normalize, relative};
 use shikumi_stat::{Fresh, Seen, StatCache};
 use shikumi_trace::{Step, Trace, monotonic_ns};
-use shikumi_transport::{BuildTarget, SourceNar, StoreTransport};
 
 use crate::lock::{Key, Lock};
 use crate::metadata::Metadata;
@@ -100,15 +99,6 @@ const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 /// where under a workspace's root its sources' caches live: the stat cache and the NAR hashes.
 const CACHES: &str = ".shikumi/sources";
 
-/// the store a plan's sources go into, the hold that keeps them valid, and the trace that times
-/// each step of getting them there.
-pub(crate) struct Context<'a, T: StoreTransport> {
-    pub(crate) store: &'a T,
-    pub(crate) dir: &'a StoreDir,
-    pub(crate) hold: &'a T::Hold,
-    pub(crate) trace: &'a Trace,
-}
-
 /// a package to read from disk.
 struct Wanted {
     id: String,
@@ -125,6 +115,7 @@ struct Wanted {
 }
 
 /// one file of a source as it's laid out.
+#[derive(Debug)]
 struct Placed {
     /// its path from the source's root.
     path: String,
@@ -135,6 +126,7 @@ struct Placed {
 }
 
 /// a package's source, laid out.
+#[derive(Debug)]
 struct Laid {
     id: String,
     name: String,
@@ -197,29 +189,28 @@ struct Nar {
     size: u64,
 }
 
-/// a plan's sources, in the store and held.
+/// every package a plan builds, scanned and addressed, which needs no store, so a build scans
+/// while it connects.
 #[derive(Debug)]
 pub(crate) struct Sources {
-    /// each package's, by id.
-    pub(crate) by_id: HashMap<String, Source>,
-    /// the NAR bytes sent to put the ones the store lacked there.
-    pub(crate) sent: u64,
+    /// each registry crate's download, by package id.
+    fetched: Vec<(String, shikumi_derivation::StoreDerivation)>,
+    /// each source read from disk, with its NAR and the address its bytes give.
+    addressed: Vec<(Arc<Laid>, Nar, SourceAddress)>,
 }
 
-/// every package in `wanted` with its source in the store and held.
-pub(crate) async fn prepare<T: StoreTransport>(
-    context: &Context<'_, T>,
+/// scans every package in `wanted`: its files hashed where their stat changed and its source's
+/// address computed, and each registry crate's download written in memory, saying through
+/// `needed` as soon as a source's bytes changed. timed in `trace` as the source scan.
+pub(crate) async fn scan(
+    dir: &StoreDir,
     toolchain: &Toolchain,
     metadata: &Metadata,
     wanted: &BTreeSet<&str>,
     lock: &Lock,
+    needed: crate::Needed,
+    trace: &Trace,
 ) -> Result<Sources, RustError> {
-    let Context {
-        store,
-        dir,
-        hold,
-        trace,
-    } = *context;
     let mut fetched = Vec::new();
     let mut on_disk = Vec::new();
     for package in metadata
@@ -280,12 +271,12 @@ pub(crate) async fn prepare<T: StoreTransport>(
             .map(|file| file.key.as_str())
             .collect();
         cache.save(|file| kept.contains(file), fresh);
-        let nars = hash_all(&caches.join("nars.json"), &laid)?;
+        let nars = hash_all(&caches.join("nars.json"), &laid, &needed)?;
         Ok::<_, RustError>((laid, nars))
     })
     .await?;
     trace.record(Step::SourceScan, None, scan_from, monotonic_ns());
-    let addressed: Vec<(Laid, Nar, SourceAddress)> = laid
+    let addressed: Vec<(Arc<Laid>, Nar, SourceAddress)> = laid
         .into_iter()
         .zip(nars)
         .map(|(laid, nar)| {
@@ -294,88 +285,65 @@ pub(crate) async fn prepare<T: StoreTransport>(
             let address = dir
                 .source_address(&name, nar.hash, References::default())
                 .map_err(|e| RustError::Store(e.to_string()))?;
-            Ok((laid, nar, address))
+            Ok((Arc::new(laid), nar, address))
         })
         .collect::<Result<_, RustError>>()?;
-    let mut sources = HashMap::new();
-    // held before anything is added or built, so each stays held whichever connection or
-    // process produces it.
-    let mut held: Vec<StorePath> = addressed
-        .iter()
-        .map(|(_, _, address)| address.path().clone())
-        .collect();
-    for (_, drv) in &fetched {
-        held.push(drv.path().clone());
-        held.push(output(drv).clone());
-    }
-    let valid = trace
-        .time_async(Step::Hold, None, store.hold(hold, &held))
-        .await?;
-    let added_from = monotonic_ns();
-    let mut adds = Vec::new();
-    let mut sent = 0;
-    for (laid, nar, address) in addressed {
-        let files: Files = laid
-            .files
-            .iter()
-            .map(|file| (file.path.clone(), file.entry.clone()))
-            .collect();
-        sources.insert(
-            laid.id.clone(),
-            Source::Store {
-                path: address.path().clone(),
-                rel: laid.rel.clone(),
-                files: Arc::new(files),
-            },
-        );
-        if !valid.contains(address.path()) {
-            sent += nar.size;
-            // each file is held to the digest its address was computed from, so one changed
-            // since is refused rather than sent under the wrong address.
-            adds.push(SourceNar {
-                nar_size: nar.size,
-                nar: shikumi_transport::produced(move |mut out| dump_tree(laid.leaves(), &mut out)),
-                address,
-            });
+    Ok(Sources { fetched, addressed })
+}
+
+impl Sources {
+    /// each package's source, by id, at the store path it has or is about to have, which a plan
+    /// is made from before the store is reached.
+    pub(crate) fn sources(&self) -> HashMap<String, Source> {
+        let mut sources = HashMap::new();
+        for (laid, _, address) in &self.addressed {
+            let files: Files = laid
+                .files
+                .iter()
+                .map(|file| (file.path.clone(), file.entry.clone()))
+                .collect();
+            sources.insert(
+                laid.id.clone(),
+                Source::Store {
+                    path: address.path().clone(),
+                    rel: laid.rel.clone(),
+                    files: Arc::new(files),
+                },
+            );
         }
+        for (id, drv) in &self.fetched {
+            sources.insert(
+                id.clone(),
+                Source::Crate {
+                    file: output(drv).clone(),
+                },
+            );
+        }
+        sources
     }
-    if !adds.is_empty() {
-        store.add_sources(adds).await?;
-        trace.record(Step::SourceAdd, None, added_from, monotonic_ns());
-    }
-    let missing: Vec<&shikumi_derivation::StoreDerivation> = fetched
-        .iter()
-        .filter(|(_, drv)| !valid.contains(output(drv)))
-        .map(|(_, drv)| drv)
-        .collect();
-    if !missing.is_empty() {
-        trace
-            .time_async(Step::DrvWrite, None, store.add_derivations(&missing))
-            .await?;
-        let targets: Vec<BuildTarget> = missing
+
+    /// what the engine puts in the store before any unit runs: each source read from disk, added
+    /// by content from a stream of its files, each held to the digest its address was computed
+    /// from, so a file changed since is refused rather than sent under the wrong address; and
+    /// each registry crate's download.
+    pub(crate) fn inputs(&self) -> Vec<Input> {
+        let added = self.addressed.iter().map(|(laid, nar, address)| {
+            let laid = laid.clone();
+            Input::Added {
+                address: address.clone(),
+                nar_size: nar.size,
+                nar: Arc::new(move || {
+                    let laid = laid.clone();
+                    shikumi_transport::produced(move |mut out| dump_tree(laid.leaves(), &mut out))
+                }),
+            }
+        });
+        let fetched = self
+            .fetched
             .iter()
-            .map(|drv| BuildTarget {
-                derivation: drv.path().clone(),
-                outputs: BTreeSet::from([shikumi_action::output().clone()]),
-            })
-            .collect();
-        // downloads, which use no cores; the daemon's `max-jobs` paces them.
-        trace
-            .time_async(Step::Build, None, store.build(&targets, None))
-            .await?;
+            .map(|(_, drv)| Input::Fetched(Box::new(drv.clone())));
+        added.chain(fetched).collect()
     }
-    for (id, drv) in fetched {
-        sources.insert(
-            id,
-            Source::Crate {
-                file: output(&drv).clone(),
-            },
-        );
-    }
-    Ok(Sources {
-        by_id: sources,
-        sent,
-    })
 }
 
 /// a package read from disk, by its id, the name its source's store path takes, its directory and
@@ -822,9 +790,10 @@ fn names(
 }
 
 /// each source's NAR hash and size: from the workspace's cache of them by what each source holds,
-/// or streamed from disk, side by side, for a source that changed. the cache keeps only the
-/// sources this plan has, and is written into place as the stat cache is.
-fn hash_all(path: &Path, laid: &[Laid]) -> Result<Vec<Nar>, RustError> {
+/// or streamed from disk, side by side, for a source that changed, which is said through
+/// `needed`: its store path is new, so the build can't be a guarded no-op. the cache keeps only
+/// the sources this plan has, and is written into place as the stat cache is.
+fn hash_all(path: &Path, laid: &[Laid], needed: &crate::Needed) -> Result<Vec<Nar>, RustError> {
     shikumi_stat::sweep(path);
     let cached: HashMap<Sha256, Nar> = std::fs::read(path)
         .ok()
@@ -837,7 +806,10 @@ fn hash_all(path: &Path, laid: &[Laid]) -> Result<Vec<Nar>, RustError> {
         .zip(&manifests)
         .map(|(laid, manifest)| match cached.get(manifest) {
             Some(nar) => Ok(*nar),
-            None => laid.nar(),
+            None => {
+                needed.say();
+                laid.nar()
+            }
         })
         .collect::<Result<_, _>>()?;
     let kept: BTreeMap<&Sha256, &Nar> = manifests.iter().zip(&nars).collect();
@@ -1186,9 +1158,7 @@ mod tests {
         write(root, &[("a/Cargo.toml", "[package]\n"), ("a/secret", "x")]);
         git(root, &["init", "-q"]);
         std::fs::write(root.join(".git/index"), "not an index").unwrap();
-        let error = try_lay(root, &root.join("a"))
-            .err()
-            .expect("a corrupt index was listed");
+        let error = try_lay(root, &root.join("a")).expect_err("a corrupt index was listed");
         assert!(error.to_string().contains("git ls-files"), "{error}");
         assert!(error.to_string().contains("index"), "{error}");
     }
@@ -1207,9 +1177,7 @@ mod tests {
         std::fs::write(odd, "x").unwrap();
         git(root, &["init", "-q"]);
         git(root, &["add", "."]);
-        let error = try_lay(root, &root.join("a"))
-            .err()
-            .expect("a name that isn't UTF-8 was listed");
+        let error = try_lay(root, &root.join("a")).expect_err("a name that isn't UTF-8 was listed");
         assert!(error.to_string().contains("isn't UTF-8"), "{error}");
     }
 
@@ -1350,7 +1318,46 @@ mod tests {
         let dead = caches.join(format!("nars.json.tmp-{}-0", (1 << 22) + 1));
         std::fs::write(&dead, "x").unwrap();
         let (laid, _) = lay(root, &root.join("a"));
-        hash_all(&caches.join("nars.json"), &[laid]).unwrap();
+        hash_all(
+            &caches.join("nars.json"),
+            &[laid],
+            &crate::Needed::new(|| {}),
+        )
+        .unwrap();
         assert!(!dead.exists(), "a dead build's temporary file was left");
+    }
+
+    // a source hashed afresh is new to the store, so the scan says the build needs it, and one
+    // whose bytes the cache has, as every source of a no-op is, says nothing.
+    #[test]
+    fn only_a_source_whose_bytes_changed_says_the_store_is_needed() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(root, &[("a/Cargo.toml", "[package]\n")]);
+        let caches = root.join(CACHES);
+        std::fs::create_dir_all(&caches).unwrap();
+        let scanned = |contents: &str| {
+            write(root, &[("a/lib.rs", contents)]);
+            let said = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let needed = crate::Needed::new({
+                let said = said.clone();
+                move || said.store(true, std::sync::atomic::Ordering::Relaxed)
+            });
+            let (laid, _) = lay(root, &root.join("a"));
+            hash_all(&caches.join("nars.json"), &[laid], &needed).unwrap();
+            said.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert!(
+            scanned("one"),
+            "a first scan didn't say the store is needed"
+        );
+        assert!(
+            !scanned("one"),
+            "an unchanged scan said the store is needed"
+        );
+        assert!(
+            scanned("two"),
+            "a changed source didn't say the store is needed"
+        );
     }
 }

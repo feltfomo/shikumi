@@ -95,8 +95,16 @@ impl<T: StoreTransport + Send + Sync + 'static> StoreTransport for Collecting<T>
         self.inner.trust()
     }
 
+    fn open(&self) -> impl Future<Output = Result<(), TransportError>> + Send {
+        self.inner.open()
+    }
+
     fn local(&self) -> bool {
         self.inner.local()
+    }
+
+    fn local_roots(&self) -> Option<shikumi_transport::LocalRoots> {
+        self.inner.local_roots()
     }
 
     async fn add_derivations(

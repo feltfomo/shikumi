@@ -44,6 +44,8 @@ rusqlite = { version = "0.41", default-features = false, features = ["bundled", 
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# the daemon names an indirect root's entry in `gcroots/auto` by the SHA-1 of its link.
+sha1 = "0.11"
 sha2 = "0.11"
 shikumi-action = { path = "crates/action" }
 shikumi-bench = { path = "bench" }
@@ -65,6 +67,8 @@ shikumi-testing = { path = "crates/testing" }
 shikumi-registry = { path = "crates/registry" }
 shikumi-transport = { path = "crates/transport" }
 tempfile = "3.27"
+# Cargo's own manifests, configs and lock, which the Rust backend reads to key its plan.
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 unicode-width = "0.2"
 # one runtime per process, as the core will run; only the parts the store transport uses.
 tokio = { version = "1.54", default-features = false, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync"] }

@@ -1,19 +1,21 @@
-//! a workspace built from start to finish, which `shikumi build` runs: planned, built by the
-//! engine through the local daemon, and its outputs rooted in the workspace's next root generation
-//! before the build's hold goes, so nothing the build made is collectable in between.
+//! a workspace built from start to finish, which `shikumi build` runs: planned, then built by the
+//! engine, which roots the outputs in the workspace's next root generation before the build's
+//! hold goes, so nothing the build made is collectable in between. what the command does while it
+//! connects, and when it connects at all, is in docs/explanation/architecture.md, under Language
+//! backends.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use shikumi_derivation::StoreDir;
-use shikumi_engine::{Choice, Config, Engine, Executor, Fallback, Plan};
+use shikumi_engine::{Choice, Config, Engine, Executor, Fallback, Plan, Rooting};
 use shikumi_outputs::{Generation, Generations};
 use shikumi_state::{Database, StateDir};
 use shikumi_trace::{BuildLine, Outcome, Step, Trace};
 use shikumi_transport::{ClientOptions, Endpoint, StoreTransport, WorkerStore};
 
-use crate::{RustError, Selection, Toolchain};
+use crate::{Planned, RustError, Selection, Toolchain};
 
 /// what to build and how.
 #[derive(Debug)]
@@ -43,6 +45,7 @@ pub struct Report {
     /// why the build ran every unit as a derivation when the owned sandbox was asked for.
     pub fallback: Option<Fallback>,
     pub executor: Executor,
+    pub planning: Planned,
     pub units: usize,
     /// the units an executor ran; the rest were reused.
     pub ran: usize,
@@ -125,28 +128,39 @@ pub async fn build(request: Request) -> Result<Report, RustError> {
     let dir = StoreDir::default();
     // from the command's start, so the trace covers connecting and planning as well as the units.
     let trace = Arc::new(Trace::start());
-    // a running unit's queries take one connection each, so there's one per slot. connecting
-    // needs nothing Cargo says, and asking Cargo needs no store, so each waits on its own while
-    // the other does, and the build pays the longer of the two.
+    // a running unit's queries take one connection each, so there's one per slot. the store
+    // opens nothing until it's asked to.
+    let store = Arc::new(WorkerStore::new(
+        Endpoint::Socket(request.socket),
+        dir.clone(),
+        request.slots,
+    ));
+    let caller = crate::ask::Caller::current()?;
+    // a build that can't be a guarded no-op will ask the store, so it connects while it plans
+    // and scans, which need no store, and pays the longer of the two: one whose store's files
+    // aren't readable here, whose plan isn't cached, or whose scan finds a source changed. any
+    // other learns whether it needs the store from its guards, and connects only then.
+    let (miss, missed) = tokio::sync::oneshot::channel::<()>();
+    let unguardable = store.local_roots().is_none();
     let connecting = async {
-        trace
-            .time_async(
-                Step::Connect,
-                None,
-                WorkerStore::connect(Endpoint::Socket(request.socket), dir.clone(), request.slots),
-            )
-            .await
-            .map_err(RustError::from)
+        if unguardable || missed.await.is_ok() {
+            trace
+                .time_async(Step::Connect, None, store.open())
+                .await
+                .map_err(RustError::from)?;
+        }
+        Ok::<_, RustError>(())
     };
-    let asking = trace.time_async(
-        Step::Planning,
-        None,
-        crate::ask(
-            &dir,
-            &request.toolchain,
-            &request.manifest,
-            request.selection,
-        ),
+    let planning = crate::make(
+        &dir,
+        &request.toolchain,
+        &request.manifest,
+        request.selection,
+        &caller,
+        crate::Needed::new(move || {
+            let _ = miss.send(());
+        }),
+        &trace,
     );
     // the client's Nix configuration, which the daemon is told with every derivation build, is
     // read beside both.
@@ -156,11 +170,8 @@ pub async fn build(request: Request) -> Result<Report, RustError> {
             .await
             .map_err(RustError::from)
     };
-    let (store, asked, options) = tokio::try_join!(connecting, asking, reading)?;
-    let store = Arc::new(store);
-    let hold = <WorkerStore as StoreTransport>::Hold::default();
-    let plan =
-        Arc::new(crate::prepare(&store, &dir, &request.toolchain, asked, &hold, &trace).await?);
+    let ((), (plan, planned), options) = tokio::try_join!(connecting, planning, reading)?;
+    let plan = Arc::new(plan);
     let state = StateDir::for_user().map_err(RustError::State)?;
     let database = Database::open(&state.database()).map_err(RustError::State)?;
     let (engine, fallback) = Engine::new(
@@ -178,18 +189,18 @@ pub async fn build(request: Request) -> Result<Report, RustError> {
     )
     .await
     .map_err(RustError::Engine)?;
+    let rooting = Rooting {
+        generations: Generations::for_worktree(plan.root(), request.keep),
+        cached: planned == Planned::Cached,
+    };
     let built = engine
-        .build(plan.clone(), &trace)
+        .build_rooted(plan.clone(), &trace, &rooting)
         .await
         .map_err(RustError::Engine)?;
-    let generations = Generations::for_worktree(plan.root(), request.keep);
-    let generation = trace
-        .time_async(
-            Step::Rooting,
-            None,
-            generations.write(store.as_ref(), &dir, built.outputs(), &built.hold),
-        )
-        .await?;
+    let generation = built
+        .generation
+        .clone()
+        .expect("a rooted build names its generation");
     let ran = built
         .units
         .iter()
@@ -205,7 +216,7 @@ pub async fn build(request: Request) -> Result<Report, RustError> {
         Seeding::Supported
     };
     trace.build(BuildLine {
-        source_bytes_sent: plan.source_bytes_sent(),
+        source_bytes_sent: built.source_bytes,
         output_bytes_sent: output_bytes,
         reused: (seeding == Seeding::Supported)
             .then(|| u64::try_from(built.reused).unwrap_or(u64::MAX)),
@@ -278,9 +289,10 @@ pub async fn build(request: Request) -> Result<Report, RustError> {
         reused: built.reused,
         fallback,
         executor: engine.executor(),
+        planning: planned,
         units: plan.units().len(),
         ran,
-        source_bytes: plan.source_bytes_sent(),
+        source_bytes: built.source_bytes,
         output_bytes,
         generation,
         executables,

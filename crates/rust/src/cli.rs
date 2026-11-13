@@ -1,8 +1,6 @@
 //! `shikumi build`, which builds a Cargo workspace's units and roots them in the workspace. by
 //! default it builds what `cargo build` builds; `--tests` and `--all-targets` select as Cargo's
-//! flags of those names do. the
-//! command owns the process's one Tokio runtime and limits the data-parallel pool before anything
-//! uses it.
+//! flags of those names do.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -184,6 +182,21 @@ fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Resul
     if let Some(fallback) = &report.fallback {
         writeln!(err, "{fallback}")?;
     }
+    // an input that changed while Cargo read it is said nowhere: the next build won't find it
+    // changing, and keeps the plan then.
+    let uncached = match &report.planning {
+        crate::Planned::Unkeyed(why) => Some(why),
+        crate::Planned::Asked {
+            unkept: Some(why), ..
+        } if *why != crate::Unkeyed::Changed => Some(why),
+        crate::Planned::Asked { .. } | crate::Planned::Cached => None,
+    };
+    if let Some(why) = uncached {
+        writeln!(
+            err,
+            "the plan isn't cached, so every build asks Cargo again: {why}"
+        )?;
+    }
     if let crate::Seeding::NotSupported(why) = report.seeding {
         writeln!(err, "incremental sessions aren't seeded: {why}")?;
     }
@@ -288,6 +301,7 @@ mod tests {
         let report = |unwatched| Report {
             fallback: None,
             executor: Executor::OwnedSandbox,
+            planning: crate::Planned::Cached,
             units: 1,
             ran: 1,
             source_bytes: 0,

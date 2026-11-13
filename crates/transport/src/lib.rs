@@ -18,6 +18,7 @@ mod cli;
 mod error;
 mod jobs;
 mod links;
+mod local;
 #[cfg(feature = "memory")]
 mod memory;
 mod nar;
@@ -35,6 +36,7 @@ use tokio::io::AsyncRead;
 pub use cli::{CliHold, CliStore, Family, Implementation};
 pub use error::TransportError;
 pub use links::{is_temporary, make_links};
+pub use local::LocalRoots;
 #[cfg(feature = "memory")]
 pub use memory::{MemoryHold, MemoryStore, Operation, Pause};
 pub use nar::produced;
@@ -105,9 +107,18 @@ pub trait StoreTransport {
 
     fn trust(&self) -> impl Future<Output = Result<Trust, TransportError>> + Send;
 
+    /// opens what the store keeps for a build's operations, so the first of them doesn't wait
+    /// for it. a store opens nothing before this or its first operation, and once opened, this
+    /// does nothing.
+    fn open(&self) -> impl Future<Output = Result<(), TransportError>> + Send;
+
     /// whether the daemon builds on this machine, whose cores are then the ones a build told its
     /// cores runs on. a daemon reached over `ssh-ng` builds on a machine of its own.
     fn local(&self) -> bool;
+
+    /// the store's paths and its indirect roots' registrations as this machine's files, when
+    /// they're there to read without asking the daemon; see [`LocalRoots`].
+    fn local_roots(&self) -> Option<LocalRoots>;
 
     /// writes each `.drv` and returns the path the daemon registered for it, in input order. a
     /// derivation's input derivations must be in the batch or already valid.

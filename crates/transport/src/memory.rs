@@ -47,6 +47,8 @@ pub struct MemoryStore {
     elsewhere: AtomicBool,
     /// where every path it holds is on disk too, when it was made with one.
     disk: Option<Disk>,
+    /// see [`MemoryStore::opens`].
+    opens: std::sync::atomic::AtomicUsize,
 }
 
 /// a store directory of a [`MemoryStore`]'s own, inside a temporary directory, removed with it.
@@ -54,6 +56,8 @@ pub struct MemoryStore {
 struct Disk {
     /// the store directory, `store` inside `_root`.
     dir: PathBuf,
+    /// where it registers each indirect root as a daemon does, `auto` inside `_root`.
+    auto: PathBuf,
     _root: tempfile::TempDir,
 }
 
@@ -116,11 +120,14 @@ impl Drop for Held {
 
 impl MemoryStore {
     /// a store that keeps every path it holds on disk too, in a store directory of its own, which
-    /// [`MemoryStore::dir`] names.
+    /// [`MemoryStore::dir`] names, and registers its roots there as a daemon does, so
+    /// [`StoreTransport::local_roots`] reads both.
     pub fn on_disk() -> std::io::Result<Self> {
         let root = tempfile::tempdir()?;
         let dir = root.path().join("store");
+        let auto = root.path().join("auto");
         std::fs::create_dir(&dir)?;
+        std::fs::create_dir(&auto)?;
         let named = dir
             .to_str()
             .and_then(|dir| StoreDir::new(dir).ok())
@@ -129,9 +136,27 @@ impl MemoryStore {
             })?;
         Ok(Self {
             dir: named,
-            disk: Some(Disk { dir, _root: root }),
+            disk: Some(Disk {
+                dir,
+                auto,
+                _root: root,
+            }),
             ..Self::default()
         })
+    }
+
+    /// how many times [`StoreTransport::open`] was called, which a daemon's store answers by
+    /// opening its connections.
+    pub fn opens(&self) -> usize {
+        self.opens.load(Ordering::Relaxed)
+    }
+
+    /// the daemon's registrations, read as a daemon's collection reads them, when the store is on
+    /// disk.
+    fn registrations(&self) -> Option<crate::LocalRoots> {
+        self.disk
+            .as_ref()
+            .map(|disk| crate::LocalRoots::new(&disk.dir, &disk.auto))
     }
 
     /// the store directory its paths are named under.
@@ -412,6 +437,7 @@ impl MemoryStore {
             .flatten()
             .cloned()
             .collect();
+        let local = self.registrations();
         roots.retain(|link| match std::fs::read_link(link) {
             Ok(target) => {
                 if let Some(path) = target.to_str().and_then(|t| self.dir.parse(t).ok()) {
@@ -419,7 +445,12 @@ impl MemoryStore {
                 }
                 true
             }
-            Err(_) => false,
+            Err(_) => {
+                if let Some(local) = &local {
+                    let _ = std::fs::remove_file(local.registration(link));
+                }
+                false
+            }
         });
         while let Some(path) = pending.pop() {
             if let Some((info, _)) = paths.get(&path)
@@ -448,8 +479,17 @@ impl StoreTransport for MemoryStore {
         Ok(Trust::Untrusted)
     }
 
+    async fn open(&self) -> Result<(), TransportError> {
+        self.opens.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn local(&self) -> bool {
         !self.elsewhere.load(Ordering::Relaxed)
+    }
+
+    fn local_roots(&self) -> Option<crate::LocalRoots> {
+        self.registrations()
     }
 
     async fn add_derivations(
@@ -652,6 +692,14 @@ impl StoreTransport for MemoryStore {
                 .collect(),
         )
         .await?;
+        if let Some(local) = self.registrations() {
+            for link in &links {
+                let registration = local.registration(link);
+                let _ = std::fs::remove_file(&registration);
+                std::os::unix::fs::symlink(link, &registration)
+                    .map_err(TransportError::io(&registration))?;
+            }
+        }
         self.roots
             .lock()
             .expect("the store's lock is never poisoned")

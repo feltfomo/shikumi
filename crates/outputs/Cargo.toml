@@ -9,6 +9,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+schemars.workspace = true
+serde.workspace = true
+shikumi-contract.workspace = true
 shikumi-derivation.workspace = true
 shikumi-parallel.workspace = true
 shikumi-state.workspace = true

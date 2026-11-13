@@ -29,7 +29,7 @@ use tokio::task::JoinSet;
 use crate::jobserver::Jobserver;
 use crate::owned::{Handoff, Release, Running, Staged, Staging, retire};
 use crate::plan::{Graph, Pair};
-use crate::{Built, Core, EngineError, Plan, Produced, Seeds};
+use crate::{Asked, Built, Core, EngineError, Plan, Produced, Rooting, Seeds};
 
 /// an owned unit's output on its way to the store.
 struct Adding {
@@ -209,6 +209,7 @@ pub(crate) async fn build<T, P>(
     core: &Arc<Core<T>>,
     plan: Arc<P>,
     trace: &Arc<Trace>,
+    rooting: Option<&Rooting>,
 ) -> Result<Built<T::Hold>, EngineError>
 where
     T: StoreTransport + Send + Sync + 'static,
@@ -239,9 +240,46 @@ where
                 .map(|found| found.output().clone())
         })
         .collect();
+    let asked = match rooting {
+        Some(rooting) => {
+            let outputs: Option<BTreeSet<StorePath>> = found.iter().cloned().collect();
+            let snapshot_names = crate::warm::snapshot_names(found.iter().flatten());
+            let local = core.store.local_roots();
+            match rooting
+                .generations
+                .rooted(&core.dir, local, rooting.cached, outputs, &snapshot_names)
+                .await
+            {
+                Ok(generation) => {
+                    return reuse(core, &plan, &names, &graph, &walked, generation, trace).await;
+                }
+                Err(guard) => Asked::Store(Some(guard)),
+            }
+        }
+        None => Asked::Store(None),
+    };
+    trace
+        .time_async(Step::Connect, None, core.store.open())
+        .await?;
     let hold = Arc::new(T::Hold::default());
+    // the generations' manifests and the newest one's snapshots, read before the query so they
+    // go out with it: a no-op whose set is unchanged then roots without asking again.
+    let (rooted, had): (Vec<StorePath>, BTreeSet<StorePath>) = match rooting {
+        Some(rooting) => {
+            let (generations, dir) = (rooting.generations.clone(), core.dir.clone());
+            crate::blocking(move || (generations.rooting(&dir), generations.snapshots())).await
+        }
+        None => (Vec::new(), BTreeSet::new()),
+    };
     let named: Vec<StorePath> = {
-        let mut named: Vec<StorePath> = found.iter().flatten().cloned().collect();
+        let mut named: Vec<StorePath> = found
+            .iter()
+            .flatten()
+            .chain(crate::inputs::held(plan.inputs()))
+            .chain(&rooted)
+            .chain(&had)
+            .cloned()
+            .collect();
         named.sort();
         named.dedup();
         named
@@ -249,6 +287,7 @@ where
     let valid = trace
         .time_async(Step::Hold, None, core.store.hold(&hold, &named))
         .await?;
+    let source_bytes = crate::inputs::place(&*core.store, plan.inputs(), &valid, trace).await?;
     let mut usable: Vec<bool> = found
         .iter()
         .map(|found| found.as_ref().is_some_and(|output| valid.contains(output)))
@@ -395,8 +434,15 @@ where
         }
     }
     shared.leftovers.give_back(&shared.warnings).await;
+    // a failed build may have run something, whatever it returns.
+    let ran = match &built {
+        Ok((done, _)) => done
+            .iter()
+            .any(|unit| matches!(unit.outcome, Outcome::Ran { .. })),
+        Err(_) => true,
+    };
     if let Some(owned) = &core.owned
-        && let Err(error) = owned.warm.tidy().await
+        && let Err(error) = owned.warm.tidy(ran).await
     {
         shared
             .warnings
@@ -431,9 +477,37 @@ where
             produced.sent = *sent;
         }
     }
+    let generation = match rooting {
+        Some(rooting) => {
+            let outputs: BTreeSet<StorePath> = done
+                .iter()
+                .map(|produced| produced.output.clone())
+                .collect();
+            let snapshot_names = crate::warm::snapshot_names(&outputs);
+            let had: BTreeSet<StorePath> = had
+                .into_iter()
+                .filter(|path| valid.contains(path))
+                .collect();
+            let live =
+                shikumi_outputs::Rooted::new(outputs, snapshots.clone(), &had, &snapshot_names);
+            let found: BTreeSet<StorePath> = rooted
+                .into_iter()
+                .filter(|path| valid.contains(path))
+                .collect();
+            let writing =
+                rooting
+                    .generations
+                    .write_known(&*core.store, &core.dir, live, &hold, &found);
+            Some(trace.time_async(Step::Rooting, None, writing).await?)
+        }
+        None => None,
+    };
     Ok(Built {
         units: done,
         snapshots,
+        asked,
+        source_bytes,
+        generation,
         warnings,
         seeds: Seeds {
             own: counts.own.into_inner(),
@@ -443,6 +517,68 @@ where
         reused: counts.reused.into_inner(),
         unwatched,
         hold: Arc::into_inner(hold).expect("every task that held paths has finished"),
+    })
+}
+
+/// a build whose guards all held: every unit reuses what the walk found, which the worktree's
+/// newest generation roots and the disk holds, so nothing runs and the store isn't asked. the
+/// source-reads records it took are refreshed, as any reuse refreshes them.
+async fn reuse<T, P>(
+    core: &Arc<Core<T>>,
+    plan: &Arc<P>,
+    names: &[UnitName],
+    graph: &Graph,
+    walked: &[Option<Walked>],
+    generation: shikumi_outputs::Generation,
+    trace: &Trace,
+) -> Result<Built<T::Hold>, EngineError>
+where
+    T: StoreTransport + Send + Sync + 'static,
+    P: Plan,
+{
+    let mut units: Vec<Option<Produced>> = (0..plan.units().len()).map(|_| None).collect();
+    let mut refreshed = Vec::new();
+    for &unit in &graph.order {
+        let found = walked[unit]
+            .as_ref()
+            .and_then(|walked| walked.found.as_ref())
+            .expect("every unit was found when the guards hold");
+        if let Found::SourceReads { key, output } = found {
+            refreshed.push((*key, output.clone()));
+        }
+        trace.unit(&names[unit], Outcome::Reused);
+        units[unit] = Some(Produced {
+            output: found.output().clone(),
+            outcome: Outcome::Reused,
+            sent: 0,
+        });
+    }
+    if !refreshed.is_empty() {
+        let now = now_ms();
+        core.database
+            .write_blocking(move |write| write.refresh_source_reads(&refreshed, now))
+            .await?;
+    }
+    let mut warnings = Vec::new();
+    if let Some(owned) = &core.owned
+        && let Err(error) = owned.warm.tidy(false).await
+    {
+        warnings.push(format!("tidying the worktree's sessions: {error}"));
+    }
+    Ok(Built {
+        units: units
+            .into_iter()
+            .map(|unit| unit.expect("the order names every unit"))
+            .collect(),
+        snapshots: BTreeSet::new(),
+        asked: Asked::Guards,
+        source_bytes: 0,
+        generation: Some(generation),
+        seeds: Seeds::default(),
+        reused: 0,
+        warnings,
+        unwatched: None,
+        hold: T::Hold::default(),
     })
 }
 

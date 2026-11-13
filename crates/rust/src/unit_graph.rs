@@ -13,6 +13,7 @@ use serde::Deserialize;
 use shikumi_action::BOOTSTRAP;
 use shikumi_derivation::StoreDir;
 
+use crate::ask::Caller;
 use crate::{RustError, Selection, Toolchain};
 
 /// the only version of the graph this reads.
@@ -120,22 +121,23 @@ fn command(cargo: impl std::fmt::Display, selection: Selection) -> String {
     format!("{cargo} {} --unit-graph", selection.cargo().join(" "))
 }
 
-/// Cargo's unit graph for the workspace at `manifest`.
+/// Cargo's unit graph for the workspace at `manifest`, as it printed it, for [`parse`].
 ///
 /// the planning cargo always gets RUSTC_BOOTSTRAP, since a cargo released on the stable or beta
 /// channel refuses `-Z` without it, as it starts (Cargo 0.100.0 `src/workspace/features.rs`,
 /// `CliUnstable::parse`). a bootstrapped rustc reports cfg names a stable one doesn't, which
 /// would change the target-specific dependencies Cargo picks, so that cargo's rustc is the
 /// builder, which runs the real rustc without the variable.
-pub(crate) async fn load(
+pub(crate) async fn run(
     toolchain: &Toolchain,
     dir: &StoreDir,
     manifest: &Path,
     selection: Selection,
-) -> Result<UnitGraph, RustError> {
-    let output = tokio::process::Command::new(&toolchain.cargo)
+    caller: &Caller,
+) -> Result<Vec<u8>, RustError> {
+    let output = caller
+        .command(&toolchain.cargo)
         .args(args(manifest, selection))
-        .stdin(std::process::Stdio::null())
         .env(BOOTSTRAP, "1")
         .env("RUSTC", toolchain.builder_program(dir))
         .env(shikumi_rust_builder::AS_RUSTC, toolchain.rustc_program(dir))
@@ -145,33 +147,37 @@ pub(crate) async fn load(
             tool: command(toolchain.cargo.display(), selection),
             detail: source.to_string(),
         })?;
-    // the version is asked only for an error to name, so a build that plans pays no process for
-    // it.
-    let failed = async |detail: String| RustError::Tool {
-        tool: command(cargo_version(&toolchain.cargo).await, selection),
-        detail,
-    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr)
             .trim_end()
             .to_owned();
-        return Err(failed(stderr).await);
+        return Err(failed(toolchain, selection, stderr).await);
     }
-    let graph: UnitGraph = match serde_json::from_slice(&output.stdout) {
-        Ok(graph) => graph,
-        Err(error) => {
-            return Err(failed(format!(
-                "its unit graph didn't read as version {VERSION}: {error}"
-            ))
-            .await);
-        }
-    };
+    Ok(output.stdout)
+}
+
+/// the error a planning cargo's failure gives, naming that cargo by its version. the version is
+/// asked only here, so a build that plans pays no process for it.
+pub(crate) async fn failed(
+    toolchain: &Toolchain,
+    selection: Selection,
+    detail: String,
+) -> RustError {
+    RustError::Tool {
+        tool: command(cargo_version(&toolchain.cargo).await, selection),
+        detail,
+    }
+}
+
+/// the graph a cargo printed, or why it doesn't read.
+pub(crate) fn parse(printed: &[u8]) -> Result<UnitGraph, String> {
+    let graph: UnitGraph = serde_json::from_slice(printed)
+        .map_err(|error| format!("its unit graph didn't read as version {VERSION}: {error}"))?;
     if graph.version != VERSION {
-        return Err(failed(format!(
+        return Err(format!(
             "it gave a unit graph at version {}, and only version {VERSION} is read",
             graph.version
-        ))
-        .await);
+        ));
     }
     Ok(graph)
 }
@@ -262,8 +268,15 @@ mod tests {
             .build()
             .unwrap();
         let planned = runtime
-            .block_on(load(&toolchain, &dir, &manifest, Selection::Tests))
+            .block_on(run(
+                &toolchain,
+                &dir,
+                &manifest,
+                Selection::Tests,
+                &Caller::current().unwrap(),
+            ))
             .unwrap();
+        let planned = parse(&planned).unwrap();
         assert!(
             !takes_extra(&planned),
             "the bootstrapped plan took a dependency only an unstable cfg selects"
@@ -299,7 +312,13 @@ mod tests {
             (Selection::AllTargets, " build --all-targets --unit-graph: "),
         ] {
             let failed = runtime
-                .block_on(load(&toolchain, &StoreDir::default(), &manifest, selection))
+                .block_on(run(
+                    &toolchain,
+                    &StoreDir::default(),
+                    &manifest,
+                    selection,
+                    &Caller::current().unwrap(),
+                ))
                 .expect_err("a manifest that doesn't parse planned")
                 .to_string();
             assert!(failed.contains(named), "{selection:?} failed as {failed}");

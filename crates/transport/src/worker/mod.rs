@@ -14,7 +14,7 @@ use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 
 use shikumi_derivation::{NarNode, OutputName, StoreDerivation, StoreDir, StorePath};
@@ -49,46 +49,63 @@ pub struct WorkerStore {
     /// one connection of each, and with one pool a batch of such adds could hold every connection
     /// while each waits for another.
     nars: Arc<Pool>,
-    hello: Hello,
+    /// what the daemon said of itself in the first handshake any connection made.
+    hello: Arc<OnceLock<Hello>>,
+    /// set once [`StoreTransport::open`] has opened the store's first connections.
+    opened: tokio::sync::OnceCell<()>,
 }
 
 impl WorkerStore {
-    /// opens two connections for operations, one of which learns the daemon's version and trust,
-    /// and one for NAR reads, side by side, and keeps them for the first of each. a connection
-    /// opened only when first needed puts a handshake, and on a socket-activated daemon a process's
-    /// start, on the path of whatever needed it: of the first re-add for NAR reads, and for
-    /// operations of a build's first add, since the build's hold takes an operations connection
-    /// for good (see [`StoreTransport::hold`]). opened side by side they cost far less than one
-    /// after another. at most `connections` operations and `connections` NAR reads run at once;
-    /// more wait for a slot. `store_dir` must be the daemon's store, since every path is computed
-    /// against it.
+    /// a store that opens nothing until [`StoreTransport::open`] or its first operation, so a
+    /// command that finds it needs no daemon never starts one. at most `connections` operations
+    /// and `connections` NAR reads run at once; more wait for a slot. `store_dir` must be the
+    /// daemon's store, since every path is computed against it.
+    pub fn new(endpoint: Endpoint, store_dir: StoreDir, connections: NonZeroUsize) -> Self {
+        let hello = Arc::new(OnceLock::new());
+        Self {
+            operations: Arc::new(Pool::new(
+                endpoint.clone(),
+                store_dir.clone(),
+                connections,
+                hello.clone(),
+            )),
+            nars: Arc::new(Pool::new(endpoint, store_dir, connections, hello.clone())),
+            hello,
+            opened: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// [`WorkerStore::new`], opened.
     pub async fn connect(
         endpoint: Endpoint,
         store_dir: StoreDir,
         connections: NonZeroUsize,
     ) -> Result<Self, TransportError> {
-        let operations = Arc::new(Pool::new(endpoint.clone(), store_dir.clone(), connections));
-        let nars = Arc::new(Pool::new(endpoint, store_dir, connections));
-        let (hello, _, _) = tokio::try_join!(operations.greet(), operations.greet(), nars.greet())?;
-        Ok(Self {
-            operations,
-            nars,
-            hello,
-        })
+        let store = Self::new(endpoint, store_dir, connections);
+        store.open().await?;
+        Ok(store)
     }
 
     pub fn endpoint(&self) -> &Endpoint {
         self.operations.endpoint()
     }
 
-    /// the daemon's version as its handshake gives it, such as `2.35.3` or `2.95.4`.
-    pub fn daemon_version(&self) -> &str {
-        &self.hello.daemon_version
+    /// what the daemon said of itself, once a connection has opened.
+    fn hello(&self) -> &Hello {
+        self.hello
+            .get()
+            .expect("a store is asked about its daemon only once it has opened a connection")
     }
 
-    /// the protocol version both ends speak, such as `1.37`.
+    /// the daemon's version as its handshake gives it, such as `2.35.3` or `2.95.4`. the store
+    /// has to be open.
+    pub fn daemon_version(&self) -> &str {
+        &self.hello().daemon_version
+    }
+
+    /// the protocol version both ends speak, such as `1.37`. the store has to be open.
     pub fn protocol(&self) -> String {
-        format!("1.{}", self.hello.minor)
+        format!("1.{}", self.hello().minor)
     }
 
     fn dir(&self) -> &StoreDir {
@@ -220,7 +237,28 @@ impl StoreTransport for WorkerStore {
     type Hold = WorkerHold;
 
     async fn trust(&self) -> Result<Trust, TransportError> {
-        Ok(self.hello.trust)
+        self.open().await?;
+        Ok(self.hello().trust)
+    }
+
+    /// opens two connections for operations and one for NAR reads, side by side, and keeps them
+    /// for the first of each. a connection opened only when first needed puts a handshake, and on
+    /// a socket-activated daemon a process's start, on the path of whatever needed it: of the
+    /// first re-add for NAR reads, and for operations of a build's first add, since the build's
+    /// hold takes an operations connection for good (see [`StoreTransport::hold`]). opened side by
+    /// side they cost far less than one after another.
+    async fn open(&self) -> Result<(), TransportError> {
+        self.opened
+            .get_or_try_init(|| async {
+                tokio::try_join!(
+                    self.operations.greet(),
+                    self.operations.greet(),
+                    self.nars.greet()
+                )
+                .map(|_| ())
+            })
+            .await
+            .copied()
     }
 
     fn local(&self) -> bool {
@@ -228,6 +266,15 @@ impl StoreTransport for WorkerStore {
             Endpoint::Socket(_) => true,
             Endpoint::Ssh(_) => false,
         }
+    }
+
+    /// the local daemon's, reached at its usual socket, when every path is named in the store
+    /// directory it keeps them in.
+    fn local_roots(&self) -> Option<crate::LocalRoots> {
+        let local = *self.endpoint() == Endpoint::local();
+        (local && *self.dir() == StoreDir::default())
+            .then(crate::LocalRoots::default_local)
+            .flatten()
     }
 
     async fn add_derivations(
@@ -1023,6 +1070,32 @@ mod tests {
                 carried, 1,
                 "a 300-path validity query was split across {carried} connections"
             );
+        });
+    }
+
+    // a command that finds it needs no daemon opens no connection: a store opens none until it's
+    // opened or used, and opening it makes the three a build's first operations take, which a
+    // hold and the queries after it reuse.
+    #[test]
+    fn a_store_opens_no_connection_until_it_s_opened_and_then_three() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+            let store = WorkerStore::new(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::new(4).unwrap(),
+            );
+            tokio::task::yield_now().await;
+            assert_eq!(seen.lock().unwrap().len(), 0, "a new store connected");
+            store.open().await.unwrap();
+            store.open().await.unwrap();
+            assert_eq!(seen.lock().unwrap().len(), 3);
+            let hold = WorkerHold::default();
+            store.hold(&hold, &paths(3)).await.unwrap();
+            store.query_valid(&paths(3)).await.unwrap();
+            assert_eq!(seen.lock().unwrap().len(), 3, "an operation opened its own");
         });
     }
 

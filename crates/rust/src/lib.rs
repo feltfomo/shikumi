@@ -9,6 +9,7 @@
 //! every unit runs [`shikumi_rust_builder`]'s program, whichever executor runs it, so both give
 //! the same bytes from the same command.
 
+mod ask;
 mod build;
 pub mod cli;
 mod lock;
@@ -20,14 +21,14 @@ mod scan;
 mod source;
 mod unit_graph;
 
-use std::fmt;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
 use shikumi_derivation::{StoreDir, StorePath};
 use shikumi_trace::Trace;
-use shikumi_transport::{StoreTransport, TransportError};
+use shikumi_transport::TransportError;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
+pub use ask::{InputKind, Missed, Planned, Unkeyed};
 pub use build::{Built, Report, Request, Seeding, Unseeded, build, sessions_dir};
 pub use plan::{Executable, HostVariable, RustFamily, RustPlan};
 pub use project::rust_project;
@@ -258,14 +259,20 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    async fn probe(dir: &StoreDir, toolchain: &Toolchain) -> Result<Self, RustError> {
+    /// what the toolchain's rustc prints for `-vV` and for `--print cfg`, for [`Host::read`] and
+    /// for the plan cache to keep.
+    async fn probe(
+        dir: &StoreDir,
+        toolchain: &Toolchain,
+        caller: &ask::Caller,
+    ) -> Result<(String, String), RustError> {
         let rustc = toolchain.rustc_program(dir);
         let run = |args: &'static [&'static str]| {
             let rustc = rustc.clone();
             async move {
-                let output = tokio::process::Command::new(&rustc)
+                let output = caller
+                    .command(Path::new(&rustc))
                     .args(args)
-                    .stdin(std::process::Stdio::null())
                     .output()
                     .await
                     .map_err(|source| RustError::Tool {
@@ -281,12 +288,16 @@ impl Host {
                 Ok(String::from_utf8_lossy(&output.stdout).into_owned())
             }
         };
-        let (version, cfg) = tokio::try_join!(run(&["-vV"]), run(&["--print", "cfg"]))?;
+        tokio::try_join!(run(&["-vV"]), run(&["--print", "cfg"]))
+    }
+
+    /// the host as what [`Host::probe`] printed says.
+    fn read(version: String, cfg: &str) -> Result<Self, RustError> {
         let triple = version
             .lines()
             .find_map(|line| line.strip_prefix("host: "))
             .ok_or_else(|| RustError::Tool {
-                tool: rustc.clone(),
+                tool: "rustc".to_owned(),
                 detail: "`rustc -vV` named no host".to_owned(),
             })?
             .to_owned();
@@ -305,89 +316,112 @@ impl Host {
     }
 }
 
-/// the workspace at `manifest` as a plan of the units the selection's Cargo command would build: its graph from Cargo, its registry crates fetched and held in `hold`, and its own
-/// packages' sources added to the store and held there too, so the plan's inputs stay valid until
-/// the caller drops the hold. putting sources in the store is timed in `trace`; asking Cargo for
-/// the graph is no step a trace names, so it's the build's uncovered time.
-pub async fn plan<T: StoreTransport + Send + Sync + 'static>(
-    store: &Arc<T>,
+/// the workspace at `manifest` as a plan of the units the selection's Cargo command would build:
+/// its graph from Cargo, or from the plan cache when nothing Cargo's planning reads has changed,
+/// and its packages' sources scanned, at the store paths they'll have once the engine adds them.
+/// asking is timed in `trace` as planning, and scanning as the source scan.
+pub async fn plan(
     dir: &StoreDir,
     toolchain: &Toolchain,
     manifest: &Path,
     selection: Selection,
-    hold: &T::Hold,
     trace: &Trace,
 ) -> Result<RustPlan, RustError> {
-    let asked = ask(dir, toolchain, manifest, selection).await?;
-    prepare(store, dir, toolchain, asked, hold, trace).await
+    let caller = ask::Caller::current()?;
+    let needed = Needed::new(|| {});
+    let (plan, _) = make(dir, toolchain, manifest, selection, &caller, needed, trace).await?;
+    Ok(plan)
 }
 
-/// what Cargo and the compiler say of a workspace, which needs no store, so a command can ask it
-/// while it connects.
-#[derive(Debug)]
-pub(crate) struct Asked {
-    host: Host,
-    metadata: metadata::Metadata,
-    graph: unit_graph::UnitGraph,
-    lock: lock::Lock,
+/// says, once, that a build will ask the store: as soon as its plan cache can't answer, or its
+/// scan finds a source whose bytes changed, neither of which a guarded no-op ever has.
+#[derive(Clone)]
+pub(crate) struct Needed(Arc<Mutex<Option<Say>>>);
+
+/// what [`Needed`] calls, once.
+type Say = Box<dyn FnOnce() + Send>;
+
+impl Needed {
+    pub(crate) fn new(say: impl FnOnce() + Send + 'static) -> Self {
+        Self(Arc::new(Mutex::new(Some(Box::new(say)))))
+    }
+
+    pub(crate) fn say(&self) {
+        let said = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(say) = said {
+            say();
+        }
+    }
 }
 
-/// asks Cargo for the workspace's packages and the selection's units, and reads its lock.
-pub(crate) async fn ask(
+impl fmt::Debug for Needed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Needed")
+    }
+}
+
+/// [`plan`] for `caller`, with how the plan was come by, saying through `needed` when the build
+/// will ask the store. none of it needs the store, so a build makes its plan while it connects.
+pub(crate) async fn make(
     dir: &StoreDir,
     toolchain: &Toolchain,
     manifest: &Path,
     selection: Selection,
-) -> Result<Asked, RustError> {
-    // each of the three is a process of its own that needs nothing another says, so planning
-    // waits for the slowest rather than their sum.
-    let (host, metadata, graph) = tokio::try_join!(
-        Host::probe(dir, toolchain),
-        metadata::load(&toolchain.cargo, manifest),
-        unit_graph::load(toolchain, dir, manifest, selection),
-    )?;
-    let lock_path = metadata.workspace_root.join("Cargo.lock");
-    let lock = lock::Lock::parse(
-        &tokio::fs::read_to_string(&lock_path)
-            .await
-            .map_err(RustError::io(&lock_path))?,
-    )?;
-    Ok(Asked {
-        host,
-        metadata,
-        graph,
-        lock,
-    })
-}
-
-/// the plan of what `asked` found, with its sources in the store, as [`plan`] says.
-pub(crate) async fn prepare<T: StoreTransport + Send + Sync + 'static>(
-    store: &Arc<T>,
-    dir: &StoreDir,
-    toolchain: &Toolchain,
-    asked: Asked,
-    hold: &T::Hold,
+    caller: &ask::Caller,
+    needed: Needed,
     trace: &Trace,
-) -> Result<RustPlan, RustError> {
-    let Asked {
-        host,
-        metadata,
-        graph,
-        lock,
-    } = asked;
-    let wanted: std::collections::BTreeSet<&str> = graph
+) -> Result<(RustPlan, Planned), RustError> {
+    let missed = {
+        let needed = needed.clone();
+        move || needed.say()
+    };
+    let (asked, planned) = trace
+        .time_async(
+            shikumi_trace::Step::Planning,
+            None,
+            ask::ask(dir, toolchain, manifest, selection, caller, missed),
+        )
+        .await?;
+    let wanted: std::collections::BTreeSet<&str> = asked
+        .graph
         .units
         .iter()
         .map(|unit| unit.pkg_id.as_str())
         .collect();
-    let context = source::Context {
-        store: store.as_ref(),
+    let sources = source::scan(
         dir,
-        hold,
+        toolchain,
+        &asked.metadata,
+        &wanted,
+        &asked.lock,
+        needed,
         trace,
-    };
-    let sources = source::prepare(&context, toolchain, &metadata, &wanted, &lock).await?;
-    RustPlan::new(dir, toolchain.clone(), host, &metadata, &graph, sources)
+    )
+    .await?;
+    let (dir, toolchain) = (dir.clone(), toolchain.clone());
+    let plan = shikumi_parallel::run(move || {
+        let ask::Asked {
+            host,
+            metadata,
+            graph,
+            ..
+        } = asked;
+        RustPlan::new(
+            &dir,
+            toolchain,
+            host,
+            &metadata,
+            &graph,
+            sources.sources(),
+            sources.inputs(),
+        )
+    })
+    .await?;
+    Ok((plan, planned))
 }
 
 #[cfg(test)]

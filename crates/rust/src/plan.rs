@@ -9,14 +9,14 @@ use std::sync::Arc;
 
 use shikumi_action::{Action, Family, Piece, Program, Template, Work, builder::BUILD_DIR};
 use shikumi_derivation::{Labelled, Sha256, StoreDir, StoreName, StorePath};
-use shikumi_engine::{Pair, Plan, Unit, Warm};
+use shikumi_engine::{Input, Pair, Plan, Unit, Warm};
 use shikumi_rust_builder::{
     Command, Compile, Directive, Kind, RELEASED, RunBuildScript, SEPARATOR, SOURCE, SOURCE_READS,
     Stage,
 };
 
 use crate::metadata::{Metadata, Package};
-use crate::source::{Files, Source, Sources};
+use crate::source::{Files, Source};
 use crate::unit_graph::{GraphUnit, Mode, Profile, TargetKind, UnitGraph};
 use crate::{BUILDER, Host, RustError, Toolchain};
 
@@ -51,8 +51,8 @@ pub struct RustPlan {
     host: Host,
     /// the workspace's root directory on this machine, as Cargo names it.
     root: PathBuf,
-    /// the NAR bytes planning sent to put the workspace's own sources in the store.
-    source_bytes: u64,
+    /// what the units read that none of them makes: each package's source.
+    inputs: Vec<Input>,
     /// whether units read their sources through a link at a fixed path and may keep incremental
     /// state: on Linux, where both executors run a unit in `/build`.
     fixed_paths: bool,
@@ -719,12 +719,9 @@ impl RustPlan {
         host: Host,
         metadata: &Metadata,
         graph: &UnitGraph,
-        sources: Sources,
+        mut sources: HashMap<String, Source>,
+        inputs: Vec<Input>,
     ) -> Result<Self, RustError> {
-        let Sources {
-            by_id: mut sources,
-            sent: source_bytes,
-        } = sources;
         let members: BTreeSet<&str> = metadata
             .workspace_members
             .iter()
@@ -851,7 +848,7 @@ impl RustPlan {
             dir: dir.clone(),
             host,
             root: metadata.workspace_root.clone(),
-            source_bytes,
+            inputs,
             fixed_paths,
             source_names,
         })
@@ -911,12 +908,6 @@ impl RustPlan {
         &self.dir
     }
 
-    /// the NAR bytes planning sent to put the workspace's own sources in the store; zero when the
-    /// store had them all.
-    pub fn source_bytes_sent(&self) -> u64 {
-        self.source_bytes
-    }
-
     /// whether path packages keep incremental sessions, which seeding needs: only where units
     /// run at fixed paths.
     pub fn keeps_sessions(&self) -> bool {
@@ -968,6 +959,10 @@ pub struct Executable<'a> {
 impl Plan for RustPlan {
     fn units(&self) -> &[Unit] {
         &self.units
+    }
+
+    fn inputs(&self) -> &[Input] {
+        &self.inputs
     }
 
     fn pairs(&self) -> &[Pair] {

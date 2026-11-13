@@ -130,6 +130,17 @@ impl StoreTransport for CliStore {
         true
     }
 
+    // every command is a process of its own, so there's nothing to open ahead of one.
+    async fn open(&self) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    // the CLI reaches whatever store its configuration names, which may not be the one whose
+    // files are at the store directory here.
+    fn local_roots(&self) -> Option<crate::LocalRoots> {
+        None
+    }
+
     async fn trust(&self) -> Result<Trust, TransportError> {
         let args = self.nix_args(["store", "ping", "--json"]);
         let command = describe("nix", &args);

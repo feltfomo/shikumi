@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::RustError;
+use crate::ask::Caller;
 
 /// Cargo's output, as far as the backend reads it. this is Cargo's contract, not Shikumi's, so
 /// fields it adds are ignored rather than refused.
@@ -48,13 +49,18 @@ pub(crate) struct Target {
 }
 
 /// asks `cargo` about the workspace at `manifest`'s packages, with the lockfile as it is: a
-/// lockfile Cargo would have to change is refused rather than rewritten.
-pub(crate) async fn load(cargo: &Path, manifest: &Path) -> Result<Metadata, RustError> {
-    let output = tokio::process::Command::new(cargo)
+/// lockfile Cargo would have to change is refused rather than rewritten. what it printed is
+/// returned whole, for [`parse`] and for the plan cache to keep.
+pub(crate) async fn run(
+    cargo: &Path,
+    manifest: &Path,
+    caller: &Caller,
+) -> Result<Vec<u8>, RustError> {
+    let output = caller
+        .command(cargo)
         .args(["metadata", "--format-version", "1", "--locked"])
         .arg("--manifest-path")
         .arg(manifest)
-        .stdin(std::process::Stdio::null())
         .output()
         .await
         .map_err(|source| RustError::Tool {
@@ -69,7 +75,26 @@ pub(crate) async fn load(cargo: &Path, manifest: &Path) -> Result<Metadata, Rust
                 .to_owned(),
         });
     }
-    serde_json::from_slice(&output.stdout).map_err(|error| RustError::Tool {
+    Ok(output.stdout)
+}
+
+/// the workspace's root as `printed` names it, read past the packages, for the lock, which has to
+/// be read before what was printed is kept.
+pub(crate) fn root(printed: &[u8]) -> Result<PathBuf, RustError> {
+    #[derive(Deserialize)]
+    struct Root {
+        workspace_root: PathBuf,
+    }
+    serde_json::from_slice::<Root>(printed)
+        .map(|root| root.workspace_root)
+        .map_err(|error| RustError::Tool {
+            tool: "cargo metadata".to_owned(),
+            detail: format!("its output didn't read: {error}"),
+        })
+}
+
+pub(crate) fn parse(printed: &[u8]) -> Result<Metadata, RustError> {
+    serde_json::from_slice(printed).map_err(|error| RustError::Tool {
         tool: "cargo metadata".to_owned(),
         detail: format!("its output didn't read: {error}"),
     })

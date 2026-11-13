@@ -1,0 +1,265 @@
+//! a build that roots its outputs in a worktree, against a store held in memory and on disk that
+//! registers roots as a daemon does: what it asks the store, and when it opens it. a no-op whose
+//! guards hold opens nothing and asks nothing; any other build opens the store once and asks it
+//! one query about the plan's inputs, what the walk found and what the generations name.
+
+use std::collections::BTreeSet;
+use std::io::Cursor;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use shikumi_action::{Action, Family, Program, Work};
+use shikumi_derivation::{NarNode, References, StoreName, StorePath};
+use shikumi_engine::{Asked, Choice, Config, Engine, Guard, Input, Plan, Rooting, Unit};
+use shikumi_outputs::Generations;
+use shikumi_state::Database;
+use shikumi_testing::runtime;
+use shikumi_trace::{Outcome, Trace};
+use shikumi_transport::{MemoryStore, Operation};
+
+const PROGRAM: &str = "0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-program";
+
+/// a chain of units, the first of which reads a source the plan adds.
+struct Sourced {
+    units: Vec<Unit>,
+    inputs: Vec<Input>,
+}
+
+impl Sourced {
+    fn new(store: &MemoryStore, length: usize, source: &str) -> Self {
+        let nar = NarNode::regular(false, source.as_bytes().to_vec())
+            .to_nar()
+            .unwrap();
+        let address = store
+            .dir()
+            .source_address(
+                &StoreName::new("source").unwrap(),
+                nar.hash,
+                References::default(),
+            )
+            .unwrap();
+        let bytes: Arc<[u8]> = nar.bytes.into();
+        Self {
+            units: (0..length)
+                .map(|i| Unit {
+                    name: format!("u{i}"),
+                    inputs: if i == 0 { Vec::new() } else { vec![i - 1] },
+                })
+                .collect(),
+            inputs: vec![Input::Added {
+                address,
+                nar_size: bytes.len() as u64,
+                nar: Arc::new(move || Box::new(Cursor::new(bytes.clone()))),
+            }],
+        }
+    }
+
+    fn source(&self) -> &StorePath {
+        match &self.inputs[0] {
+            Input::Added { address, .. } => address.path(),
+            Input::Fetched(_) => unreachable!("the plan adds its one source"),
+        }
+    }
+}
+
+impl Plan for Sourced {
+    fn units(&self) -> &[Unit] {
+        &self.units
+    }
+
+    fn inputs(&self) -> &[Input] {
+        &self.inputs
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        let mut action = Action::new(
+            StoreName::new(self.units[unit].name.clone()).map_err(|e| e.to_string())?,
+            Family::new("test").map_err(|e| e.to_string())?,
+            Work::Compile,
+            "x86_64-linux",
+            Program {
+                package: StorePath::from_base_name(PROGRAM).map_err(|e| e.to_string())?,
+                path: "bin/program".to_owned(),
+            },
+        );
+        if unit == 0 {
+            action = action.input(self.source().clone());
+        }
+        for input in inputs {
+            action = action.input(input.clone());
+        }
+        Ok(action)
+    }
+}
+
+/// what the store was asked, by operation, with how often it was opened.
+fn asked(store: &MemoryStore) -> Vec<(Operation, usize)> {
+    [
+        Operation::AddDerivations,
+        Operation::AddSources,
+        Operation::Build,
+        Operation::Hold,
+        Operation::QueryValid,
+        Operation::QueryPathInfo,
+        Operation::AddRoots,
+    ]
+    .into_iter()
+    .map(|operation| (operation, store.calls(operation)))
+    .collect()
+}
+
+struct World {
+    directory: tempfile::TempDir,
+    store: Arc<MemoryStore>,
+    database: Database,
+    rooting: Rooting,
+}
+
+impl World {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let store = Arc::new(MemoryStore::on_disk().unwrap());
+        store.insert(
+            StorePath::from_base_name(PROGRAM).unwrap(),
+            BTreeSet::new(),
+            NarNode::regular(true, b"program".to_vec())
+                .to_nar()
+                .unwrap()
+                .bytes,
+        );
+        let rooting = Rooting {
+            generations: Generations::for_worktree(
+                &directory.path().join("worktree"),
+                NonZeroUsize::new(2).unwrap(),
+            ),
+            cached: true,
+        };
+        Self {
+            directory,
+            store,
+            database,
+            rooting,
+        }
+    }
+
+    fn build(
+        &self,
+        plan: Sourced,
+        rooting: &Rooting,
+    ) -> shikumi_engine::Built<shikumi_transport::MemoryHold> {
+        runtime().block_on(async {
+            let (engine, _) = Engine::new(
+                self.store.clone(),
+                self.database.clone(),
+                Config {
+                    dir: self.store.dir().clone(),
+                    work_dir: self.directory.path().join("work"),
+                    slots: NonZeroUsize::new(2).unwrap(),
+                    choice: Choice::Derivations,
+                    queued: shikumi_engine::QUEUED,
+                    options: MemoryStore::OPTIONS,
+                    sessions: None,
+                },
+            )
+            .await
+            .unwrap();
+            engine
+                .build_rooted(Arc::new(plan), &Arc::new(Trace::start()), rooting)
+                .await
+                .unwrap()
+        })
+    }
+}
+
+// a no-op whose guards hold opens no connection and asks the store nothing, and a build that
+// ran its units opens the store once. the build before it, with a plan not from a cache, is
+// sent to the store by that guard.
+#[test]
+fn a_guarded_no_op_opens_nothing_and_a_build_opens_the_store_once() {
+    let world = World::new();
+    let first = world.build(
+        Sourced::new(&world.store, 3, "one"),
+        &Rooting {
+            cached: false,
+            ..world.rooting.clone()
+        },
+    );
+    assert_eq!(first.asked, Asked::Store(Some(Guard::Plan)));
+    assert_eq!(
+        world.store.opens(),
+        1,
+        "a build opened its store more than once"
+    );
+    assert!(
+        first.source_bytes > 0,
+        "the engine didn't add the plan's source"
+    );
+    let rooted = first.generation.clone().unwrap();
+    drop(first);
+    let before = asked(&world.store);
+    let noop = world.build(Sourced::new(&world.store, 3, "one"), &world.rooting);
+    assert_eq!(noop.asked, Asked::Guards);
+    assert_eq!(world.store.opens(), 1, "a guarded no-op opened its store");
+    assert_eq!(
+        asked(&world.store),
+        before,
+        "a guarded no-op asked the store"
+    );
+    assert_eq!(noop.generation, Some(rooted));
+    assert!(
+        noop.units
+            .iter()
+            .all(|unit| unit.outcome == Outcome::Reused)
+    );
+}
+
+// a build that reaches the store asks it one query: the plan's source, the outputs the walk
+// found and the generations' manifests go out together, and a no-op through the store roots
+// from that answer without asking again or adding anything.
+#[test]
+fn a_no_op_through_the_store_asks_it_once() {
+    let world = World::new();
+    drop(world.build(Sourced::new(&world.store, 3, "one"), &world.rooting));
+    let before = asked(&world.store);
+    let unguarded = Rooting {
+        cached: false,
+        ..world.rooting.clone()
+    };
+    let noop = world.build(Sourced::new(&world.store, 3, "one"), &unguarded);
+    assert_eq!(noop.asked, Asked::Store(Some(Guard::Plan)));
+    assert!(
+        noop.units
+            .iter()
+            .all(|unit| unit.outcome == Outcome::Reused)
+    );
+    assert_eq!(noop.source_bytes, 0);
+    let after = asked(&world.store);
+    let changed: Vec<(Operation, usize)> = before
+        .iter()
+        .zip(&after)
+        .filter(|(before, after)| before != after)
+        .map(|(&(operation, before), &(_, after))| (operation, after - before))
+        .collect();
+    assert_eq!(changed, vec![(Operation::Hold, 1)]);
+}
+
+// a source the store lacks is added by the engine before its unit runs, and only it is sent.
+#[test]
+fn an_edited_source_is_added_by_the_engine_before_its_unit_runs() {
+    let world = World::new();
+    drop(world.build(Sourced::new(&world.store, 2, "one"), &world.rooting));
+    let edited = Sourced::new(&world.store, 2, "two");
+    let source = edited.source().clone();
+    assert!(!world.store.holds(&source));
+    let built = world.build(edited, &world.rooting);
+    assert!(world.store.holds(&source));
+    assert!(built.source_bytes > 0);
+    assert!(world.store.calls(Operation::AddSources) > 0);
+    assert!(
+        built
+            .units
+            .iter()
+            .all(|unit| matches!(unit.outcome, Outcome::Ran { .. }))
+    );
+}

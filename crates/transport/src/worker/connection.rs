@@ -13,7 +13,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use shikumi_derivation::StoreDir;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
@@ -403,10 +403,17 @@ pub(crate) struct Pool {
     idle: Mutex<Vec<Connection>>,
     slots: Arc<Semaphore>,
     limit: usize,
+    /// what the daemon said of itself, from whichever connection of the store opened first.
+    hello: Arc<OnceLock<Hello>>,
 }
 
 impl Pool {
-    pub(crate) fn new(endpoint: Endpoint, dir: StoreDir, limit: NonZeroUsize) -> Self {
+    pub(crate) fn new(
+        endpoint: Endpoint,
+        dir: StoreDir,
+        limit: NonZeroUsize,
+        hello: Arc<OnceLock<Hello>>,
+    ) -> Self {
         Self {
             label: Arc::from(endpoint.to_string()),
             endpoint,
@@ -414,7 +421,15 @@ impl Pool {
             idle: Mutex::new(Vec::new()),
             slots: Arc::new(Semaphore::new(limit.get())),
             limit: limit.get(),
+            hello,
         }
+    }
+
+    /// a new connection, whose handshake tells the store who it's talking to if none has yet.
+    async fn connection(&self) -> Result<Connection, TransportError> {
+        let (connection, hello) = Connection::open(&self.endpoint, self.label.clone()).await?;
+        self.hello.get_or_init(|| hello);
+        Ok(connection)
     }
 
     pub(crate) fn endpoint(&self) -> &Endpoint {
@@ -448,11 +463,7 @@ impl Pool {
             .pop();
         let connection = match idle {
             Some(connection) => connection,
-            None => {
-                Connection::open(&self.endpoint, self.label.clone())
-                    .await?
-                    .0
-            }
+            None => self.connection().await?,
         };
         Ok(Pooled {
             connection: Some(connection),
@@ -474,21 +485,18 @@ impl Pool {
             .pop();
         match idle {
             Some(connection) => Ok(connection),
-            None => Ok(Connection::open(&self.endpoint, self.label.clone())
-                .await?
-                .0),
+            None => self.connection().await,
         }
     }
 
-    /// opens a connection outside any slot, for the handshake that tells a new store who it's
-    /// talking to, and keeps it idle for the first operation.
-    pub(crate) async fn greet(&self) -> Result<Hello, TransportError> {
-        let (connection, hello) = Connection::open(&self.endpoint, self.label.clone()).await?;
+    /// opens a connection outside any slot and keeps it idle for the first operation.
+    pub(crate) async fn greet(&self) -> Result<(), TransportError> {
+        let connection = self.connection().await?;
         self.idle
             .lock()
             .expect("no panic holds the pool's lock")
             .push(connection);
-        Ok(hello)
+        Ok(())
     }
 
     /// closes every idle connection and waits for each daemon to hang up.

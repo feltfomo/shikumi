@@ -1,11 +1,9 @@
 //! `Cargo.lock`, read for what `cargo metadata` doesn't say: each registry package's checksum,
 //! the SHA-256 of its `.crate` file (Cargo 0.100.0 `src/sources/registry/download.rs`).
-//!
-//! the lockfile is TOML, but only one shape of it is read here: `[[package]]` tables of quoted
-//! strings, which Cargo writes one per line (`src/resolver/encode.rs`). a TOML parser would be a
-//! dependency for four keys of a file Cargo itself generates.
 
 use std::collections::HashMap;
+
+use serde::Deserialize;
 
 use crate::RustError;
 
@@ -23,43 +21,41 @@ pub(crate) struct Lock {
     pub(crate) checksums: HashMap<Key, String>,
 }
 
+/// the lockfile as far as it's read here. it's Cargo's file, so keys it adds are ignored.
+#[derive(Debug, Deserialize)]
+struct Written {
+    #[serde(default)]
+    package: Vec<Package>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Package {
+    name: String,
+    version: String,
+    source: Option<String>,
+    checksum: Option<String>,
+}
+
 impl Lock {
     pub(crate) fn parse(text: &str) -> Result<Self, RustError> {
-        let mut lock = Self::default();
-        for table in text.split("\n[[package]]").skip(1) {
-            let (mut name, mut version, mut source, mut checksum) = (None, None, None, None);
-            for line in table.lines() {
-                let Some((key, value)) = line.split_once(" = ") else {
-                    continue;
-                };
-                let Some(value) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
-                    continue;
-                };
-                match key.trim() {
-                    "name" => name = Some(value.to_owned()),
-                    "version" => version = Some(value.to_owned()),
-                    "source" => source = Some(value.to_owned()),
-                    "checksum" => checksum = Some(value.to_owned()),
-                    _ => {}
-                }
-            }
-            let (Some(name), Some(version)) = (name, version) else {
-                return Err(RustError::Lock(format!(
-                    "a [[package]] table without a name and version:{table}"
-                )));
-            };
-            if let Some(checksum) = checksum {
-                lock.checksums.insert(
+        let written: Written =
+            toml::from_str(text).map_err(|error| RustError::Lock(error.to_string()))?;
+        let checksums = written
+            .package
+            .into_iter()
+            .filter_map(|package| {
+                let checksum = package.checksum?;
+                Some((
                     Key {
-                        name,
-                        version,
-                        source,
+                        name: package.name,
+                        version: package.version,
+                        source: package.source,
                     },
                     checksum,
-                );
-            }
-        }
-        Ok(lock)
+                ))
+            })
+            .collect();
+        Ok(Self { checksums })
     }
 }
 

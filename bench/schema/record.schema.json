@@ -1123,7 +1123,7 @@
           "const": "evaluation"
         },
         {
-          "description": "asking a language backend's own tools what to build: for Rust, Cargo's metadata and unit\ngraph and rustc's host and cfg, each a process of its own.",
+          "description": "asking a language backend's own tools what to build, or checking the plan they gave last\ntime still holds: for Rust, Cargo's metadata and unit graph and rustc's host and cfg, each\na process of its own, or the plan cache's key.",
           "type": "string",
           "const": "planning"
         },

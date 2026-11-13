@@ -390,14 +390,20 @@ impl WarmStore {
         base.join(next_name(""))
     }
 
-    /// the sessions directory's bounds, kept on the blocking pool: [`sweep`], then [`bound`].
-    pub(crate) async fn tidy(&self) -> io::Result<()> {
+    /// the sessions directory kept on the blocking pool: [`sweep`] after every build, and
+    /// [`bound`] after one that `ran` a unit. a build that ran none kept no slot, so it can't have
+    /// taken the directory past its cap, and leaves the stat of every slot to the next build that
+    /// does.
+    pub(crate) async fn tidy(&self, ran: bool) -> io::Result<()> {
         let Some(sessions) = self.sessions.clone() else {
             return Ok(());
         };
         blocking(move || {
             sweep(&sessions)?;
-            bound(&sessions, SystemTime::now(), UNUSED, SLOTS).map(drop)
+            if ran {
+                bound(&sessions, SystemTime::now(), UNUSED, SLOTS)?;
+            }
+            Ok(())
         })
         .await
     }
@@ -783,6 +789,22 @@ fn drop_slot(sessions: &Path, key: &str) -> io::Result<()> {
     removed
 }
 
+/// the name a unit's snapshot is published under, from its output's, which a build's rooting
+/// reads to tell its units' snapshots from the rest.
+pub(crate) fn snapshot_name(output: &str) -> Result<StoreName, shikumi_derivation::PathError> {
+    StoreName::new(format!("{output}-session"))
+}
+
+/// the snapshot names of a build's units, by their outputs.
+pub(crate) fn snapshot_names<'a>(
+    outputs: impl IntoIterator<Item = &'a StorePath>,
+) -> std::collections::BTreeSet<StoreName> {
+    outputs
+        .into_iter()
+        .filter_map(|output| snapshot_name(output.name()).ok())
+        .collect()
+}
+
 /// how much of a snapshot's NAR is read at a time, and how many reads wait for the restore.
 const CHUNK: usize = 1 << 20;
 const CHUNKS_IN_FLIGHT: usize = 4;
@@ -1162,7 +1184,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         .await
         .map_err(io_error(&session))?;
         let added = async {
-            let snapshot_name = StoreName::new(format!("{}-session", name.as_str()))
+            let snapshot_name = snapshot_name(name.as_str())
                 .map_err(|error| EngineError::Plan(format!("a snapshot's name: {error}")))?;
             let address = self
                 .dir
@@ -1211,6 +1233,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
 
 #[cfg(test)]
 mod tests {
+    use shikumi_testing::runtime;
+
     use super::*;
 
     // a kept session that changed after it was kept, in a file's bytes or by a file added, no
@@ -1314,6 +1338,27 @@ mod tests {
         let left: Vec<bool> = keys.iter().map(|key| sessions.join(key).exists()).collect();
         assert_eq!(left, [false, false, false, true]);
         assert!(!sessions.join(format!("{}{LOCK}", keys[0])).exists());
+    }
+
+    // a build that ran no unit leaves even a slot past the bound's age for the next build that
+    // runs one, which removes it.
+    #[test]
+    fn only_a_build_that_ran_a_unit_bounds_the_slots() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        let key = Sha256::from_bytes([7; 32]).to_hex();
+        slot(&sessions, &key, "s");
+        File::options()
+            .write(true)
+            .open(sessions.join(&key).join(DIGEST))
+            .unwrap()
+            .set_modified(SystemTime::now() - UNUSED - Duration::from_secs(60))
+            .unwrap();
+        let warm = WarmStore::new(Some(sessions.clone()), directory.path().join("scratch"));
+        runtime().block_on(warm.tidy(false)).unwrap();
+        assert!(sessions.join(&key).exists());
+        runtime().block_on(warm.tidy(true)).unwrap();
+        assert!(!sessions.join(&key).exists());
     }
 
     // a slot that changed, or can't be read, is a miss with a reason, and it's gone afterwards, so

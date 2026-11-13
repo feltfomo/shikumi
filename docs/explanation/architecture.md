@@ -448,8 +448,10 @@ version. Each backend owns:
 - **Discovery.** Finding units and their inputs. For C that's `clang-scan-deps` on the host with a
   two-level cache: explicit inputs, then the recorded discovered inputs, re-checked by content, the
   scheme ccache, Zig and Buck2 use. For Rust it's `cargo metadata` for crates, the resolved features
-  and the lock, never `cargo build`. The sandboxed build checks the discovered inputs, so a stale cache
-  entry fails loudly.
+  and the lock, never `cargo build`. Rust's plan is cached the same way, keyed on every input
+  Cargo's planning reads, checked by stat and then by content for what changed, so a no-op build
+  starts no Cargo, and an input the key can't account for means a re-plan, never a hit. The
+  sandboxed build checks the discovered inputs, so a stale cache entry fails loudly.
 - **Actions.** For each stage, a unit's command, its declared inputs as content-addressed store paths,
   its toolchain context and its reproducibility flags (`-ffile-prefix-map`, `--remap-path-prefix`,
   `--remap-path-scope=all`, stable `-C metadata`, deterministic jar ordering).
@@ -463,15 +465,42 @@ every Rust unit, so it's built from its own files and libc alone, and a change e
 leaves every unit's identity as it was.
 
 - **Command.** `shikumi build` is `shikumi_rust::cli`: it limits the data-parallel pool before
-  anything uses it, runs the process's one current-thread runtime, connects to the local daemon
-  while it asks Cargo for the graph and reads the client's Nix configuration, since none needs
-  another, then adds the sources, builds
-  through the engine and roots what it built in the workspace's next generation before the build's
-  hold goes, unless the newest generation already roots exactly that. Its trace runs from the
-  command's start, so connecting, planning (asking Cargo and rustc), scanning and adding sources,
-  and rooting are spans beside the units'. The toolchain is a directory of links to store paths,
-  one per name in
-  `TOOLCHAIN_LINKS`, which the flake's `rust-toolchain` package makes and the `shikumi` package names.
+  anything uses it, runs the process's one current-thread runtime, and plans, scans the sources
+  and makes the plan from them while it reads the client's Nix configuration, since none of these
+  needs the store. It connects to the local daemon beside them only when it already knows the
+  build will ask the store: when the daemon's files can't be read here, when the plan cache can't
+  answer, which it learns before Cargo starts, or when the scan hashes a source whose bytes
+  changed, since its store path is then new. Any other build learns from the engine's
+  [no-op guards](#caches-and-roots) whether it needs the store at all, and connects only when one
+  fails. The engine then adds the sources the store lacks, builds, and roots what it built in the
+  workspace's next generation before the build's hold goes, unless the newest generation already
+  roots exactly that. Its trace runs from the command's start, so connecting, planning (the plan
+  cache, or Cargo and rustc), scanning and adding sources, and rooting are spans beside the
+  units'. The
+  toolchain is a directory of links to store paths, one per name in `TOOLCHAIN_LINKS`, which the
+  flake's `rust-toolchain` package makes and the `shikumi` package names.
+- **Plan cache.** What Cargo and rustc printed for a plan is kept under `.shikumi/plans/` in the
+  directory of the manifest it was asked about, one entry per selection, beside its key, so a
+  build whose key holds starts neither. The key is every input Cargo 0.100.0's planning reads, as
+  its source has them: the question (Shikumi's own program file, the toolchain's store paths,
+  the selection, the manifest and the working directory), the caller's variables Cargo, rustc
+  and the loader read (every `CARGO`, `RUST`, `GIT_`, `LD_` and `DYLD_` variable, `HOME`, `PATH`,
+  `SDKROOT` and the Apple deployment targets), and the reads. The reads are each config file
+  from the working directory up and in Cargo's home, with what they include; every manifest Cargo
+  reads, from each path package's directory up to the root; the lock; the directories a member
+  glob lists; and the files and directories Cargo tests to find a package's targets, Git's or
+  not. Registry and git packages are keyed by the lock, which fixes their bytes. The question is
+  compared whole, and each read is checked by its stat, then by its bytes or entries where the
+  stat moved. A hit costs a stat per read, which grows with the inputs, and reading the entry,
+  whose metadata and unit graph are parsed as a fresh plan's are, which grows with the units. The
+  reads are found on every core, a level of manifests at a time, before Cargo starts, and seen
+  again once it's done: one that
+  changed in between, or in the tick the reading began, isn't kept, and after Cargo answers, every
+  package and target it planned from has to be among the reads. What the key can't account for,
+  such as a config's `paths` overrides, a build target, an `@file` in rustflags, a `**` member
+  pattern or no home for Cargo, is planned every time, and the build says why. An entry is
+  replaced whole by rename, and one of another format or for another program is a miss. A stale
+  entry would name the wrong units, so the units' own builds don't make it safe; the key does.
 - **Graph.** The units are the ones Cargo would build for the build's target selection, from the
   selection's own command asked for its unit graph (`--unit-graph`): `cargo build --workspace` by
   default, `cargo test --no-run` for `--tests`, `cargo build --all-targets` for `--all-targets`.
@@ -608,10 +637,11 @@ driver.
   atomic, and then recorded in [the state database](#caches-and-roots) inside a transaction, off
   the units' waiting path. Two concurrent builds of one crate each publish a complete snapshot or
   nothing; whichever records last is the one other worktrees fall back to. A half-written snapshot
-  can't be published, because it's only added once the build has finished. A snapshot is rooted
-  only by the generation of the build that published it, and a build seeded from its own sessions
-  publishes none, so once that generation is gone and the store collects, a new checkout starts
-  empty.
+  can't be published, because it's only added once the build has finished. A worktree's
+  generations root, beside its outputs, the snapshot each unit published last, until the unit
+  publishes another or leaves the plan, so a build seeded from its own sessions, which publishes
+  none, keeps the ones it has. Once no worktree roots a snapshot and the store collects, a new
+  checkout starts empty.
 - **However a run ends.** A run holds the session it took as hard links until it finishes, since
   rustc replaces a session's files rather than writing them. A run that fails, a run a sibling's
   failure or a dropped build stopped, and a run whose process was killed all give it back to the
@@ -621,9 +651,10 @@ driver.
   before it returns, failed or not. Warm state is a cache: anything that goes wrong with it, a slot
   that doesn't check out included, is a warning, and the unit runs unseeded.
 - **Bounds.** A worktree's sessions go with its root directory, and only the latest per key is
-  kept. After each build, a slot nothing took, copied or kept in seven days goes, and past 8192
-  slots the ones used longest ago go too; no one build's size sets the bound, so selections of
-  different sizes keep each other's sessions.
+  kept. After each build that ran a unit, a slot nothing took, copied or kept in seven days goes,
+  and past 8192 slots the ones used longest ago go too; no one build's size sets the bound, so
+  selections of different sizes keep each other's sessions. A build that ran nothing kept no
+  slot, so it leaves the bound, and its stat of every slot, to the next build that runs one.
 - **Integrity.** A store snapshot is a content-addressed store path, so one that changed doesn't
   match the path it's looked up by, and the NAR it's restored from is held to the hash the store
   recorded; substitution from a cache verifies its hash. A worktree's own session has no store path,
@@ -653,7 +684,7 @@ driver.
 `SessionKey` for the key. The builder leaves a compile's session pruned to its newest finished one,
 with its lock file and the environment it read. A worktree's sessions are in
 `.shikumi/roots/sessions/` beside its root generations. The store snapshots are the state database's
-`snapshots` table, and a build roots the ones it published in its generation.
+`snapshots` table, and a build roots its units' last ones in its generation.
 
 ### Derivation synthesis
 
@@ -722,15 +753,20 @@ the graph. The latency floor of an edit is then the depth of the edited path tim
 overhead: the derivation's fixed cost, the re-add, and a validity query. That floor is measured as a
 curve over depth.
 
-**Current:** a backend hands the engine a plan, its units and which units each reads, and makes a
-unit's action once the engine gives it the outputs of the unit's inputs. A build then runs in three
-steps:
+**Current:** a backend hands the engine a plan, its units and which units each reads, and the
+paths its units read that none of them makes, such as packages' sources, and makes a unit's action
+once the engine gives it the outputs of the unit's inputs. A build then runs in three steps:
 
 1. The walk goes through the plan a wave at a time: the units whose inputs the action index
    already names have their actions and derivations made side by side on the data-parallel pool,
    and the wave is looked up in the index in one read.
-2. One hold over everything the walk found. A unit whose output is still valid, with all its inputs
-   valid too, is reused, so a no-op build asks the store one question.
+2. For a build that roots its outputs in a worktree, the [no-op guards](#caches-and-roots), which
+   read files and nothing of the store's: when they hold, every unit is reused and the store is
+   never opened. Otherwise one hold over the plan's inputs, everything the walk found, and the
+   manifests and snapshots the worktree's generations name, which is one batched query; the
+   inputs it found missing are added or built before any unit runs. A unit whose output is still
+   valid, with all its inputs valid too, is reused, and a no-op roots from that answer without
+   asking again.
 3. The rest run as dataflow, each unit a task that starts once its own inputs are done. It looks
    itself up again first, since an input it waited for may have given the bytes it had before, which
    is early cutoff, and takes a build slot only to run.
@@ -990,13 +1026,15 @@ a time on the data-parallel pool rather than on the runtime's thread that reads 
     handshakes, which an edit's few hundred paths never are. Each cost grows linearly with its
     batch.
   - It owns its connections: two bounded pools of long-lived ones, one for operations and one for
-    NAR reads, so an add whose sources are NARs read from the same store can't wait on itself. The
-    store opens three connections side by side as it connects, two for operations and one for NAR
-    reads, so neither a build's hold, which keeps an operations connection for itself, nor its
-    first add or re-add pays a handshake, which on Lix is also a fresh daemon process. A connection
-    is reused only after an operation finished cleanly. An error, or a dropped future, closes it,
-    and the daemon interrupts whatever it was doing for that connection, a running build
-    included. A daemon error comes back in the daemon's words with its last log lines.
+    NAR reads, so an add whose sources are NARs read from the same store can't wait on itself. A
+    store opens no connection until it's opened or first used, so a command that needs no daemon
+    starts none. Opening it opens three side by side, two for operations and one for NAR reads, so
+    neither a build's hold, which keeps an operations connection for itself, nor its first add or
+    re-add pays a handshake, which on Lix is a daemon process of its own on every platform
+    (`daemonLoopForSocket` in Lix 2.95.4 `lix/nix/daemon.cc` re-executes itself for each). A
+    connection is reused only after an operation finished cleanly. An error, or a dropped future,
+    closes it, and the daemon interrupts whatever it was doing for that connection, a running
+    build included. A daemon error comes back in the daemon's words with its last log lines.
 - **CLI.** `CliStore` always works and serves as the conformance oracle. `.drv` files go through
   `nix derivation add` in the JSON dialect of the implementation on the PATH, each starting as soon as
   its own inputs are added, and each implementation checks the output paths it's given against its
@@ -1057,6 +1095,31 @@ instead of failing silently:
     whole set of generations.
   - A build whose set is the newest generation's adds no generation, so a no-op roots nothing
     new; anything else, a root a writer that died left behind included, gets a new generation.
+  - A build's set is its outputs and its units' snapshots: the ones it published, and those the
+    newest generation roots for a unit of its plan that published none. `Rooted` in
+    `shikumi-outputs` is that one rule. Each generation lists its snapshots in a file beside its
+    link, written before the link, so the next build, a no-op among them, finds them without
+    the store; a generation without one roots none, and the next build lists them again.
+  - A worktree moved or copied keeps its links, but the daemon's registration of its root names
+    where the link was made, so the next collection would drop it and take what it roots. A build
+    whose set is unchanged registers the root again when the registration doesn't point back.
+  - **The no-op guards.** A build that roots its outputs decides from files whether it needs the
+    daemon at all: the store is the local daemon's, at the store directory its files are in; the
+    plan came from its cache; the generations' links and the root name manifests on disk, and the
+    root names exactly the kept generations; every unit was found, and their outputs with the
+    snapshots `Rooted` keeps are the newest generation's set; the daemon's registration of the
+    root points back at its link; and every path of that set is on disk. `Guard` in
+    `shikumi-outputs` is their one definition. They read links, the generation's snapshot list and
+    stat paths, never the store's database. They're worth their checks because a connection costs
+    the daemon's start, and Lix starts a whole process for each connection on every platform,
+    where CppNix and Determinate fork without exec. A validity query reads only the database's
+    registrations, never the files, so a path removed outside Nix's rules passes it and fails the
+    stat; the one case the query catches and the guards miss is a registration lost with its files
+    still there.
+    The guards take the registrations to be under `/nix/var/nix/gcroots/auto`, as CppNix 2.35.3
+    and Lix 2.95.4 and 2.96.0 make them (`addIndirectRoot` in `gc.cc`). How they behave on
+    installs outside NixOS, Determinate's daemon among them, isn't verified; a daemon that keeps
+    its registrations elsewhere fails the registration guard, which costs the build a query.
   - The link is on the daemon's machine, so a root goes through the local daemon only, and the
     `ssh-ng` transport refuses it.
   - Every check whose answer decides what's reused, named or rooted is a hold, not a bare validity
@@ -1196,8 +1259,12 @@ Shikumi is designed for repositories of 100k source files, a few thousand crates
 - **Edit loop:** O(affected units) `.drv` writes and builds, plus one batched validity query. The
   evaluator isn't in it. Each unit the edit reaches costs an index lookup and, when its output can
   be reused, one more round trip on the build's hold.
-- **No-op build:** a stat of each file of every path package's source, one read of the action index
-  per wave of the walk and one hold over what it names, which is one batched validity query.
+- **No-op build:** a stat per input of the plan cache's key and a read and parse of its entry,
+  which grows with the units; a stat of each file of every path package's source; one read of the
+  action index per wave of the walk; then the no-op guards, a stat per output and kept snapshot,
+  a few links and the newest generation's snapshot list, with no connection to the daemon, or,
+  when one fails, one batched validity query over the sources, what the walk found and the
+  generations' manifests and snapshots.
   Synthesizing every unit's derivation for the lookup is linear in the plan, spread across the
   data-parallel pool a wave at a time. Target 300 ms or less.
 - **Shell entry on a cache hit:** a stat per keyed Nix file, rehashing only changed ones, and a read of
@@ -1219,7 +1286,7 @@ Shikumi is designed for repositories of 100k source files, a few thousand crates
   registration at that scale are measured before anything depends on them.
 - **Roots:** a generation re-adds the manifests above the outputs that changed, about one per 4096
   live paths changed plus the tree's top, and one small manifest over the kept generations. A build
-  whose set is unchanged adds none, for one hold of two paths. Finding
+  whose set is unchanged adds none and asks nothing beyond the build's one query. Finding
   which changed hashes every manifest of the tree once, linear in the live set, across the
   data-parallel pool and keeping only their addresses in memory. A hold is a temporary root per
   path, so it's linear in what it holds. A worktree registers one root, so a collection walks its

@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 use shikumi_action::{Action, Family, Program, Template, Work};
 use shikumi_derivation::{NarNode, References, Sha256, StoreName, StorePath};
-use shikumi_engine::{Built, Choice, Config, Engine, Pair, Plan, Unit, Warm};
+use shikumi_engine::{
+    Asked, Built, Choice, Config, Engine, Guard, Pair, Plan, Rooting, Unit, Warm,
+};
+use shikumi_outputs::Generations;
 use shikumi_state::Database;
 use shikumi_testing::runtime;
 use shikumi_trace::Trace;
@@ -912,6 +915,65 @@ fn alternating_selections_of_different_sizes_keep_each_other_s_sessions() {
         assert_eq!(
             large.seeds.own, 5,
             "a small selection's build evicted a large selection's sessions"
+        );
+    });
+}
+
+// a build that published a snapshot roots it beside its outputs, and so does the no-op straight
+// after it: that one's guards hold, so it asks the store nothing, and one sent to the store by a
+// guard writes no generation without the snapshot.
+#[test]
+fn a_no_op_after_a_build_that_published_roots_what_that_build_rooted() {
+    let world = World::new();
+    runtime().block_on(async {
+        let engine = world.engine(Some(world.sessions("a"))).await;
+        let generations = Generations::for_worktree(
+            &world.directory.path().join("a"),
+            NonZeroUsize::new(2).unwrap(),
+        );
+        let rooting = |cached| Rooting {
+            generations: generations.clone(),
+            cached,
+        };
+        let build = |cached| {
+            let plan = Arc::new(Warmed::new(&world.store, "first", 1, true));
+            let rooting = rooting(cached);
+            let engine = &engine;
+            async move {
+                engine
+                    .build_rooted(plan, &Arc::new(Trace::start()), &rooting)
+                    .await
+                    .unwrap()
+            }
+        };
+        let built = build(true).await;
+        assert_eq!(
+            built.snapshots.len(),
+            1,
+            "an empty start publishes its session"
+        );
+        let generation = built.generation.clone();
+        drop(built);
+        let store = world.store.shared();
+        let asked = || {
+            [Operation::Hold, Operation::QueryValid, Operation::AddRoots]
+                .map(|operation| store.calls(operation))
+        };
+        let before = asked();
+        let noop = build(true).await;
+        assert_eq!(
+            noop.asked,
+            Asked::Guards,
+            "the no-op after a publish wasn't guarded"
+        );
+        assert_eq!(asked(), before, "a guarded no-op asked the store");
+        assert_eq!(noop.generation, generation);
+        drop(noop);
+        let through = build(false).await;
+        assert_eq!(through.asked, Asked::Store(Some(Guard::Plan)));
+        assert_eq!(
+            through.generation, generation,
+            "a no-op through the store wrote a generation without the snapshot"
         );
     });
 }

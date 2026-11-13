@@ -6,10 +6,13 @@
 //! that's what makes the schedule dataflow.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use shikumi_action::Action;
-use shikumi_derivation::{Sha256, StorePath};
+use shikumi_derivation::{Sha256, SourceAddress, StoreDerivation, StorePath};
+use shikumi_transport::NarReader;
 
 use crate::EngineError;
 
@@ -62,9 +65,45 @@ pub struct Warm {
     pub env: BTreeMap<String, String>,
 }
 
+/// a path the plan's units read that no unit of it makes, such as a package's source, which a
+/// build puts in the store when the store lacks it.
+#[derive(Clone)]
+pub enum Input {
+    /// added by content, from the NAR `nar` gives, which has to be the one `address` was
+    /// computed from, `nar_size` bytes long.
+    Added {
+        address: SourceAddress,
+        nar_size: u64,
+        nar: Arc<dyn Fn() -> NarReader + Send + Sync>,
+    },
+    /// a fixed-output derivation's output, such as a download, built when it's missing.
+    Fetched(Box<StoreDerivation>),
+}
+
+impl fmt::Debug for Input {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Added {
+                address, nar_size, ..
+            } => f
+                .debug_struct("Added")
+                .field("address", address)
+                .field("nar_size", nar_size)
+                .finish_non_exhaustive(),
+            Self::Fetched(drv) => f.debug_tuple("Fetched").field(drv.path()).finish(),
+        }
+    }
+}
+
 /// a backend's units and their actions.
 pub trait Plan: Send + Sync + 'static {
     fn units(&self) -> &[Unit];
+
+    /// the paths the units read that none of them makes. a build holds them with what it reuses
+    /// and adds or builds the ones the store lacks before any unit runs.
+    fn inputs(&self) -> &[Input] {
+        &[]
+    }
 
     /// the action of `unit`, given the output of each of its inputs in the order its `inputs`
     /// lists them.

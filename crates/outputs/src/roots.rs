@@ -101,7 +101,7 @@ async fn add_tree<T: StoreTransport>(
 
 /// a manifest tree by the paths its manifests' contents give and what each names, without the
 /// contents: those are rendered again, identically, for the manifests the daemon lacks.
-struct Tree {
+pub(crate) struct Tree {
     /// the live set in path order.
     live: Vec<StorePath>,
     /// every manifest, each after the ones under it.
@@ -123,14 +123,19 @@ enum Named {
 
 impl Tree {
     /// the tree naming `live`, addressed on the data-parallel pool.
-    async fn of(dir: &StoreDir, live: BTreeSet<StorePath>) -> Self {
+    pub(crate) async fn of(dir: &StoreDir, live: BTreeSet<StorePath>) -> Self {
         let dir = dir.clone();
         shikumi_parallel::run(move || Self::address(&dir, live)).await
     }
 
     /// the path of the tree's top manifest, which names the whole set.
-    fn top(&self) -> &StorePath {
+    pub(crate) fn top(&self) -> &StorePath {
         &self.nodes[self.top].path
+    }
+
+    /// the set the tree names, in path order.
+    pub(crate) fn live(&self) -> &[StorePath] {
+        &self.live
     }
 
     /// lays the tree out, then hashes its leaves in parallel and the few manifests above them in
@@ -225,6 +230,46 @@ fn render(dir: &StoreDir, named: Vec<&StorePath>) -> (SourceAddress, Vec<u8>) {
     (address, nar.bytes)
 }
 
+/// what a build roots: its units' outputs, and the warm state's store snapshots it keeps live. a
+/// generation keeps which of its paths are snapshots beside its link, so the next build, a no-op
+/// among them, roots the same ones without asking the store which they are.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rooted {
+    pub outputs: BTreeSet<StorePath>,
+    pub snapshots: BTreeSet<StorePath>,
+}
+
+impl Rooted {
+    /// what a build roots whose units made `outputs` and published the snapshots `published`, of
+    /// units whose snapshots are named `names`, when the newest generation rooted the snapshots
+    /// `had`: those, and each of `had` named for one of its units that published none. so a
+    /// unit's snapshot stays rooted until the unit publishes another or leaves the plan.
+    pub fn new(
+        outputs: BTreeSet<StorePath>,
+        published: BTreeSet<StorePath>,
+        had: &BTreeSet<StorePath>,
+        names: &BTreeSet<StoreName>,
+    ) -> Self {
+        let names: BTreeSet<&str> = names.iter().map(StoreName::as_str).collect();
+        let replaced: BTreeSet<&str> = published.iter().map(StorePath::name).collect();
+        let kept: Vec<StorePath> = had
+            .iter()
+            .filter(|snapshot| {
+                names.contains(snapshot.name()) && !replaced.contains(snapshot.name())
+            })
+            .cloned()
+            .collect();
+        let mut snapshots = published;
+        snapshots.extend(kept);
+        Self { outputs, snapshots }
+    }
+
+    /// every path it roots.
+    pub fn live(&self) -> BTreeSet<StorePath> {
+        self.outputs.union(&self.snapshots).cloned().collect()
+    }
+}
+
 /// one generation in a [`Generations`] directory: its number, and the link naming its manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generation {
@@ -245,16 +290,16 @@ pub struct Generations {
 
 /// the directory's lock, and what the directory held when it was taken: the generations, oldest
 /// first, and the manifest `root` names, if it names one in the store directory.
-struct Held {
+pub(crate) struct Held {
     lock: File,
-    generations: Vec<Linked>,
-    root: Option<StorePath>,
+    pub(crate) generations: Vec<Linked>,
+    pub(crate) root: Option<StorePath>,
 }
 
 /// a generation with the top manifest its link names, if it names a path in the store directory.
-struct Linked {
-    generation: Generation,
-    top: Option<StorePath>,
+pub(crate) struct Linked {
+    pub(crate) generation: Generation,
+    pub(crate) top: Option<StorePath>,
 }
 
 /// a generations directory as read: its numbered links, oldest first, and the temporaries a
@@ -268,6 +313,10 @@ struct Scan {
 const PREFIX: &str = "generation-";
 const LOCK: &str = "lock";
 const ROOT: &str = "root";
+/// a generation's snapshots, by its number: their base names, a line each, written whole before
+/// its link, so a link names a generation whose list is there. a generation without one roots
+/// none.
+const SNAPSHOTS: &str = "snapshots-";
 
 impl Generations {
     pub fn new(dir: impl Into<PathBuf>, keep: NonZeroUsize) -> Self {
@@ -302,7 +351,65 @@ impl Generations {
         live: BTreeSet<StorePath>,
         hold: &T::Hold,
     ) -> Result<Generation, TransportError> {
-        self.write_observed(store, dir, live, hold, || {}).await
+        let rooted = Rooted {
+            outputs: live,
+            snapshots: BTreeSet::new(),
+        };
+        self.write_known(store, dir, rooted, hold, &BTreeSet::new())
+            .await
+    }
+
+    /// [`Generations::write`] of what a build roots, for a caller that already held some of
+    /// [`Generations::rooting`]'s paths in `hold` and found `valid` of them valid, so what it
+    /// found isn't asked again.
+    pub async fn write_known<T: StoreTransport>(
+        &self,
+        store: &T,
+        dir: &StoreDir,
+        rooted: Rooted,
+        hold: &T::Hold,
+        valid: &BTreeSet<StorePath>,
+    ) -> Result<Generation, TransportError> {
+        self.write_observed(store, dir, rooted, hold, valid, || {})
+            .await
+    }
+
+    /// the snapshots the newest generation roots, read without the lock, as
+    /// [`Generations::rooting`] is.
+    pub fn snapshots(&self) -> BTreeSet<StorePath> {
+        self.scan()
+            .ok()
+            .and_then(|scan| scan.generations.last().map(|newest| newest.number))
+            .map_or_else(BTreeSet::new, |number| self.snapshots_of(number))
+    }
+
+    /// the snapshots generation `number` roots, none where its list is missing or unreadable,
+    /// which a build then roots as if it had none, and lists again.
+    pub(crate) fn snapshots_of(&self, number: u64) -> BTreeSet<StorePath> {
+        let Ok(text) = std::fs::read_to_string(self.dir.join(format!("{SNAPSHOTS}{number}")))
+        else {
+            return BTreeSet::new();
+        };
+        text.lines()
+            .map(StorePath::from_base_name)
+            .collect::<Result<_, _>>()
+            .unwrap_or_default()
+    }
+
+    /// the manifests the directory's links name now: each generation's top and what `root`
+    /// names. a writer holds them before it decides whether the directory changes, so a caller
+    /// that asks the store about other paths first can ask about these in the same query. read
+    /// without the lock, so a writer that moves them meanwhile leaves the write to ask again.
+    pub fn rooting(&self, dir: &StoreDir) -> Vec<StorePath> {
+        let Ok(scan) = self.scan() else {
+            return Vec::new();
+        };
+        scan.generations
+            .iter()
+            .map(|generation| generation.link.clone())
+            .chain([self.dir.join(ROOT)])
+            .filter_map(|link| target(dir, &link).ok().flatten())
+            .collect()
     }
 
     /// [`Generations::write`], calling `on_wait` if another writer holds the directory's lock
@@ -311,16 +418,20 @@ impl Generations {
         &self,
         store: &T,
         dir: &StoreDir,
-        live: BTreeSet<StorePath>,
+        rooted: Rooted,
         hold: &T::Hold,
+        valid: &BTreeSet<StorePath>,
         on_wait: impl FnOnce() + Send + 'static,
     ) -> Result<Generation, TransportError> {
         // a build that roots what the newest generation roots adds nothing, which only the
         // directory, read under its lock, can say. so a changed build adds its tree with the lock
         // held, and another writer of the same directory waits through that hold and those adds.
-        let tree = Tree::of(dir, live).await;
+        let tree = Tree::of(dir, rooted.live()).await;
         let held = self.lock(dir, on_wait).await?;
-        if let Some(newest) = self.unchanged(store, dir, &held, tree.top(), hold).await? {
+        if let Some(newest) = self
+            .unchanged(store, dir, &held, tree.top(), hold, valid)
+            .await?
+        {
             return Ok(newest);
         }
         // the hold keeps the tree until it's rooted here.
@@ -337,9 +448,24 @@ impl Generations {
         // until the new root names it, and if it isn't it roots nothing and goes with the next
         // older ones.
         let asked: Vec<StorePath> = tops.iter().cloned().collect();
-        let valid = store.hold(hold, &asked).await?;
+        let valid = held_valid(store, hold, asked, valid).await?;
         tops.retain(|named| valid.contains(named));
         let root = add_manifest(store, dir, tops, hold).await?;
+        let listed = self.dir.join(format!("{SNAPSHOTS}{number}"));
+        let listing = self
+            .dir
+            .join(format!("{SNAPSHOTS}{number}.tmp-{}-0", std::process::id()));
+        let text: String = rooted
+            .snapshots
+            .iter()
+            .map(|snapshot| format!("{}\n", snapshot.base_name()))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            std::fs::write(&listing, text).map_err(TransportError::io(&listing))?;
+            std::fs::rename(&listing, &listed).map_err(TransportError::io(&listed))
+        })
+        .await
+        .expect("writing a list doesn't panic")?;
         make_links(vec![(link.clone(), dir.display(top.path()))]).await?;
         // the new root replaces the old one before any older generation's link goes, so the
         // directory roots a whole set of generations at every moment.
@@ -351,7 +477,13 @@ impl Generations {
             .await?;
         let dropped: Vec<PathBuf> = dropped
             .iter()
-            .map(|linked| linked.generation.link.clone())
+            .flat_map(|linked| {
+                let number = linked.generation.number;
+                [
+                    linked.generation.link.clone(),
+                    self.dir.join(format!("{SNAPSHOTS}{number}")),
+                ]
+            })
             .collect();
         let lock = held.lock;
         tokio::task::spawn_blocking(move || {
@@ -367,13 +499,14 @@ impl Generations {
 
     /// `generations`, oldest first, as a root written beside a newer one splits them: the older
     /// ones it drops, then the newest `keep - 1` it keeps.
-    fn split<'a>(&self, generations: &'a [Linked]) -> (&'a [Linked], &'a [Linked]) {
+    pub(crate) fn split<'a>(&self, generations: &'a [Linked]) -> (&'a [Linked], &'a [Linked]) {
         let older = generations.len().min(self.keep.get() - 1);
         generations.split_at(generations.len() - older)
     }
 
-    /// the newest generation, when writing a new one would change nothing the directory roots.
-    /// a manifest's path is named for the set it lists, so comparing paths compares sets, and a
+    /// the newest generation, when writing a new one would change nothing the directory roots,
+    /// with its root registered again if the daemon's registration doesn't point back at it. a
+    /// manifest's path is named for the set it lists, so comparing paths compares sets, and a
     /// valid manifest's closure is whole in the store. a build's snapshots are in its set beside
     /// its outputs.
     async fn unchanged<T: StoreTransport>(
@@ -383,27 +516,70 @@ impl Generations {
         held: &Held,
         top: &StorePath,
         hold: &T::Hold,
+        valid: &BTreeSet<StorePath>,
     ) -> Result<Option<Generation>, TransportError> {
+        let Some(newest) = self.newest(dir, held, top).await else {
+            return Ok(None);
+        };
+        let root = held
+            .root
+            .as_ref()
+            .expect("an unchanged directory has a root");
+        let asked = vec![top.clone(), root.clone()];
+        let valid = held_valid(store, hold, asked, valid).await?;
+        if !(valid.contains(top) && valid.contains(root)) {
+            return Ok(None);
+        }
+        // a worktree moved or copied keeps its link, but the daemon's registration names where
+        // the link was made, so the next collection would drop it and take what it roots. a
+        // store whose registrations can't be read here is never asked to register again.
+        let link = self.root_link()?;
+        let registered = match store.local_roots() {
+            Some(local) => {
+                let link = link.clone();
+                tokio::task::spawn_blocking(move || local.registered(&link))
+                    .await
+                    .expect("reading a link doesn't panic")
+            }
+            None => true,
+        };
+        if !registered {
+            store
+                .add_roots(&[GcRoot {
+                    link,
+                    path: root.clone(),
+                }])
+                .await?;
+        }
+        Ok(Some(newest))
+    }
+
+    /// the newest generation, when its top is `top`, the directory has none to drop and `root`
+    /// names exactly the kept generations' tops: what's on disk is what a write of `top` would
+    /// leave there.
+    async fn newest(&self, dir: &StoreDir, held: &Held, top: &StorePath) -> Option<Generation> {
         let (Some((newest, before)), Some(root)) = (held.generations.split_last(), &held.root)
         else {
-            return Ok(None);
+            return None;
         };
         let (stale, kept) = self.split(before);
         // a write would drop the stale ones, which is a change.
         if newest.top.as_ref() != Some(top) || !stale.is_empty() {
-            return Ok(None);
+            return None;
         }
-        if Tree::of(dir, named(kept, top)).await.top() != root {
-            return Ok(None);
-        }
-        let valid = store.hold(hold, &[top.clone(), root.clone()]).await?;
-        Ok((valid.contains(top) && valid.contains(root)).then(|| newest.generation.clone()))
+        (Tree::of(dir, named(kept, top)).await.top() == root).then(|| newest.generation.clone())
+    }
+
+    /// the link the directory registers, as the transport makes it: absolute.
+    pub(crate) fn root_link(&self) -> Result<PathBuf, TransportError> {
+        let link = self.dir.join(ROOT);
+        std::path::absolute(&link).map_err(TransportError::io(&link))
     }
 
     /// takes the directory's lock on the blocking pool, waiting for a writer that holds it, and
     /// reads the generations under it. the lock is the file's, so it's released when that file
     /// closes, a writer that dies included.
-    async fn lock(
+    pub(crate) async fn lock(
         &self,
         dir: &StoreDir,
         on_wait: impl FnOnce() + Send + 'static,
@@ -480,7 +656,11 @@ impl Generations {
                     number,
                     link: entry.path(),
                 });
-            } else if (name.starts_with(PREFIX) || name.starts_with(ROOT)) && is_temporary(name) {
+            } else if [PREFIX, ROOT, SNAPSHOTS]
+                .iter()
+                .any(|kind| name.starts_with(kind))
+                && is_temporary(name)
+            {
                 stale.push(entry.path());
             }
         }
@@ -489,8 +669,22 @@ impl Generations {
     }
 }
 
+/// which of `asked` are valid under `hold`: what the caller found, when it held every one of
+/// them in `hold` already and found them valid, and otherwise what holding them now finds.
+async fn held_valid<T: StoreTransport>(
+    store: &T,
+    hold: &T::Hold,
+    asked: Vec<StorePath>,
+    valid: &BTreeSet<StorePath>,
+) -> Result<BTreeSet<StorePath>, TransportError> {
+    if asked.iter().all(|path| valid.contains(path)) {
+        return Ok(asked.into_iter().collect());
+    }
+    store.hold(hold, &asked).await
+}
+
 /// the manifests a root names when it keeps `kept` beside the generation whose top is `top`.
-fn named(kept: &[Linked], top: &StorePath) -> BTreeSet<StorePath> {
+pub(crate) fn named(kept: &[Linked], top: &StorePath) -> BTreeSet<StorePath> {
     kept.iter()
         .filter_map(|linked| linked.top.as_ref())
         .chain([top])
@@ -557,6 +751,33 @@ mod tests {
 
     fn keep(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).unwrap()
+    }
+
+    // a build keeps rooting a unit's snapshot until the unit publishes another or leaves the
+    // plan, so the newest generation's snapshots never outnumber the plan's units.
+    #[test]
+    fn a_snapshot_stays_rooted_until_its_unit_replaces_it_or_leaves() {
+        let path = |hash: char, name: &str| {
+            let base = format!("{}-{name}", hash.to_string().repeat(32));
+            StorePath::from_base_name(&base).unwrap()
+        };
+        let names: BTreeSet<StoreName> = ["a-session", "b-session"]
+            .map(|name| StoreName::new(name).unwrap())
+            .into();
+        let had = BTreeSet::from([
+            path('0', "a-session"),
+            path('0', "b-session"),
+            path('0', "gone-session"),
+        ]);
+        let outputs = BTreeSet::from([path('1', "a"), path('1', "b")]);
+        let published = BTreeSet::from([path('1', "b-session")]);
+        let rooted = Rooted::new(outputs.clone(), published, &had, &names);
+        assert_eq!(
+            rooted.snapshots,
+            BTreeSet::from([path('0', "a-session"), path('1', "b-session")])
+        );
+        assert_eq!(rooted.live().len(), 4);
+        assert_eq!(rooted.outputs, outputs);
     }
 
     // what the conformance checks and the earlier one-manifest root rely on: a set that fits in
@@ -801,6 +1022,7 @@ mod tests {
         let runtime = runtime();
         let (first, (waited_on_lock, second)) = runtime.block_on(async {
             let (first_hold, second_hold) = (MemoryHold::default(), MemoryHold::default());
+            let none = BTreeSet::new();
             let first = generations.write(&store, &dir, first_set.clone(), &first_hold);
             let second = async {
                 paused.entered.notified().await;
@@ -808,8 +1030,12 @@ mod tests {
                 let writing = generations.write_observed(
                     &store,
                     &dir,
-                    second_set.clone(),
+                    Rooted {
+                        outputs: second_set.clone(),
+                        snapshots: BTreeSet::new(),
+                    },
                     &second_hold,
+                    &none,
                     move || signal.notify_one(),
                 );
                 tokio::pin!(writing);

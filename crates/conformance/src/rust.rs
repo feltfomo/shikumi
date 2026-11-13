@@ -95,20 +95,16 @@ async fn workspace(root: &Path, salt: &str, toolchain: &Toolchain) -> Result<(),
     Ok(())
 }
 
-async fn plan<T: StoreTransport + Send + Sync + 'static>(
-    store: &Arc<T>,
+async fn plan(
     context: &Context<'_>,
     toolchain: &Toolchain,
     root: &Path,
-    hold: &T::Hold,
 ) -> Result<Arc<RustPlan>, HarnessError> {
     let plan = shikumi_rust::plan(
-        store,
         context.dir,
         toolchain,
         &root.join("Cargo.toml"),
         Selection::Tests,
-        hold,
         &Trace::start(),
     )
     .await
@@ -180,8 +176,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         .join(format!("rust-{}", context.salt.as_str()));
     let root = work.join("ws");
     workspace(&root, context.salt.as_str(), toolchain).await?;
-    let hold = T::Hold::default();
-    let plan = plan(&store, context, toolchain, &root, &hold).await?;
+    let plan = plan(context, toolchain, &root).await?;
     let derivations =
         rust_engine(&store, &work.join("derivations"), Choice::Derivations, None).await?;
     let built = derivations
@@ -240,7 +235,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     let added = scripted.join("src/added.rs");
     std::fs::write(&added, "pub fn added() -> u64 { 8 }\n").map_err(io(&added))?;
     drop(plan);
-    let edited = self::plan(&store, context, toolchain, &root, &hold).await?;
+    let edited = self::plan(context, toolchain, &root).await?;
     let seeded = owned
         .build(edited.clone(), &Arc::new(Trace::start()))
         .await
@@ -314,7 +309,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     // which runs again for any change to it, and has to find the new file at run time.
     let notes = scripted.join("NOTES.md");
     std::fs::write(&notes, "unread\n").map_err(io(&notes))?;
-    let unread = self::plan(&store, context, toolchain, &root, &hold).await?;
+    let unread = self::plan(context, toolchain, &root).await?;
     let again = owned
         .build(unread.clone(), &Arc::new(Trace::start()))
         .await
@@ -336,7 +331,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         format!("{text}\npub fn declared_edit() -> u64 {{ 9 }}\n"),
     )
     .map_err(io(&lib))?;
-    let declared = self::plan(&store, context, toolchain, &root, &hold).await?;
+    let declared = self::plan(context, toolchain, &root).await?;
     let rerun = owned
         .build(declared.clone(), &Arc::new(Trace::start()))
         .await

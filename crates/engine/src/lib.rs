@@ -15,6 +15,7 @@
 mod closure;
 mod confirm;
 mod derive;
+mod inputs;
 mod jobserver;
 mod owned;
 mod plan;
@@ -30,7 +31,8 @@ use std::sync::Arc;
 
 use shikumi_action::ActionError;
 use shikumi_derivation::{SelfReference, StoreDir, StorePath};
-use shikumi_outputs::ReaddressError;
+pub use shikumi_outputs::Guard;
+use shikumi_outputs::{Generation, Generations, ReaddressError};
 pub use shikumi_sandbox::WatchLimit;
 use shikumi_sandbox::{Availability, Cause, Sandbox, SandboxError};
 use shikumi_state::{Database, StateError};
@@ -39,7 +41,7 @@ use shikumi_trace::{Outcome, Trace};
 use shikumi_transport::{ClientOptions, StoreTransport, TransportError};
 use tokio::sync::Semaphore;
 
-pub use plan::{Pair, Plan, Unit, Warm};
+pub use plan::{Input, Pair, Plan, Unit, Warm};
 pub use shikumi_state::Confirmation;
 pub use workdir::layout;
 
@@ -201,6 +203,26 @@ pub struct Produced {
     pub sent: u64,
 }
 
+/// where a build roots its outputs: a worktree's generations, which the build's next one goes
+/// into unless the newest already roots the same set, and whether the plan came from a cache, so
+/// nothing it was made from changed since it was kept, which the no-op guards rest on.
+#[derive(Debug, Clone)]
+pub struct Rooting {
+    pub generations: Generations,
+    pub cached: bool,
+}
+
+/// how a build learned what it could reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// from the guards alone: every unit was found, and its outputs are rooted as they'd be, so
+    /// the store wasn't asked anything.
+    Guards,
+    /// from the store, in one query: a build that roots nothing, or one whose rooting this guard
+    /// failed for.
+    Store(Option<Guard>),
+}
+
 /// a finished build: each unit's output, in plan order, the warm state's store snapshots it
 /// published, and the hold, the transport's own, that keeps all of them valid until the caller
 /// drops it, once it has rooted them.
@@ -208,6 +230,12 @@ pub struct Produced {
 pub struct Built<H> {
     pub units: Vec<Produced>,
     pub snapshots: BTreeSet<StorePath>,
+    /// how the build learned what it could reuse.
+    pub asked: Asked,
+    /// the NAR bytes of the plan's inputs it sent to the store.
+    pub source_bytes: u64,
+    /// the generation that roots the outputs, for a build given a [`Rooting`].
+    pub generation: Option<Generation>,
     /// what the build's runs were seeded from.
     pub seeds: Seeds,
     /// how many work products the runs' finished sessions kept from their seeds rather than made
@@ -362,7 +390,20 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
         plan: Arc<P>,
         trace: &Arc<Trace>,
     ) -> Result<Built<T::Hold>, EngineError> {
-        schedule::build(&self.core, plan, trace).await
+        schedule::build(&self.core, plan, trace, None).await
+    }
+
+    /// [`Engine::build`], rooting what it built in `rooting`'s generations before the hold is
+    /// handed back. when every guard holds, nothing is asked of the store and no connection is
+    /// opened; otherwise the store is opened and asked once about the inputs, what the walk
+    /// found and what the generations name.
+    pub async fn build_rooted<P: Plan>(
+        &self,
+        plan: Arc<P>,
+        trace: &Arc<Trace>,
+        rooting: &Rooting,
+    ) -> Result<Built<T::Hold>, EngineError> {
+        schedule::build(&self.core, plan, trace, Some(rooting)).await
     }
 
     /// confirms an asserted output by building `action`, the action that asserted it, as a
