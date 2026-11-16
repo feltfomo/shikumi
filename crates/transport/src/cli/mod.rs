@@ -130,6 +130,10 @@ impl StoreTransport for CliStore {
         true
     }
 
+    async fn options(&self) -> Result<crate::ClientOptions, TransportError> {
+        crate::ClientOptions::read().await
+    }
+
     // every command is a process of its own, so there's nothing to open ahead of one.
     async fn open(&self) -> Result<(), TransportError> {
         Ok(())

@@ -1,8 +1,9 @@
 //! the committer: the one thread that runs this process's writes. each write a caller asks for
 //! joins a bounded queue, and the committer takes everything waiting there into one transaction,
 //! each write under a savepoint of its own, then answers every caller once that transaction has
-//! committed. why writes are grouped, what a failure takes with it and how long the thread lives
-//! are in docs/explanation/architecture.md, under Caches and roots.
+//! committed, and, when what it kept is a kind whose loss isn't a miss, once the WAL holding it is
+//! on the disk. why writes are grouped, what a failure takes with it, what a lost commit costs and
+//! how long the thread lives are in docs/explanation/architecture.md, under Caches and roots.
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::StateError;
 use crate::database::{Read, Write, failure};
+use crate::durability::Durability;
 
 /// writes waiting for the committer before a caller has to wait to queue its own. a build's
 /// writes are a few hundred bytes of closure each, so this bounds memory, not throughput.
@@ -92,6 +94,8 @@ fn shared(failure: &StateError, path: &Path) -> StateError {
 pub(crate) struct Probe {
     pub(crate) commits: std::sync::atomic::AtomicUsize,
     pub(crate) waiting: std::sync::atomic::AtomicUsize,
+    /// each commit's durability, in commit order.
+    pub(crate) durabilities: std::sync::Mutex<Vec<Durability>>,
 }
 
 pub(crate) struct Committer {
@@ -243,6 +247,7 @@ fn commit(
     #[cfg(test)] probe: &Probe,
 ) {
     let mut group: Vec<Box<dyn Job>> = Vec::with_capacity(GROUP);
+    let mut wal = Wal::new(path);
     while let Some(first) = waiting.blocking_recv() {
         group.push(first);
         while group.len() < GROUP {
@@ -258,6 +263,10 @@ fn commit(
             #[cfg(test)]
             probe,
         )
+        .and_then(|durability| match durability {
+            Durability::Synchronous => wal.sync(),
+            Durability::Lossy => Ok(()),
+        })
         .err();
         for job in group.drain(..) {
             job.answer(failed.as_ref(), path);
@@ -265,12 +274,15 @@ fn commit(
     }
 }
 
+/// runs a group in one transaction and commits it, returning the strictest durability of the
+/// writes it kept.
 fn run_group(
     connection: &mut Connection,
     path: &Path,
     group: &mut [Box<dyn Job>],
     #[cfg(test)] probe: &Probe,
-) -> Result<(), StateError> {
+) -> Result<Durability, StateError> {
+    let mut durability = Durability::Lossy;
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failure(path, "start a write"))
@@ -283,10 +295,14 @@ fn run_group(
         probe
             .waiting
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        let kept = job.run(&Write::new(Read {
+        let write = Write::new(Read {
             connection: &transaction,
             path,
-        }));
+        });
+        let kept = job.run(&write);
+        if kept {
+            durability = durability.max(write.durability());
+        }
         let end = if kept {
             "RELEASE queued"
         } else {
@@ -301,8 +317,48 @@ fn run_group(
         .map_err(failure(path, "commit a write"))
         .map_err(|error| crate::database::waited(error, path))?;
     #[cfg(test)]
-    probe
-        .commits
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    Ok(())
+    {
+        probe
+            .commits
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        probe
+            .durabilities
+            .lock()
+            .expect("no panic holds the probe")
+            .push(durability);
+    }
+    Ok(durability)
+}
+
+/// the database's WAL, which a durable commit syncs before its writers hear it committed: the
+/// commit's frames, and every earlier commit's, are then on the disk. it's opened on the first
+/// sync, since the file exists once a write has committed, and kept for the committer's life.
+struct Wal {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl Wal {
+    fn new(database: &Path) -> Self {
+        let mut path = database.as_os_str().to_owned();
+        path.push("-wal");
+        Self {
+            path: PathBuf::from(path),
+            file: None,
+        }
+    }
+
+    fn sync(&mut self) -> Result<(), StateError> {
+        let io = |source| StateError::Io {
+            path: self.path.clone(),
+            source,
+        };
+        let file = match &self.file {
+            Some(file) => file,
+            None => self
+                .file
+                .insert(std::fs::File::open(&self.path).map_err(io)?),
+        };
+        file.sync_data().map_err(io)
+    }
 }

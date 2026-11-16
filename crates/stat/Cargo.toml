@@ -9,16 +9,17 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+libc.workspace = true
 rayon.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["time"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shikumi-contract.workspace = true
 shikumi-derivation.workspace = true
+shikumi-parallel.workspace = true
 
 [dev-dependencies]
-libc.workspace = true
 shikumi-testing.workspace = true
 tempfile.workspace = true
 

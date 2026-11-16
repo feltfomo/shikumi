@@ -1,8 +1,8 @@
 //! what the Rust builder program and the backend that writes its command lines share: the
 //! builder's command line, the line it writes when a fused pair's metadata is ready, the
 //! directives a build script's run records, the token its recorded output uses for its own path,
-//! what a unit read of its package's source, the canonical rlib, and the warm directory an
-//! incremental compile leaves.
+//! what a unit read of its package's source, the canonical rlib, the warm directory an incremental
+//! compile leaves, and a library's reach node.
 //!
 //! the builder is an input of every Rust unit's action, so its bytes are part of every unit's
 //! identity: it depends on nothing of Shikumi's but this file, and changes only when what it does
@@ -10,17 +10,21 @@
 
 mod command;
 mod directive;
+mod node;
 mod reads;
 mod rlib;
 mod session;
 
 pub use command::{Command, Compile, Kind, RunBuildScript, SEPARATOR, SOURCE, Stage};
 pub use directive::{Directive, DirectiveError, LinkTarget, Parsed, parse, read, render};
+pub use node::Node;
 pub use reads::{
     SOURCE_READS, normalize, read_source_reads, relative, relative_within, source_reads,
 };
 pub use rlib::{RlibError, canonicalize, canonicalize_file};
-pub use session::{READS, env_reads, keep_newest, unsuited};
+pub use session::{
+    READS, SESSION_IN_OUTPUT, env_reads, place_output, record_env_reads, session_dir, unsuited,
+};
 
 /// when set, the builder stands in for the rustc it names: it runs that rustc with the same
 /// arguments and without RUSTC_BOOTSTRAP. a planning cargo that needs RUSTC_BOOTSTRAP for its own
@@ -30,6 +34,35 @@ pub const AS_RUSTC: &str = "SHIKUMI_RUST_BUILDER_RUSTC";
 
 /// the whole line the builder writes, on its own, once a full compile's `.rmeta` is in its output.
 pub const RELEASED: &str = "shikumi-rust-builder: metadata released";
+
+/// what starts the line the builder writes once rustc has exited, followed by rustc's start and
+/// exit as two decimal readings of the monotonic clock in nanoseconds, separated by spaces: the
+/// clock every process on the machine shares, which the engine's trace reads too.
+pub const TOOL_RAN: &str = "shikumi-rust-builder: rustc ran";
+
+/// the monotonic clock's reading in nanoseconds, as [`TOOL_RAN`] carries it.
+pub fn monotonic_ns() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one timespec into the pointer, which points at a live local,
+    // and CLOCK_MONOTONIC exists on every platform the builder runs on.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    debug_assert_eq!(status, 0, "CLOCK_MONOTONIC is always readable");
+    u64::try_from(now.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap_or(0)
+}
+
+/// rustc's start and exit from a line the builder wrote, if `line` is a [`TOOL_RAN`] line, as the
+/// builder writes it after rustc exits.
+pub fn tool_ran(line: &str) -> Option<(u64, u64)> {
+    let mut readings = line.strip_prefix(TOOL_RAN)?.split_ascii_whitespace();
+    let (start, end) = (
+        readings.next()?.parse().ok()?,
+        readings.next()?.parse().ok()?,
+    );
+    readings.next().is_none().then_some((start, end))
+}
 
 /// stands for a build script run's own output path in what it records. the path is the
 /// derivation's output path, which re-addressing replaces with the content-addressed one, and an
@@ -136,5 +169,25 @@ mod tests {
             last_string(r#"{"emit":"metadata"}"#, "emit").as_deref(),
             Some("metadata")
         );
+    }
+
+    // the line the builder writes once rustc exits reads back as its two readings, and nothing
+    // else reads as one: another line, a line cut short, or one with more after it.
+    #[test]
+    fn rustc_s_run_reads_back_from_its_line_and_from_nothing_else() {
+        let (start, end) = (monotonic_ns(), monotonic_ns());
+        assert_eq!(
+            tool_ran(&format!("{TOOL_RAN} {start} {end}")),
+            Some((start, end))
+        );
+        for line in [
+            RELEASED.to_owned(),
+            format!("{TOOL_RAN} {start}"),
+            format!("{TOOL_RAN} {start} {end} 7"),
+            format!("{TOOL_RAN} start end"),
+            "warning: unused".to_owned(),
+        ] {
+            assert_eq!(tool_ran(&line), None, "{line:?} read as rustc's run");
+        }
     }
 }

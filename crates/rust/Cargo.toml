@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 clap.workspace = true
+libc.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -24,14 +25,14 @@ shikumi-stat.workspace = true
 shikumi-state.workspace = true
 shikumi-trace.workspace = true
 shikumi-transport.workspace = true
-tokio = { workspace = true, features = ["process", "rt"] }
+shikumi-tree.workspace = true
+tokio = { workspace = true, features = ["process", "rt", "time"] }
 toml.workspace = true
 
 [dev-dependencies]
-libc.workspace = true
+shikumi-sandbox.workspace = true
 shikumi-testing.workspace = true
 shikumi-transport = { workspace = true, features = ["memory"] }
-shikumi-tree.workspace = true
 tempfile.workspace = true
 
 [lints]

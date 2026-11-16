@@ -57,6 +57,8 @@ setup! {
     PrivateMounts => "making its mounts private",
     /// mounting the private root.
     Root => "mounting its root",
+    /// mounting the slot's view, a tmpfs of its own, and handing Shikumi a descriptor of it.
+    View => "mounting its view in memory",
     Directory => "making a directory in its root",
     File => "writing a file in its root",
     Bind => "binding an input into its root",

@@ -1,10 +1,13 @@
 //! a plan's inputs into the store: the ones a build's hold found missing are added or built
-//! before any unit runs, so every unit finds what it reads valid and held.
+//! before any unit runs, so every unit finds what it reads valid and held, apart from an added
+//! input the owned sandbox shows its units from a tree on disk, which the adder adds once
+//! something kept refers to it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 
 use shikumi_derivation::{StoreDerivation, StorePath};
-use shikumi_trace::{Step, Trace, monotonic_ns};
+use shikumi_trace::{Chain, Step, Trace};
 use shikumi_transport::{BuildTarget, SourceNar, StoreTransport};
 
 use crate::{EngineError, Input};
@@ -21,13 +24,52 @@ pub(crate) fn held(inputs: &[Input]) -> impl Iterator<Item = &StorePath> {
         .flatten()
 }
 
-/// adds every input the store lacks, by `valid`, what the build's hold found, and builds every
-/// fetch whose output it lacks. returns the NAR bytes the adds sent.
+/// the added inputs a build in the owned sandbox, `owned`, shows its units from their trees on
+/// disk rather than the store, by path: none for a build of derivations.
+pub(crate) fn on_disk(inputs: &[Input], owned: bool) -> HashMap<StorePath, PathBuf> {
+    inputs
+        .iter()
+        .filter_map(|input| match input {
+            Input::Added {
+                address,
+                tree: Some(tree),
+                ..
+            } if owned => Some((address.path().clone(), tree.path().to_owned())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// the paths [`place`] adds or builds for `inputs`, by `valid`, what the build's hold found: each
+/// added path the store lacks, and each fetched derivation's output it lacks, apart from those
+/// in `on_disk`.
+pub(crate) fn placing(
+    inputs: &[Input],
+    valid: &BTreeSet<StorePath>,
+    on_disk: &HashMap<StorePath, PathBuf>,
+) -> BTreeSet<StorePath> {
+    inputs
+        .iter()
+        .map(|input| match input {
+            Input::Added { address, .. } => address.path(),
+            Input::Fetched(drv) => output(drv),
+        })
+        .filter(|path| !valid.contains(*path) && !on_disk.contains_key(*path))
+        .cloned()
+        .collect()
+}
+
+/// adds every input the store lacks, by `valid`, what the build's hold found, apart from those
+/// in `on_disk`, and builds every fetch whose output it lacks, the two side by side, since
+/// neither reads the other. `chain` is what released the hold's answer, and once both are done,
+/// it's what releases a unit that reads them. returns the NAR bytes the adds sent.
 pub(crate) async fn place<T: StoreTransport>(
     store: &T,
     inputs: &[Input],
     valid: &BTreeSet<StorePath>,
+    on_disk: &HashMap<StorePath, PathBuf>,
     trace: &Trace,
+    chain: &mut Chain,
 ) -> Result<u64, EngineError> {
     let mut adds = Vec::new();
     let mut sent = 0;
@@ -38,8 +80,9 @@ pub(crate) async fn place<T: StoreTransport>(
                 address,
                 nar_size,
                 nar,
+                ..
             } => {
-                if !valid.contains(address.path()) {
+                if !valid.contains(address.path()) && !on_disk.contains_key(address.path()) {
                     sent += nar_size;
                     adds.push(SourceNar {
                         address: address.clone(),
@@ -55,27 +98,42 @@ pub(crate) async fn place<T: StoreTransport>(
             }
         }
     }
-    if !adds.is_empty() {
-        let from = monotonic_ns();
-        store.add_sources(adds).await?;
-        trace.record(Step::SourceAdd, None, from, monotonic_ns());
-    }
-    if !missing.is_empty() {
-        trace
-            .time_async(Step::DrvWrite, None, store.add_derivations(&missing))
-            .await?;
-        let targets: Vec<BuildTarget> = missing
-            .iter()
-            .map(|drv| BuildTarget {
-                derivation: drv.path().clone(),
-                outputs: BTreeSet::from([shikumi_action::output().clone()]),
-            })
-            .collect();
-        // downloads, which use no cores; the daemon's `max-jobs` paces them.
-        trace
-            .time_async(Step::Build, None, store.build(&targets, None))
-            .await?;
-    }
+    let (mut added, mut fetched) = (chain.clone(), chain.clone());
+    let adding = async {
+        if !adds.is_empty() {
+            trace
+                .time_step(&mut added, Step::SourceAdd, None, store.add_sources(adds))
+                .await?;
+        }
+        Ok::<_, EngineError>(())
+    };
+    let fetching = async {
+        if !missing.is_empty() {
+            trace
+                .time_step(
+                    &mut fetched,
+                    Step::DrvWrite,
+                    None,
+                    store.add_derivations(&missing),
+                )
+                .await?;
+            let targets: Vec<BuildTarget> = missing
+                .iter()
+                .map(|drv| BuildTarget {
+                    derivation: drv.path().clone(),
+                    outputs: BTreeSet::from([shikumi_action::output().clone()]),
+                })
+                .collect();
+            // downloads, which use no cores; the daemon's `max-jobs` paces them.
+            trace
+                .time_step(&mut fetched, Step::Build, None, store.build(&targets, None))
+                .await?;
+        }
+        Ok::<_, EngineError>(())
+    };
+    tokio::try_join!(adding, fetching)?;
+    *chain = added;
+    chain.join(&fetched);
     Ok(sent)
 }
 

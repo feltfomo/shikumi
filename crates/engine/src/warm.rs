@@ -4,38 +4,36 @@
 //! Rust below the crate.
 //!
 //! a worktree's sessions sit in its sessions directory, one per key, each a `session` directory
-//! and the `digest` recorded when it was kept, under a lock file of the key's own. a run's
-//! directory is made beside them, under `.runs`, so taking and keeping a session are renames on one
-//! filesystem. the digest is what makes a session that changed since it was kept a miss: rustc
-//! 1.99.0 loads whatever session directory it's given without checking its contents
-//! (`rustc_incremental/src/persist/load.rs` checks only the compiler and its options).
+//! and the stats recorded when it was kept, under a lock file of the key's own. a run's directory
+//! is made beside them, under `.runs`, so taking and keeping a session are renames on one
+//! filesystem. the stats are what make a session written after it was kept a miss: rustc 1.99.0
+//! loads whatever session directory it's given without checking its contents
+//! (`rustc_incremental/src/persist/load.rs` checks only the compiler and its options). they're
+//! shikumi-stat's stat cache, by its rule for a file changed in the tick it was recorded in; what
+//! they catch, and what they don't, is in docs/explanation/architecture.md, under Integrity.
 //!
 //! every run claims its directory with a lock held for as long as it runs, `<run>.lock` beside it,
 //! which also covers its streamed NAR and the slot it retires. the kernel drops the lock when its
 //! holder ends, killed or not, so whatever finds a run's lock free knows its owner is gone,
 //! whichever pid namespace either is in, and a pid used again changes nothing.
 //!
-//! a run that took the worktree's session holds a copy of it made of hard links, `held`, with the
-//! key in a file beside it, until the run finishes: the program writes new files and unlinks old
-//! ones rather than writing any in place, so the linked copy keeps the seed's bytes. however the
-//! run ends short of finishing, by its own failure, a sibling's, a dropped build or a killed
-//! process, the held copy goes back to the worktree, through [`give_back`]: at once, at the end of
-//! the build, or at the next build's sweep. warm state is a cache, so nothing here fails a build:
-//! what goes wrong is a warning, and the unit runs without what it would have been seeded with.
+//! a run that took the worktree's session keeps what giving it back needs in one file in its
+//! directory, [`SEED`], until the run finishes. why the session it took is still whole however the
+//! run ends, and how it goes back to the worktree, are in docs/explanation/architecture.md, under
+//! Rust below the crate.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use shikumi_derivation::{References, Sha256, StoreName, StorePath};
-use shikumi_parallel::rayon::prelude::*;
-use shikumi_state::{Shareable, Snapshot};
-use shikumi_trace::{Step, Trace, UnitName, monotonic_ns};
+use shikumi_state::{Database, Shareable, Snapshot};
+use shikumi_trace::{Chain, Step, Trace, UnitName, monotonic_ns};
 use shikumi_transport::{SourceNar, StoreTransport};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
@@ -45,25 +43,27 @@ use crate::{Core, EngineError, blocking};
 
 /// in a kept session's directory, the session itself.
 const SESSION: &str = "session";
-/// in a kept session's directory, the hex digest of `session`, recorded when it was kept.
-const DIGEST: &str = "digest";
-/// in a run's directory, the seed it took, linked, to give back if the run doesn't finish.
-const HELD: &str = "held";
-/// in a run's directory, the hex key of the slot its seed came from, so whatever finds the
-/// directory later knows where to give it back.
-const KEY: &str = "key";
+/// in a kept session's directory, the stats of `session`'s files, recorded when it was kept.
+const STATS: &str = "stats.json";
+/// in a run's directory, a [`SeedRecord`]: what giving its seed back needs that the run can change,
+/// written once as the seed is taken, so taking it costs one file.
+const SEED: &str = "seed";
 /// in a sessions directory, where runs' directories are made, out of the way of the keys.
 const RUNS: &str = ".runs";
 /// beside a run's directory, its lock, held for the run's life, and the name a new one is locked
 /// under before it's renamed into place, so no sweep ever sees an unlocked claim.
 const OWNER: &str = "lock";
 const CLAIM: &str = "claim";
-/// beside a run's directory, its session's NAR while it's streamed to the store, and the slot it
-/// replaced while that's removed: both the run's, under its lock.
+/// beside a run's directory, its session's NAR while it's streamed to the store, the run's under
+/// its lock.
 const NAR: &str = "nar";
-const RETIRED: &str = "retired";
+/// beside a run's directory while its session is lent to its output, where the session is, so
+/// whatever finds the run ended takes the session back from there before giving it back.
+const LENT: &str = "lent";
 /// beside a key's slot, the file whose lock covers taking, keeping and removing it.
 const LOCK: &str = ".lock";
+/// in a sessions directory, what the clock that times a kept session's stats is read through.
+const CLOCK: &str = ".clock";
 /// how long a slot nothing took, copied or kept stays: long enough for every selection and
 /// configuration a worktree switches between, short enough that a toolchain or flag change's
 /// orphans go.
@@ -94,6 +94,8 @@ pub(crate) struct WarmStore {
     /// publishes in flight at once: each streams a session through a file, so this bounds the
     /// disk and the threads publishing takes, not memory.
     publishing: Semaphore,
+    /// the clock every session the build keeps is timed by, opened by the first keep.
+    clock: std::sync::OnceLock<Option<Arc<shikumi_stat::Clock>>>,
 }
 
 /// what a run's warm directory was seeded from.
@@ -236,6 +238,9 @@ pub(crate) struct WarmDir {
     run: Option<PathBuf>,
     owner: Option<Owner>,
     pub(crate) seed: Seed,
+    /// the files the worktree's session it took held, which the work products rustc keeps from it
+    /// share.
+    seeded: Seeded,
     pub(crate) warm: Warm,
     leftovers: Arc<Leftovers>,
 }
@@ -247,9 +252,69 @@ impl WarmDir {
             .expect("a warm directory is set until it's kept or given back")
     }
 
-    /// the directory the program sees.
+    /// the session, where it is between runs.
     pub(crate) fn session(&self) -> PathBuf {
         self.run().join(SESSION)
+    }
+
+    /// what a run needs to lend its session to its output and take it back.
+    pub(crate) fn loan(&self) -> Loan {
+        Loan {
+            run: self.run().to_owned(),
+            in_output: self.warm.in_output.clone(),
+        }
+    }
+}
+
+/// a run's session's way into its output and back, apart from the run's claim on it, so it can be
+/// moved to the thread that renames it.
+#[derive(Debug, Clone)]
+pub(crate) struct Loan {
+    run: PathBuf,
+    in_output: PathBuf,
+}
+
+impl Loan {
+    /// lends the session to a run whose output is the directory `output` on disk: renamed to
+    /// the plan's name inside it, with a pointer beside the run's directory saying where it went,
+    /// written first, so a run killed while it's lent is found again. a session that can't be
+    /// renamed there fails the run rather than running it without its session, whose old reads
+    /// would then be kept as this run's.
+    pub(crate) fn lend(&self, output: &Path) -> io::Result<()> {
+        let lent = output.join(&self.in_output);
+        fs::write(beside(&self.run, LENT), lent.as_os_str().as_encoded_bytes())?;
+        let renamed = fs::rename(self.run.join(SESSION), &lent);
+        if renamed.is_err() {
+            let _ = fs::remove_file(beside(&self.run, LENT));
+        }
+        renamed
+    }
+
+    /// takes the session back from the output `output` once its run has ended, before anything
+    /// reads the output. a program that removed it leaves nothing to take back, and nothing of it
+    /// in the output; any other failure leaves the session's name in the output, which is then no
+    /// output anything may read, so the error is the run's. the pointer stays: other units'
+    /// compilers may still run, and it goes with the run once the build's quiet comes, through
+    /// [`come_home`], which finds the session already home.
+    pub(crate) fn take_back(&self, output: &Path) -> io::Result<()> {
+        let lent = output.join(&self.in_output);
+        match fs::rename(&lent, self.run.join(SESSION)) {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && fs::symlink_metadata(&lent).is_err() =>
+            {
+                Ok(())
+            }
+            taken => taken.map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "taking its session back from {}, which the output then holds: {error}",
+                        lent.display()
+                    ),
+                )
+            }),
+        }
     }
 }
 
@@ -275,6 +340,37 @@ impl Drop for WarmDir {
     }
 }
 
+/// a taken session's files, by name and by inode. rustc keeps a work product it reuses by hard-
+/// linking the old session's file into its new session under a name of the new session's, and
+/// leaves the old session beside it (rustc 1.99.0 `rustc_incremental/src/persist/fs.rs`, its
+/// header and `all_except_most_recent`), so a work product kept from the seed is one of the seed's
+/// inodes under a name the seed didn't have; the old session's own files, under the seed's names,
+/// aren't.
+#[derive(Debug, Default)]
+pub(crate) struct Seeded {
+    inodes: HashSet<u64>,
+    names: HashSet<String>,
+}
+
+impl Seeded {
+    fn of(files: &[(String, shikumi_stat::Stat)]) -> Self {
+        Self {
+            inodes: files.iter().map(|(_, stat)| stat.inode()).collect(),
+            names: files.iter().map(|(name, _)| name.clone()).collect(),
+        }
+    }
+
+    /// whether the file `name`, with `stat`, is a work product kept from the seed.
+    fn kept(&self, name: &str, stat: &shikumi_stat::Stat) -> bool {
+        self.inodes.contains(&stat.inode()) && !self.names.contains(name)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.inodes.is_empty()
+    }
+}
+
 /// a run's claim on its directory: the lock beside it, held until the run's done with everything
 /// it owns.
 #[derive(Debug)]
@@ -291,30 +387,40 @@ fn beside(run: &Path, extension: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// runs `make`, which makes something in `dir`, and makes `dir` and tries again only if `dir` is
+/// what it lacked. the engine makes its directories before any unit starts
+/// ([`WarmStore::make_dirs`]), so a unit's start makes none beside another's running compiler
+/// unless something removed one since.
+fn in_dir<T>(dir: &Path, make: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    match make() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !dir.is_dir() => {
+            fs::create_dir_all(dir)?;
+            make()
+        }
+        made => made,
+    }
+}
+
 /// claims `run` before anything of it exists: its lock is made and locked under another name and
 /// renamed into place, so a sweep that finds the lock finds it held.
 fn claim(run: &Path) -> io::Result<Owner> {
-    fs::create_dir_all(
-        run.parent()
-            .expect("a run directory is in the runs directory"),
-    )?;
+    let runs = run
+        .parent()
+        .expect("a run directory is in the runs directory");
     let (claiming, lock) = (beside(run, CLAIM), beside(run, OWNER));
-    let file = File::options()
-        .create_new(true)
-        .write(true)
-        .open(&claiming)?;
+    let file = in_dir(runs, || {
+        File::options().create_new(true).write(true).open(&claiming)
+    })?;
     file.lock()?;
     fs::rename(&claiming, &lock)?;
     Ok(Owner { lock, _file: file })
 }
 
-/// what a run that's done leaves: its directory given back, its NAR and retired slot removed,
-/// and then its lock, while still held, so nothing finds the run unowned with work left.
+/// what a run that's done leaves: its directory given back, its NAR removed, and then its lock,
+/// while still held, so nothing finds the run unowned with work left.
 fn finish_run(sessions: Option<&Path>, run: &Path, owner: Owner) -> io::Result<()> {
     give_back(sessions, run)?;
-    for leftover in [beside(run, NAR), beside(run, RETIRED)] {
-        shikumi_tree::remove_tree(&leftover)?;
-    }
+    shikumi_tree::remove_tree(&beside(run, NAR))?;
     fs::remove_file(&owner.lock)?;
     drop(owner);
     Ok(())
@@ -332,6 +438,13 @@ pub(crate) struct Context<'a, P, H> {
     pub(crate) warnings: &'a Mutex<Vec<String>>,
     pub(crate) leftovers: &'a Arc<Leftovers>,
     pub(crate) counts: &'a Counts,
+    /// where the build hands its worktree's owner what it doesn't add itself, a snapshot among
+    /// them, if it hands any over.
+    pub(crate) handing: Option<&'a crate::ingest::Handing>,
+    /// the generations of the worktree the build roots in, whose pending snapshots it seeds from
+    /// once they're added.
+    pub(crate) pending: Option<&'a shikumi_outputs::Generations>,
+    pub(crate) database: &'a Database,
 }
 
 impl<P, H> Context<'_, P, H> {
@@ -340,6 +453,71 @@ impl<P, H> Context<'_, P, H> {
             .lock()
             .expect("no panic holds the build's warnings")
             .push(format!("{}: {warning}", self.unit));
+    }
+}
+
+/// what giving a taken seed back needs that its run can change, kept in its run's [`SEED`] file.
+#[derive(Debug, PartialEq, Eq)]
+struct SeedRecord {
+    /// the hex key of the slot the seed came from, so whatever finds the run later knows where to
+    /// give it back.
+    key: String,
+    /// the seed's finished rustc sessions, each by its path in the session. rustc 1.99.0 never
+    /// changes the session it's given while it compiles: it hard-links the last finished
+    /// session's files into a working session of its own and lets the old one go only once it has
+    /// finished that one (`rustc_incremental/src/persist/fs.rs`, its header and `copy_files`). so
+    /// these are what the run leaves unless rustc finished a session of its own.
+    sessions: Vec<String>,
+    /// the seed's reads file, which the Rust builder removes as its run starts: where it goes in
+    /// the session, and its text.
+    reads: Option<(String, String)>,
+}
+
+impl SeedRecord {
+    /// the key, the count of sessions and each on a line of its own, then, for a seed with a reads
+    /// file, its place on a line and its text to the end. a key is hex and a session's path is
+    /// rustc's, so neither holds a newline, and the reads file's place is the backend's own name.
+    fn write(&self, run: &Path) -> io::Result<()> {
+        let mut text = format!("{}\n{}\n", self.key, self.sessions.len());
+        for session in &self.sessions {
+            text.push_str(session);
+            text.push('\n');
+        }
+        if let Some((at, reads)) = &self.reads {
+            text.push_str(at);
+            text.push('\n');
+            text.push_str(reads);
+        }
+        fs::write(run.join(SEED), text)
+    }
+
+    /// the record in `run`, if the run took a seed and wrote one.
+    fn read(run: &Path) -> io::Result<Option<Self>> {
+        let Some(text) = read_if_there(&run.join(SEED))? else {
+            return Ok(None);
+        };
+        let torn = || io::Error::new(io::ErrorKind::InvalidData, "a seed record cut short");
+        let mut rest = text.as_str();
+        let mut line = || -> io::Result<&str> {
+            let (line, after) = rest.split_once('\n').ok_or_else(torn)?;
+            rest = after;
+            Ok(line)
+        };
+        let key = line()?.to_owned();
+        let count: usize = line()?.parse().map_err(|_| torn())?;
+        let sessions = (0..count)
+            .map(|_| line().map(str::to_owned))
+            .collect::<io::Result<Vec<_>>>()?;
+        let reads = match rest.split_once('\n') {
+            Some((at, reads)) => Some((at.to_owned(), reads.to_owned())),
+            None if rest.is_empty() => None,
+            None => return Err(torn()),
+        };
+        Ok(Some(Self {
+            key,
+            sessions,
+            reads,
+        }))
     }
 }
 
@@ -352,23 +530,63 @@ fn read_if_there(file: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// gives a run directory's held seed back to the slot it came from, unless a session was kept for
-/// the key since, and removes the directory. one with no held seed, such as a run that started
-/// empty, is only removed.
+/// gives a run directory's session back to the slot it came from, unless a session was kept for
+/// the key since, and sets aside whatever's left, or removes it where there's no sessions
+/// directory. one that took no worktree's session, such as a run that started empty, only goes. the seed's finished sessions are as rustc found them
+/// unless it finished one of its own (rustc 1.99.0 `rustc_incremental/src/persist/fs.rs`, its
+/// header and `copy_files`), so a session whose finished sessions are the seed's gets the seed's
+/// reads file back, which the builder removed; one where rustc finished another isn't the seed any
+/// more, and its reads aren't known, so it goes. the session's stats are recorded as it's
+/// given back, so one written after that is a miss.
 fn give_back(sessions: Option<&Path>, run: &Path) -> io::Result<()> {
-    let held = run.join(HELD);
+    // a run that ended while its session was lent to its output left it there: it comes home
+    // first, so the rules below see it as rustc left it.
+    if let Some(lent) = read_if_there(&beside(run, LENT))? {
+        come_home(run, Path::new(&lent))?;
+    }
+    // a record a crash cut short can't say where the seed goes, so its run only goes.
+    let taken = match SeedRecord::read(run) {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
+        read => read?,
+    };
     if let Some(sessions) = sessions
-        && held.is_dir()
-        && let Some(key) = read_if_there(&run.join(KEY))?
+        && let Some(taken) = taken
+        && taken.sessions == finished(&run.join(SESSION))?
     {
-        let key = key.trim();
-        let lock = lock(sessions, key)?;
-        if !sessions.join(key).exists() {
-            fs::rename(&held, sessions.join(key))?;
+        let key = taken.key;
+        if let Some((at, text)) = taken.reads {
+            let reads = run.join(SESSION).join(at);
+            if !reads.exists() {
+                fs::write(reads, text)?;
+            }
+        }
+        fs::remove_file(run.join(SEED))?;
+        record(run, &clock_in(sessions)?)?;
+        let lock = lock(sessions, &key)?;
+        if !sessions.join(&key).exists() {
+            fs::rename(run, sessions.join(&key))?;
         }
         drop(lock);
     }
-    shikumi_tree::remove_tree(run)
+    match sessions {
+        Some(sessions) => crate::aside::set_aside(sessions, run).map(drop),
+        None => shikumi_tree::remove_tree(run),
+    }
+}
+
+/// brings a run's session home from `lent`, where its pointer said it was lent, and removes the
+/// pointer. a run that ended took its session home itself ([`Loan::take_back`]) and left the
+/// pointer for this, and a dropped build's run may still be taking it home at the same time:
+/// either way the rename finds the session gone, which isn't a failure, since it's home.
+fn come_home(run: &Path, lent: &Path) -> io::Result<()> {
+    match fs::rename(lent, run.join(SESSION)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        renamed => renamed?,
+    }
+    match fs::remove_file(beside(run, LENT)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
 }
 
 impl WarmStore {
@@ -378,16 +596,43 @@ impl WarmStore {
             sessions,
             scratch,
             publishing: Semaphore::new(slots),
+            clock: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// the build's clock in the sessions directory `sessions`, opened once; none where it can't
+    /// be, which leaves each keep to open its own.
+    fn clock(&self, sessions: &Path) -> Option<Arc<shikumi_stat::Clock>> {
+        self.clock
+            .get_or_init(|| clock_in(sessions).ok().map(Arc::new))
+            .clone()
+    }
+
+    /// gives back what runs that have ended left, a session lent to an output among them, before
+    /// anything removes an ended engine's directories.
+    pub(crate) fn sweep_ended(&self) -> io::Result<()> {
+        match &self.sessions {
+            Some(sessions) => sweep(sessions).map(drop),
+            None => Ok(()),
+        }
+    }
+
+    /// makes the directory run directories go in, once, before any unit starts.
+    pub(crate) fn make_dirs(&self) -> io::Result<()> {
+        fs::create_dir_all(self.runs())
+    }
+
+    /// the directory run directories go in.
+    fn runs(&self) -> PathBuf {
+        match &self.sessions {
+            Some(sessions) => sessions.join(RUNS),
+            None => self.scratch.clone(),
         }
     }
 
     /// a new run directory's path, not yet made.
     fn run_dir(&self) -> PathBuf {
-        let base = match &self.sessions {
-            Some(sessions) => sessions.join(RUNS),
-            None => self.scratch.clone(),
-        };
-        base.join(next_name(""))
+        self.runs().join(next_name(""))
     }
 
     /// the sessions directory kept on the blocking pool: [`sweep`] after every build, and
@@ -420,14 +665,18 @@ pub(crate) fn sweep(sessions: &Path) -> io::Result<usize> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
     };
-    let mut names = std::collections::BTreeSet::new();
+    // each run's directory by its name, with whatever lies beside it under that name.
+    let mut names: std::collections::BTreeMap<String, Vec<PathBuf>> = Default::default();
     for entry in entries {
         let name = entry?.file_name().to_string_lossy().into_owned();
         let base = name.split('.').next().unwrap_or(&name).to_owned();
-        names.insert(base);
+        let beside = names.entry(base.clone()).or_default();
+        if name != base {
+            beside.push(runs.join(&name));
+        }
     }
     let mut swept = 0;
-    for name in names {
+    for (name, besides) in names {
         let run = runs.join(&name);
         // a claim still being made, or a lock still held, is a live run's.
         let mut live = false;
@@ -453,23 +702,28 @@ pub(crate) fn sweep(sessions: &Path) -> io::Result<usize> {
         if live {
             continue;
         }
-        match owner {
-            Some(owner) => finish_run(Some(sessions), &run, owner)?,
-            None => {
-                // a run whose lock is already gone was finishing; whatever it left goes.
-                give_back(Some(sessions), &run)?;
-                for leftover in [beside(&run, NAR), beside(&run, RETIRED)] {
-                    let _ = shikumi_tree::remove_tree(&leftover);
-                }
+        // a run whose lock is already gone was finishing; whatever it left goes.
+        let lock = owner.as_ref().map(|owner| owner.lock.clone());
+        give_back(Some(sessions), &run)?;
+        for leftover in besides.iter().filter(|path| Some(*path) != lock.as_ref()) {
+            match fs::symlink_metadata(leftover) {
+                Ok(meta) if meta.is_dir() => shikumi_tree::remove_tree(leftover)?,
+                Ok(_) => fs::remove_file(leftover)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
+        }
+        if let Some(owner) = owner {
+            fs::remove_file(&owner.lock)?;
+            drop(owner);
         }
         swept += 1;
     }
     Ok(swept)
 }
 
-/// removes the slots nothing took, copied or kept within `unused` of `now`, then, past `cap`, the
-/// ones used longest ago, each under its key's lock and with its lock file. a slot's use is its
+/// sets aside the slots nothing took, copied or kept within `unused` of `now`, then, past `cap`,
+/// the ones used longest ago, each under its key's lock, and removes its lock file. a slot's use is its
 /// digest file's time, which keeping writes and copying touches. the bound doesn't depend on any
 /// one build's units, so selections of different sizes, or packages of one worktree built apart,
 /// keep each other's sessions.
@@ -491,7 +745,7 @@ pub(crate) fn bound(
         if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let used = fs::metadata(entry.path().join(DIGEST))
+        let used = fs::metadata(entry.path().join(STATS))
             .and_then(|meta| meta.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
         slots.push((used, name));
@@ -504,7 +758,7 @@ pub(crate) fn bound(
     let excess = stale.max(slots.len().saturating_sub(cap));
     for (_, key) in &slots[..excess] {
         let lock = lock(sessions, key)?;
-        shikumi_tree::remove_tree(&sessions.join(key))?;
+        crate::aside::set_aside(sessions, &sessions.join(key))?;
         // a taker that opened the lock file before this removes it finds it gone once it holds the
         // lock, and opens the new one, so no two hold a key's slot at once.
         let _ = fs::remove_file(sessions.join(format!("{key}{LOCK}")));
@@ -517,14 +771,15 @@ pub(crate) fn bound(
 /// file removed with its slot while this waited on it is no longer the key's, so it opens the
 /// file at the path again until the one it holds is the one there.
 fn lock(sessions: &Path, key: &str) -> io::Result<File> {
-    fs::create_dir_all(sessions)?;
     let path = sessions.join(format!("{key}{LOCK}"));
     loop {
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)?;
+        let lock = in_dir(sessions, || {
+            File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+        })?;
         lock.lock()?;
         let held = lock.metadata()?.ino();
         match fs::metadata(&path) {
@@ -536,96 +791,87 @@ fn lock(sessions: &Path, key: &str) -> io::Result<File> {
     }
 }
 
-/// the digest of a session directory: every entry by its path from the top, in byte order, each
-/// file by the sha256 of its contents and whether it's executable. files are hashed side by side
-/// on the data-parallel pool's threads, each streamed through a buffer, which is what keeps the
-/// check before a seed short on a large session; a NAR hash would be the same bytes hashed in
-/// series. it catches any change to a file's bytes, an entry added, removed or renamed, and a
-/// changed link; it doesn't see ownership, times or modes beyond the executable bit, which a
-/// session's reader doesn't either.
-pub(crate) fn digest(dir: &Path) -> io::Result<Sha256> {
+/// every file and link under `dir`, relative to it, with the stat the walk took of it: what a
+/// session's stats are recorded for.
+fn files(dir: &Path) -> io::Result<Vec<(String, shikumi_stat::Stat)>> {
     let mut entries = Vec::new();
-    let bytes = walk(dir, Path::new(""), &mut entries)?;
-    entries.sort_unstable_by(|a, b| a.0.as_os_str().cmp(b.0.as_os_str()));
-    let line = |(rel, kind): &(PathBuf, Kind)| -> io::Result<String> {
-        let rel_text = rel.to_string_lossy();
-        Ok(match kind {
-            Kind::Dir => format!("d {rel_text}\n"),
-            Kind::Link(target) => format!("l {rel_text} {}\n", target.to_string_lossy()),
-            Kind::File { executable } => {
-                let mut hashing = shikumi_derivation::Hashing::new(io::sink());
-                io::copy(&mut File::open(dir.join(rel))?, &mut hashing)?;
-                let (hash, _, _) = hashing.finish();
-                let x = if *executable { 'x' } else { '-' };
-                format!("f {rel_text} {x} {}\n", hash.to_hex())
-            }
+    walk(dir, Path::new(""), &mut entries)?;
+    let mut files: Vec<(String, shikumi_stat::Stat)> = entries
+        .into_iter()
+        .map(|(rel, meta)| {
+            (
+                rel.to_string_lossy().into_owned(),
+                shikumi_stat::Stat::of(&meta),
+            )
         })
-    };
-    // waking the pool costs more than hashing a small session where it is.
-    let lines: Vec<io::Result<String>> = if bytes >= shikumi_parallel::POOL_FROM as u64 {
-        entries.par_iter().map(line).collect()
-    } else {
-        entries.iter().map(line).collect()
-    };
-    let mut all = String::new();
-    for line in lines {
-        all.push_str(&line?);
-    }
-    Ok(Sha256::digest(all.as_bytes()))
+        .collect();
+    files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(files)
 }
 
-enum Kind {
-    Dir,
-    Link(PathBuf),
-    File { executable: bool },
+/// the stats a kept session is checked against, in the slot or run directory `kept`.
+fn stats(kept: &Path) -> shikumi_stat::StatCache<shikumi_stat::Nothing> {
+    shikumi_stat::StatCache::read(kept.join(STATS), SESSION)
 }
 
-/// lists the entries under `top/rel` into `out`, returning their files' total size.
-fn walk(top: &Path, rel: &Path, out: &mut Vec<(PathBuf, Kind)>) -> io::Result<u64> {
-    let mut bytes = 0;
+/// records the stats of the session in `kept`, once `clock` has passed the last change to any of
+/// its files, so none is recorded in the tick it changed in and needs hashing to be trusted.
+fn record(
+    kept: &Path,
+    clock: &shikumi_stat::Clock,
+) -> io::Result<Vec<(String, shikumi_stat::Stat)>> {
+    let session = kept.join(SESSION);
+    let files = files(&session)?;
+    let latest = files
+        .iter()
+        .map(|(_, stat)| stat.changed())
+        .max()
+        .unwrap_or(i128::MIN);
+    let mut cache = shikumi_stat::StatCache::<shikumi_stat::Nothing>::recording(
+        kept.join(STATS),
+        SESSION,
+        clock,
+        latest,
+    );
+    cache.record(&session, &files)?;
+    cache.write()?;
+    Ok(files)
+}
+
+/// where a clock is read from in the sessions directory `sessions`.
+fn clock_in(sessions: &Path) -> io::Result<shikumi_stat::Clock> {
+    shikumi_stat::Clock::open(&sessions.join(CLOCK))
+}
+
+/// lists every entry under `top/rel` that isn't a directory into `out`, with what `lstat` said of
+/// it, which is all its readers need, so none stats it again.
+fn walk(top: &Path, rel: &Path, out: &mut Vec<(PathBuf, fs::Metadata)>) -> io::Result<()> {
     for entry in fs::read_dir(top.join(rel))? {
         let entry = entry?;
         let rel = rel.join(entry.file_name());
-        let meta = fs::symlink_metadata(entry.path())?;
+        let meta = entry.metadata()?;
         if meta.is_dir() {
-            bytes += walk(top, &rel, out)?;
-            out.push((rel, Kind::Dir));
-        } else if meta.file_type().is_symlink() {
-            out.push((rel, Kind::Link(fs::read_link(entry.path())?)));
+            walk(top, &rel, out)?;
         } else {
-            let executable = meta.permissions().mode() & 0o100 != 0;
-            bytes += meta.len();
-            out.push((rel, Kind::File { executable }));
+            out.push((rel, meta));
         }
     }
-    Ok(bytes)
+    Ok(())
 }
 
-/// the inodes of every file under `dir`.
-fn inodes(dir: &Path) -> io::Result<HashSet<u64>> {
-    let mut entries = Vec::new();
-    walk(dir, Path::new(""), &mut entries)?;
-    entries
-        .iter()
-        .filter(|(_, kind)| matches!(kind, Kind::File { .. }))
-        .map(|(rel, _)| fs::symlink_metadata(dir.join(rel)).map(|meta| meta.ino()))
-        .collect()
-}
-
-/// copies a tree, each file by `link` (a hard link, or a copy) and each link and directory as it
-/// is.
-fn copy_tree(from: &Path, to: &Path, link: fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
+/// copies a tree, each file by [`copy`] and each link and directory as it is.
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let (source, target) = (entry.path(), to.join(entry.file_name()));
         let meta = fs::symlink_metadata(&source)?;
         if meta.is_dir() {
-            copy_tree(&source, &target, link)?;
+            copy_tree(&source, &target)?;
         } else if meta.file_type().is_symlink() {
             std::os::unix::fs::symlink(fs::read_link(&source)?, &target)?;
         } else {
-            link(&source, &target)?;
+            copy(&source, &target)?;
         }
     }
     Ok(())
@@ -638,22 +884,18 @@ fn copy(from: &Path, to: &Path) -> io::Result<()> {
     fs::copy(from, to).map(drop)
 }
 
-fn hard_link(from: &Path, to: &Path) -> io::Result<()> {
-    fs::hard_link(from, to)
-}
-
-/// whether a kept slot's session matches the digest recorded with it.
+/// whether a kept slot's session is as it was when its stats were recorded: no file in it written,
+/// added or removed since.
 fn checked(kept: &Path) -> io::Result<bool> {
-    let Some(recorded) = read_if_there(&kept.join(DIGEST))? else {
-        return Ok(false);
-    };
-    Ok(digest(&kept.join(SESSION))?.to_hex() == recorded.trim())
+    let session = kept.join(SESSION);
+    stats(kept).holds(&session, &files(&session)?)
 }
 
 /// what looking for the worktree's own session found.
 enum Found {
-    /// a session that checks out, with what its run read, if it recorded that.
-    Session(Option<String>),
+    /// a session that checks out, with what its run read, if it recorded that, and its files,
+    /// for a session taken rather than copied.
+    Session(Option<String>, Seeded),
     /// none for the key.
     None,
     /// one that changed since it was kept, or couldn't be read, and is gone now.
@@ -661,7 +903,7 @@ enum Found {
 }
 
 /// takes the slot into `run`, or copies it there when `keeps` is false, and checks it. a slot that
-/// doesn't check out, or can't be read, is removed, so it costs one miss and one warning, not one
+/// doesn't check out, or can't be read, is set aside, so it costs one miss and one warning, not one
 /// a build.
 fn take(
     sessions: &Path,
@@ -671,14 +913,13 @@ fn take(
     keeps: bool,
     copying: &dyn Fn(),
 ) -> io::Result<Found> {
-    fs::create_dir_all(sessions.join(RUNS))?;
     let slot = sessions.join(key);
     if !keeps {
         return copy_slot(sessions, key, run, reads, copying);
     }
     let present = {
         let lock = lock(sessions, key)?;
-        let taken = match fs::rename(&slot, run) {
+        let taken = match in_dir(&sessions.join(RUNS), || fs::rename(&slot, run)) {
             Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
@@ -689,35 +930,73 @@ fn take(
     if !present {
         return Ok(Found::None);
     }
-    let usable = match checked(run) {
+    let session = run.join(SESSION);
+    let listed = files(&session);
+    let held = listed
+        .as_ref()
+        .map_err(|error| io::Error::new(error.kind(), error.to_string()))
+        .and_then(|listed| stats(run).holds(&session, listed));
+    let usable = match held {
         Ok(true) => Ok(()),
         Ok(false) => Err("it changed since it was kept".to_owned()),
         Err(error) => Err(format!("checking it: {error}")),
     };
     if let Err(why) = usable {
-        shikumi_tree::remove_tree(run)?;
+        crate::aside::set_aside(sessions, run)?;
         return Ok(Found::Unusable(why));
     }
-    fs::write(run.join(KEY), key)?;
-    let held = run.join(HELD);
-    copy_tree(&run.join(SESSION), &held.join(SESSION), hard_link)?;
-    fs::copy(run.join(DIGEST), held.join(DIGEST))?;
-    Ok(Found::Session(read_if_there(
-        &run.join(SESSION).join(reads),
-    )?))
+    let seeded = Seeded::of(&listed?);
+    let text = read_if_there(&session.join(reads))?;
+    let at = reads.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a reads file named in other than UTF-8",
+        )
+    })?;
+    SeedRecord {
+        key: key.to_owned(),
+        sessions: finished(&session)?,
+        reads: text.clone().map(|text| (at.to_owned(), text)),
+    }
+    .write(run)?;
+    Ok(Found::Session(text, seeded))
 }
 
-/// which slot is at `slot` now: its directory's inode and its digest, which a keep replaces
+/// the finished rustc sessions in the incremental directory `session`, each by its path there:
+/// rustc 1.99.0 keeps a crate's sessions in a directory of its own, each `s-` and its stem, and one
+/// still being written ends in `-working` (`rustc_incremental/src/persist/fs.rs`).
+fn finished(session: &Path) -> io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for crate_dir in fs::read_dir(session)? {
+        let crate_dir = crate_dir?;
+        if !crate_dir.file_type()?.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(crate_dir.path())? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if name.starts_with("s-") && !name.ends_with("-working") && !name.ends_with(".lock") {
+                found.push(format!(
+                    "{}/{name}",
+                    crate_dir.file_name().to_string_lossy()
+                ));
+            }
+        }
+    }
+    found.sort_unstable();
+    Ok(found)
+}
+
+/// which slot is at `slot` now: its directory's inode and its stats, which a keep replaces
 /// together.
 fn identity(slot: &Path) -> io::Result<Option<(u64, Option<Vec<u8>>)>> {
     match fs::metadata(slot) {
         Ok(meta) => {
-            let digest = match fs::read(slot.join(DIGEST)) {
+            let stats = match fs::read(slot.join(STATS)) {
                 Ok(bytes) => Some(bytes),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error),
             };
-            Ok(Some((meta.ino(), digest)))
+            Ok(Some((meta.ino(), stats)))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -727,11 +1006,12 @@ fn identity(slot: &Path) -> io::Result<Option<(u64, Option<Vec<u8>>)>> {
 /// how many times a copy starts again when a keep replaced the slot under it.
 const COPY_ATTEMPTS: usize = 4;
 
-/// copies the slot into `run` without its lock, for a run that leaves no session in its place. a
-/// keep of the same key can replace the slot part way through, which leaves a copy of two
-/// sessions that fails the digest; that's told apart from a slot that changed by the slot having
-/// been replaced since the copy began, and the copy starts again. `copying` runs between the
-/// digest's copy and the session's, where a test makes a keep land.
+/// copies the slot into `run` without its lock, for a run that leaves no session in its place. the
+/// slot is checked before the copy and again after it, so the copy is of a session nothing wrote
+/// since it was kept. a keep of the same key can replace the slot part way through, which leaves
+/// a copy of two sessions; that's told apart from a slot that changed by the slot having been
+/// replaced since the copy began, and the copy starts again. `copying` runs between the first
+/// check and the session's copy, where a test makes a keep land.
 fn copy_slot(
     sessions: &Path,
     key: &str,
@@ -744,13 +1024,13 @@ fn copy_slot(
         let Some(before) = identity(&slot)? else {
             return Ok(Found::None);
         };
-        let copied = fs::create_dir_all(run)
-            .and_then(|()| copy(&slot.join(DIGEST), &run.join(DIGEST)))
-            .and_then(|()| {
-                copying();
-                copy_tree(&slot.join(SESSION), &run.join(SESSION), copy)
-            });
-        let usable = match copied.and_then(|()| checked(run)) {
+        let copied = checked(&slot).and_then(|before| {
+            fs::create_dir_all(run)?;
+            copying();
+            copy_tree(&slot.join(SESSION), &run.join(SESSION))?;
+            Ok(before && checked(&slot)?)
+        });
+        let usable = match copied {
             Ok(true) => Ok(()),
             Ok(false) => Err("it changed since it was kept".to_owned()),
             Err(error) => Err(format!("copying it: {error}")),
@@ -758,15 +1038,14 @@ fn copy_slot(
         match usable {
             Ok(()) => {
                 // a copy is a use: the slot stays inside the bound while something copies it.
-                if let Ok(file) = File::options().write(true).open(slot.join(DIGEST)) {
+                if let Ok(file) = File::options().write(true).open(slot.join(STATS)) {
                     let _ = file.set_modified(SystemTime::now());
                 }
-                return Ok(Found::Session(read_if_there(
-                    &run.join(SESSION).join(reads),
-                )?));
+                let reads = read_if_there(&run.join(SESSION).join(reads))?;
+                return Ok(Found::Session(reads, Seeded::default()));
             }
             Err(why) => {
-                shikumi_tree::remove_tree(run)?;
+                crate::aside::set_aside(sessions, run)?;
                 if identity(&slot)? != Some(before) {
                     continue;
                 }
@@ -779,10 +1058,10 @@ fn copy_slot(
     Ok(Found::None)
 }
 
-/// removes a slot that can't be used, under its key's lock.
+/// sets aside a slot that can't be used, under its key's lock.
 fn drop_slot(sessions: &Path, key: &str) -> io::Result<()> {
     let lock = lock(sessions, key)?;
-    let removed = shikumi_tree::remove_tree(&sessions.join(key));
+    let removed = crate::aside::set_aside(sessions, &sessions.join(key)).map(drop);
     // removed while held, as [`bound`] removes one, so a waiting taker opens it again.
     let _ = fs::remove_file(sessions.join(format!("{key}{LOCK}")));
     drop(lock);
@@ -844,12 +1123,13 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     /// the work's environment. `keeps` says whether the run can leave a session to keep in place of
     /// what it took; one that can't seeds from a copy, so the worktree's session stays. it never
     /// fails: when warm state can't be had at all, the unit runs without a warm directory and the
-    /// build is told why.
+    /// build is told why. seeding is a step of `chain`'s sequence.
     pub(crate) async fn seed<P: Plan>(
         &self,
         context: &Context<'_, P, T::Hold>,
         warm: Warm,
         keeps: bool,
+        chain: &mut Chain,
     ) -> Option<WarmDir> {
         let start = monotonic_ns();
         let run = context.store.run_dir();
@@ -867,6 +1147,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             run: Some(run.clone()),
             owner: Some(owner),
             seed: Seed::Empty,
+            seeded: Seeded::default(),
             warm,
             leftovers: context.leftovers.clone(),
         };
@@ -875,14 +1156,19 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             let found =
                 blocking(move || take(&sessions, &key, &taking, &reads, keeps, &|| {})).await;
             match found {
-                Ok(Found::Session(Some(read))) => match context.plan.suits(&dir.warm.env, &read) {
-                    Ok(()) => dir.seed = if keeps { Seed::Own } else { Seed::OwnCopy },
-                    Err(why) => {
-                        context.warn(format!("its session wasn't seeded: {why}"));
-                        self.clear(&dir, context).await;
+                Ok(Found::Session(Some(read), seeded)) => {
+                    match context.plan.suits(&dir.warm.env, &read) {
+                        Ok(()) => {
+                            dir.seed = if keeps { Seed::Own } else { Seed::OwnCopy };
+                            dir.seeded = seeded;
+                        }
+                        Err(why) => {
+                            context.warn(format!("its session wasn't seeded: {why}"));
+                            self.clear(&dir, context).await;
+                        }
                     }
-                },
-                Ok(Found::Session(None)) => self.clear(&dir, context).await,
+                }
+                Ok(Found::Session(None, _)) => self.clear(&dir, context).await,
                 Ok(Found::Unusable(why)) => {
                     context.warn(format!("the worktree's session wasn't seeded: {why}"));
                 }
@@ -893,7 +1179,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 }
             }
         }
-        if dir.seed == Seed::Empty && self.restore(&dir, context).await {
+        if dir.seed == Seed::Empty && self.restore(&dir, context, chain).await {
             dir.seed = Seed::Snapshot;
         }
         if dir.seed == Seed::Empty {
@@ -906,7 +1192,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             }
         }
         context.counts.seeded(dir.seed);
-        context.trace.record(
+        context.trace.step(
+            chain,
             Step::IncrementalState,
             Some(context.unit),
             start,
@@ -928,13 +1215,14 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     /// transport's reader, held to the hash the store recorded. a snapshot that's gone, or whose
     /// bytes or shape are wrong, is forgotten; any other failure leaves it recorded. either way the
     /// unit goes on unseeded and the build says why.
-    async fn restore<P: Plan>(&self, dir: &WarmDir, context: &Context<'_, P, T::Hold>) -> bool {
+    async fn restore<P: Plan>(
+        &self,
+        dir: &WarmDir,
+        context: &Context<'_, P, T::Hold>,
+        chain: &mut Chain,
+    ) -> bool {
         let key = dir.warm.key;
-        let snapshot = match self
-            .database
-            .read_blocking(move |read| read.snapshot(&key))
-            .await
-        {
+        let snapshot = match self.snapshot(key, context, chain).await {
             Ok(Some(snapshot)) => snapshot,
             Ok(None) => return false,
             Err(error) => {
@@ -979,6 +1267,43 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             context.warn(format!("clearing a snapshot it couldn't restore: {error}"));
         }
         false
+    }
+
+    /// the snapshot recorded for `key`. one an earlier build in the worktree handed its owner
+    /// is recorded once it's added, so it's added here first, if the owner hasn't.
+    async fn snapshot<P>(
+        &self,
+        key: Sha256,
+        context: &Context<'_, P, T::Hold>,
+        chain: &mut Chain,
+    ) -> Result<Option<Snapshot>, EngineError> {
+        let recorded = self
+            .database
+            .read_blocking(move |read| read.snapshot(&key))
+            .await?;
+        let Some(generations) = context.pending.filter(|_| recorded.is_none()) else {
+            return Ok(recorded);
+        };
+        let Some(path) = crate::ingest::pending_snapshot(&self.database, generations, key).await?
+        else {
+            return Ok(None);
+        };
+        let added = crate::ingest::settle(
+            &*self.store,
+            &self.database,
+            &self.dir,
+            generations,
+            (&std::collections::BTreeSet::from([path]), context.hold),
+            (context.trace, chain),
+        )
+        .await?;
+        for discard in added.discarded {
+            context.warn(discard.to_string());
+        }
+        Ok(self
+            .database
+            .read_blocking(move |read| read.snapshot(&key))
+            .await?)
     }
 
     async fn restore_nar(&self, dir: &WarmDir, snapshot: &Snapshot) -> io::Result<()> {
@@ -1057,15 +1382,18 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     /// when its seed says so, then kept as the worktree's session for the key. a run that left
     /// nothing to keep, as one stopped part way through doesn't, gives back what it took instead.
     /// returns the snapshot published, if one was; a failure here is reported, never the build's.
+    /// it's released by `chain`, the run's.
     pub(crate) async fn finish<P: Plan>(
         &self,
         context: &Context<'_, P, T::Hold>,
         dir: WarmDir,
         name: &StoreName,
+        chain: &mut Chain,
     ) -> Option<StorePath> {
         let start = monotonic_ns();
         let reads_file = dir.session().join(&dir.warm.reads);
-        let reads = match blocking(move || read_if_there(&reads_file)).await {
+        let read = blocking(move || read_if_there(&reads_file));
+        let reads = match read.await {
             Ok(Some(reads)) => reads,
             Ok(None) => {
                 self.give_back(context, dir).await;
@@ -1077,29 +1405,39 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 return None;
             }
         };
-        let published = match dir.seed.publishes() {
-            Some(shareable) => match self.publish(context, &dir, reads, shareable, name).await {
-                Ok(path) => Some(path),
-                Err(error) => {
-                    context.warn(format!("publishing its session: {error}"));
-                    None
-                }
-            },
-            None => None,
+        // a publish and the keep after it are each a span of their own, the publish first, so a
+        // build's end can be told apart into the two; a unit that publishes nothing has one.
+        let (published, keeping) = match dir.seed.publishes() {
+            Some(shareable) => {
+                let published = match self.publish(context, &dir, reads, shareable, name).await {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        context.warn(format!("publishing its session: {error}"));
+                        None
+                    }
+                };
+                let end = monotonic_ns();
+                let unit = Some(context.unit);
+                context
+                    .trace
+                    .step(chain, Step::IncrementalState, unit, start, end);
+                (published, end)
+            }
+            None => (None, start),
         };
         self.keep(context, dir).await;
-        context.trace.record(
+        context.trace.step(
+            chain,
             Step::IncrementalState,
             Some(context.unit),
-            start,
+            keeping,
             monotonic_ns(),
         );
         published
     }
 
     /// makes the run's session its worktree's for the key, replacing the one kept before, and
-    /// counts the work products it kept from its seed: files of the new session that are the held
-    /// seed's own, by inode, since rustc hard-links a reused one rather than writing it again.
+    /// counts the work products it kept from its seed, as [`Seeded`] tells them.
     async fn keep<P, H>(&self, context: &Context<'_, P, H>, mut dir: WarmDir) {
         let Some(sessions) = context.store.sessions.clone().filter(|_| dir.seed.keeps()) else {
             self.give_back(context, dir).await;
@@ -1107,33 +1445,31 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         };
         let (run, owner) = dir.take();
         let key = dir.warm.key.to_hex();
+        let seeded = std::mem::take(&mut dir.seeded);
+        let clock = context.store.clock(&sessions);
         let kept = blocking({
             let run = run.clone();
             move || -> io::Result<usize> {
-                let held = run.join(HELD);
-                let reused = if held.is_dir() {
-                    let seed = inodes(&held.join(SESSION))?;
-                    let now = inodes(&run.join(SESSION))?;
-                    now.intersection(&seed).count()
-                } else {
-                    0
-                };
-                shikumi_tree::remove_tree(&held)?;
-                let _ = fs::remove_file(run.join(KEY));
-                let digest = digest(&run.join(SESSION))?;
-                fs::write(run.join(DIGEST), digest.to_hex())?;
-                let slot = sessions.join(&key);
-                let retired = beside(&run, RETIRED);
-                let lock = lock(&sessions, &key)?;
-                match fs::rename(&slot, &retired) {
+                match fs::remove_file(run.join(SEED)) {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                     _ => {}
                 }
-                let moved = fs::rename(&run, &slot);
+                // the one walk that records the session's stats also counts what it kept.
+                let files = match clock {
+                    Some(clock) => record(&run, &clock)?,
+                    None => record(&run, &clock_in(&sessions)?)?,
+                };
+                let reused = files
+                    .iter()
+                    .filter(|(name, stat)| seeded.kept(name, stat))
+                    .count();
+                let slot = sessions.join(&key);
+                let lock = lock(&sessions, &key)?;
+                let moved =
+                    crate::aside::set_aside(&sessions, &slot).and_then(|_| fs::rename(&run, &slot));
                 drop(lock);
                 moved?;
-                // the run is in the slot now, so finishing it removes the slot it retired and its
-                // lock.
+                // the run is in the slot now, so finishing it removes only its NAR and its lock.
                 finish_run(None, &run, owner)?;
                 Ok(reused)
             }
@@ -1149,7 +1485,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
 
     /// adds the session to the store by content and records it as its key's snapshot, in that
     /// order, so a recorded snapshot is always whole in the store. the NAR streams to a file beside
-    /// the run as it's hashed, and from there to the store, so it's never whole in memory.
+    /// the run as it's hashed, and from there to the store, so it's never whole in memory. a build
+    /// that hands its worktree's owner what it doesn't add itself hands it a snapshot the store
+    /// lacks too, as that file: the owner adds it and records it, in the same order.
     async fn publish<P: Plan>(
         &self,
         context: &Context<'_, P, T::Hold>,
@@ -1173,7 +1511,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         let (hash, size) = blocking({
             let (session, file) = (session.clone(), file.clone());
             move || -> io::Result<(Sha256, u64)> {
-                let out = io::BufWriter::new(File::create(&file)?);
+                // a session's NAR runs to hundreds of megabytes, which small writes make the
+                // kernel's work, not the hash's.
+                let out = io::BufWriter::with_capacity(1 << 20, File::create(&file)?);
                 let mut hashing = shikumi_derivation::Hashing::new(out);
                 shikumi_derivation::dump_into(&session, &mut hashing)?;
                 let (hash, size, out) = hashing.finish();
@@ -1195,6 +1535,34 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 .store
                 .hold(context.hold, std::slice::from_ref(&path))
                 .await?;
+            if !valid.contains(&path)
+                && let Some(handing) = context.handing
+                && handing.reserve(size)
+            {
+                handing.begin().await?;
+                let at = handing.dir().join(format!("{}.nar", path.base_name()));
+                let staged = shikumi_state::Staged::Snapshot {
+                    nar: at.clone(),
+                    key: dir.warm.key,
+                    reads: reads.clone(),
+                    shareable,
+                };
+                let pending = shikumi_state::Pending {
+                    path: path.clone(),
+                    nar_hash: hash,
+                    nar_size: size,
+                    references: Vec::new(),
+                    staged,
+                };
+                // recorded before its bytes move, so a crash between leaves a record the owner
+                // discards, never a file no record names.
+                handing.record(context.database, vec![pending]).await?;
+                let from = file.clone();
+                blocking(move || move_file(&from, &at))
+                    .await
+                    .map_err(io_error(&file))?;
+                return Ok::<_, EngineError>((path, false));
+            }
             if !valid.contains(&path) {
                 let reader = tokio::fs::File::open(&file)
                     .await
@@ -1206,8 +1574,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                         address,
                     }])
                     .await?;
+                crate::added(context.trace, &self.dir, [&path]);
             }
-            Ok::<_, EngineError>(path)
+            Ok::<_, EngineError>((path, true))
         }
         .await;
         let removed = file.clone();
@@ -1217,7 +1586,11 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         })
         .await
         .map_err(io_error(&file))?;
-        let path = added?;
+        let (path, present) = added?;
+        // a handed-over snapshot is recorded by the owner, once it's in the store.
+        if !present {
+            return Ok(path);
+        }
         let snapshot = Snapshot {
             key: dir.warm.key,
             path: path.clone(),
@@ -1231,33 +1604,115 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     }
 }
 
+/// moves the file `from` to `to`, by a rename where both are on one filesystem, and by a copy
+/// and a removal where they aren't, as a worktree's sessions and the state directory can be. the
+/// copy isn't synced: it's a staged snapshot, which the store takes only under the NAR hash it
+/// was recorded with.
+fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+            fs::copy(from, to)?;
+            fs::remove_file(from)
+        }
+        moved => moved,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use shikumi_testing::runtime;
 
     use super::*;
 
-    // a kept session that changed after it was kept, in a file's bytes or by a file added, no
-    // longer checks out; the one it was kept as does.
+    /// [`super::record`], timed by a clock beside `kept`, as a build's keep is by its own.
+    fn record(kept: &Path) -> io::Result<()> {
+        super::record(kept, &clock_in(kept.parent().unwrap())?).map(drop)
+    }
+
+    // a kept session checks out until something writes it: a file changed, even to the same
+    // size, a file added and a file removed each make it a miss.
     #[test]
-    fn a_session_changed_since_it_was_kept_no_longer_checks_out() {
+    fn a_session_written_since_it_was_kept_no_longer_checks_out() {
+        let directory = tempfile::tempdir().unwrap();
+        let kept = directory.path().join("kept");
+        let graph = kept.join(SESSION).join("crate/dep-graph.bin");
+        let fresh = || {
+            let _ = shikumi_tree::remove_tree(&kept);
+            fs::create_dir_all(kept.join(SESSION).join("crate")).unwrap();
+            fs::write(&graph, "graph").unwrap();
+            fs::write(kept.join(SESSION).join("crate/query-cache.bin"), "cache").unwrap();
+            record(&kept).unwrap();
+            assert!(
+                checked(&kept).unwrap(),
+                "a session checked out as it was kept"
+            );
+        };
+        fresh();
+        fs::write(&graph, "grapH").unwrap();
+        assert!(!checked(&kept).unwrap(), "a changed file checked out");
+        fresh();
+        fs::write(kept.join(SESSION).join("crate/extra"), "").unwrap();
+        assert!(!checked(&kept).unwrap(), "an added file checked out");
+        fresh();
+        fs::remove_file(kept.join(SESSION).join("crate/query-cache.bin")).unwrap();
+        assert!(!checked(&kept).unwrap(), "a removed file checked out");
+    }
+
+    // a session kept in another boot is a miss: an unclean end may have torn its files without
+    // changing their stats, since nothing kept is synced.
+    #[test]
+    fn a_session_kept_in_another_boot_no_longer_checks_out() {
         let directory = tempfile::tempdir().unwrap();
         let kept = directory.path().join("kept");
         fs::create_dir_all(kept.join(SESSION).join("crate")).unwrap();
         fs::write(kept.join(SESSION).join("crate/dep-graph.bin"), "graph").unwrap();
-        fs::write(
-            kept.join(DIGEST),
-            digest(&kept.join(SESSION)).unwrap().to_hex(),
-        )
-        .unwrap();
-        assert!(checked(&kept).unwrap());
-        fs::write(kept.join(SESSION).join("crate/dep-graph.bin"), "grapH").unwrap();
-        assert!(!checked(&kept).unwrap());
-        fs::write(kept.join(SESSION).join("crate/dep-graph.bin"), "graph").unwrap();
-        fs::write(kept.join(SESSION).join("crate/extra"), "").unwrap();
-        assert!(!checked(&kept).unwrap());
-        fs::remove_file(kept.join(SESSION).join("crate/extra")).unwrap();
-        assert!(checked(&kept).unwrap());
+        record(&kept).unwrap();
+        assert!(
+            checked(&kept).unwrap(),
+            "a session didn't check out as kept"
+        );
+        let stats = kept.join(STATS);
+        let mut written: serde_json::Value =
+            serde_json::from_slice(&fs::read(&stats).unwrap()).unwrap();
+        assert!(
+            written
+                .get("boot")
+                .is_some_and(serde_json::Value::is_string),
+            "a kept session's stats don't name the boot they were kept in"
+        );
+        written["boot"] = serde_json::Value::from("another boot");
+        fs::write(&stats, serde_json::to_vec(&written).unwrap()).unwrap();
+        assert!(
+            !checked(&kept).unwrap(),
+            "another boot's session checked out"
+        );
+    }
+
+    // a dropped build's run directory and its leftovers both bring a lent session home, in either
+    // order: here the leftovers read the pointer, the run directory takes the session back and
+    // removes the pointer, and then the leftovers carry on. the session is home, and bringing it
+    // home isn't a failure that would leave the run unreturned to its slot.
+    #[test]
+    fn a_session_both_drops_bring_home_is_home_whichever_finishes_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let run = directory.path().join("run");
+        let output = directory.path().join("out");
+        fs::create_dir_all(run.join(SESSION)).unwrap();
+        fs::write(run.join(SESSION).join("state"), "seed").unwrap();
+        fs::create_dir(&output).unwrap();
+        let loan = Loan {
+            run: run.clone(),
+            in_output: PathBuf::from(".session"),
+        };
+        loan.lend(&output).unwrap();
+        let pointed = read_if_there(&beside(&run, LENT)).unwrap().unwrap();
+        loan.take_back(&output).unwrap();
+        come_home(&run, Path::new(&pointed)).unwrap();
+        assert_eq!(
+            fs::read_to_string(run.join(SESSION).join("state")).unwrap(),
+            "seed"
+        );
+        assert!(!beside(&run, LENT).exists());
     }
 
     /// a slot for `key` as a keep leaves one, holding `state`.
@@ -1265,14 +1720,96 @@ mod tests {
         let slot = sessions.join(key);
         fs::create_dir_all(slot.join(SESSION)).unwrap();
         fs::write(slot.join(SESSION).join("state"), state).unwrap();
-        fs::write(
-            slot.join(DIGEST),
-            digest(&slot.join(SESSION)).unwrap().to_hex(),
-        )
-        .unwrap();
+        record(&slot).unwrap();
     }
 
-    // a dead process's run directory goes, its held seed back to the slot it came from, and a live
+    // a run that fails leaves the session it took as rustc leaves one, the seed's finished session
+    // as it was and a working one beside it, its reads file removed as the builder removes it, and
+    // gives it back with that file: it seeds the next run, which reads the seed's bytes, while a
+    // file written after it was given back is still a miss. one where rustc finished a session of
+    // its own isn't the seed any more, and goes.
+    #[test]
+    fn a_session_given_back_after_a_failed_run_seeds_the_next_and_a_later_write_is_a_miss() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        let key = Sha256::from_bytes([2; 32]).to_hex();
+        slot(&sessions, &key, "seed");
+        let kept = sessions.join(&key).join(SESSION);
+        fs::create_dir_all(kept.join("krate/s-old")).unwrap();
+        fs::write(kept.join("krate/s-old/query"), "old").unwrap();
+        fs::write(kept.join("reads"), "env").unwrap();
+        record(&sessions.join(&key)).unwrap();
+        let reads = Path::new("reads");
+        let failed = sessions.join(RUNS).join(next_name(""));
+        let found = take(&sessions, &key, &failed, reads, true, &|| {}).unwrap();
+        assert!(matches!(found, Found::Session(Some(_), ref seeded) if !seeded.is_empty()));
+        fs::remove_file(failed.join(SESSION).join("reads")).unwrap();
+        let working = failed.join(SESSION).join("krate/s-new-working");
+        fs::create_dir_all(&working).unwrap();
+        fs::hard_link(
+            failed.join(SESSION).join("krate/s-old/query"),
+            working.join("query"),
+        )
+        .unwrap();
+        fs::write(working.join("partial"), "half").unwrap();
+        give_back(Some(&sessions), &failed).unwrap();
+        assert!(!failed.exists(), "the failed run's directory stayed");
+        let next = sessions.join(RUNS).join(next_name(""));
+        let found = take(&sessions, &key, &next, reads, true, &|| {}).unwrap();
+        assert!(
+            matches!(found, Found::Session(Some(ref read), _) if read == "env"),
+            "a session given back after a failed run didn't seed the next with its reads"
+        );
+        let state = fs::read_to_string(next.join(SESSION).join("state")).unwrap();
+        assert_eq!(state, "seed");
+        give_back(Some(&sessions), &next).unwrap();
+        fs::write(sessions.join(&key).join(SESSION).join("state"), "written").unwrap();
+        let after = sessions.join(RUNS).join(next_name(""));
+        let found = take(&sessions, &key, &after, reads, true, &|| {}).unwrap();
+        assert!(
+            matches!(found, Found::Unusable(_)),
+            "a session written after it was given back seeded a run"
+        );
+        slot(&sessions, &key, "seed");
+        let finishing = sessions.join(RUNS).join(next_name(""));
+        take(&sessions, &key, &finishing, reads, true, &|| {}).unwrap();
+        fs::create_dir_all(finishing.join(SESSION).join("krate/s-new")).unwrap();
+        give_back(Some(&sessions), &finishing).unwrap();
+        assert!(
+            !sessions.join(&key).exists(),
+            "a session rustc finished in a failed run was given back as the seed"
+        );
+    }
+
+    // a seed's record reads back as it was written, with a reads file whose text holds newlines and
+    // without one, and one a crash cut short reads as cut short, never as another seed.
+    #[test]
+    fn a_seed_record_reads_back_whole_or_as_torn() {
+        let directory = tempfile::tempdir().unwrap();
+        for record in [
+            SeedRecord {
+                key: "ab".repeat(32),
+                sessions: vec!["c-0/s-1-2-3".to_owned(), "c-0/s-4-5-6".to_owned()],
+                reads: Some(("env-reads".to_owned(), "A=1\nB\n".to_owned())),
+            },
+            SeedRecord {
+                key: "cd".repeat(32),
+                sessions: Vec::new(),
+                reads: None,
+            },
+        ] {
+            record.write(directory.path()).unwrap();
+            assert_eq!(SeedRecord::read(directory.path()).unwrap(), Some(record));
+        }
+        let whole = fs::read_to_string(directory.path().join(SEED)).unwrap();
+        fs::write(directory.path().join(SEED), &whole[..whole.len() - 3]).unwrap();
+        let torn = SeedRecord::read(directory.path()).unwrap_err();
+        assert_eq!(torn.kind(), io::ErrorKind::InvalidData);
+        fs::remove_file(directory.path().join(SEED)).unwrap();
+        assert_eq!(SeedRecord::read(directory.path()).unwrap(), None);
+    }
+
+    // a dead process's run directory goes, its session back to the slot it came from, and a live
     // process's stays whatever it holds.
     #[test]
     fn a_sweep_gives_back_what_ended_processes_left_and_leaves_live_ones() {
@@ -1283,24 +1820,80 @@ mod tests {
         // pid_max on Linux is at most 2^22, so this one never runs.
         let dead = runs.join("4194305-0");
         let live = runs.join(next_name(""));
-        let retired = beside(&runs.join("4194305-1"), RETIRED);
+        // whatever an ended run left beside its directory goes, under any name.
+        let retired = beside(&runs.join("4194305-1"), "retired");
         let nar = beside(&runs.join("4194305-2"), NAR);
         let owner = claim(&live).unwrap();
         for dir in [&dead, &live, &retired] {
             fs::create_dir_all(dir.join(SESSION)).unwrap();
         }
         fs::write(&nar, "").unwrap();
-        slot(&dead, HELD, "held seed");
-        fs::write(dead.join(KEY), &key).unwrap();
+        fs::write(dead.join(SESSION).join("state"), "seed").unwrap();
+        // what taking the seed recorded: a session with no rustc session finished in it.
+        SeedRecord {
+            key: key.clone(),
+            sessions: Vec::new(),
+            reads: None,
+        }
+        .write(&dead)
+        .unwrap();
         assert_eq!(sweep(&sessions).unwrap(), 3);
         assert!(!dead.exists() && !retired.exists() && !nar.exists() && live.exists());
         assert_eq!(
             fs::read_to_string(sessions.join(&key).join(SESSION).join("state")).unwrap(),
-            "held seed",
-            "a killed run's held seed wasn't given back"
+            "seed",
+            "a killed run's session wasn't given back"
         );
         assert!(checked(&sessions.join(&key)).unwrap());
         drop(owner);
+    }
+
+    // a run killed while its session was lent to its output left the session there, named by
+    // the pointer beside the run: the sweep takes it home, gives it back, and leaves the output
+    // without it.
+    #[test]
+    fn a_sweep_takes_a_killed_run_s_lent_session_home_before_giving_it_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        let key = Sha256::from_bytes([1; 32]).to_hex();
+        let dead = sessions.join(RUNS).join("4194305-0");
+        let output = directory.path().join("work").join("output");
+        fs::create_dir_all(&dead).unwrap();
+        fs::create_dir_all(output.join(".session")).unwrap();
+        fs::write(output.join(".session").join("state"), "seed").unwrap();
+        SeedRecord {
+            key: key.clone(),
+            sessions: Vec::new(),
+            reads: None,
+        }
+        .write(&dead)
+        .unwrap();
+        let loan = Loan {
+            run: dead.clone(),
+            in_output: PathBuf::from(".session"),
+        };
+        fs::write(
+            beside(&dead, LENT),
+            output.join(".session").as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        sweep(&sessions).unwrap();
+        assert_eq!(
+            fs::read_to_string(sessions.join(&key).join(SESSION).join("state")).unwrap(),
+            "seed",
+            "a session lent to a killed run's output wasn't given back"
+        );
+        assert!(!output.join(".session").exists() && !beside(&dead, LENT).exists());
+        // a program that removed the session it was lent leaves nothing to take back, and its
+        // output nothing of it. the pointer stays for the run's finish, which finds nothing to
+        // bring home and removes it.
+        fs::create_dir_all(&dead).unwrap();
+        let lent = output.join(".session");
+        fs::write(beside(&dead, LENT), lent.as_os_str().as_encoded_bytes()).unwrap();
+        loan.take_back(&output).unwrap();
+        assert!(beside(&dead, LENT).exists() && !dead.join(SESSION).exists());
+        come_home(&dead, &lent).unwrap();
+        assert!(!beside(&dead, LENT).exists() && !dead.join(SESSION).exists());
     }
 
     // slots nothing used for longer than the bound's age go whatever their number, and past the
@@ -1318,7 +1911,7 @@ mod tests {
             let used = now - Duration::from_secs(60 * (4 - age as u64));
             File::options()
                 .write(true)
-                .open(sessions.join(key).join(DIGEST))
+                .open(sessions.join(key).join(STATS))
                 .unwrap()
                 .set_modified(used)
                 .unwrap();
@@ -1350,7 +1943,7 @@ mod tests {
         slot(&sessions, &key, "s");
         File::options()
             .write(true)
-            .open(sessions.join(&key).join(DIGEST))
+            .open(sessions.join(&key).join(STATS))
             .unwrap()
             .set_modified(SystemTime::now() - UNUSED - Duration::from_secs(60))
             .unwrap();
@@ -1377,9 +1970,9 @@ mod tests {
             assert!(!sessions.join(&key).exists(), "keeps {keeps}");
             let again = take(&sessions, &key, &run, Path::new("reads"), keeps, &|| {}).unwrap();
             assert!(matches!(again, Found::None), "keeps {keeps}");
-            // a digest that isn't text is unusable too, not an error.
+            // stats that don't read are unusable too, not an error.
             slot(&sessions, &key, "s");
-            fs::write(sessions.join(&key).join(DIGEST), [0xff, 0xfe]).unwrap();
+            fs::write(sessions.join(&key).join(STATS), [0xff, 0xfe]).unwrap();
             let found = take(&sessions, &key, &run, Path::new("reads"), keeps, &|| {}).unwrap();
             assert!(matches!(found, Found::Unusable(_)), "keeps {keeps}");
         }
@@ -1452,7 +2045,7 @@ mod tests {
         let run = sessions.join(RUNS).join("run");
         let found = copy_slot(&sessions, &key, &run, Path::new("reads"), &keep).unwrap();
         assert!(
-            matches!(found, Found::Session(_)),
+            matches!(found, Found::Session(..)),
             "a keep landing mid-copy was taken for a changed session"
         );
         assert_eq!(

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use shikumi_action::{Action, Program, Template, Work};
+use shikumi_action::{Action, Program, Template, Work, Writes};
 use shikumi_derivation::{OutputName, StoreDerivation, StoreDir, StoreName, StorePath};
 use shikumi_engine::{Choice, Plan, Unit};
 use shikumi_trace::Trace;
@@ -97,6 +97,12 @@ impl<T: StoreTransport + Send + Sync + 'static> StoreTransport for Collecting<T>
 
     fn open(&self) -> impl Future<Output = Result<(), TransportError>> + Send {
         self.inner.open()
+    }
+
+    fn options(
+        &self,
+    ) -> impl Future<Output = Result<shikumi_transport::ClientOptions, TransportError>> + Send {
+        self.inner.options()
     }
 
     fn local(&self) -> bool {
@@ -199,6 +205,7 @@ impl Plan for Written {
             self.name.clone(),
             opt0(),
             Work::Compile,
+            Writes::File,
             &self.system,
             program,
         )
@@ -247,7 +254,13 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         system: system.to_owned(),
         busybox: tools.busybox.clone(),
     });
-    let built = engine.build(plan, &Arc::new(Trace::start())).await;
+    let built = engine
+        .build(
+            plan,
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
+        .await;
     report.push(
         CASE,
         "a unit built while each window's path is collected",

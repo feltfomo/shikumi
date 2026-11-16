@@ -2,14 +2,15 @@
 //! its buckets say where that time went, one bucket per kind of step the executor paid for. the
 //! spans that fill them are the build's own trace, anchored at the instant the record's timer
 //! started, so a step that ran before the timer or after it shows up as a span outside the build
-//! instead of vanishing.
+//! instead of vanishing. the same spans say what released each step, and [`late`] names every
+//! step that waited for something it didn't record.
 
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 pub use shikumi_trace::Step;
-use shikumi_trace::{Finished, Trace};
+use shikumi_trace::{Finished, Late, Line, Span, Trace};
 
 use shikumi_contract::ContractError;
 
@@ -103,6 +104,24 @@ pub fn of_finished(finished: &Finished) -> Steps {
     }
 }
 
+/// every step of a read trace that started, or asked for a resource, later than its recorded
+/// reasons allow, by [`shikumi_trace::late`]'s bound. a build with any waited for something it
+/// didn't say, which fails its row whatever its wall time.
+pub fn late(lines: &[Line]) -> Vec<Late> {
+    shikumi_trace::late(&spans(lines))
+}
+
+/// the spans of a read trace, in the order it wrote them.
+pub fn spans(lines: &[Line]) -> Vec<Span> {
+    lines
+        .iter()
+        .filter_map(|line| match line {
+            Line::Span(span) => Some(span.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,10 +129,28 @@ mod tests {
     #[test]
     fn runs_of_one_step_merge_into_one_bucket() {
         let trace = Trace::starting_at(1_000);
-        trace.record(Step::Build, None, 1_100, 1_400);
+        trace.record(
+            Step::Build,
+            None,
+            &[shikumi_trace::Release::Start],
+            1_100,
+            1_400,
+        );
         let unit = shikumi_trace::UnitName::new("u0000").unwrap();
-        trace.record(Step::Build, Some(&unit), 1_200, 1_300);
-        trace.record(Step::DrvWrite, None, 1_050, 1_060);
+        trace.record(
+            Step::Build,
+            Some(&unit),
+            &[shikumi_trace::Release::Start],
+            1_200,
+            1_300,
+        );
+        trace.record(
+            Step::DrvWrite,
+            None,
+            &[shikumi_trace::Release::Start],
+            1_050,
+            1_060,
+        );
         let steps = of(trace).unwrap();
         // 1050..1060 and 1100..1400 cover 310 ns; the run inside 1200..1300 adds nothing.
         assert_eq!(steps.covered_ns, 310);
@@ -145,12 +182,24 @@ mod tests {
     #[test]
     fn a_step_outside_the_timer_is_refused_either_side() {
         let trace = Trace::starting_at(1_000);
-        trace.record(Step::Readdress, None, 900, 1_100);
+        trace.record(
+            Step::Readdress,
+            None,
+            &[shikumi_trace::Release::Start],
+            900,
+            1_100,
+        );
         let error = of(trace).unwrap_err().to_string();
         assert!(error.contains("before the trace did"), "{error}");
 
         let trace = Trace::starting_at(1_000);
-        trace.record(Step::Readdress, None, 1_100, 2_500);
+        trace.record(
+            Step::Readdress,
+            None,
+            &[shikumi_trace::Release::Start],
+            1_100,
+            2_500,
+        );
         let bucket = of(trace).unwrap().buckets[0];
         let error = bucket.check(1_000).unwrap_err().to_string();
         assert!(error.contains("outside the timer"), "{error}");

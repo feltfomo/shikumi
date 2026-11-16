@@ -116,21 +116,30 @@ impl RustWorkspaceParams {
     }
 }
 
-/// a scenario's change to the generated source. each edit rewrites exactly one file, and the same
-/// edit always produces the same bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Edit {
-    /// changes the body of a private function in a leaf: the large crate when there is one,
-    /// otherwise the last crate of the top layer.
-    OneFunction,
-    /// makes the hub's public `api` generic over `Into<u64>`. every caller still compiles, but the
-    /// hub's interface changes, so everything that depends on it has to be checked again.
-    PublicSignature,
-    /// adds a notes file to the hub's crate directory, which rustc never reads, so no unit that
-    /// reads its package's source for what rustc read rebuilds. it's the only edit that can't
-    /// change an rlib: rustc 1.99 hashes the raw bytes of every source file it reads into the
-    /// crate's metadata, so changing a read file, even a comment of the same length, changes it.
-    IdenticalOutput,
+shikumi_contract::closed_set! {
+    /// a scenario's change to a workspace's source, by the name a checkout's edits directory and
+    /// a record call it. each edit rewrites exactly one file, and the same edit always produces
+    /// the same bytes.
+    Edit {
+        /// in a generated workspace, the body of a private function in a leaf: the large crate
+        /// when there is one, otherwise the last crate of the top layer.
+        OneFunction = "one-function": "a private function's body in a leaf crate",
+        /// in a generated workspace, the hub's public `api` made generic over `Into<u64>`. every
+        /// caller still compiles, but the hub's interface changes, so everything that depends on
+        /// it has to be checked again.
+        PublicSignature = "public-signature": "a public signature in the crate most depend on",
+        /// in a generated workspace, a public function added to the hub. the hub's interface
+        /// changes, so everything that depends on it has to be checked again, but nothing it
+        /// already had changes: not one generic is instantiated differently, so which upstream
+        /// crate supplies a shared generic can't turn on this edit as it can on the one above.
+        PublicItem = "public-item": "a public function added to the crate most depend on",
+        /// in a generated workspace, the notes file in the hub's crate directory, which rustc
+        /// never reads, so no unit that reads its package's source for what rustc read rebuilds.
+        /// it's the only edit that can't change an rlib: rustc 1.99 hashes the raw bytes of every
+        /// source file it reads into the crate's metadata, so changing a read file, even a
+        /// comment of the same length, changes it.
+        IdenticalOutput = "identical-output": "a file in a crate's directory rustc never reads",
+    }
 }
 
 /// the edits applied to a workspace so far. a set, so applying one twice or in another order can't
@@ -139,6 +148,7 @@ pub enum Edit {
 pub struct Edits {
     one_function: bool,
     public_signature: bool,
+    public_item: bool,
     identical_output: bool,
 }
 
@@ -147,6 +157,7 @@ impl Edits {
         match edit {
             Edit::OneFunction => self.one_function = true,
             Edit::PublicSignature => self.public_signature = true,
+            Edit::PublicItem => self.public_item = true,
             Edit::IdenticalOutput => self.identical_output = true,
         }
         self
@@ -156,6 +167,7 @@ impl Edits {
         match edit {
             Edit::OneFunction => self.one_function,
             Edit::PublicSignature => self.public_signature,
+            Edit::PublicItem => self.public_item,
             Edit::IdenticalOutput => self.identical_output,
         }
     }
@@ -209,6 +221,9 @@ enum Call {
 }
 
 const HUB: usize = 0;
+
+/// every generated crate's version.
+const VERSION: &str = "0.1.0";
 
 impl RustWorkspace {
     pub fn generate(seed: u64, params: RustWorkspaceParams) -> Result<Self, ContractError> {
@@ -294,7 +309,10 @@ impl RustWorkspace {
         for krate in &self.crates {
             let dir = format!("crates/{}", krate.name);
             tree.insert(format!("{dir}/Cargo.toml"), self.manifest(krate));
-            tree.insert(format!("{dir}/src/lib.rs"), self.lib(krate, false, false));
+            tree.insert(
+                format!("{dir}/src/lib.rs"),
+                self.lib(krate, false, false, false),
+            );
             for (module, functions) in krate.modules.iter().enumerate() {
                 tree.insert(format!("{dir}/src/m{module:04}.rs"), self.module(functions));
             }
@@ -331,6 +349,7 @@ impl RustWorkspace {
             krate,
             target == self.target(Edit::OneFunction) && edits.contains(Edit::OneFunction),
             target == self.target(Edit::PublicSignature) && edits.contains(Edit::PublicSignature),
+            target == self.target(Edit::PublicItem) && edits.contains(Edit::PublicItem),
         );
         Patch {
             path: format!("crates/{}/src/lib.rs", krate.name),
@@ -346,7 +365,7 @@ impl RustWorkspace {
         match edit {
             Edit::IdenticalOutput => return 0,
             // the output changes, so every crate that reaches it rebuilds.
-            Edit::OneFunction | Edit::PublicSignature => {}
+            Edit::OneFunction | Edit::PublicSignature | Edit::PublicItem => {}
         }
         // dependencies always have lower indices, so one forward pass sees every crate's
         // dependencies before the crate itself.
@@ -366,6 +385,14 @@ impl RustWorkspace {
         chain.into_iter().max().unwrap_or(0)
     }
 
+    /// what each crate's units' names begin with, `<name>-<version>-`, as the backend names them.
+    pub fn unit_prefixes(&self) -> Vec<String> {
+        self.crates
+            .iter()
+            .map(|krate| format!("{}-{VERSION}-", krate.name))
+            .collect()
+    }
+
     /// each crate's name with the indices of the crates it depends on directly, in dependency
     /// order: every crate comes after its dependencies.
     pub fn crate_graph(&self) -> Vec<(&str, &[usize])> {
@@ -378,13 +405,14 @@ impl RustWorkspace {
     fn target(&self, edit: Edit) -> usize {
         match edit {
             Edit::OneFunction => self.crates.len() - 1,
-            Edit::PublicSignature | Edit::IdenticalOutput => HUB,
+            Edit::PublicSignature | Edit::PublicItem | Edit::IdenticalOutput => HUB,
         }
     }
 
     fn manifest(&self, krate: &CrateModel) -> String {
         let mut out = format!(
-            "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+            "[package]\nname = \"{}\"\nversion = \"{VERSION}\"\n\
+             edition = \"2024\"\npublish = false\n",
             krate.name
         );
         if !krate.deps.is_empty() {
@@ -397,7 +425,7 @@ impl RustWorkspace {
         out
     }
 
-    fn lib(&self, krate: &CrateModel, edit_kernel: bool, generic_api: bool) -> String {
+    fn lib(&self, krate: &CrateModel, edit_kernel: bool, generic_api: bool, added: bool) -> String {
         let mut out = format!(
             "// generated by shikumi-bench from seed {}; regenerate rather than edit.\n\n",
             self.seed
@@ -431,6 +459,9 @@ impl RustWorkspace {
             write!(out, " ^ {}::api(v)", self.crates[dep].name).unwrap();
         }
         out.push_str("\n}\n");
+        if added {
+            out.push_str("\npub fn added(x: u64) -> u64 {\n    x.rotate_left(3)\n}\n");
+        }
         out
     }
 

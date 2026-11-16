@@ -12,6 +12,9 @@ repository.workspace = true
 indexmap.workspace = true
 libc.workspace = true
 rustix = { workspace = true, features = ["event"] }
+schemars.workspace = true
+serde.workspace = true
+shikumi-contract.workspace = true
 shikumi-tree.workspace = true
 tokio.workspace = true
 

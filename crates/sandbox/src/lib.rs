@@ -1,16 +1,19 @@
 //! the owned sandbox: Shikumi runs a unit's program itself, in unprivileged namespaces it sets up,
-//! where the program sees only what it's given: its declared inputs bound read-only, its output
-//! directory, a few device nodes and a private root on tmpfs. a build slot keeps its namespaces for
-//! the build and changes what its runs see by the difference between them. there's no network, no
-//! view of the host's processes and no way to gain privileges. this crate doesn't know what a unit,
-//! an action or a store path is; the engine decides what to bind.
+//! where the program sees only what the engine gives it. a build slot keeps its namespaces and its
+//! view for the build and changes what its runs see by the difference between them. this crate
+//! doesn't know what a unit, an action or a store path is; the engine decides what to bind. what a
+//! run sees, what outlives it and the invariant that holds between runs are in
+//! docs/explanation/architecture.md, under Execution.
 //!
 //! it runs on Linux only. macOS has no per-unit sandbox, since no Seatbelt profile provides one,
-//! so there [`Sandbox::probe`] says it's unavailable and every unit runs as a derivation. what a
-//! run sees and what outlives it are in docs/explanation/architecture.md, under Execution.
+//! so there [`Sandbox::probe`] says it's unavailable and every unit runs as a derivation.
+//!
+//! [`count`] is the measurements' counterpart: it confines nothing, and counts the filesystem,
+//! mount and connection calls a piece of work makes, through the same kernel's seccomp.
 
 mod after_drop;
 mod cause;
+pub mod count;
 #[cfg(target_os = "linux")]
 mod linux;
 
@@ -20,6 +23,9 @@ use std::path::PathBuf;
 
 pub use after_drop::after_drop;
 pub use cause::{Cause, Setting, Setup};
+
+/// whether this platform has the sandbox at all; where it hasn't, [`Sandbox::probe`] says so.
+pub const SUPPORTED: bool = cfg!(target_os = "linux");
 
 /// a host path the program sees at `target`, an absolute path inside the sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,11 +46,17 @@ pub struct Spec {
     /// the whole environment; nothing of the caller's leaks in.
     pub env: Vec<(OsString, OsString)>,
     /// mounted in order, each target made right before its mount, so a bind whose target is
-    /// under an earlier bind's lands inside that one.
+    /// under an earlier bind's lands inside that one. none lies at or under the slot's view.
     pub binds: Vec<Bind>,
-    /// what's bound read-only by name into one of `binds`, given as what changed since the slot's
-    /// last run, so a run's work on it follows that change rather than how many there are.
+    /// what's bound read-only by name into the slot's view, given as what changed since the
+    /// slot's last run, so a run's work on it follows that change rather than how many there are.
+    /// a run that gives none takes down every entry the slot has.
     pub entries: Option<Entries>,
+    /// a directory on the host shown writable at its name in the view for this run alone, where
+    /// the program writes its output, so the output is on disk as it's written, never in the
+    /// view's memory. the slot checks after the run that it's still that directory there, and
+    /// takes it down.
+    pub output: Option<Entry>,
     /// files created in the sandbox's root with these contents, such as `/etc/passwd`.
     pub files: Vec<(PathBuf, Vec<u8>)>,
     /// directories created in the root that aren't bind targets, such as `/build`.
@@ -57,17 +69,12 @@ pub struct Spec {
     pub gid: u32,
 }
 
-/// host paths bound read-only into a writable directory bind of a [`Spec`], each at its name
-/// there, handed as the difference from the entries the slot's last run had: a writable
-/// directory bound at the store's directory with a run's inputs as its entries gives a program a
-/// store it can write its output into with nothing in it but its inputs. a slot keeps every
-/// entry it was handed until a later run removes it, and a run that gives no entries has none.
-/// none may share another bind's target or lie under one, and no other bind may lie under the
-/// directory.
+/// host paths bound read-only into the slot's [`View`], each at its name there, handed as the
+/// difference from the entries the slot's last run had: a view at the store's directory with a
+/// run's inputs as its entries gives a program a store it can write its output into with nothing
+/// in it but its inputs. a slot keeps every entry it was handed until a later run removes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entries {
-    /// the target of the writable directory bind they're in, the same for every run of a slot.
-    pub within: PathBuf,
     /// how many runs of the slot have taken entries before this one. the slot refuses a run
     /// handed against any other count, since the difference would then be from entries it
     /// doesn't have, and an entry the caller thinks gone could stay.
@@ -79,7 +86,7 @@ pub struct Entries {
     pub added: Vec<Entry>,
 }
 
-/// one of [`Entries`]: a host path shown at `name` in their directory, as a link if it's one.
+/// one of [`Entries`]: a host path shown at `name` in the view, as a link if it's one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// a name directly in their directory, as one component of a target is.
@@ -93,7 +100,9 @@ pub struct Entry {
 pub struct Watch {
     /// the whole line, without its newline.
     pub line: Vec<u8>,
-    pub seen: tokio::sync::oneshot::Sender<()>,
+    /// told when the line was read, as a monotonic-clock reading, which is before the run's
+    /// [`Times::exit_ns`]: whoever it tells may not get to it until after the run has ended.
+    pub seen: tokio::sync::oneshot::Sender<u64>,
 }
 
 /// how a sandboxed program ended.
@@ -141,6 +150,18 @@ pub struct Ran {
     pub log: Vec<u8>,
     /// the inotify limit the slot ran into on the way to this run, if it did.
     pub unwatched: Option<WatchLimit>,
+    /// the view's bound that was reached when the run ended, if one was: a program that failed
+    /// for want of room there failed for that bound, not for anything of its own.
+    pub full: Option<Full>,
+}
+
+/// which of a [`View`]'s two bounds is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Full {
+    /// its [`View::size`] in bytes.
+    Bytes,
+    /// its [`View::inodes`] files, directories and links.
+    Inodes,
 }
 
 /// an inotify limit a slot's process ran into. it then looks up every bind a program could reach
@@ -226,6 +247,29 @@ impl std::error::Error for SandboxError {
     }
 }
 
+/// a slot's view: a writable directory at `target` in the sandbox, a tmpfs the slot mounts in
+/// its own namespace and keeps for its whole life, which holds its entries' mountpoints and what
+/// its programs write there beside their outputs, which are bound in from disk. the slot empties
+/// it but for its entries before every run but the first. it holds at most `size` bytes and
+/// [`View::inodes`] files, directories and links; a program past either is refused with ENOSPC,
+/// and its run's [`Ran::full`] says which. it's in memory, so a slot's setup and teardown of its
+/// entries costs no disk writes, and the host's filesystems never see its mountpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct View {
+    pub target: PathBuf,
+    pub size: std::num::NonZeroU64,
+}
+
+impl View {
+    /// how many files, directories and links the view holds at most: one for each KiB of its
+    /// size, about what one costs the kernel, so a large closure's mountpoints fit, an inode each,
+    /// and what a program's empty files cost is bounded as its bytes are. a tmpfs's own default
+    /// is half the machine's pages.
+    pub fn inodes(&self) -> u64 {
+        (self.size.get() / 1024).max(1024)
+    }
+}
+
 /// the owned sandbox, rooted at an empty host directory each slot mounts its private root on.
 /// every slot mounts its own in a mount namespace of its own, so slots side by side share the
 /// directory, and the host's stays empty.
@@ -240,16 +284,16 @@ impl Sandbox {
         Self { root }
     }
 
-    /// a build slot's sandbox, which keeps its namespaces and its root from its first run until
-    /// it's dropped, and changes the root between runs by what each run binds differently.
-    /// `cleared` names the targets of writable directories it empties, and puts back as it first
-    /// found them, before every run but the first, so nothing a run leaves there reaches the next.
-    pub fn slot(&self, cleared: Vec<PathBuf>) -> Slot {
+    /// a build slot's sandbox, which keeps its namespaces, its root and its `view` from its
+    /// first run until it's dropped, and changes the root between runs by what each run binds
+    /// differently. it empties the view, and puts it back as it first was, before every run but
+    /// the first, so nothing a run leaves there reaches the next.
+    pub fn slot(&self, view: View) -> Slot {
         Slot {
             #[cfg(target_os = "linux")]
-            inner: linux::Slot::new(self.root.clone(), cleared),
+            inner: linux::Slot::new(self.root.clone(), view),
             #[cfg(not(target_os = "linux"))]
-            _cleared: cleared,
+            _view: view,
         }
     }
 
@@ -278,14 +322,16 @@ pub struct Slot {
     #[cfg(target_os = "linux")]
     inner: linux::Slot,
     #[cfg(not(target_os = "linux"))]
-    _cleared: Vec<PathBuf>,
+    _view: View,
 }
 
 impl Slot {
     /// runs `spec` in the slot and waits for it, telling `watch`, if any, when the program writes
     /// its line. the spec is taken whole, since working out the run moves it off the runtime's
     /// threads. a run that fails to set up, or whose future is dropped, ends the slot, and every
-    /// later run on it fails; one whose program fails leaves it as it was.
+    /// later run on it fails. one whose program changed a bind it could reach, or moved its
+    /// output's, has the slot start again with new namespaces and a new view; one whose program
+    /// only failed leaves it as it was.
     pub async fn run(&mut self, spec: Spec, watch: Option<Watch>) -> Result<Ran, SandboxError> {
         #[cfg(target_os = "linux")]
         {

@@ -42,6 +42,27 @@ pub(crate) struct Package {
     pub(crate) targets: Vec<Target>,
 }
 
+/// where a package comes from, as Cargo's metadata says by its `source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// on disk where Cargo found it, with no source: the only kind an edit changes.
+    Path,
+    /// a registry's `.crate`.
+    Registry,
+    /// a checkout Cargo made of a git repository, which never changes under one lock.
+    Git,
+}
+
+impl Package {
+    pub(crate) fn origin(&self) -> Origin {
+        match self.source.as_deref() {
+            None => Origin::Path,
+            Some(source) if source.starts_with("registry+") => Origin::Registry,
+            Some(_) => Origin::Git,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct Target {
     /// the target's crate root.

@@ -10,13 +10,13 @@
 //! runs and no action index from another build stands in for one, and an untimed build of the same
 //! workspace by the other executor, with its own state, is the reference.
 
-use std::collections::BTreeSet;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
 use shikumi_contract::{Identifier, Sha256, Text};
 use shikumi_derivation::StoreDir;
 use shikumi_rust::{Selection, Toolchain};
+use shikumi_sandbox::count::Counts;
 use shikumi_state::{Database, StateDir};
 use shikumi_trace::{Executor, Line, Outcome as UnitOutcome, Run, Trace, monotonic_ns, unix_ms};
 use shikumi_transport::{CliStore, Endpoint, StoreTransport, WorkerStore};
@@ -24,8 +24,9 @@ use shikumi_transport::{CliStore, Endpoint, StoreTransport, WorkerStore};
 use crate::fixture::rust_workspace::{RustWorkspace, RustWorkspaceParams};
 use crate::measure::machine_cpu;
 use crate::record::{
-    Candidate, Cpu, CpuTime, Fixture, Identity, Machine, Mechanism, NixEnvironment,
-    NixImplementation, Outcome, Record, RecordParts, RunIdentity, Scenario, Transport, Warm,
+    Candidate, Cpu, CpuTime, Fixture, Identity, LateStep, Machine, Mechanism, NixEnvironment,
+    NixImplementation, Outcome, Record, RecordParts, RunIdentity, Scenario, Stretch, Transport,
+    Warm,
 };
 use crate::steps;
 
@@ -39,6 +40,10 @@ pub struct Shikumi {
     pub toolchain: PathBuf,
     pub slots: NonZeroUsize,
     pub socket: PathBuf,
+    /// the Cargo home the command plans with, when the fixture brings one: a checkout's, which
+    /// holds the registry crates Cargo resolves offline. without one, the command inherits this
+    /// process's.
+    pub cargo_home: Option<PathBuf>,
     pub machine: Machine,
     pub environment: NixEnvironment,
     pub run: RunIdentity,
@@ -62,6 +67,12 @@ pub(crate) struct Timed {
     start_ns: u64,
     wall_time_ns: u64,
     machine: CpuTime,
+    /// how long the worktree's ingest owner was waited for after the command, outside its wall
+    /// time; none for an executor no owner follows.
+    owner_wait_ns: Option<u64>,
+    /// the calls the build made, its ingest owner's included, when it was counted, which makes
+    /// its times no measurement.
+    counts: Option<Counts>,
 }
 
 /// the store and the Nix every record of a measurement names, opened once for it.
@@ -127,8 +138,12 @@ pub(crate) struct Job<'a> {
     pub(crate) executor: Executor,
     pub(crate) scenario: Scenario,
     pub(crate) fixture: &'a Fixture,
-    pub(crate) crates: &'a [&'a str],
+    /// what each of the fixture's packages' units' names begin with.
+    pub(crate) crates: &'a [String],
     pub(crate) iteration: u32,
+    /// whether the build's calls are counted, which slows them, so its record's times are no
+    /// measurement.
+    pub(crate) counted: bool,
 }
 
 /// which units' outputs, in one worktree's builds so far, a run that started from an earlier
@@ -151,7 +166,8 @@ impl Lineage {
                     ..
                 } => Some(seeded),
                 UnitOutcome::Ran { .. } | UnitOutcome::Failed { .. } => Some(false),
-                UnitOutcome::Reused => None,
+                // a node isn't a run, and its output is what its inputs' outputs make it.
+                UnitOutcome::Reused | UnitOutcome::Written => None,
             };
             // a unit an index found keeps what its output was, so only a run changes the entry.
             let made_seeded = match (made_seeded, self.0.get_mut(name)) {
@@ -174,7 +190,12 @@ impl Lineage {
 /// a timed job's record, and the reference digest it was compared with, if it was.
 pub(crate) struct Row {
     pub(crate) record: Record,
+    /// the timed build's calls, when the job counted them.
+    pub(crate) counts: Option<Counts>,
     pub(crate) reference: Option<Sha256>,
+    /// every store path the row's builds added, the reference build's included, which the job
+    /// deletes once its record is written and nothing it keeps roots them.
+    pub(crate) added: Vec<String>,
 }
 
 /// times `job`'s build and makes its record from what the build left behind. its outputs are
@@ -186,7 +207,15 @@ pub(crate) async fn row(
     lineage: &mut Lineage,
     reference: Reference<'_>,
 ) -> Result<Row, String> {
-    let timed = build(shikumi, job.root, job.executor, job.state, Some(job.trace)).await?;
+    let timed = build(
+        shikumi,
+        job.root,
+        job.executor,
+        job.state,
+        Some(job.trace),
+        job.counted,
+    )
+    .await?;
     // counted before any reference build, which may keep sessions of its own.
     let work_products = tokio::task::spawn_blocking({
         let sessions = shikumi_rust::sessions_dir(job.root);
@@ -199,10 +228,14 @@ pub(crate) async fn row(
         .await
         .map_err(|e| format!("reading {}: {e}", job.trace.display()))?;
     let lines = shikumi_trace::read(&text).map_err(|e| e.to_string())?;
-    let (trace, ran) = rebuild(&lines, &timed, job.executor)?;
+    let (trace, ran, before_ns) = rebuild(&lines, &timed, job.executor)?;
     let steps = steps::of(trace).map_err(|e| e.to_string())?;
+    let (late, critical_path) = waits(&lines, before_ns, timed.wall_time_ns);
     let built = crates_built(job.crates, &ran);
     let sent = build_line(&lines).ok_or("the build's trace doesn't say what it sent")?;
+    let mut added = sent.added.clone();
+    let owned = owner_added(job.trace).await?;
+    added.extend(owned.added);
     let (entries, families) = tokio::task::spawn_blocking({
         let state = job.state.to_owned();
         move || {
@@ -214,7 +247,13 @@ pub(crate) async fn row(
     .await
     .expect("reading a state database doesn't panic")?;
     let seeded_outputs = lineage.after(&lines);
-    let warm = warm_state(&lines, &families, work_products, seeded_outputs)?;
+    let warm = warm_state(
+        &lines,
+        job.executor,
+        &families,
+        work_products,
+        seeded_outputs,
+    )?;
     let seeded = warm.is_some_and(|warm| warm.seeded_outputs > 0);
     let (identity, reference) = if seeded {
         (Identity::Seeded, None)
@@ -226,7 +265,20 @@ pub(crate) async fn row(
                     Executor::OwnedSandbox => Executor::Derivation,
                     Executor::Derivation => Executor::OwnedSandbox,
                 };
-                build(shikumi, root, other, state, None).await?;
+                let traced = job.trace.with_extension("reference.jsonl");
+                build(shikumi, root, other, state, Some(&traced), false).await?;
+                let text = tokio::fs::read_to_string(&traced)
+                    .await
+                    .map_err(|e| format!("reading {}: {e}", traced.display()))?;
+                let lines = shikumi_trace::read(&text).map_err(|e| e.to_string())?;
+                added.extend(
+                    build_line(&lines)
+                        .ok_or("the reference build's trace doesn't say what it added")?
+                        .added
+                        .iter()
+                        .cloned(),
+                );
+                added.extend(owner_added(&traced).await?.added);
                 let state = state.to_owned();
                 tokio::task::spawn_blocking(move || outputs(&state))
                     .await
@@ -283,15 +335,23 @@ pub(crate) async fn row(
             built,
             skipped: units - built,
             expected_built: expected,
-            source_bytes_sent: sent.source_bytes_sent,
-            output_bytes_sent: sent.output_bytes_sent,
+            source_bytes_sent: sent.source_bytes_sent + owned.source_bytes,
+            output_bytes_sent: sent.output_bytes_sent + owned.output_bytes,
             identity,
             warm,
+            late: Some(late),
+            critical_path: Some(critical_path),
+            owner_wait_ns: timed.owner_wait_ns,
         },
         store_valid_paths: None,
     })
     .map_err(|e| e.to_string())?;
-    Ok(Row { record, reference })
+    Ok(Row {
+        record,
+        counts: timed.counts,
+        reference,
+        added,
+    })
 }
 
 /// one cold record per iteration, each of a workspace new to the store, held to a build of the
@@ -324,11 +384,7 @@ pub async fn measure(
         let root = tokio::fs::canonicalize(&root)
             .await
             .map_err(|e| e.to_string())?;
-        let crates: Vec<&str> = workspace
-            .crate_graph()
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
+        let crates = workspace.unit_prefixes();
         let reference_state = run_dir.join("reference-state");
         let job = Job {
             root: &root,
@@ -339,6 +395,7 @@ pub async fn measure(
             fixture: &fixture,
             crates: &crates,
             iteration,
+            counted: false,
         };
         let row = row(
             &backend.shikumi,
@@ -352,16 +409,20 @@ pub async fn measure(
         )
         .await?;
         write(&row.record)?;
+        // the workspace's roots keep what its builds added live; the trace and the state stay.
+        crate::store::clean(&run_dir.join("ws"), row.added).await?;
     }
     session.close().await
 }
 
 /// what a build's units started from, as the build recorded it. a build is incremental when any
-/// output is in the incremental family, which only a unit with a session builds in. an
-/// incremental build whose trace has no build line saying what it reused is an error, not a row
-/// that reused nothing.
+/// output is in the incremental family, which only a unit with a session builds in. a derivation
+/// starts every unit from an empty session and keeps none, so its build line says it reused
+/// nothing at all, and it has no warm state. an incremental build in the owned sandbox whose
+/// trace doesn't say what it reused is an error, not a row that reused nothing.
 fn warm_state(
     lines: &[Line],
+    executor: Executor,
     families: &[Option<shikumi_contract::Family>],
     work_products: u32,
     seeded_outputs: u32,
@@ -374,9 +435,16 @@ fn warm_state(
     {
         return Ok(None);
     }
-    let reused = build_line(lines)
-        .and_then(|build| build.reused)
-        .ok_or("an incremental build's trace doesn't say what its sessions reused")?;
+    let reused = build_line(lines).map(|build| build.reused);
+    let reused = match (executor, reused) {
+        (Executor::Derivation, Some(None)) => return Ok(None),
+        (_, Some(Some(reused))) => reused,
+        (Executor::OwnedSandbox, Some(None)) | (_, None) => {
+            return Err(
+                "an incremental build's trace doesn't say what its sessions reused".to_owned(),
+            );
+        }
+    };
     let seeded = lines
         .iter()
         .filter(|line| {
@@ -401,9 +469,9 @@ fn warm_state(
 }
 
 /// what the trace says the whole build sent and reused.
-fn build_line(lines: &[Line]) -> Option<shikumi_trace::BuildLine> {
+fn build_line(lines: &[Line]) -> Option<&shikumi_trace::BuildLine> {
     lines.iter().find_map(|line| match line {
-        Line::Build(build) => Some(*build),
+        Line::Build(build) => Some(build),
         _ => None,
     })
 }
@@ -428,8 +496,11 @@ fn families(
         .collect())
 }
 
-/// the object files in the sessions a build kept under `sessions`, which rustc names `*.o`; none
-/// when it kept no sessions.
+/// the object files in the newest finished session of each crate a build kept under `sessions`,
+/// which rustc names `*.o`; none when it kept no sessions. rustc keeps a crate's newest session
+/// and the one before it (rustc 1.99.0 `rustc_incremental/src/persist/fs.rs`,
+/// `all_except_most_recent`), each `s-<time>-<random>-<hash>` once finished, the time in base 36,
+/// so only the newest holds the work products the build left; the older one's are its own.
 fn work_products(sessions: &Path) -> std::io::Result<u32> {
     let mut count = 0u32;
     let mut pending = vec![sessions.to_owned()];
@@ -439,7 +510,43 @@ fn work_products(sessions: &Path) -> std::io::Result<u32> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
+        let mut newest: Option<(u128, String)> = None;
         for entry in entries {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            match finished_session(&name) {
+                Some(time) if kind.is_dir() => {
+                    if newest.as_ref().is_none_or(|(at, _)| time > *at) {
+                        newest = Some((time, name));
+                    }
+                }
+                _ if kind.is_dir() && !name.starts_with("s-") => pending.push(entry.path()),
+                _ => {}
+            }
+        }
+        if let Some((_, session)) = newest {
+            count += objects(&dir.join(session))?;
+        }
+    }
+    Ok(count)
+}
+
+/// the time of a finished rustc session named `name`, `s-<time>-<random>-<hash>`; none for a
+/// session still working or anything else.
+fn finished_session(name: &str) -> Option<u128> {
+    let mut parts = name.strip_prefix("s-")?.splitn(3, '-');
+    let (time, _random, tail) = (parts.next()?, parts.next()?, parts.next()?);
+    (tail != "working").then_some(())?;
+    u128::from_str_radix(time, 36).ok()
+}
+
+/// the `*.o` files under `dir`.
+fn objects(dir: &Path) -> std::io::Result<u32> {
+    let mut count = 0u32;
+    let mut pending = vec![dir.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let kind = entry.file_type()?;
             if kind.is_dir() {
@@ -471,15 +578,149 @@ async fn lock(toolchain: &Toolchain, root: &Path) -> Result<(), String> {
 }
 
 /// runs `shikumi build` on the workspace at `root` with its state under `state`, timing it, with
-/// the machine's CPU time across it, when it writes its trace to `trace`.
-async fn build(
+/// the machine's CPU time across it, when it writes its trace to `trace`; then, outside the timer,
+/// waits for its worktree's owner.
+pub(crate) async fn build(
     backend: &Shikumi,
     root: &Path,
     executor: Executor,
     state: &Path,
     trace: Option<&Path>,
+    counted: bool,
 ) -> Result<Timed, String> {
-    let mut command = tokio::process::Command::new(&backend.shikumi);
+    let timed = run(backend, root, executor, state, trace, counted).await?;
+    let owner_wait_ns = match executor {
+        Executor::OwnedSandbox => Some(wait_for_owner(backend, root, state, trace).await?),
+        Executor::Derivation => None,
+    };
+    Ok(Timed {
+        owner_wait_ns,
+        ..timed
+    })
+}
+
+/// the build of a back-to-back row that goes first: the owned sandbox's build of the workspace at
+/// `root`, untimed, writing its trace to `trace`, and not waiting for its worktree's owner, whose
+/// late adds the timed build after it meets. [`added_by`] names what it added once the timed
+/// build's wait is over.
+pub(crate) async fn lead(
+    backend: &Shikumi,
+    root: &Path,
+    state: &Path,
+    trace: &Path,
+) -> Result<(), String> {
+    run(
+        backend,
+        root,
+        Executor::OwnedSandbox,
+        state,
+        Some(trace),
+        false,
+    )
+    .await
+    .map(drop)
+}
+
+/// what the build whose trace is at `trace` added, its worktree's owner's adds included, once
+/// every owner of the worktree is done.
+pub(crate) async fn added_by(trace: &Path) -> Result<Vec<String>, String> {
+    let text = tokio::fs::read_to_string(trace)
+        .await
+        .map_err(|e| format!("reading {}: {e}", trace.display()))?;
+    let lines = shikumi_trace::read(&text).map_err(|e| e.to_string())?;
+    let mut added = build_line(&lines)
+        .ok_or_else(|| format!("{} doesn't say what its build added", trace.display()))?
+        .added
+        .clone();
+    added.extend(owner_added(trace).await?.added);
+    Ok(added)
+}
+
+/// runs `shikumi build` as [`build`] does, without waiting for the owner. a counted build is
+/// started from a thread the counter's filter is on, and is over once its ingest owner is too.
+async fn run(
+    backend: &Shikumi,
+    root: &Path,
+    executor: Executor,
+    state: &Path,
+    trace: Option<&Path>,
+    counted: bool,
+) -> Result<Timed, String> {
+    let mut command = command(backend, root, executor, state, trace)?;
+    let started_at_unix_ms = unix_ms();
+    let machine = machine_cpu().map_err(|e| e.to_string())?;
+    let start_ns = monotonic_ns();
+    let running = |error: std::io::Error| format!("running {}: {error}", backend.shikumi.display());
+    let (output, counts) = match counted {
+        true => {
+            let (output, counts) = tokio::task::spawn_blocking(move || {
+                shikumi_sandbox::count::count(|| command.output())
+            })
+            .await
+            .expect("counting a build doesn't panic")
+            .map_err(running)?;
+            (output.map_err(running)?, Some(counts))
+        }
+        false => (
+            tokio::process::Command::from(command)
+                .output()
+                .await
+                .map_err(running)?,
+            None,
+        ),
+    };
+    let wall_time_ns = monotonic_ns() - start_ns;
+    let machine = machine_cpu().map_err(|e| e.to_string())?.since(machine);
+    // what the build said beside its trace, outside the timer: its warnings and where its
+    // incremental sessions came from, which no record carries.
+    if let Some(trace) = trace {
+        let said = trace.with_extension("stderr");
+        tokio::fs::write(&said, &output.stderr)
+            .await
+            .map_err(|e| format!("writing {}: {e}", said.display()))?;
+    }
+    if !output.status.success() {
+        let failed = format!(
+            "shikumi build of {} failed: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // what the failed build added goes now, as a finished job's does once it's recorded.
+        let deleted = match trace {
+            Some(trace) => delete_failed(trace).await,
+            None => Ok(()),
+        };
+        return Err(match deleted {
+            Ok(()) => failed,
+            Err(error) => format!("{failed}; deleting what it added: {error}"),
+        });
+    }
+    Ok(Timed {
+        started_at_unix_ms,
+        start_ns,
+        wall_time_ns,
+        machine,
+        owner_wait_ns: None,
+        counts,
+    })
+}
+
+/// `state` as the `XDG_STATE_HOME` a build is given: absolute, since Shikumi ignores a relative
+/// one, as the XDG base directory specification says, and would keep its state in the user's own
+/// directory instead.
+fn state_home(state: &Path) -> Result<PathBuf, String> {
+    std::path::absolute(state).map_err(|e| format!("finding where {} is: {e}", state.display()))
+}
+
+/// the `shikumi build` command [`run`] runs.
+fn command(
+    backend: &Shikumi,
+    root: &Path,
+    executor: Executor,
+    state: &Path,
+    trace: Option<&Path>,
+) -> Result<std::process::Command, String> {
+    let mut command = std::process::Command::new(&backend.shikumi);
     let invocation = shikumi_rust::cli::Invocation {
         manifest_path: root.join("Cargo.toml"),
         selection: backend.selection,
@@ -492,16 +733,31 @@ async fn build(
     command
         .arg("build")
         .args(invocation.args())
-        .env("XDG_STATE_HOME", state);
-    let started_at_unix_ms = unix_ms();
-    let machine = machine_cpu().map_err(|e| e.to_string())?;
-    let start_ns = monotonic_ns();
-    let output = command
-        .output()
-        .await
-        .map_err(|e| format!("running {}: {e}", backend.shikumi.display()))?;
-    let wall_time_ns = monotonic_ns() - start_ns;
-    let machine = machine_cpu().map_err(|e| e.to_string())?.since(machine);
+        .env("XDG_STATE_HOME", state_home(state)?);
+    if let Some(home) = &backend.cargo_home {
+        command.env("CARGO_HOME", home);
+    }
+    Ok(command)
+}
+
+/// the owned sandbox's build of the workspace at `root`, untimed, following each process
+/// `follow` picks, its ingest owner included; then, as [`build`] does, its owner is waited for.
+pub(crate) async fn traced(
+    backend: &Shikumi,
+    root: &Path,
+    state: &Path,
+    trace: &Path,
+    follow: impl Fn(&[String]) -> bool + Send + 'static,
+) -> Result<Vec<shikumi_sandbox::count::Followed>, String> {
+    let mut command = command(backend, root, Executor::OwnedSandbox, state, Some(trace))?;
+    let running = |error: std::io::Error| format!("running {}: {error}", backend.shikumi.display());
+    let (output, _, followed) = tokio::task::spawn_blocking(move || {
+        shikumi_sandbox::count::trace(|| command.output(), follow)
+    })
+    .await
+    .expect("following a build doesn't panic")
+    .map_err(running)?;
+    let output = output.map_err(running)?;
     if !output.status.success() {
         return Err(format!(
             "shikumi build of {} failed: {}",
@@ -509,12 +765,91 @@ async fn build(
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    Ok(Timed {
-        started_at_unix_ms,
-        start_ns,
-        wall_time_ns,
-        machine,
-    })
+    wait_for_owner(backend, root, state, Some(trace)).await?;
+    Ok(followed)
+}
+
+/// waits, once a build's command has returned and outside its timer, until the worktree at
+/// `root` has nothing on its way to the store: its ingest owner has added what the build handed
+/// it, or, with no owner at work, the wait has done the owner's work. so no late add overlaps the
+/// next measurement. it gives how long that took.
+async fn wait_for_owner(
+    backend: &Shikumi,
+    root: &Path,
+    state: &Path,
+    trace: Option<&Path>,
+) -> Result<u64, String> {
+    let invocation = shikumi_rust::cli::IngestArgs {
+        worktree: root.to_owned(),
+        socket: backend.socket.clone(),
+        trace: trace.map(|trace| shikumi_rust::OwnerTrace::Waited.of(trace)),
+        wait: true,
+        set_aside_only: false,
+    };
+    let start_ns = monotonic_ns();
+    let output = tokio::process::Command::new(&backend.shikumi)
+        .arg(shikumi_rust::cli::INGEST)
+        .args(invocation.args())
+        .env("XDG_STATE_HOME", state_home(state)?)
+        .output()
+        .await
+        .map_err(|e| format!("running {}: {e}", backend.shikumi.display()))?;
+    let waited_ns = monotonic_ns() - start_ns;
+    if !output.status.success() {
+        return Err(format!(
+            "waiting for the ingest owner of {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(waited_ns)
+}
+
+/// what the worktree's ingest owner did for the build whose trace is `trace`, from the owner's
+/// own trace and the wait's, where either did any of its work: what it added and the NAR bytes it
+/// sent, which the build's row counts as its own.
+async fn owner_added(trace: &Path) -> Result<Owned, String> {
+    let mut owned = Owned::default();
+    for path in [
+        shikumi_rust::OwnerTrace::Started.of(trace),
+        shikumi_rust::OwnerTrace::Waited.of(trace),
+    ] {
+        let text = match tokio::fs::read_to_string(&path).await {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("reading {}: {error}", path.display())),
+        };
+        let lines = shikumi_trace::read(&text).map_err(|e| e.to_string())?;
+        let line = build_line(&lines)
+            .ok_or_else(|| format!("{} doesn't say what its owner added", path.display()))?;
+        owned.added.extend(line.added.iter().cloned());
+        owned.source_bytes += line.source_bytes_sent;
+        owned.output_bytes += line.output_bytes_sent;
+    }
+    Ok(owned)
+}
+
+/// what a build's ingest owner added and sent.
+#[derive(Debug, Default)]
+struct Owned {
+    added: Vec<String>,
+    source_bytes: u64,
+    output_bytes: u64,
+}
+
+/// deletes what a failed build's trace at `trace` says it added.
+async fn delete_failed(trace: &Path) -> Result<(), String> {
+    let text = tokio::fs::read_to_string(trace)
+        .await
+        .map_err(|e| format!("reading {}: {e}", trace.display()))?;
+    let lines = shikumi_trace::read(&text).map_err(|e| e.to_string())?;
+    let Some(Line::Failed(failed)) = lines.last() else {
+        return Err(format!(
+            "{} doesn't end with a failed build's line",
+            trace.display()
+        ));
+    };
+    crate::store::delete_added(failed.added.clone()).await
 }
 
 /// the command's trace placed on the timer's clock, and the units an executor ran. the trace
@@ -525,7 +860,7 @@ fn rebuild(
     lines: &[Line],
     timed: &Timed,
     executor: Executor,
-) -> Result<(Trace, Vec<String>), String> {
+) -> Result<(Trace, Vec<String>, u64), String> {
     let Some(Line::Header(header)) = lines.first() else {
         return Err("the trace has no header".to_owned());
     };
@@ -546,12 +881,28 @@ fn rebuild(
     let mut ran = Vec::new();
     for line in &lines[1..] {
         match line {
-            Line::Span(span) => trace.record(
-                span.step(),
-                None,
-                timed.start_ns + late + span.start_ns(),
-                timed.start_ns + late + span.end_ns(),
-            ),
+            // the spans keep their order, so each one's releases name the same spans here.
+            Line::Span(span) => {
+                let shift = timed.start_ns + late;
+                let released: Vec<shikumi_trace::Release> = span
+                    .released()
+                    .iter()
+                    .map(|release| shifted(release, shift))
+                    .collect();
+                // a release part way through a unit's step names that span by its unit.
+                let unit = span
+                    .unit()
+                    .map(|unit| shikumi_trace::UnitName::new(unit.as_str()))
+                    .transpose()
+                    .map_err(|error| format!("a span's unit: {error}"))?;
+                trace.record(
+                    span.step(),
+                    unit.as_ref(),
+                    &released,
+                    shift + span.start_ns(),
+                    shift + span.end_ns(),
+                );
+            }
             Line::Unit(unit) => {
                 if let UnitOutcome::Ran { run, .. } = unit.outcome {
                     let by = match run {
@@ -568,24 +919,82 @@ fn rebuild(
                 }
             }
             Line::Header(_) => return Err("the trace has a second header".to_owned()),
-            Line::Build(_) => {}
+            Line::Build(_) | Line::Failed(_) => {}
         }
     }
-    Ok((trace, ran))
+    Ok((trace, ran, late))
 }
 
-/// how many of the workspace's crates had a unit run: a unit is named for its package, its
-/// version and what it makes.
-fn crates_built(crates: &[&str], ran: &[String]) -> u32 {
-    let built: BTreeSet<&str> = crates
+/// what a build's trace says of its waits: every late step, and its critical path over the build's
+/// `wall_ns`, whose trace started `before_ns` after the timer did.
+fn waits(lines: &[Line], before_ns: u64, wall_ns: u64) -> (Vec<LateStep>, Vec<Stretch>) {
+    let spans = steps::spans(lines);
+    let late = shikumi_trace::late(&spans)
         .iter()
-        .copied()
-        .filter(|name| {
-            let prefix = format!("{name}-0.1.0-");
-            ran.iter().any(|unit| unit.starts_with(&prefix))
+        .map(LateStep::of)
+        .collect();
+    let tools = lines
+        .iter()
+        .filter_map(|line| match line {
+            Line::Unit(unit) => Some((unit.unit.as_str(), unit.tool?)),
+            _ => None,
         })
         .collect();
-    u32::try_from(built.len()).unwrap_or(u32::MAX)
+    (late, Stretch::path(&spans, &tools, before_ns, wall_ns))
+}
+
+/// how many of the workspace's packages had a unit run: a unit is named for its package, its
+/// version and what it makes, so a package's units begin with its prefix, `<name>-<version>-`.
+fn crates_built(prefixes: &[String], ran: &[String]) -> u32 {
+    let built = prefixes
+        .iter()
+        .filter(|prefix| ran.iter().any(|unit| unit.starts_with(prefix.as_str())))
+        .count();
+    u32::try_from(built).unwrap_or(u32::MAX)
+}
+
+/// refuses a round in which two Shikumi builds, each with its state under one of `states`,
+/// recorded an output at the same store path, naming the paths: the second build would have found
+/// the first's outputs in the store, and its rows would measure a warm store as a cold one.
+pub(crate) async fn distinct_outputs(states: &[PathBuf]) -> Result<(), String> {
+    let states = states.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let recorded = states
+            .iter()
+            .map(|state| {
+                Ok(outputs(state)?
+                    .into_iter()
+                    .map(|(_, output)| output.base_name().to_owned())
+                    .collect())
+            })
+            .collect::<Result<Vec<Vec<String>>, String>>()?;
+        match shared(&recorded).as_slice() {
+            [] => Ok(()),
+            shared => Err(format!(
+                "the round's Shikumi builds recorded {} outputs at the same store paths, such as {}",
+                shared.len(),
+                shared.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+            )),
+        }
+    })
+    .await
+    .expect("reading state databases doesn't panic")
+}
+
+/// the paths more than one of `recorded` holds, sorted.
+fn shared(recorded: &[Vec<String>]) -> Vec<String> {
+    let mut holders: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for paths in recorded {
+        let distinct: std::collections::BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+        for path in distinct {
+            *holders.entry(path).or_default() += 1;
+        }
+    }
+    holders
+        .into_iter()
+        .filter(|&(_, holders)| holders > 1)
+        .map(|(path, _)| path.to_owned())
+        .collect()
 }
 
 /// every unit's action and output, as the build's own state database recorded them.
@@ -614,16 +1023,71 @@ fn identity(entries: &[(shikumi_derivation::StorePath, shikumi_derivation::Store
     Sha256::of(text.as_bytes())
 }
 
+/// `release` as a monotonic-clock reading `shift` after the trace it was written against started,
+/// which is what recording it again takes.
+fn shifted(release: &shikumi_trace::Release, shift: u64) -> shikumi_trace::Release {
+    release
+        .map_times(|at| Some(shift + at))
+        .expect("a shift gives every time")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // outputs two builds both recorded are named, each once, whatever else either holds; builds
+    // that share nothing pass.
+    #[test]
+    fn outputs_two_builds_share_are_named() {
+        let of = |paths: &[&str]| {
+            paths
+                .iter()
+                .map(|path| path.to_string())
+                .collect::<Vec<_>>()
+        };
+        let recorded = [of(&["a", "b", "b"]), of(&["b", "c"]), of(&["d"])];
+        assert_eq!(shared(&recorded), ["b"]);
+        assert!(shared(&[of(&["a"]), of(&["c"])]).is_empty());
+    }
+
+    // a crate keeps its newest session and the one before it, the work products the older shares
+    // with the newer among its files: only the newest's objects are the build's work products.
+    #[test]
+    fn work_products_count_only_each_crate_s_newest_session() {
+        let sessions = tempfile::tempdir().unwrap();
+        let krate = sessions.path().join("key/session/p-0abc");
+        for (session, objects) in [
+            ("s-ho1hx6r9o8-1qjomia-erfgnj6un8", 3),
+            ("s-ho1hxgozz9-1llcpyr-2lsvlqh9h2", 2),
+            ("s-ho1hxzzzzz-0kguwtp-working", 5),
+        ] {
+            std::fs::create_dir_all(krate.join(session)).unwrap();
+            for object in 0..objects {
+                std::fs::write(krate.join(session).join(format!("{object}.o")), "").unwrap();
+            }
+        }
+        std::fs::write(krate.join("s-ho1hxgozz9-1llcpyr.lock"), "").unwrap();
+        assert_eq!(work_products(sessions.path()).unwrap(), 2);
+    }
+
+    // a work directory given relative reaches Shikumi as an absolute state home, which it keeps
+    // rather than falling back to the user's own directory.
+    #[test]
+    fn a_relative_state_reaches_a_build_absolute() {
+        let given = Path::new("work/round-0/state");
+        let home = state_home(given).unwrap();
+        assert!(home.is_absolute(), "{}", home.display());
+        assert!(home.ends_with(given));
+    }
+
     fn lines(started_at_unix_ms: u64, run: &str) -> Vec<Line> {
         let text = format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":3,\"minor\":1}},\
+            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":4,\"minor\":3}},\
              \"started_at_unix_ms\":{started_at_unix_ms}}}\n\
-             {{\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100}}\n\
-             {{\"kind\":\"span\",\"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\"start_ns\":200,\"end_ns\":900}}\n\
+             {{\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
+             \"released\":[{{\"kind\":\"start\"}}]}}\n\
+             {{\"kind\":\"span\",\"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\
+             \"start_ns\":200,\"end_ns\":900,\"released\":[{{\"kind\":\"after\",\"span\":0}}]}}\n\
              {{\"kind\":\"unit\",\"unit\":\"c0001-0.1.0-codegen\",\"outcome\":{{\"kind\":\"ran\",\"run\":{run},\"provenance\":\"asserted\"}}}}\n"
         );
         shikumi_trace::read(&text).unwrap()
@@ -637,6 +1101,8 @@ mod tests {
             start_ns: monotonic_ns(),
             wall_time_ns,
             machine: CpuTime::default(),
+            owner_wait_ns: None,
+            counts: None,
         }
     }
 
@@ -644,7 +1110,7 @@ mod tests {
     // later by that much, and never so far that one ends after the build did.
     #[test]
     fn a_trace_is_placed_after_the_timer_and_never_past_the_build() {
-        let (trace, ran) = rebuild(
+        let (trace, ran, _) = rebuild(
             &lines(1_000, OWNED),
             &timed(997, 3_000_000_000),
             Executor::OwnedSandbox,
@@ -657,7 +1123,7 @@ mod tests {
             .iter()
             .find(|b| b.step == shikumi_trace::Step::Connect);
         assert_eq!(connect.unwrap().first_start_ns, 3_000_000);
-        let (trace, _) = rebuild(
+        let (trace, _, _) = rebuild(
             &lines(1_000, OWNED),
             &timed(997, 1_000),
             Executor::OwnedSandbox,
@@ -665,6 +1131,63 @@ mod tests {
         .unwrap();
         let steps = steps::of(trace).unwrap();
         assert!(steps.buckets.iter().all(|b| b.last_end_ns <= 1_000));
+    }
+
+    // the trace starts a few milliseconds after the timer, while the command starts up: that's
+    // the critical path's start-up, not time after its last step.
+    #[test]
+    fn a_trace_started_after_the_timer_puts_the_gap_in_start_up() {
+        let timed = timed(997, 3_000_000_000);
+        let lines = lines(1_000, OWNED);
+        let (_, _, before_ns) = rebuild(&lines, &timed, Executor::OwnedSandbox).unwrap();
+        let (_, path) = waits(&lines, before_ns, timed.wall_time_ns);
+        let spent = |on| {
+            path.iter()
+                .find(|stretch| stretch.on == on)
+                .map_or(0, |stretch| stretch.ns)
+        };
+        assert_eq!(spent(shikumi_trace::Critical::Startup), 3_000_000);
+        assert_eq!(
+            spent(shikumi_trace::Critical::Ended),
+            3_000_000_000 - 3_000_000 - 900
+        );
+    }
+
+    // a step released part way through a unit's compile, as a fused pair's metadata is, keeps
+    // its unit and the compile's when the trace is placed on the timer's clock, so the release
+    // still names a span that covers it.
+    #[test]
+    fn a_release_part_way_through_a_compile_survives_the_placing() {
+        let lines = shikumi_trace::read(
+            "{\"kind\":\"header\",\"schema_version\":{\"major\":4,\"minor\":3},\
+             \"started_at_unix_ms\":1000}\n\
+             {\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
+             \"released\":[{\"kind\":\"start\"}]}\n\
+             {\"kind\":\"span\",\"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\
+             \"start_ns\":200,\"end_ns\":900,\"released\":[{\"kind\":\"after\",\"span\":0}]}\n\
+             {\"kind\":\"span\",\"step\":\"output-add\",\"unit\":\"c0001-0.1.0-codegen\",\
+             \"start_ns\":500,\"end_ns\":600,\"released\":[{\"kind\":\"partway\",\
+             \"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\"at_ns\":500}]}\n",
+        )
+        .unwrap();
+        let (trace, _, _) =
+            rebuild(&lines, &timed(1_000, 3_000_000_000), Executor::OwnedSandbox).unwrap();
+        let finished = trace
+            .finish()
+            .expect("the placed trace keeps the trace's rules");
+        let units: Vec<Option<&str>> = finished
+            .spans
+            .iter()
+            .map(|span| span.unit().map(|unit| unit.as_str()))
+            .collect();
+        assert_eq!(
+            units,
+            [
+                None,
+                Some("c0001-0.1.0-codegen"),
+                Some("c0001-0.1.0-codegen")
+            ]
+        );
     }
 
     #[test]
@@ -690,12 +1213,14 @@ mod tests {
             "c00010-0.1.0-codegen",
         ]
         .map(str::to_owned);
-        assert_eq!(crates_built(&["c0001", "c0002", "c0010"], &ran), 1);
+        let prefixes = ["c0001-0.1.0-", "c0002-0.1.0-", "c0010-0.1.0-"].map(str::to_owned);
+        assert_eq!(crates_built(&prefixes, &ran), 1);
     }
 
     // what a row says of its units' warm state is what the build did: none when no output is in
-    // the incremental family, as many seeded units as the trace says, whatever a cold build
-    // usually does, and the work products its sessions line says were reused.
+    // the incremental family or a derivation built it, as many seeded units as the trace says,
+    // whatever a cold build usually does, and the work products its sessions line says were
+    // reused.
     #[test]
     fn a_row_s_warm_state_is_what_its_build_recorded() {
         let family = |name: &str| Some(shikumi_contract::Family::new(name).unwrap());
@@ -709,28 +1234,55 @@ mod tests {
                     },
                     provenance: shikumi_trace::Provenance::Asserted,
                 },
+                tool: None,
             })
         };
         let incremental = [family("rust-dev"), family("rust-dev-incremental")];
         let lines = [ran("a", true), ran("b", true), ran("c", false)];
         assert_eq!(
-            warm_state(&lines, &[family("rust-dev"), None], 5, 2),
+            warm_state(
+                &lines,
+                Executor::OwnedSandbox,
+                &[family("rust-dev"), None],
+                5,
+                2
+            ),
             Ok(None),
             "no unit was incremental"
         );
-        let error = warm_state(&lines, &incremental, 5, 2).unwrap_err();
+        let error = warm_state(&lines, Executor::OwnedSandbox, &incremental, 5, 2).unwrap_err();
         assert!(
             error.contains("doesn't say what its sessions reused"),
             "{error}"
         );
         let mut lines = lines.to_vec();
+        let keeps_none = shikumi_trace::BuildLine {
+            source_bytes_sent: 1,
+            output_bytes_sent: 1,
+            reused: None,
+            added: Vec::new(),
+            pending: None,
+        };
+        lines.push(Line::Build(keeps_none.clone()));
+        assert_eq!(
+            warm_state(&lines, Executor::Derivation, &incremental, 5, 2),
+            Ok(None),
+            "a derivation build keeps no sessions"
+        );
+        assert!(
+            warm_state(&lines, Executor::OwnedSandbox, &incremental, 5, 2).is_err(),
+            "an owned build that says it keeps no sessions passed"
+        );
+        lines.pop();
         lines.push(Line::Build(shikumi_trace::BuildLine {
             source_bytes_sent: 1,
             output_bytes_sent: 1,
             reused: Some(4),
+            added: Vec::new(),
+            pending: None,
         }));
         assert_eq!(
-            warm_state(&lines, &incremental, 5, 2),
+            warm_state(&lines, Executor::OwnedSandbox, &incremental, 5, 2),
             Ok(Some(Warm {
                 seeded: 2,
                 seeded_outputs: 2,
@@ -748,6 +1300,7 @@ mod tests {
             Line::Unit(shikumi_trace::UnitLine {
                 unit: Text::new(name).unwrap(),
                 outcome,
+                tool: None,
             })
         };
         let ran = |seeded| UnitOutcome::Ran {

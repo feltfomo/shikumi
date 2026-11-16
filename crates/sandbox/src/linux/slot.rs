@@ -1,29 +1,29 @@
 //! a slot as Shikumi holds it: what its last run had bound, the difference the next run makes to
-//! that, and the writable directories it empties between runs, so nothing a run leaves reaches the
-//! next. the slot's process, which makes the changes, is the parent module's.
+//! that, and its view, which it empties between runs, so nothing a run leaves reaches the next.
+//! the slot's process, which makes the changes and mounts the view, is the parent module's.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io;
-use std::ops::Bound;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
-use rustix::fs::{AtFlags, CWD, IFlags, Timestamps, XattrFlags};
+use rustix::fs::{IFlags, Timestamps, XattrFlags};
 use rustix::io::Errno;
 use shikumi_tree::Keep;
 
 use super::{
-    Check, Descriptors, Leaks, Life, Message, Mode, Mount, Prepared, Reach, Run, Stacks, Strings,
-    Unmount, cstr, diagnosed, id_map, next_message, now_ns, pipe, send, socket_pair,
-    spawn_and_wait, tail,
+    Check, Descriptors, InScratch, Leaks, Life, Message, Mode, Mount, Output, Prepared, Reach, Run,
+    Stacks, Strings, Unmount, cstr, diagnosed, id_map, next_message, now_ns, pipe, send,
+    socket_pair, spawn_and_wait, tail,
 };
 use crate::{
-    Bind, Cause, Entries, Entry, Exit, Ran, SandboxError, Setup, Spec, Times, Watch, WatchLimit,
+    Bind, Cause, Entries, Entry, Exit, Full, Ran, SandboxError, Setup, Spec, Times, Watch,
+    WatchLimit,
 };
 
 /// a path inside the sandbox in its one spelling: absolute, without `.` or `..`, and without
@@ -104,22 +104,18 @@ fn under(root: &Path, path: &Path) -> PathBuf {
 }
 
 /// a bind as a slot has it made: what it's checked against when the next run asks for one at the
-/// same target, the device and inode of its source, which the bind shows at its target, and its
-/// target below the root, which the slot's process looks it up by after a run. a bind made again,
-/// under one that changed, keeps the last two; only a new one has them looked up and made.
+/// same target, and whether its source is a directory, which a bind made again keeps; only a new
+/// one has its source looked up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Applied {
     target: Target,
     source: PathBuf,
     writable: bool,
     directory: bool,
-    identity: (u64, u64),
-    below_root: Arc<CStr>,
 }
 
 impl Applied {
-    /// whether it's a writable directory: the kind a slot empties between runs, a program can
-    /// reach the binds under, and entries are bound into.
+    /// whether it's a writable directory, the program's own, which no other bind may lie in.
     fn writable_directory(&self) -> bool {
         self.writable && self.directory
     }
@@ -162,25 +158,6 @@ impl Lasting {
         self.list.push(bind);
     }
 
-    /// what emptying a view does with the entry at `path`, by its bytes: a bind's target stays
-    /// whole, and a directory above one is the way to it.
-    fn keeps(&self, path: &[u8]) -> Keep {
-        let mut keep = Keep::No;
-        for bind in &self.list {
-            let key = bind.target.key();
-            if key == path {
-                return Keep::Whole;
-            }
-            if key
-                .strip_prefix(path)
-                .is_some_and(|rest| rest.first() == Some(&b'/'))
-            {
-                keep = Keep::Way;
-            }
-        }
-        keep
-    }
-
     /// where the binds at `target` are, in the list's order.
     fn at<'a>(&'a self, target: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
         self.list
@@ -189,20 +166,13 @@ impl Lasting {
             .filter(move |(_, bind)| bind.target.key() == target)
             .map(|(index, _)| index)
     }
-
-    /// where the first bind that's `bind` is.
-    fn find(&self, bind: &Applied) -> Option<usize> {
-        self.list.iter().position(|had| had == bind)
-    }
 }
 
 /// the entries a slot has, from the first run that handed any until one hands none, changed by
 /// what each run hands it, so working a run out costs what changed, not how many there are. an
-/// entry is bound in the directory they're in, or stands there as a link if its source is one.
+/// entry is bound in the slot's view, or stands there as a link if its source is one.
 #[derive(Debug, Default)]
 struct Members {
-    /// the target of the directory bind they're in.
-    within: Option<Target>,
     /// how many runs have taken entries.
     taken: u64,
     /// the bound entries by name, in the order of `checks`, which removing one by a swap with
@@ -211,6 +181,9 @@ struct Members {
     /// each bound entry's check, which the slot's process reads after a run; it's changed between
     /// runs, when the process holds no run.
     checks: Arc<Vec<Check>>,
+    /// the bound entries' names, which the process tells a change it hears by, shared and
+    /// changed as `checks` are.
+    names: Arc<HashSet<Box<[u8]>>>,
     /// the entries whose sources are links, by name, with what each says.
     links: BTreeMap<Box<[u8]>, PathBuf>,
 }
@@ -235,16 +208,11 @@ enum Handoff {
 /// run binds of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mounted {
-    /// no, since the process is new, so the run binds every one.
+    /// no, since the process is new, and so is its view, so the run binds every one.
     New,
-    /// yes, and the bind they're in stays, so the run binds and takes down what changed.
+    /// yes, in the view the process has had since it started, so the run binds and takes down
+    /// what changed.
     Kept,
-    /// yes, but the bind they're in is made again, which takes them along, so the run takes every
-    /// one down and binds them all again.
-    Lost,
-    /// no, since they're in a scratch directory, which takes them down after every run, so the
-    /// run binds every one once the scratch is made and looks none up after it.
-    Scratch,
 }
 
 /// what taking a run's entries changes: the entries the slot's process takes down, those it binds
@@ -276,23 +244,8 @@ impl Members {
         Target(within.join(OsStr::from_bytes(name)))
     }
 
-    /// takes the directory a run's entries are in, which a slot with entries keeps.
-    fn locate(&mut self, within: PathBuf) -> Result<Target, SandboxError> {
-        let within = Target::new(within)?;
-        match &self.within {
-            Some(had) if *had != within && !self.is_empty() => Err(invalid(
-                &within,
-                "a build slot's entries stay in the directory its first run bound them in",
-            )),
-            _ => {
-                self.within = Some(within.clone());
-                Ok(within)
-            }
-        }
-    }
-
-    /// takes `handoff` into the slot's record of its entries in `within`, and says what the slot's
-    /// process changes for it.
+    /// takes `handoff` into the slot's record of its entries in the view at `within`, and says what
+    /// the slot's process changes for it.
     fn take(
         &mut self,
         root: &Path,
@@ -304,7 +257,7 @@ impl Members {
             Handoff::Given(entries) => self.change(root, within, entries, mounted),
             Handoff::Dropped => {
                 let mut taken = Taken::default();
-                if matches!(mounted, Mounted::Kept | Mounted::Lost) {
+                if mounted == Mounted::Kept {
                     taken.unmounts = self.unmounts(root, within)?;
                 }
                 for name in std::mem::take(&mut self.links).into_keys() {
@@ -314,6 +267,7 @@ impl Members {
                 }
                 self.bound.clear();
                 self.checks = Arc::default();
+                self.names = Arc::default();
                 Ok(taken)
             }
         }
@@ -328,6 +282,7 @@ impl Members {
                 Ok(Unmount {
                     target: c_under(root, &Self::target(within, name))?,
                     directory: member.directory,
+                    reuse: None,
                 })
             })
             .collect()
@@ -345,7 +300,6 @@ impl Members {
             after,
             removed,
             added,
-            ..
         } = entries;
         if after != self.taken {
             return Err(invalid(
@@ -355,18 +309,17 @@ impl Members {
         }
         self.taken += 1;
         let mut taken = Taken::default();
-        if mounted == Mounted::Lost {
-            taken.unmounts = self.unmounts(root, within)?;
-        }
         for name in removed {
             let name = name.into_vec();
             let target = Self::target(within, &name);
             if let Some((index, _, member)) = self.bound.swap_remove_full(&*name) {
                 Arc::make_mut(&mut self.checks).swap_remove(index);
+                Arc::make_mut(&mut self.names).remove(&*name);
                 if mounted == Mounted::Kept {
                     taken.unmounts.push(Unmount {
                         target: c_under(root, &target)?,
                         directory: member.directory,
+                        reuse: None,
                     });
                 }
             } else if self.links.remove(&*name).is_some() {
@@ -380,7 +333,7 @@ impl Members {
         }
         let new = match mounted {
             Mounted::Kept => self.bound.len(),
-            Mounted::New | Mounted::Lost | Mounted::Scratch => 0,
+            Mounted::New => 0,
         };
         for Entry { name, source } in added {
             let name = name.into_vec().into_boxed_slice();
@@ -409,12 +362,24 @@ impl Members {
                 identity: (metadata.dev(), metadata.ino()),
             });
             let directory = metadata.is_dir();
+            Arc::make_mut(&mut self.names).insert(name.clone());
             self.bound.insert(name, Member { source, directory });
         }
+        // a mountpoint a removed entry leaves is renamed to the one an added entry of its kind
+        // needs, so the view keeps its mountpoints across runs, and its directory work is the
+        // difference between closures: a name changed, rather than one removed and one made.
+        let mut reusable = Reusable::default();
+        for (at, unmount) in taken.unmounts.iter().enumerate() {
+            reusable.of(unmount.directory).push(at);
+        }
         for ((name, member), check) in self.bound.iter().zip(self.checks.iter()).skip(new) {
+            let target = c_under(root, &Self::target(within, name))?;
+            if let Some(at) = reusable.of(member.directory).pop() {
+                taken.unmounts[at].reuse = Some(target.clone());
+            }
             taken.mounts.push(Mount {
                 source: c(&member.source)?,
-                target: c_under(root, &Self::target(within, name))?,
+                target,
                 // the directory they're in is bound before them.
                 ancestors: Vec::new(),
                 directory: member.directory,
@@ -426,9 +391,27 @@ impl Members {
     }
 }
 
-/// what the owner of a writable directory can change about it beyond its entries, as it was when
-/// the slot first bound it, so emptying it between runs puts that back too: its mode, its times,
-/// its extended attributes, ACLs among them, and its inode flags.
+/// the mountpoints a run's removed entries leave, by where they are among its unmounts, kept apart
+/// by kind, since a directory's mountpoint can stand only for a directory and a file's for a file.
+#[derive(Debug, Default)]
+struct Reusable {
+    files: Vec<usize>,
+    directories: Vec<usize>,
+}
+
+impl Reusable {
+    fn of(&mut self, directory: bool) -> &mut Vec<usize> {
+        if directory {
+            &mut self.directories
+        } else {
+            &mut self.files
+        }
+    }
+}
+
+/// what a program can change about the view beyond its entries, as it was when the slot's process
+/// mounted it, so emptying it between runs puts that back too: its mode, its times, its extended
+/// attributes, ACLs among them, and its inode flags.
 #[derive(Debug)]
 struct Recorded {
     mode: u32,
@@ -444,34 +427,36 @@ struct Shared {
     run: Mutex<Option<Arc<Run>>>,
 }
 
-/// a slot whose process is running, and what its last run left bound.
-struct Live {
+/// a slot's process, and how Shikumi talks to it. dropping it ends the process.
+struct Process {
     life: Arc<Life>,
     shared: Arc<Shared>,
     commands: OwnedFd,
     reports: tokio::net::unix::pipe::Receiver,
+    /// the thread held for the process's life, handed to `ending` when the process is ended.
+    thread: Option<std::thread::JoinHandle<()>>,
+    ending: Arc<Ending>,
+}
+
+/// a slot whose process is running, and what its last run left bound.
+struct Live {
+    process: Process,
     uid: u32,
     gid: u32,
     lasting: Lasting,
     written: Written,
     /// the directories the slot's process watches, as of its last run.
     watched: Watched,
-    recorded: Records,
+    /// the view its process handed over, shared with the blocking pool while a run is worked
+    /// out there.
+    view: Arc<Opened>,
     members: Members,
     /// how many runs the slot has made.
     runs: u64,
-    /// the thread held for the slot's process's life, handed to `ending` when the process is
-    /// ended.
-    thread: Option<std::thread::JoinHandle<()>>,
-    ending: Arc<Ending>,
 }
 
-/// what a slot recorded of each writable directory it empties, by its host path, kept across the
-/// slot's processes.
-type Records = BTreeMap<PathBuf, Recorded>;
-
 /// the threads of a slot's processes that were ended, which come back once the kernel has ended
-/// every process of theirs. a process is ended wherever its `Live` is dropped, inside a run's
+/// every process of theirs. a process is ended wherever its `Process` is dropped, inside a run's
 /// future among other places, so its thread is kept here for the slot to wait for.
 #[derive(Debug, Default)]
 struct Ending(Mutex<Vec<std::thread::JoinHandle<()>>>);
@@ -501,7 +486,7 @@ impl Ending {
     }
 }
 
-impl Drop for Live {
+impl Drop for Process {
     fn drop(&mut self) {
         // the process is killed, and the kernel ends every process its runs started before it
         // can be reaped, which its thread waits for.
@@ -514,10 +499,10 @@ impl Drop for Live {
 
 /// where a slot is in its life.
 enum State {
-    /// no process of the slot's runs: none has run yet, or the last found a bind changed. what the
-    /// slot recorded of the directories it empties stays, so the next run empties them whole, and
-    /// so do its entries, which the next run binds whole.
-    Fresh(Records, Members),
+    /// no process of the slot's runs: none has run yet, or the last found a bind changed or its
+    /// output moved. the
+    /// slot's entries stay, which the next run binds whole, in the new view of a new process.
+    Fresh(Members),
     /// the slot's process waits for the next run.
     Idle(Box<Live>),
     /// the slot's process has ended, or a run holds it. a run takes it out for its whole length
@@ -530,8 +515,7 @@ enum State {
 /// run until it's dropped, which ends them and everything in them.
 pub(crate) struct Slot {
     root: PathBuf,
-    /// the targets of writable directories emptied before each run but the first, as given.
-    cleared: Vec<PathBuf>,
+    view: crate::View,
     state: State,
     leaks: Leaks,
     ending: Arc<Ending>,
@@ -557,7 +541,7 @@ impl Drop for Slot {
 impl std::fmt::Debug for Slot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = match self.state {
-            State::Fresh(..) => "fresh",
+            State::Fresh(_) => "fresh",
             State::Idle(_) => "idle",
             State::Ended => "ended",
         };
@@ -629,15 +613,15 @@ fn unmade<'a>(path: &'a Path, made: &mut BTreeSet<PathBuf>) -> Vec<&'a Path> {
 }
 
 /// the directories above `target`, every one, under the root, outermost first: for what's made
-/// each run whatever the last made, since a directory the slot empties took it along.
+/// each run whatever the last made, and for the view's way from the root.
 fn every_above(root: &Path, target: &Target) -> Result<Vec<CString>, SandboxError> {
     target.above().map(|above| c_under(root, above)).collect()
 }
 
-/// the mounts that make `binds`, in order, with the directories each needs made first. within one
-/// run, a directory is made once, unless a later mount hides it: then a target there makes its
-/// ancestors again, inside the mount. one made by an earlier run is still there, and making it
-/// again is fine.
+/// the mounts that make `binds`, in order, with the directories each needs made first, each made
+/// once in a run. one made by an earlier run is still there, and making it again is fine. a bind
+/// may lie only below read-only ones (see [`plan`]), where nothing can be made, so a target a later
+/// bind covers lands at a directory that bind's source has, or its mount fails.
 fn mounts(root: &Path, binds: &[&Applied]) -> Result<Vec<Mount>, SandboxError> {
     let mut made = BTreeSet::new();
     let mut mounts = Vec::with_capacity(binds.len());
@@ -647,16 +631,6 @@ fn mounts(root: &Path, binds: &[&Applied]) -> Result<Vec<Mount>, SandboxError> {
             for ancestor in unmade(parent, &mut made) {
                 ancestors.push(c_under(root, ancestor)?);
             }
-        }
-        // paths order by component, so the ones the mount hides are those from the target up to
-        // its first path that isn't below it.
-        while let Some(hidden) = made
-            .range::<Path, _>((Bound::Included(&*bind.target), Bound::Unbounded))
-            .next()
-            .filter(|made| made.starts_with(&bind.target))
-            .cloned()
-        {
-            made.remove(&hidden);
         }
         mounts.push(Mount {
             source: c(&bind.source)?,
@@ -727,6 +701,9 @@ struct Written {
 struct Previous<'a> {
     lasting: &'a Lasting,
     written: &'a Written,
+    /// the view as the slot holds it, to empty of what the run left there, or `None` in a slot
+    /// that keeps its view.
+    view: Option<&'a Opened>,
     /// whether the slot hasn't made a run since its process started.
     first: bool,
 }
@@ -734,50 +711,30 @@ struct Previous<'a> {
 /// what a slot keeps across its runs, and working one out changes.
 struct Carried<'a> {
     members: &'a mut Members,
-    recorded: &'a mut Records,
     watched: &'a mut Watched,
 }
 
-/// works out a run of `spec` on a slot whose last run left `previous`, and empties the
-/// directories in `cleared` it binds of what that run left.
+/// works out a run of `spec` on a slot whose last run left `previous`, with its view at `view`,
+/// and empties the view of what that run left.
 fn plan(
     root: &Path,
+    view: &Target,
     spec: Spec,
     mode: Mode,
     leaks: Leaks,
-    cleared: &[Target],
     previous: Previous<'_>,
     carried: Carried<'_>,
 ) -> Result<Planned, SandboxError> {
-    let Carried {
-        members,
-        recorded,
-        watched,
-    } = carried;
-    // what the run does with the slot's entries, and the directory they're in: a run without
-    // entries takes down those the slot has.
+    let Carried { members, watched } = carried;
+    // what the run does with the slot's entries: a run without entries takes down those the slot
+    // has.
     let handoff = match spec.entries {
-        Some(entries) => Some((
-            members.locate(entries.within.clone())?,
-            Handoff::Given(entries),
-        )),
-        None => members
-            .within
-            .clone()
-            .filter(|_| !members.is_empty())
-            .map(|within| (within, Handoff::Dropped)),
+        Some(entries) => Some(Handoff::Given(entries)),
+        None => (!members.is_empty()).then_some(Handoff::Dropped),
     };
-    let within = handoff.as_ref().map(|(within, _)| within.clone());
-    let given = handoff
-        .as_ref()
-        .filter(|(_, handoff)| matches!(handoff, Handoff::Given(_)))
-        .map(|(within, _)| within.clone());
-    // no bind or file may lie where an entry could be, which only the entries change.
-    let among_entries = |target: &Target| {
-        given
-            .as_ref()
-            .is_some_and(|within| target.within(within) && target != within)
-    };
+    // no bind or file may lie at the view or in it, where only the entries and what the program
+    // writes are.
+    let in_view = |target: &Target| target.within(view);
     let dirs = spec
         .dirs
         .into_iter()
@@ -797,19 +754,16 @@ fn plan(
     } in spec.binds
     {
         let target = Target::new(target)?;
-        if among_entries(&target) {
-            return Err(invalid(
-                &target,
-                "a bind lies in the directory a run's entries are in",
-            ));
+        if in_view(&target) {
+            return Err(invalid(&target, "a bind lies at the slot's view or in it"));
         }
         // a bind the slot holds already shows what its source was when it was made, so only a
         // new one is looked up on the host: a run's cost on this side follows what changed.
         let same = had.at(target.key()).find(|&index| {
             had.list[index].source == source && had.list[index].writable == writable
         });
-        let (directory, identity, below_root) = match same.map(|index| &had.list[index]) {
-            Some(bind) => (bind.directory, bind.identity, bind.below_root.clone()),
+        let directory = match same.map(|index| &had.list[index]) {
+            Some(bind) => bind.directory,
             None => {
                 let metadata = std::fs::symlink_metadata(&source).map_err(at(&source))?;
                 // a source that's a link is shown as that link, as a daemon's sandbox shows an
@@ -819,11 +773,7 @@ fn plan(
                     links.insert(target, std::fs::read_link(&source).map_err(at(&source))?);
                     continue;
                 }
-                (
-                    metadata.is_dir(),
-                    (metadata.dev(), metadata.ino()),
-                    target.below_root()?,
-                )
+                metadata.is_dir()
             }
         };
         let applied = Applied {
@@ -831,8 +781,6 @@ fn plan(
             source,
             writable,
             directory,
-            identity,
-            below_root,
         };
         if scratch_of(&applied.target) {
             per_run.push(applied);
@@ -841,60 +789,50 @@ fn plan(
             held.push(same);
         }
     }
-    let kept = kept_by(had, &lasting, &held);
-    // the directory bind the entries are in: what takes them along when it's made again.
-    let holding = |within: &Target| {
-        lasting
-            .at(within.key())
-            .find(|&index| lasting.list[index].writable_directory())
-    };
-    let bound_in_scratch = |within: &Target| {
-        per_run
+    // nothing empties a writable bind but the view between runs, so a bind in one would find
+    // whatever the last run left on its way, a link to elsewhere among it.
+    let writable: Vec<&Target> = lasting
+        .list
+        .iter()
+        .chain(&per_run)
+        .filter(|bind| bind.writable_directory())
+        .map(|bind| &bind.target)
+        .collect();
+    if let Some(inside) = lasting.list.iter().chain(&per_run).find(|bind| {
+        writable
             .iter()
-            .any(|bind| bind.target == *within && bind.writable_directory())
-    };
-    if let Some(within) = &given
-        && holding(within).is_none()
-        && !bound_in_scratch(within)
-    {
+            .any(|outer| bind.target.within(outer) && bind.target != **outer)
+    }) {
         return Err(invalid(
-            within,
-            "a run's entries are in a writable directory the run binds",
+            &inside.target,
+            "a bind lies in a writable directory the run binds, which nothing empties between runs",
         ));
     }
-    let mounted = within.as_ref().map(|within| {
-        if scratch_of(within) {
-            Mounted::Scratch
-        } else if previous.first {
-            Mounted::New
-        } else {
-            match holding(within) {
-                Some(index) if kept.next[index] => Mounted::Kept,
-                _ => Mounted::Lost,
-            }
-        }
-    });
-    let in_scratch = mounted == Some(Mounted::Scratch);
+    let kept = kept_by(had, &lasting, &held);
+    // a process's view is as new as the process, so a run that's its first binds every entry.
+    let mounted = if previous.first {
+        Mounted::New
+    } else {
+        Mounted::Kept
+    };
     // the view is emptied while the last run's entries are still the slot's, which keeps their
-    // mountpoints.
-    let had_entries = (!previous.first).then_some(&*members);
-    prepare_cleared(cleared, had, &lasting, had_entries, recorded)?;
-    let mut taken = match handoff.zip(mounted) {
-        Some(((within, handoff), mounted)) => members.take(root, &within, handoff, mounted)?,
+    // mountpoints. a process's first run finds it as the process mounted it.
+    if let Some(opened) = previous.view.filter(|_| !previous.first) {
+        clear(opened, members).map_err(at(view))?;
+    }
+    let mut taken = match handoff {
+        Some(handoff) => members.take(root, view, handoff, mounted)?,
         None => Taken::default(),
     };
     let reach = if leaks.unchecked_binds {
         Reach::default()
-    } else if in_scratch {
-        reach(root, &lasting.list, &kept.next, None, watched)?
     } else {
-        let held_entries = within
-            .as_ref()
-            .filter(|_| !members.bound.is_empty())
-            .map(|within| (within.key(), taken.made.len() < members.bound.len()));
-        let mut reach = reach(root, &lasting.list, &kept.next, held_entries, watched)?;
+        let held_entries = (!members.bound.is_empty())
+            .then(|| (view.key(), taken.made.len() < members.bound.len()));
+        let mut reach = reach(root, held_entries, watched)?;
         reach.made.append(&mut taken.made);
         reach.entries = members.checks.clone();
+        reach.names = members.names.clone();
         reach
     };
     let mut unmounts = taken.unmounts;
@@ -908,6 +846,7 @@ fn plan(
         unmounts.push(Unmount {
             target: c_under(root, &bind.target)?,
             directory: bind.directory,
+            reuse: None,
         });
     }
     let added: Vec<&Applied> = lasting
@@ -922,11 +861,8 @@ fn plan(
         .into_iter()
         .map(|(path, contents)| {
             let target = Target::new(path)?;
-            if among_entries(&target) {
-                return Err(invalid(
-                    &target,
-                    "a file lies in the directory a run's entries are in",
-                ));
+            if in_view(&target) {
+                return Err(invalid(&target, "a file lies at the slot's view or in it"));
             }
             Ok((target, contents))
         })
@@ -943,12 +879,10 @@ fn plan(
     }
     // every link is made afresh each run: one in a directory the slot empties went with it.
     let mut made_links = Vec::with_capacity(links.len() + members.links.len());
-    let entry_links = within.iter().flat_map(|within| {
-        members
-            .links
-            .iter()
-            .map(|(name, text)| (Members::target(within, name), text))
-    });
+    let entry_links = members
+        .links
+        .iter()
+        .map(|(name, text)| (Members::target(view, name), text));
     for (target, text) in links
         .iter()
         .map(|(target, text)| (target.clone(), text))
@@ -961,12 +895,8 @@ fn plan(
         ));
     }
     let mut made_mounts = mounts(root, &added)?;
-    let mut scratch_mounts = mounts(root, &per_run.iter().collect::<Vec<_>>())?;
-    if in_scratch {
-        scratch_mounts.append(&mut taken.mounts);
-    } else {
-        made_mounts.append(&mut taken.mounts);
-    }
+    let scratch_mounts = mounts(root, &per_run.iter().collect::<Vec<_>>())?;
+    made_mounts.append(&mut taken.mounts);
     let mut made = BTreeSet::new();
     let mut file_dirs = Vec::new();
     let mut written = Vec::new();
@@ -1010,6 +940,37 @@ fn plan(
         scratch,
         fresh_scratch: leaks.fresh_scratch(previous.first),
         scratch_mounts,
+        output: match spec.output {
+            Some(Entry { name, source }) => {
+                let name = name.into_vec();
+                let target = Members::target(view, &name);
+                if !one_name(&name) || members.has(&name) {
+                    return Err(invalid(
+                        &target,
+                        "a run's output is one name in the view that no entry has",
+                    ));
+                }
+                let metadata = std::fs::metadata(&source).map_err(at(&source))?;
+                let check = Check {
+                    target: target.below_root()?,
+                    identity: (metadata.dev(), metadata.ino()),
+                };
+                Some(Output {
+                    source: c(&source)?,
+                    target: c_under(root, &target)?,
+                    check,
+                })
+            }
+            None => None,
+        },
+        view_in_scratch: if dirs.iter().any(|dir| view.within(dir)) {
+            Some(InScratch {
+                ancestors: every_above(root, view)?,
+                target: c_under(root, view)?,
+            })
+        } else {
+            None
+        },
         links: made_links,
         reach,
         hostname: spec.hostname.as_bytes().to_vec(),
@@ -1032,101 +993,36 @@ fn plan(
 /// root as that process is given it.
 type Watched = HashMap<Box<[u8]>, Arc<CStr>>;
 
-/// the binds of `lasting` whose mountpoints lie under a writable bind of it, which a program can
-/// remove or rename from a mount namespace of its own, where they're no mountpoints, taking the
-/// bind out of every namespace or moving it (Linux 7.3 fs/namei.c, `vfs_rmdir` and `vfs_rename`
-/// refuse only a mountpoint of the caller's own namespace). a directory above one, which is no
-/// mountpoint anywhere, it can rename as it is. a scratch directory's binds go with it after the
-/// run, so none of them is here. a kept bind is never stacked on another bind's root, whose
-/// mountpoint's parent would be outside the watched path: two binds at one target make the list
-/// whole every run.
+/// what the slot's process watches and looks up for the view's entries, a program being able to
+/// remove or rename an entry's mountpoint from a mount namespace of its own, where it's no
+/// mountpoint, taking the bind out of every namespace or moving it (Linux 7.3 fs/namei.c,
+/// `vfs_rmdir` and `vfs_rename` refuse only a mountpoint of the caller's own namespace). the
+/// directories watched are the view and those above it, in the root.
 ///
-/// a directory counts as watched already only while a kept bind lies under it, since only then is
-/// its path sure to lead to the directory the process took up. when a watched directory has no
-/// kept bind under it any more, the process starts its watches over, so none outlives its binds.
+/// a directory counts as watched already only while the slot keeps an entry in the view, since
+/// only then is its path sure to lead to the directory the process took up. when the view has no
+/// kept entry any more, the process starts its watches over, so none outlives the entries.
 ///
-/// `entries` is the directory a slot's entries are in, which is a writable bind's, with whether
-/// the slot keeps any of them. their checks are the slot's to give; here their directory and
-/// those above it are noted once for them all.
-fn reach<'a>(
+/// `entries` is the view, with whether the slot keeps any of its entries; none where the slot
+/// binds none. their checks are the slot's to give.
+fn reach(
     root: &Path,
-    lasting: &'a [Applied],
-    keep: &[bool],
-    entries: Option<(&'a [u8], bool)>,
+    entries: Option<(&[u8], bool)>,
     watched: &mut Watched,
 ) -> Result<Reach, SandboxError> {
-    let writable: HashSet<&[u8]> = lasting
-        .iter()
-        .filter(|bind| bind.writable_directory())
-        .map(|bind| bind.target.key())
-        .collect();
-    if writable.is_empty() {
+    let Some((view, kept_among)) = entries else {
         let renew = !watched.is_empty();
         watched.clear();
         return Ok(Reach {
             renew,
             ..Reach::default()
         });
-    }
-    let (mut made, mut kept) = (Vec::new(), Vec::new());
-    // each directory above a reached bind, in the order they come up, with whether a kept bind
-    // lies under it.
-    let mut dirs: Vec<(&[u8], bool)> = Vec::new();
-    let mut index: HashMap<&[u8], usize> = HashMap::new();
-    // the last bind's parent, whether binds under it are reached, and where it is in `dirs` once
-    // noted there: binds sharing a parent come together, so this spares each a lookup.
-    let mut beside: Option<(&[u8], bool, Option<usize>)> = None;
-    for (bind, &keep) in lasting.iter().zip(keep) {
-        let Some(parent) = and_above(bind.target.key()).nth(1) else {
-            continue;
-        };
-        let (reached, at) = match beside {
-            Some((last, reached, at)) if last == parent => (reached, at),
-            _ => {
-                let reached = and_above(parent).any(|above| writable.contains(above));
-                (reached, index.get(parent).copied())
-            }
-        };
-        beside = Some((parent, reached, at));
-        if !reached {
-            continue;
-        }
-        // a parent noted with a kept bind under it has every directory above it noted so.
-        if at.is_none_or(|at| keep && !dirs[at].1) {
-            let mut noted = None;
-            for dir in and_above(parent) {
-                let at = *index.entry(dir).or_insert_with(|| {
-                    dirs.push((dir, false));
-                    dirs.len() - 1
-                });
-                dirs[at].1 |= keep;
-                noted.get_or_insert(at);
-            }
-            beside = Some((parent, reached, noted));
-        }
-        let check = Check {
-            target: bind.below_root.clone(),
-            identity: bind.identity,
-        };
-        if keep {
-            kept.push(check);
-        } else {
-            made.push(check);
-        }
-    }
-    if let Some((within, kept_among)) = entries {
-        for dir in and_above(within) {
-            let at = *index.entry(dir).or_insert_with(|| {
-                dirs.push((dir, false));
-                dirs.len() - 1
-            });
-            dirs[at].1 |= kept_among;
-        }
-    }
+    };
+    let dirs: Vec<&[u8]> = and_above(view).collect();
     let mut paths = Vec::with_capacity(dirs.len());
     let mut taken_up = Vec::new();
-    for &(dir, kept_below) in &dirs {
-        match watched.get(dir).filter(|_| kept_below) {
+    for &dir in &dirs {
+        match watched.get(dir).filter(|_| kept_among) {
             Some(path) => paths.push(path.clone()),
             None => taken_up.push(dir),
         }
@@ -1134,7 +1030,7 @@ fn reach<'a>(
     let still = paths.len();
     let renew = still != watched.len();
     if renew {
-        watched.retain(|dir, _| index.contains_key(&**dir));
+        watched.retain(|dir, _| dirs.contains(&&**dir));
     }
     for dir in taken_up {
         let path = match watched.get(dir) {
@@ -1147,25 +1043,29 @@ fn reach<'a>(
         };
         paths.push(path);
     }
+    let way = view
+        .split(|&b| b == b'/')
+        .filter(|part| !part.is_empty())
+        .map(Box::from)
+        .collect();
     Ok(Reach {
-        made,
-        kept,
         dirs: paths,
         watched: still,
         renew,
+        way,
         ..Reach::default()
     })
 }
 
 /// a directory's extended attributes, by name, with their values.
-fn attributes(path: &Path) -> io::Result<Vec<(CString, Vec<u8>)>> {
-    let size = match rustix::fs::llistxattr_query(path) {
+fn attributes(directory: &OwnedFd) -> io::Result<Vec<(CString, Vec<u8>)>> {
+    let size = match rustix::fs::flistxattr_query(directory) {
         Ok(size) => size,
         Err(Errno::NOTSUP) => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
     let mut names = vec![0u8; size];
-    let size = rustix::fs::llistxattr(path, &mut names[..])?;
+    let size = rustix::fs::flistxattr(directory, &mut names[..])?;
     names.truncate(size);
     let mut found = Vec::new();
     for name in names
@@ -1173,8 +1073,8 @@ fn attributes(path: &Path) -> io::Result<Vec<(CString, Vec<u8>)>> {
         .filter(|name| !name.is_empty())
     {
         let name = CString::new(name).expect("a split on NUL leaves none");
-        let mut value = vec![0u8; rustix::fs::lgetxattr_query(path, &name)?];
-        let size = rustix::fs::lgetxattr(path, &name, &mut value[..])?;
+        let mut value = vec![0u8; rustix::fs::fgetxattr_query(directory, &name)?];
+        let size = rustix::fs::fgetxattr(directory, &name, &mut value[..])?;
         value.truncate(size);
         found.push((name, value));
     }
@@ -1182,7 +1082,7 @@ fn attributes(path: &Path) -> io::Result<Vec<(CString, Vec<u8>)>> {
 }
 
 /// a directory's inode flags, or `None` where its filesystem has none.
-fn flags(directory: &std::fs::File) -> io::Result<Option<IFlags>> {
+fn flags(directory: impl AsFd) -> io::Result<Option<IFlags>> {
     match rustix::fs::ioctl_getflags(directory) {
         Ok(flags) => Ok(Some(flags)),
         Err(Errno::NOTTY | Errno::NOTSUP | Errno::INVAL) => Ok(None),
@@ -1190,72 +1090,105 @@ fn flags(directory: &std::fs::File) -> io::Result<Option<IFlags>> {
     }
 }
 
-fn record(path: &Path) -> io::Result<Recorded> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    let directory = std::fs::File::open(path)?;
+/// the view as a slot's process handed it over: a descriptor of a copy of the view's tmpfs
+/// without the slot's binds, and what the view's directory was when the process mounted it.
+#[derive(Debug)]
+pub(crate) struct Opened {
+    fd: Arc<OwnedFd>,
+    recorded: Recorded,
+}
+
+impl Opened {
+    /// the view `handed` names, which `open_tree` gives as a descriptor that only names it.
+    fn new(handed: OwnedFd) -> io::Result<Self> {
+        let flags = rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::CLOEXEC;
+        let fd = rustix::fs::openat(&handed, ".", flags, rustix::fs::Mode::empty())?;
+        let recorded = record(&fd)?;
+        Ok(Self {
+            fd: Arc::new(fd),
+            recorded,
+        })
+    }
+}
+
+fn record(directory: &OwnedFd) -> io::Result<Recorded> {
+    let stat = rustix::fs::fstat(directory)?;
     let at = |tv_sec, tv_nsec| rustix::fs::Timespec { tv_sec, tv_nsec };
     Ok(Recorded {
-        mode: metadata.mode() & 0o7777,
+        mode: stat.st_mode & 0o7777,
         times: Timestamps {
-            last_access: at(metadata.atime(), metadata.atime_nsec()),
-            last_modification: at(metadata.mtime(), metadata.mtime_nsec()),
+            last_access: at(stat.st_atime, stat.st_atime_nsec as _),
+            last_modification: at(stat.st_mtime, stat.st_mtime_nsec as _),
         },
-        attributes: attributes(path)?,
-        flags: flags(&directory)?,
+        attributes: attributes(directory)?,
+        flags: flags(directory)?,
     })
 }
 
-/// empties the writable directory at `source`, bound at `directory`, but for the mountpoints of
-/// `mounted` and of `entries` under it and the directories on the way to them, and puts back what
-/// `recorded` says it was. the mountpoints are empty on the host, since the binds are made in the
-/// slot's namespaces only, and the slot's process takes down any it no longer needs. a mountpoint
-/// is known by its name, and nothing is asked of it. why the directory is listed whole is in
-/// docs/explanation/architecture.md, under Why slots. a program may have taken every permission
-/// off the directory, so it's emptied before anything else is read of it.
-fn clear(
-    source: &Path,
-    directory: &Target,
-    mounted: &Lasting,
-    entries: Option<&Members>,
-    recorded: &Recorded,
-) -> io::Result<()> {
-    let mut path = directory.key().to_vec();
-    path.push(b'/');
-    let below = path.len();
-    shikumi_tree::empty(source, &mut |relative| {
-        // an entry's name has no `/`, so only a name directly in the directory can be one.
-        if entries.is_some_and(|entries| entries.bound.contains_key(relative)) {
-            return Keep::Whole;
+/// empties the view but for the mountpoints of `entries` in it, and puts back what the view was
+/// when its process mounted it. the mountpoints are empty in the copy the slot holds, which has
+/// none of the binds the slot's process makes in the view, and the process takes down any it no
+/// longer needs. a mountpoint is known by its name, and nothing is asked of it. why the view is
+/// listed whole is in docs/explanation/architecture.md, under Why slots. a program may have taken
+/// every permission off the view, so it's emptied before anything else is read of it.
+fn clear(opened: &Opened, entries: &Members) -> io::Result<()> {
+    let (directory, recorded) = (&*opened.fd, &opened.recorded);
+    shikumi_tree::empty(directory.as_fd(), &mut |relative| {
+        // an entry's name has no `/`, so only a name directly in the view can be one.
+        if entries.bound.contains_key(relative) {
+            Keep::Whole
+        } else {
+            Keep::No
         }
-        path.truncate(below);
-        path.extend_from_slice(relative);
-        mounted.keeps(&path)
     })?;
-    let directory = std::fs::File::open(source)?;
     if let Some(flags) = recorded.flags
-        && self::flags(&directory)? != Some(flags)
+        && self::flags(directory)? != Some(flags)
     {
-        rustix::fs::ioctl_setflags(&directory, flags)?;
+        rustix::fs::ioctl_setflags(directory, flags)?;
     }
-    for (name, _) in attributes(source)? {
+    for (name, _) in attributes(directory)? {
         if !recorded.attributes.iter().any(|(kept, _)| *kept == name) {
-            rustix::fs::lremovexattr(source, &name)?;
+            rustix::fs::fremovexattr(directory, &name)?;
         }
     }
     for (name, value) in &recorded.attributes {
-        rustix::fs::lsetxattr(source, name, value, XattrFlags::empty())?;
+        rustix::fs::fsetxattr(directory, name, value, XattrFlags::empty())?;
     }
-    std::fs::set_permissions(source, std::fs::Permissions::from_mode(recorded.mode))?;
-    rustix::fs::utimensat(CWD, source, &recorded.times, AtFlags::empty())?;
+    rustix::fs::fchmod(directory, rustix::fs::Mode::from_raw_mode(recorded.mode))?;
+    rustix::fs::futimens(directory, &recorded.times)?;
     Ok(())
 }
 
+/// the view's tmpfs options: its directory's mode and its two bounds.
+fn view_options(view: &crate::View) -> CString {
+    CString::new(format!(
+        "mode=0755,size={},nr_inodes={}",
+        view.size.get(),
+        view.inodes()
+    ))
+    .expect("numbers hold no NUL")
+}
+
+/// which of the view's bounds is reached, if either is, or `None` where it can't be asked.
+fn full(view: &Opened) -> Option<Full> {
+    let room = rustix::fs::fstatvfs(&*view.fd).ok()?;
+    if room.f_bavail == 0 {
+        Some(Full::Bytes)
+    } else if room.f_favail == 0 {
+        Some(Full::Inodes)
+    } else {
+        None
+    }
+}
+
 impl Slot {
-    pub(crate) fn new(root: PathBuf, cleared: Vec<PathBuf>) -> Self {
+    pub(crate) fn new(root: PathBuf, view: crate::View) -> Self {
         Self {
             root,
-            cleared,
-            state: State::Fresh(Records::new(), Members::default()),
+            view,
+            state: State::Fresh(Members::default()),
             leaks: Leaks::default(),
             ending: Arc::default(),
             #[cfg(test)]
@@ -1265,8 +1198,8 @@ impl Slot {
 
     /// a slot without the defences `leaks` names, for an escape test's control.
     #[cfg(test)]
-    pub(crate) fn leaky(root: PathBuf, cleared: Vec<PathBuf>, leaks: Leaks) -> Self {
-        let mut slot = Self::new(root, cleared);
+    pub(crate) fn leaky(root: PathBuf, view: crate::View, leaks: Leaks) -> Self {
+        let mut slot = Self::new(root, view);
         slot.leaks = leaks;
         slot
     }
@@ -1279,14 +1212,10 @@ impl Slot {
         self.ending.join();
     }
 
-    /// starts the slot's process, for a first run as `uid` and `gid`, with what the slot recorded
-    /// of the directories it empties and the entries it has.
-    fn start(
-        &self,
-        uid: u32,
-        gid: u32,
-        (recorded, members): (Records, Members),
-    ) -> Result<Live, SandboxError> {
+    /// starts the slot's process, for a first run as `uid` and `gid`, with the entries it has,
+    /// and takes the view the process mounts.
+    async fn start(&self, uid: u32, gid: u32, members: Members) -> Result<Live, SandboxError> {
+        let view = Target::new(self.view.target.clone())?;
         let failed = SandboxError::Run;
         let (report_read, report_write) = pipe().map_err(failed)?;
         let (commands, theirs) = socket_pair().map_err(failed)?;
@@ -1305,6 +1234,9 @@ impl Slot {
             gid_map: id_map(slot_gid, caller_gid),
             run_uid_map: id_map(uid, uid),
             run_gid_map: id_map(gid, gid),
+            view_dirs: every_above(&self.root, &view)?,
+            view: c_under(&self.root, &view)?,
+            view_options: view_options(&self.view),
             leaks: self.leaks,
         };
         let descriptors = Descriptors {
@@ -1341,23 +1273,71 @@ impl Slot {
                 })
                 .map_err(SandboxError::Run)?
         };
-        Ok(Live {
+        let mut process = Process {
             life,
             shared,
             commands,
             reports: tokio::net::unix::pipe::Receiver::from_owned_fd(report_read)
                 .map_err(failed)?,
+            thread: Some(thread),
+            ending: self.ending.clone(),
+        };
+        // the process sends its view before it takes its first command; one that ended first
+        // failed a step of its setup, which its report says.
+        let commands = process.commands.try_clone().map_err(SandboxError::Run)?;
+        let handed = tokio::task::spawn_blocking(move || super::receive_view(&commands))
+            .await
+            .map_err(|e| SandboxError::Run(io::Error::other(e)))?
+            .map_err(SandboxError::Run)?;
+        let Some(fd) = handed else {
+            return Err(process
+                .why_ended(io::Error::other(
+                    "the slot's process ended before it handed its view over",
+                ))
+                .await);
+        };
+        Ok(Live {
+            process,
             uid,
             gid,
             lasting: Lasting::default(),
             written: Written::default(),
             watched: Watched::default(),
-            recorded,
+            view: Arc::new(Opened::new(fd).map_err(at(&view))?),
             members,
             runs: 0,
-            thread: Some(thread),
-            ending: self.ending.clone(),
         })
+    }
+
+    /// the slot's process, started for `uid` and `gid` if it has none.
+    async fn live(&mut self, uid: u32, gid: u32) -> Result<Box<Live>, SandboxError> {
+        let live = match std::mem::replace(&mut self.state, State::Ended) {
+            State::Ended => {
+                return Err(SandboxError::Run(io::Error::other(
+                    "the build slot's sandbox ended with an earlier run's failure",
+                )));
+            }
+            State::Fresh(members) => Box::new(self.start(uid, gid, members).await?),
+            State::Idle(live) => live,
+        };
+        if (live.uid, live.gid) != (uid, gid) {
+            self.state = State::Idle(live);
+            return Err(SandboxError::Run(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a build slot runs every program as the user and group its first one ran as",
+            )));
+        }
+        Ok(live)
+    }
+
+    /// the slot's view as Shikumi reaches it, starting the slot's process if it has none: a
+    /// descriptor no host path names, good until the slot starts again.
+    #[cfg(test)]
+    pub(crate) async fn view(&mut self, uid: u32, gid: u32) -> Result<Arc<OwnedFd>, SandboxError> {
+        let live = self.live(uid, gid).await?;
+        let fd = live.view.fd.clone();
+        self.state = State::Idle(live);
+        Ok(fd)
     }
 
     /// runs `spec` and waits for it, telling `watch`, if any, when the program writes its line.
@@ -1369,35 +1349,10 @@ impl Slot {
         watch: Option<Watch>,
     ) -> Result<Ran, SandboxError> {
         let prepare_ns = now_ns();
-        let mut live = match std::mem::replace(&mut self.state, State::Ended) {
-            State::Ended => {
-                return Err(SandboxError::Run(io::Error::other(
-                    "the build slot's sandbox ended with an earlier run's failure",
-                )));
-            }
-            State::Fresh(recorded, members) => {
-                Box::new(self.start(spec.uid, spec.gid, (recorded, members))?)
-            }
-            State::Idle(live) => live,
-        };
-        if (live.uid, live.gid) != (spec.uid, spec.gid) {
-            self.state = State::Idle(live);
-            return Err(SandboxError::Run(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a build slot runs every program as the user and group its first one ran as",
-            )));
-        }
-        let cleared = if self.leaks.kept_view {
-            Vec::new()
-        } else {
-            self.cleared
-                .iter()
-                .map(|target| Target::new(target.clone()))
-                .collect::<Result<_, _>>()?
-        };
+        let mut live = self.live(spec.uid, spec.gid).await?;
         let asked = Asked {
             root: self.root.clone(),
-            cleared,
+            view: Target::new(self.view.target.clone())?,
             leaks: self.leaks,
             spec,
             mode,
@@ -1408,10 +1363,9 @@ impl Slot {
         match next {
             Next::Idle => self.state = State::Idle(live),
             // the slot's binds aren't what it holds them to be, so it starts again, and the next
-            // run empties its directories whole. the process ends as `live` is dropped.
+            // run has a new view. the process ends as `live` is dropped, its view with it.
             Next::Fresh => {
-                let recorded = std::mem::take(&mut live.recorded);
-                self.state = State::Fresh(recorded, std::mem::take(&mut live.members));
+                self.state = State::Fresh(std::mem::take(&mut live.members));
             }
             Next::Ended => {}
         }
@@ -1422,8 +1376,7 @@ impl Slot {
 /// a run as a slot was asked for it.
 struct Asked {
     root: PathBuf,
-    /// the writable directories to empty before it, none in a slot that keeps its view.
-    cleared: Vec<Target>,
+    view: Target,
     leaks: Leaks,
     spec: Spec,
     mode: Mode,
@@ -1452,7 +1405,7 @@ impl Live {
     async fn run(&mut self, asked: Asked) -> Result<Done, SandboxError> {
         let Asked {
             root,
-            cleared,
+            view,
             leaks,
             spec,
             mode,
@@ -1464,12 +1417,13 @@ impl Live {
         let first = self.runs == 0;
         let lasting = std::mem::take(&mut self.lasting);
         let written = std::mem::take(&mut self.written);
-        let mut recorded = std::mem::take(&mut self.recorded);
+        let opened = self.view.clone();
         let mut watched = std::mem::take(&mut self.watched);
         let mut members = std::mem::take(&mut self.members);
         // the last run ended cleanly, so the slot's process reads it no more, and the entries'
         // checks it shared change in place rather than as a copy.
         *self
+            .process
             .shared
             .run
             .lock()
@@ -1478,19 +1432,19 @@ impl Live {
             let previous = Previous {
                 lasting: &lasting,
                 written: &written,
+                view: (!leaks.kept_view).then_some(&*opened),
                 first,
             };
             let carried = Carried {
                 members: &mut members,
-                recorded: &mut recorded,
                 watched: &mut watched,
             };
-            let planned = plan(&root, spec, mode, leaks, &cleared, previous, carried);
-            (planned, (members, recorded, watched))
+            let planned = plan(&root, &view, spec, mode, leaks, previous, carried);
+            (planned, (members, watched))
         })
         .await
         .map_err(joined)?;
-        (self.members, self.recorded, self.watched) = carried;
+        (self.members, self.watched) = carried;
         let Planned {
             run,
             lasting,
@@ -1499,24 +1453,21 @@ impl Live {
         let (log_read, log_write) = pipe().map_err(SandboxError::Run)?;
         let run = Arc::new(run);
         *self
+            .process
             .shared
             .run
             .lock()
             .expect("no panic holds the slot's run") = Some(run.clone());
         let spawn_ns = now_ns();
-        if let Err(error) = send(&self.commands, Arc::as_ptr(&run) as usize, &log_write) {
-            // a slot whose setup failed has ended before its first command, and its report says
-            // which step stopped it.
-            let mut why = SandboxError::Run(error);
-            while let Ok(Some(message)) = next_message(&mut self.reports).await {
-                if let Message::Failed(step, errno) = message {
-                    why = SandboxError::Setup(diagnosed(step, errno));
-                }
-            }
-            return Err(why);
+        if let Err(error) = send(
+            &self.process.commands,
+            Arc::as_ptr(&run) as usize,
+            &log_write,
+        ) {
+            return Err(self.process.why_ended(error).await);
         }
         drop(log_write);
-        let reports = &mut self.reports;
+        let reports = &mut self.process.reports;
         let reported = async {
             let mut reported = Reported::default();
             while let Some(message) = next_message(reports).await? {
@@ -1529,13 +1480,17 @@ impl Live {
         let (log, reported) = tokio::join!(tail(log_read, watch), reported);
         let exit_ns = now_ns();
         let reported = reported.map_err(SandboxError::Run)?;
+        // an output the program moved is still bound somewhere in the view, under a name the slot
+        // never made; ending the slot's namespaces is the one way to take it down that doesn't rest
+        // on that name.
         let next = if !reported.clean() {
             Next::Ended
-        } else if reported.changed {
+        } else if reported.changed || reported.output_moved {
             Next::Fresh
         } else {
             Next::Idle
         };
+        let full = full(&self.view);
         if !matches!(next, Next::Ended) {
             self.runs += 1;
             self.lasting = lasting;
@@ -1555,9 +1510,25 @@ impl Live {
                 },
                 log: log.map_err(SandboxError::Run)?,
                 unwatched: reported.unwatched,
+                full,
             })
         });
         Ok(Done { ran, next })
+    }
+}
+
+impl Process {
+    /// why the slot's process ended, which `error`, from talking to it, showed: a process whose
+    /// setup failed reports the step that stopped it, and one that reported none ended as
+    /// `error` says.
+    async fn why_ended(&mut self, error: io::Error) -> SandboxError {
+        let mut why = SandboxError::Run(error);
+        while let Ok(Some(message)) = next_message(&mut self.reports).await {
+            if let Message::Failed(step, errno) = message {
+                why = SandboxError::Setup(diagnosed(step, errno));
+            }
+        }
+        why
     }
 }
 
@@ -1570,6 +1541,7 @@ struct Reported {
     ready: Option<(u64, u64)>,
     exited: Option<libc::c_int>,
     changed: bool,
+    output_moved: bool,
     unwatched: Option<WatchLimit>,
 }
 
@@ -1595,6 +1567,10 @@ impl Reported {
             }
             Message::Changed => {
                 self.changed = true;
+                false
+            }
+            Message::OutputMoved => {
+                self.output_moved = true;
                 false
             }
             Message::Unwatched(limit) => {
@@ -1623,6 +1599,12 @@ impl Reported {
                 format!("executing {}: {error}", program.display()),
             )));
         }
+        if self.output_moved {
+            return Err(SandboxError::Run(io::Error::other(
+                "the program removed or moved its output directory, which the slot binds from \
+                 disk, so what it wrote isn't there",
+            )));
+        }
         let Some(times) = self.ready else {
             return Err(SandboxError::Run(io::Error::other(
                 "the slot's process ended before the run's setup finished",
@@ -1642,48 +1624,9 @@ impl Reported {
     }
 }
 
-/// empties each writable directory in `cleared` the `next` run binds that the slot has bound
-/// before, but for the binds and `entries` the slot still has in it, and records each one the run
-/// binds for the first time, as it is before any program has written it.
-fn prepare_cleared(
-    cleared: &[Target],
-    previous: &Lasting,
-    next: &Lasting,
-    entries: Option<&Members>,
-    recorded: &mut Records,
-) -> Result<(), SandboxError> {
-    let nothing = Lasting::default();
-    for target in cleared {
-        let Some(bind) = next
-            .at(target.key())
-            .map(|index| &next.list[index])
-            .find(|bind| bind.writable_directory())
-        else {
-            continue;
-        };
-        if let Some(was) = recorded.get(&bind.source) {
-            // a view the slot's process doesn't have bound holds no mountpoint of its.
-            let (mounted, entries) = match previous.find(bind) {
-                Some(_) => (
-                    previous,
-                    entries.filter(|entries| entries.within.as_ref() == Some(target)),
-                ),
-                None => (&nothing, None),
-            };
-            clear(&bind.source, target, mounted, entries, was).map_err(at(&bind.source))?;
-        } else {
-            recorded.insert(
-                bind.source.clone(),
-                record(&bind.source).map_err(at(&bind.source))?,
-            );
-        }
-    }
-    Ok(())
-}
-
-/// sets up a slot as a run does, with one read-only bind and one writable device, and stops
-/// before any program. the read-only bind is the root's own parent, which exists wherever the
-/// root does.
+/// sets up a slot as a run does, its view included, with one read-only bind and one writable
+/// device, and stops before any program. the read-only bind is the root's own parent, which exists
+/// wherever the root does.
 pub(crate) async fn probe(root: &Path) -> Result<(), Cause> {
     let spec = Spec {
         program: PathBuf::from("/"),
@@ -1703,6 +1646,7 @@ pub(crate) async fn probe(root: &Path) -> Result<(), Cause> {
             },
         ],
         entries: None,
+        output: None,
         files: vec![(PathBuf::from("/etc/probe"), b"probe\n".to_vec())],
         dirs: vec![PathBuf::from("/build")],
         cwd: PathBuf::from("/build"),
@@ -1710,7 +1654,12 @@ pub(crate) async fn probe(root: &Path) -> Result<(), Cause> {
         uid: 1000,
         gid: 100,
     };
-    let mut slot = Slot::new(root.to_owned(), Vec::new());
+    // the view is mounted as every slot's is; its size doesn't change whether it mounts.
+    let view = crate::View {
+        target: PathBuf::from("/probe-view"),
+        size: std::num::NonZeroU64::new(1 << 20).expect("a mebibyte isn't zero"),
+    };
+    let mut slot = Slot::new(root.to_owned(), view);
     match slot.run(spec, Mode::Probe, None).await {
         Ok(_) => Ok(()),
         Err(SandboxError::Setup(cause)) => Err(cause),
@@ -1726,7 +1675,10 @@ mod tests {
 
     fn kept(previous: &[Applied], next: &[Applied]) -> Vec<bool> {
         let previous = Lasting::new(previous.to_vec());
-        let held: Vec<Option<usize>> = next.iter().map(|bind| previous.find(bind)).collect();
+        let held: Vec<Option<usize>> = next
+            .iter()
+            .map(|bind| previous.list.iter().position(|had| had == bind))
+            .collect();
         let kept = kept_by(&previous, &Lasting::new(next.to_vec()), &held);
         // a bind of the last run stays exactly when the run has it again and keeps it.
         let stays: Vec<bool> = previous
@@ -1749,12 +1701,10 @@ mod tests {
     fn applied(target: &str, source: &str, writable: bool) -> Applied {
         let target = Target::new(PathBuf::from(target)).unwrap();
         Applied {
-            below_root: target.below_root().unwrap(),
             target,
             source: PathBuf::from(source),
             writable,
             directory: true,
-            identity: (0, 0),
         }
     }
 
@@ -1772,38 +1722,37 @@ mod tests {
         }
     }
 
-    // clearing keeps the slot's mountpoints and the directories on the way to them, and only
-    // those: a file beside a mountpoint, in a directory leading to one or not, goes, as does a
-    // directory whose name a mountpoint's path only starts with.
+    // clearing the view keeps its entries' mountpoints, a directory's and a file's, and only
+    // those: whatever else a run left goes, a directory whose name an entry's only starts with
+    // and what's inside a mountpoint on the host's side among it, and the view's own mode comes
+    // back as it was.
     #[test]
-    fn clearing_keeps_only_the_mountpoints_and_the_way_to_them() {
+    fn clearing_keeps_only_the_entries_mountpoints() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let view = dir.path().join("view");
-        for made in ["x", "y/z", "y/zz", "w/v"] {
+        for made in ["x", "xx", "w/v"] {
             std::fs::create_dir_all(view.join(made)).unwrap();
         }
-        for file in ["left", "y/left", "y/z2"] {
+        for file in ["f", "left", "w/left"] {
             std::fs::write(view.join(file), b"left").unwrap();
         }
-        let binds = [
-            bind("/store", "/view"),
-            bind("/store/x", "/s/x"),
-            bind("/store/y/z", "/s/z"),
-            bind("/other/w", "/s/w"),
-        ];
-        let recorded = record(&view).unwrap();
-        let store = Target::new(PathBuf::from("/store")).unwrap();
-        clear(
-            &view,
-            &store,
-            &Lasting::new(binds.to_vec()),
-            None,
-            &recorded,
-        )
-        .unwrap();
+        let opened = Opened::new(OwnedFd::from(std::fs::File::open(&view).unwrap())).unwrap();
+        std::fs::set_permissions(&view, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut members = Members::default();
+        for (name, directory) in [("x", true), ("f", false)] {
+            let member = Member {
+                source: PathBuf::from("/s"),
+                directory,
+            };
+            members.bound.insert(name.as_bytes().into(), member);
+        }
+        clear(&opened, &members).unwrap();
         let mut left: Vec<String> = walk(&view);
         left.sort();
-        assert_eq!(left, ["x", "y", "y/z"]);
+        assert_eq!(left, ["f", "x"]);
+        let mode = std::fs::metadata(&view).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, opened.recorded.mode & 0o777);
     }
 
     fn walk(dir: &Path) -> Vec<String> {
@@ -1950,102 +1899,35 @@ mod tests {
         );
     }
 
-    /// what [`reach`] gives for `binds`, each with whether the slot keeps it: the targets looked
-    /// up after every run, the ones looked up once a change is heard, the directories watched
-    /// already and the ones taken up, and whether the watches start over.
-    fn reached(
-        binds: &[(Applied, bool)],
-        watched: &mut Watched,
-    ) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>, bool) {
-        let (lasting, keep): (Vec<Applied>, Vec<bool>) = binds.iter().cloned().unzip();
-        let reach = reach(Path::new("/root"), &lasting, &keep, None, watched).unwrap();
+    /// what [`reach`] gives for a view at `/nix/store`, with whether the slot keeps an entry
+    /// there: the directories watched already and the ones taken up, and whether the watches
+    /// start over.
+    fn reached(kept: Option<bool>, watched: &mut Watched) -> (Vec<String>, Vec<String>, bool) {
+        let entries = kept.map(|kept| (&b"/nix/store"[..], kept));
+        let reach = reach(Path::new("/root"), entries, watched).unwrap();
         let text = |path: &Arc<CStr>| path.to_string_lossy().into_owned();
-        let targets = |checks: &[Check]| checks.iter().map(|check| text(&check.target)).collect();
         (
-            targets(&reach.made),
-            targets(&reach.kept),
             reach.dirs[..reach.watched].iter().map(text).collect(),
             reach.dirs[reach.watched..].iter().map(text).collect(),
             reach.renew,
         )
     }
 
-    // only binds under a writable one are looked up, kept apart from made, and the watches start
-    // over when a watched directory has no kept bind under it.
+    // the view and every directory above it are watched while the slot binds entries there, kept
+    // watched while it keeps one, taken up again once it kept none, and let go of once it binds
+    // none.
     #[test]
-    fn the_binds_a_program_can_reach_are_watched_by_their_directories() {
-        let store = Applied {
-            writable: true,
-            ..bind("/nix/store", "/view")
-        };
-        let run = |keep: [bool; 5]| {
-            [
-                bind("/etc", "/s/etc"),
-                store.clone(),
-                bind("/nix/store/a", "/s/a"),
-                bind("/nix/store/b", "/s/b"),
-                bind("/nix/store/d/e", "/s/e"),
-            ]
-            .into_iter()
-            .zip(keep)
-            .collect::<Vec<_>>()
-        };
-        let all = || {
-            ["nix/store/a", "nix/store/b", "nix/store/d/e"]
-                .map(str::to_owned)
-                .to_vec()
-        };
+    fn the_view_s_entries_are_watched_by_their_directories() {
         let mut watched = Watched::default();
-        let (made, kept, already, taken_up, renew) = reached(&run([false; 5]), &mut watched);
-        assert_eq!((made, kept.len(), already.len()), (all(), 0, 0));
-        assert_eq!(
-            taken_up,
-            [
-                "/root/nix/store",
-                "/root/nix",
-                "/root/",
-                "/root/nix/store/d"
-            ]
-        );
-        assert!(!renew);
-
-        let (made, kept, already, taken_up, renew) = reached(&run([true; 5]), &mut watched);
-        assert_eq!(
-            (made.len(), kept, taken_up.len(), renew),
-            (0, all(), 0, false)
-        );
-        assert_eq!(already.len(), 4);
-
-        // one input made beside the kept ones: its directories stay watched through them.
-        let (made, kept, _, taken_up, renew) =
-            reached(&run([true, true, true, false, true]), &mut watched);
-        assert_eq!(made, ["nix/store/b"]);
-        assert_eq!((kept.len(), taken_up.len(), renew), (2, 0, false));
-
-        // the only input under a directory made again: that directory may be another one now.
-        let (made, _, already, taken_up, renew) =
-            reached(&run([true, true, true, true, false]), &mut watched);
-        assert_eq!(made, ["nix/store/d/e"]);
-        assert_eq!(
-            (already.len(), taken_up, renew),
-            (3, vec!["/root/nix/store/d".to_owned()], true)
-        );
-
-        // an input gone with its directory: the watch on it goes too.
-        let mut fewer = run([true; 5]);
-        fewer.pop();
-        let (_, kept, already, taken_up, renew) = reached(&fewer, &mut watched);
-        assert_eq!(
-            (kept.len(), already.len(), taken_up.len(), renew),
-            (2, 3, 0, true)
-        );
-        assert_eq!(watched.len(), 3);
-
-        // no writable bind above anything: nothing to look up or watch.
-        let (made, kept, already, taken_up, renew) =
-            reached(&[(bind("/nix/store/a", "/s/a"), true)], &mut watched);
-        assert!(made.is_empty() && kept.is_empty() && already.is_empty() && taken_up.is_empty());
-        assert!(renew && watched.is_empty());
+        let (already, taken_up, renew) = reached(Some(false), &mut watched);
+        assert!(already.is_empty() && !renew);
+        assert_eq!(taken_up, ["/root/nix/store", "/root/nix", "/root/"]);
+        let (already, taken_up, renew) = reached(Some(true), &mut watched);
+        assert_eq!((already.len(), taken_up.len(), renew), (3, 0, false));
+        let (already, taken_up, renew) = reached(Some(false), &mut watched);
+        assert_eq!((already.len(), taken_up.len(), renew), (0, 3, true));
+        let (already, taken_up, renew) = reached(None, &mut watched);
+        assert!(already.is_empty() && taken_up.is_empty() && renew && watched.is_empty());
     }
 
     // a bind under one whose source changed goes with it, since the old mount took it along.
@@ -2056,11 +1938,11 @@ mod tests {
         assert_eq!(kept(&previous, &next), [false, false]);
     }
 
-    /// a slot like the engine's, its store view emptied between runs, and the view's directory.
+    /// a slot like the engine's, its view at the store's directory, and the host directory its
+    /// inputs are in.
     struct World {
         _directory: tempfile::TempDir,
         root: PathBuf,
-        view: PathBuf,
         store: PathBuf,
         /// what every process its runs start carries, unique to the world, so tests side by side
         /// in one process never count each other's.
@@ -2078,23 +1960,30 @@ mod tests {
         fn in_dir(parent: &Path) -> Self {
             let directory = tempfile::tempdir_in(parent).unwrap();
             let root = directory.path().join("root");
-            let view = directory.path().join("view");
             let store = directory.path().join("inputs");
-            for dir in [&root, &view, &store] {
+            for dir in [&root, &store] {
                 std::fs::create_dir(dir).unwrap();
             }
             let number = WORLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Self {
                 _directory: directory,
                 root,
-                view,
                 store,
                 marker: format!("shikumi-slot-{}-{number}", std::process::id()),
             }
         }
 
         fn slot(&self, leaks: Leaks) -> Slot {
-            Slot::leaky(self.root.clone(), vec![PathBuf::from("/nix/store")], leaks)
+            self.slot_at("/nix/store", leaks)
+        }
+
+        /// a slot whose view is at `target`.
+        fn slot_at(&self, target: &str, leaks: Leaks) -> Slot {
+            let view = crate::View {
+                target: PathBuf::from(target),
+                size: std::num::NonZeroU64::new(64 << 20).unwrap(),
+            };
+            Slot::leaky(self.root.clone(), view, leaks)
         }
 
         /// an input's directory on the host, holding a file `f` that says its name.
@@ -2105,40 +1994,25 @@ mod tests {
             source
         }
 
-        /// an input bound at `/nix/store/<name>`.
-        fn input(&self, name: &str) -> Bind {
-            Bind {
-                source: self.source(name),
-                target: PathBuf::from(format!("/nix/store/{name}")),
-                writable: false,
-            }
-        }
-
-        /// [`World::spec`] with busybox and `inputs` handed to the slot as its entries in the
-        /// store view, as the engine hands a unit's closure.
+        /// [`World::spec`] with `inputs` handed to the slot as its entries in the store view, as
+        /// the engine hands a unit's closure.
         fn handed(&self, script: &str, handing: &mut Handing, inputs: &[&str]) -> Spec {
-            let busybox = shikumi_testing::busybox_package();
-            let name = busybox.file_name().unwrap().to_str().unwrap().to_owned();
-            let mut entries = vec![(name.as_str(), busybox.clone())];
-            entries.extend(inputs.iter().map(|name| (*name, self.source(name))));
+            let entries: Vec<_> = inputs
+                .iter()
+                .map(|name| (*name, self.source(name)))
+                .collect();
             let mut spec = self.spec(script, Vec::new());
-            spec.binds.retain(|bind| bind.source != busybox);
-            spec.entries = Some(handing.entries("/nix/store", &entries));
+            spec.entries = Some(handing.entries(&entries));
             spec
         }
 
-        /// busybox's shell running `script`, with the view as the store and `inputs` in it.
+        /// busybox's shell running `script`, busybox bound at [`BUSYBOX`], out of the store view's
+        /// way, with `inputs` bound too.
         fn spec(&self, script: &str, inputs: Vec<Bind>) -> Spec {
-            let busybox = shikumi_testing::busybox_package();
             let mut binds = vec![
                 Bind {
-                    source: self.view.clone(),
-                    target: PathBuf::from("/nix/store"),
-                    writable: true,
-                },
-                Bind {
-                    source: busybox.clone(),
-                    target: busybox,
+                    source: shikumi_testing::busybox_package(),
+                    target: PathBuf::from(BUSYBOX),
                     writable: false,
                 },
                 Bind {
@@ -2149,7 +2023,7 @@ mod tests {
             ];
             binds.extend(inputs);
             Spec {
-                program: shikumi_testing::busybox(),
+                program: PathBuf::from(bb()),
                 arg0: OsString::from("busybox"),
                 args: ["sh", "-c", script].iter().map(OsString::from).collect(),
                 env: vec![
@@ -2161,6 +2035,7 @@ mod tests {
                 ],
                 binds,
                 entries: None,
+                output: None,
                 files: vec![(PathBuf::from("/etc/passwd"), b"root:x:0:0::/:/\n".to_vec())],
                 dirs: vec![PathBuf::from("/build")],
                 cwd: PathBuf::from("/build"),
@@ -2181,7 +2056,7 @@ mod tests {
     impl Handing {
         /// the entries that leave the slot with `inputs`, by name and source, once every run so
         /// far took its own.
-        fn entries(&mut self, within: &str, inputs: &[(&str, PathBuf)]) -> Entries {
+        fn entries(&mut self, inputs: &[(&str, PathBuf)]) -> Entries {
             let next: BTreeMap<OsString, PathBuf> = inputs
                 .iter()
                 .map(|(name, source)| (OsString::from(name), source.clone()))
@@ -2201,7 +2076,6 @@ mod tests {
                 })
                 .collect();
             let entries = Entries {
-                within: PathBuf::from(within),
                 after: self.runs,
                 removed,
                 added,
@@ -2212,8 +2086,19 @@ mod tests {
         }
     }
 
+    /// where a test's slot binds busybox's package.
+    const BUSYBOX: &str = "/busybox";
+
+    /// busybox's path in a test's slot.
     fn bb() -> String {
-        shikumi_testing::busybox().to_string_lossy().into_owned()
+        let below = shikumi_testing::busybox()
+            .strip_prefix(shikumi_testing::busybox_package())
+            .expect("busybox is in its package")
+            .to_owned();
+        Path::new(BUSYBOX)
+            .join(below)
+            .to_string_lossy()
+            .into_owned()
     }
 
     /// two runs of busybox scripts in one slot, `leaks` left out of it, with what each printed.
@@ -2263,6 +2148,63 @@ mod tests {
             "echo trace-in-build > /build/left",
             &format!("{bb} cat /build/left"),
             "trace-in-build",
+        );
+    }
+
+    /// two runs in one slot, `leaks` left out of it, each handed `named`, an input at a name of
+    /// the kind the engine names a library by, as an entry of the store view, with what each
+    /// printed.
+    fn two_named_runs(leaks: Leaks, named: &str, first: &str, second: &str) -> (String, String) {
+        let world = World::new();
+        let mut slot = world.slot(leaks);
+        let mut handing = Handing::default();
+        shikumi_testing::runtime().block_on(async {
+            let mut printed = Vec::new();
+            for script in [first, second] {
+                let spec = world.handed(script, &mut handing, &[named]);
+                let ran = tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    slot.run(spec, Mode::Run, None),
+                )
+                .await
+                .expect("a run ended within a minute")
+                .expect("the slot ran");
+                printed.push(String::from_utf8_lossy(&ran.log).into_owned());
+            }
+            (printed.remove(0), printed.remove(0))
+        })
+    }
+
+    // what a run leaves in the store view beside a named input, posing as another named input,
+    // is gone before the next run: the named inputs are entries of the store view, emptied of
+    // what a run left whatever its name.
+    #[test]
+    fn what_a_run_leaves_beside_a_named_input_doesnt_reach_the_next_run() {
+        let bb = bb();
+        let (named, first, second) = (
+            ".shikumi-lib",
+            format!(
+                "{bb} mkdir /nix/store/.shikumi-next; echo trace-named > /nix/store/.shikumi-next/f"
+            ),
+            format!("{bb} cat /nix/store/.shikumi-next/f; {bb} cat /nix/store/.shikumi-lib/f"),
+        );
+        let (_, seen) = two_named_runs(Leaks::default(), named, &first, &second);
+        assert!(
+            !seen.contains("trace-named"),
+            "the second run in a slot saw what the first left beside its named input: {seen}"
+        );
+        assert!(
+            seen.contains(".shikumi-lib"),
+            "the second run couldn't read its named input: {seen}"
+        );
+        let leaks = Leaks {
+            kept_view: true,
+            ..Leaks::default()
+        };
+        let (_, leaked) = two_named_runs(leaks, named, &first, &second);
+        assert!(
+            leaked.contains("trace-named"),
+            "the leaky control didn't leak, so the test can't fail: {leaked}"
         );
     }
 
@@ -2335,46 +2277,6 @@ mod tests {
         });
     }
 
-    // a program can rename a directory on the way to an input below its store directory, which is
-    // no mountpoint, and put a link to anywhere at its name; the next run with that input still
-    // reads it, and the link leads the slot's check of its binds nowhere.
-    #[test]
-    fn a_link_on_the_way_to_an_input_doesn_t_hide_its_loss() {
-        let bb = bb();
-        let world = World::new();
-        let mut slot = world.slot(Leaks::default());
-        let input = world.input("deep");
-        let deep = Bind {
-            target: PathBuf::from("/nix/store/a/deep"),
-            ..input
-        };
-        let attack = format!(
-            "{bb} mv /nix/store/a /nix/store/moved && {bb} ln -s {} /nix/store/a && echo linked",
-            world.store.display()
-        );
-        let read = format!("{bb} cat /nix/store/a/deep/f");
-        shikumi_testing::runtime().block_on(async {
-            let mut logs = Vec::new();
-            for script in [&attack, &read] {
-                let ran = slot
-                    .run(world.spec(script, vec![deep.clone()]), Mode::Run, None)
-                    .await
-                    .unwrap_or_else(|error| panic!("a run failed: {error}"));
-                logs.push(String::from_utf8_lossy(&ran.log).into_owned());
-            }
-            assert!(
-                logs[0].contains("linked"),
-                "the program couldn't link: {}",
-                logs[0]
-            );
-            assert_eq!(
-                logs[1], "deep",
-                "the next run lost its input after a link on its way: {}",
-                logs[1]
-            );
-        });
-    }
-
     // a run's program can't change the slot's mount table, by itself or in a namespace of its own.
     #[test]
     fn the_mount_table_doesnt_reach_the_next_run() {
@@ -2434,6 +2336,133 @@ mod tests {
         }
     }
 
+    // a view holds at most its bound, and a program that writes more is refused there rather than
+    // filling memory; the slot then says it's full, so the failure can name the bound. one that
+    // fails for anything else leaves it with room.
+    #[test]
+    fn a_program_that_fills_its_view_is_refused_at_its_bound() {
+        let bb = bb();
+        let world = World::new();
+        let view = crate::View {
+            target: PathBuf::from("/nix/store"),
+            size: std::num::NonZeroU64::new(1 << 20).unwrap(),
+        };
+        let mut slot = Slot::leaky(world.root.clone(), view, Leaks::default());
+        shikumi_testing::runtime().block_on(async {
+            for (script, full) in [
+                (
+                    format!("{bb} yes | {bb} head -c 4194304 > /nix/store/out"),
+                    Some(Full::Bytes),
+                ),
+                (
+                    format!("{bb} yes | {bb} head -c 4096 > /nix/store/out; exit 1"),
+                    None,
+                ),
+            ] {
+                let ran = slot
+                    .run(world.spec(&script, Vec::new()), Mode::Run, None)
+                    .await
+                    .unwrap();
+                assert!(!ran.exit.success(), "{}", String::from_utf8_lossy(&ran.log));
+                assert_eq!(ran.full, full, "{}", String::from_utf8_lossy(&ran.log));
+            }
+        });
+    }
+
+    // a view holds at most its bound in files and directories as well as in bytes; a program that
+    // made too many empty ones fills it as surely as one that wrote too much.
+    #[test]
+    fn a_program_that_fills_its_view_s_inodes_is_refused_at_its_bound() {
+        let bb = bb();
+        let world = World::new();
+        let view = crate::View {
+            target: PathBuf::from("/nix/store"),
+            size: std::num::NonZeroU64::new(1 << 20).unwrap(),
+        };
+        let mut slot = Slot::leaky(world.root.clone(), view, Leaks::default());
+        let script = format!(
+            "{bb} mkdir /nix/store/d && cd /nix/store/d && {bb} seq 1 4096 | {bb} xargs {bb} touch"
+        );
+        shikumi_testing::runtime().block_on(async {
+            let ran = slot
+                .run(world.spec(&script, Vec::new()), Mode::Run, None)
+                .await
+                .unwrap();
+            let log = String::from_utf8_lossy(&ran.log);
+            assert!(!ran.exit.success(), "{log}");
+            assert_eq!(
+                ran.full,
+                Some(Full::Inodes),
+                "a view out of inodes wasn't said to be full: {log}"
+            );
+        });
+    }
+
+    // a run that filled its view and also changed a bind sends its slot back to start again; that
+    // the view was full is still known, so the failure can name the bound.
+    #[test]
+    fn a_run_that_filled_its_view_and_changed_a_bind_says_its_view_was_full() {
+        let world = World::new();
+        let view = crate::View {
+            target: PathBuf::from("/store"),
+            size: std::num::NonZeroU64::new(1 << 20).unwrap(),
+        };
+        let mut slot = Slot::leaky(world.root.clone(), view, Leaks::default());
+        let mut handing = Handing::default();
+        shikumi_testing::runtime().block_on(async {
+            let spec = store_probe_spec(&world, "fill-plant-input", &mut handing, &["aaaa-a"]);
+            let ran = slot.run(spec, Mode::Run, None).await.unwrap();
+            let log = String::from_utf8_lossy(&ran.log);
+            assert!(!ran.exit.success(), "{log}");
+            assert!(
+                matches!(slot.state, State::Fresh(_)),
+                "the planted input didn't send the slot back to start, so the test can't fail"
+            );
+            assert_eq!(
+                ran.full,
+                Some(Full::Bytes),
+                "a full view went unsaid once its slot started again: {log}"
+            );
+        });
+    }
+
+    // a view inside a scratch directory, as a store directory under `/build` is in a test run in a
+    // Nix build, is shown in every run's fresh scratch with its entries and the run's output, and
+    // what a run leaves there beside its output is gone by the next. taking the scratch down takes
+    // the slot's bind of the output with it, so this fails if the output is checked or taken down
+    // after the scratch rather than before.
+    #[test]
+    fn a_view_inside_a_scratch_directory_is_shown_in_every_run() {
+        let bb = bb();
+        let world = World::new();
+        let mut slot = world.slot_at("/build/store", Leaks::default());
+        let mut handing = Handing::default();
+        let script = format!(
+            "{bb} cat /build/store/aaaa-a/f; {bb} ls /build/store; echo x > /build/store/left; \
+             echo written > /build/store/out/f"
+        );
+        shikumi_testing::runtime().block_on(async {
+            for run in 0..2 {
+                let output = world.store.join(format!("output-{run}"));
+                std::fs::create_dir_all(&output).unwrap();
+                let mut spec = world.handed(&script, &mut handing, &["aaaa-a"]);
+                spec.output = Some(Entry {
+                    name: OsString::from("out"),
+                    source: output.clone(),
+                });
+                let ran = slot
+                    .run(spec, Mode::Run, None)
+                    .await
+                    .unwrap_or_else(|error| panic!("run {run} failed: {error}"));
+                let log = String::from_utf8_lossy(&ran.log).into_owned();
+                assert!(ran.exit.success(), "run {run}: {log}");
+                assert_eq!(log, "aaaa-aaaaa-a\nout\n", "run {run} saw the wrong view");
+                let written = std::fs::read_to_string(output.join("f")).unwrap();
+                assert_eq!(written, "written\n", "run {run}'s output isn't on disk");
+            }
+        });
+    }
+
     // an input the slot's previous run had and this one doesn't is gone, and the store lists
     // exactly this run's inputs.
     #[test]
@@ -2445,8 +2474,6 @@ mod tests {
             "{bb} ls /nix/store; \
              {bb} cat /nix/store/aaaa-a/f /nix/store/bbbb-b/f /nix/store/cccc-c/f"
         );
-        let busybox = shikumi_testing::busybox_package();
-        let busybox = busybox.file_name().unwrap().to_string_lossy().into_owned();
         let mut handing = Handing::default();
         shikumi_testing::runtime().block_on(async {
             let mut logs = Vec::new();
@@ -2465,7 +2492,7 @@ mod tests {
                 .lines()
                 .take_while(|line| !line.contains("No such file"))
                 .collect();
-            assert_eq!(listed[..3], ["bbbb-b", "cccc-c", busybox.as_str()]);
+            assert_eq!(listed[..2], ["bbbb-b", "cccc-c"]);
             assert!(
                 logs[1].contains("can't open '/nix/store/aaaa-a/f': No such file or directory"),
                 "{}",
@@ -2486,6 +2513,7 @@ mod tests {
     /// the slot's process, while it runs.
     fn process(slot: &Slot) -> libc::pid_t {
         live(slot)
+            .process
             .life
             .state
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -2528,7 +2556,7 @@ mod tests {
             slot.run(world.spec("true", Vec::new()), Mode::Run, None)
                 .await
                 .unwrap();
-            let shared = Arc::downgrade(&live(&slot).shared);
+            let shared = Arc::downgrade(&live(&slot).process.shared);
             drop(slot);
             shared
         });
@@ -2568,17 +2596,22 @@ mod tests {
             return;
         }
         let world = World::new();
-        // no directory to empty, so nothing opens a descriptor before the run's pipe.
-        let mut slot = Slot::leaky(world.root.clone(), Vec::new(), Leaks::default());
+        let mut slot = world.slot(Leaks::default());
+        let mut handing = Handing::default();
         let bb = bb();
         let script = format!("{bb} cat /nix/store/aaaa-a/f");
-        let (a, b) = (world.input("aaaa-a"), world.input("bbbb-b"));
         shikumi_testing::runtime().block_on(async {
             let first = slot
-                .run(world.spec(&script, vec![a]), Mode::Run, None)
+                .run(
+                    world.handed(&script, &mut handing, &["aaaa-a"]),
+                    Mode::Run,
+                    None,
+                )
                 .await
                 .unwrap();
             assert!(first.exit.success());
+            // the next run's spec is made first: making its input opens a file.
+            let next = world.handed(&script, &mut handing, &["bbbb-b"]);
             let mut limit = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
@@ -2596,9 +2629,7 @@ mod tests {
             };
             // SAFETY: setrlimit reads one rlimit from a live local.
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
-            let second = slot
-                .run(world.spec(&script, vec![b.clone()]), Mode::Run, None)
-                .await;
+            let second = slot.run(next, Mode::Run, None).await;
             // SAFETY: as above, the limit as it was.
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
             assert!(
@@ -2606,7 +2637,11 @@ mod tests {
                 "the run made its pipe with no descriptor free"
             );
             match slot
-                .run(world.spec(&script, vec![b]), Mode::Run, None)
+                .run(
+                    world.handed(&script, &mut handing, &["bbbb-b"]),
+                    Mode::Run,
+                    None,
+                )
                 .await
             {
                 Err(_) => println!("the slot ended"),
@@ -2659,7 +2694,7 @@ mod tests {
             let mut missing = world.spec("true", Vec::new());
             missing.binds.push(Bind {
                 source: world.store.join("not-there"),
-                target: PathBuf::from("/nix/store/x-not-there"),
+                target: PathBuf::from("/x-not-there"),
                 writable: false,
             });
             assert!(slot.run(missing, Mode::Run, None).await.is_err());
@@ -2736,10 +2771,11 @@ mod tests {
     const PROBE: &str = "SHIKUMI_ESCAPE_PROBE";
 
     /// this test binary, run in a slot as the escape probe doing `action`, with the host's store
-    /// bound read-only for its libraries and `out`, a directory the slot empties, at `/out`. the
-    /// binary's directory is bound too, unless the store holds it, as in a VM that copied the
-    /// binary there: two binds at one target make the slot make its whole list again every run.
-    fn probe_spec(out: &Path, action: &str) -> Spec {
+    /// bound read-only for its libraries, in a slot from [`probe_slot`], whose view is at
+    /// `/out`. the binary's directory is bound too, unless the store holds it, as in a VM that
+    /// copied the binary there: two binds at one target make the slot make its whole list again
+    /// every run.
+    fn probe_spec(action: &str) -> Spec {
         let exe = std::env::current_exe().unwrap();
         let directory = exe.parent().unwrap().to_owned();
         let store = Bind {
@@ -2755,18 +2791,11 @@ mod tests {
                 writable: false,
             });
         }
-        binds.extend([
-            Bind {
-                source: out.to_owned(),
-                target: PathBuf::from("/out"),
-                writable: true,
-            },
-            Bind {
-                source: PathBuf::from("/dev/null"),
-                target: PathBuf::from("/dev/null"),
-                writable: true,
-            },
-        ]);
+        binds.push(Bind {
+            source: PathBuf::from("/dev/null"),
+            target: PathBuf::from("/dev/null"),
+            writable: true,
+        });
         Spec {
             program: exe.clone(),
             arg0: OsString::from("probe"),
@@ -2777,6 +2806,7 @@ mod tests {
             env: vec![(OsString::from(PROBE), OsString::from(action))],
             binds,
             entries: None,
+            output: None,
             files: Vec::new(),
             dirs: vec![PathBuf::from("/build")],
             cwd: PathBuf::from("/build"),
@@ -2784,6 +2814,11 @@ mod tests {
             uid: 1000,
             gid: 100,
         }
+    }
+
+    /// a slot for [`probe_spec`]'s runs, `leaks` left out of it, its view at `/out`.
+    fn probe_slot(world: &World, leaks: Leaks) -> Slot {
+        world.slot_at("/out", leaks)
     }
 
     /// what [`killed_owner`] does when the test below runs it in a process of its own: the
@@ -2868,21 +2903,23 @@ mod tests {
     /// it, by a second once the slot is dropped.
     fn outlives_its_slot(leaks: Leaks) -> bool {
         let world = World::new();
-        let mut spec = probe_spec(&world.view, "orphan");
+        let mut spec = probe_spec("orphan");
         let exe = std::env::current_exe().unwrap();
         spec.env.push((OsString::from(EXE), exe.into_os_string()));
         spec.env.push((
             OsString::from(shikumi_testing::MARKER),
             OsString::from(&world.marker),
         ));
-        let ready = world.view.join("ready");
         shikumi_testing::runtime().block_on(async {
-            let mut slot = Slot::leaky(world.root.clone(), vec![PathBuf::from("/out")], leaks);
+            let mut slot = probe_slot(&world, leaks);
+            let view = slot.view(spec.uid, spec.gid).await.unwrap();
+            let ready =
+                || rustix::fs::statat(&*view, "ready", rustix::fs::AtFlags::empty()).is_ok();
             let run = slot.run(spec, Mode::Run, None);
             tokio::pin!(run);
             let started = tokio::time::timeout(
                 Duration::from_secs(30),
-                shikumi_testing::while_running(run, || ready.exists()),
+                shikumi_testing::while_running(run, ready),
             )
             .await;
             assert!(started.is_ok(), "the probe never cleared its death signal");
@@ -2927,13 +2964,10 @@ mod tests {
     fn probed(leaks: Leaks, leave: &str, find: &str) -> String {
         let world = World::new();
         shikumi_testing::runtime().block_on(async {
-            let mut slot = Slot::leaky(world.root.clone(), vec![PathBuf::from("/out")], leaks);
+            let mut slot = probe_slot(&world, leaks);
             let mut printed = String::new();
             for action in [leave, find] {
-                let ran = slot
-                    .run(probe_spec(&world.view, action), Mode::Run, None)
-                    .await
-                    .unwrap();
+                let ran = slot.run(probe_spec(action), Mode::Run, None).await.unwrap();
                 printed = String::from_utf8_lossy(&ran.log).into_owned();
                 assert!(ran.exit.success(), "the probe failed: {printed}");
             }
@@ -2982,10 +3016,10 @@ mod tests {
         );
     }
 
-    // an extended attribute or inode flag a run sets on a directory the slot empties is put back
-    // before the next run.
+    // an extended attribute or inode flag a run sets on the slot's view is put back before the
+    // next run.
     #[test]
-    fn a_cleared_directory_s_attributes_dont_reach_the_next_run() {
+    fn the_view_s_attributes_dont_reach_the_next_run() {
         probe_caught(
             Leaks {
                 kept_view: true,
@@ -3100,13 +3134,28 @@ mod tests {
                     println!("found-meta-flag");
                 }
             }
-            "plant-input" => plant_input(),
+            "plant-input" => plant(Planting::Input),
+            "plant-output" => plant(Planting::OutputRemoved),
+            "move-output" => plant(Planting::OutputMoved),
             "orphan" => orphan(),
             "read-input" => {
                 println!(
                     "{}",
                     std::fs::read_to_string("/store/aaaa-a/f").unwrap_or_default()
                 );
+            }
+            "read-moved" => {
+                println!(
+                    "{}",
+                    std::fs::read_to_string("/store/moved/secret").unwrap_or_default()
+                );
+            }
+            "fill-plant-input" => {
+                let mut file = std::fs::File::create("/store/fill").unwrap();
+                while std::io::Write::write_all(&mut file, &[b'x'; 65536]).is_ok() {}
+                drop(file);
+                plant(Planting::Input);
+                std::process::exit(1);
             }
             other => panic!("no probe action {other}"),
         }
@@ -3120,12 +3169,22 @@ mod tests {
     /// fs/namespace.c, `detach_mounts`), and leave a tree of its own at the input's name. a user
     /// namespace takes a process with one thread, so the steps run in a forked child, with system
     /// calls only, and its exit code is the step it stopped at.
-    fn plant_input() {
+    /// what a planting run does once it's out of the slot's tree: leave a tree of its own at an
+    /// input's name, or, in place of its output directory's bind, at the output's name, the bind
+    /// removed or moved aside.
+    #[derive(Clone, Copy)]
+    enum Planting {
+        Input,
+        OutputRemoved,
+        OutputMoved,
+    }
+
+    fn plant(planting: Planting) {
         // SAFETY: fork takes no memory; the child makes only system calls on static strings and
         // its own stack, as a child of a threaded process may.
         let child = unsafe { libc::fork() };
         if child == 0 {
-            plant_input_child();
+            plant_input_child(planting);
         }
         assert!(child > 0, "{}", io::Error::last_os_error());
         let mut status = 0;
@@ -3135,9 +3194,13 @@ mod tests {
         println!("plant stopped at step {} errno {}", code / 32, code % 32);
     }
 
-    /// [`plant_input`]'s forked child, which never returns: its exit code is the step it stopped
-    /// at and the errno that stopped it.
-    fn plant_input_child() -> ! {
+    /// [`plant`]'s forked child, which never returns: its exit code is the step it stopped at and
+    /// the errno that stopped it.
+    fn plant_input_child(planting: Planting) -> ! {
+        let name = match planting {
+            Planting::Input => c"aaaa-a",
+            Planting::OutputRemoved | Planting::OutputMoved => c"out",
+        };
         let failed = |step: libc::c_int| -> ! {
             let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
             // SAFETY: _exit takes a plain value and ends the child without running anything of
@@ -3177,17 +3240,26 @@ mod tests {
         if unsafe { libc::umount2(c"/old".as_ptr(), libc::MNT_DETACH) } != 0 {
             failed(5);
         }
-        // SAFETY: the path is a NUL-terminated static string.
-        if unsafe { libc::rmdir(c"aaaa-a".as_ptr()) } != 0 {
+        let gone = match planting {
+            // SAFETY: both paths are NUL-terminated static strings.
+            Planting::OutputMoved => unsafe { libc::rename(name.as_ptr(), c"moved".as_ptr()) },
+            // SAFETY: the path is a NUL-terminated static string.
+            _ => unsafe { libc::rmdir(name.as_ptr()) },
+        };
+        if gone != 0 {
             failed(6);
         }
         // SAFETY: the path is a NUL-terminated static string.
-        if unsafe { libc::mkdir(c"aaaa-a".as_ptr(), 0o755) } != 0 {
+        if unsafe { libc::mkdir(name.as_ptr(), 0o755) } != 0 {
+            failed(7);
+        }
+        // SAFETY: the path is a NUL-terminated static string.
+        if unsafe { libc::chdir(name.as_ptr()) } != 0 {
             failed(7);
         }
         let flags = libc::O_WRONLY | libc::O_CREAT;
         // SAFETY: the path is a NUL-terminated static string, and the mode is a plain value.
-        let file = unsafe { libc::open(c"aaaa-a/f".as_ptr(), flags, 0o644) };
+        let file = unsafe { libc::open(c"f".as_ptr(), flags, 0o644) };
         if file < 0 {
             failed(7);
         }
@@ -3205,25 +3277,20 @@ mod tests {
     const KEY_SPEC_USER_KEYRING: libc::c_long = -4;
     const KEYCTL_SEARCH: libc::c_long = 10;
 
-    /// the probe run with `action`, its store view at `/store` with `inputs` in it, which the slot
-    /// empties, the host's store bound read-only for the probe's libraries.
+    /// the probe run with `action`, with `inputs` in a view at `/store`, in a slot whose view is
+    /// there, the host's store bound read-only for the probe's libraries.
     fn store_probe_spec(
         world: &World,
         action: &str,
         handing: &mut Handing,
         inputs: &[&str],
     ) -> Spec {
-        let mut spec = probe_spec(&world.view, action);
-        for bind in &mut spec.binds {
-            if bind.target == Path::new("/out") {
-                bind.target = PathBuf::from("/store");
-            }
-        }
+        let mut spec = probe_spec(action);
         let inputs: Vec<_> = inputs
             .iter()
             .map(|name| (*name, world.source(name)))
             .collect();
-        spec.entries = Some(handing.entries("/store", &inputs));
+        spec.entries = Some(handing.entries(&inputs));
         spec
     }
 
@@ -3233,7 +3300,7 @@ mod tests {
     fn read_after_planting(leaks: Leaks, kept: bool) -> String {
         let world = World::new();
         shikumi_testing::runtime().block_on(async {
-            let mut slot = Slot::leaky(world.root.clone(), vec![PathBuf::from("/store")], leaks);
+            let mut slot = world.slot_at("/store", leaks);
             let mut handing = Handing::default();
             let mut logs = Vec::new();
             let actions = ["read-input", "plant-input", "read-input"];
@@ -3253,6 +3320,152 @@ mod tests {
             );
             read
         })
+    }
+
+    /// a probe run in a slot whose view is at `/store`, `leaks` left out of it, given a host
+    /// directory as its output: whether the run came back as a program's own, and whether the file
+    /// the program wrote at its output is in that directory.
+    fn output_after(leaks: Leaks, action: &str) -> (bool, bool) {
+        let world = World::new();
+        let output = world.store.join("output");
+        std::fs::create_dir_all(&output).unwrap();
+        shikumi_testing::runtime().block_on(async {
+            let mut slot = world.slot_at("/store", leaks);
+            let mut handing = Handing::default();
+            let mut spec = store_probe_spec(&world, action, &mut handing, &["aaaa-a"]);
+            spec.output = Some(Entry {
+                name: OsString::from("out"),
+                source: output.clone(),
+            });
+            let ran = slot.run(spec, Mode::Run, None).await;
+            if let Ok(ran) = &ran {
+                let log = String::from_utf8_lossy(&ran.log);
+                assert!(
+                    log.contains("plant stopped at step 0"),
+                    "the probe couldn't take its output's bind away, so the test can't fail: {log}"
+                );
+            }
+            (ran.is_ok(), output.join("f").exists())
+        })
+    }
+
+    // a program can take its output's bind away from a namespace of its own, by removing or
+    // renaming its mountpoint, and write where it was: what it wrote is then in the view's memory,
+    // not on disk. the slot finds the bind gone after the run and fails it, whatever was heard.
+    #[test]
+    fn a_run_that_takes_its_output_s_bind_away_fails() {
+        for action in ["plant-output", "move-output"] {
+            assert_eq!(
+                output_after(Leaks::default(), action),
+                (false, false),
+                "a run that took its output's bind away with {action} passed"
+            );
+            let leaks = Leaks {
+                unchecked_output: true,
+                ..Leaks::default()
+            };
+            assert_eq!(
+                output_after(leaks, action),
+                (true, false),
+                "the leaky control didn't leak with {action}, so the test can't fail"
+            );
+        }
+    }
+
+    /// a probe run in a slot whose view is at `/store`, `leaks` left out of it, that moves its
+    /// output's bind aside to `moved`, its output a host directory holding `secret`; then whether
+    /// the slot's process still has a mount at `moved`, and what a second run in the slot read
+    /// there.
+    fn after_a_moved_output(leaks: Leaks) -> (bool, String) {
+        let world = World::new();
+        let output = world.store.join("output");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("secret"), "first-run").unwrap();
+        shikumi_testing::runtime().block_on(async {
+            let mut slot = world.slot_at("/store", leaks);
+            let mut handing = Handing::default();
+            let mut spec = store_probe_spec(&world, "move-output", &mut handing, &["aaaa-a"]);
+            spec.output = Some(Entry {
+                name: OsString::from("out"),
+                source: output.clone(),
+            });
+            if let Ok(ran) = slot.run(spec, Mode::Run, None).await {
+                let log = String::from_utf8_lossy(&ran.log);
+                assert!(
+                    log.contains("plant stopped at step 0"),
+                    "the probe couldn't move its output's bind, so the test can't fail: {log}"
+                );
+            }
+            let mounted = matches!(slot.state, State::Idle(_)) && {
+                let mounts = format!("/proc/{}/mountinfo", process(&slot));
+                std::fs::read_to_string(mounts)
+                    .unwrap()
+                    .lines()
+                    .any(|line| {
+                        line.split(' ')
+                            .nth(4)
+                            .is_some_and(|at| at.ends_with("/store/moved"))
+                    })
+            };
+            let spec = store_probe_spec(&world, "read-moved", &mut handing, &["aaaa-a"]);
+            let ran = slot.run(spec, Mode::Run, None).await.unwrap();
+            (mounted, String::from_utf8_lossy(&ran.log).into_owned())
+        })
+    }
+
+    // a run that moved its output's bind aside leaves the run's directory bound in the view under
+    // a name the slot never made, so neither the slot nor the next run in it keeps it.
+    #[test]
+    fn a_run_that_moved_its_output_leaves_nothing_of_it_to_the_next_run() {
+        let (mounted, read) = after_a_moved_output(Leaks::default());
+        assert!(
+            !mounted,
+            "the moved output's bind stayed in the slot after its run"
+        );
+        assert!(
+            read.contains("probed") && !read.contains("first-run"),
+            "the next run reached the moved output: {read}"
+        );
+        let (mounted, read) = after_a_moved_output(Leaks {
+            unchecked_output: true,
+            kept_view: true,
+            ..Leaks::default()
+        });
+        assert!(
+            mounted && read.contains("first-run"),
+            "the leaky control didn't leak, so the test can't fail: {read}"
+        );
+    }
+
+    // taking the output's bind down after a run can fail; the run's directory could then still be
+    // bound in the view, writable, for the next run, so the run fails and the slot ends, as it does
+    // for every other unmount that fails.
+    #[test]
+    fn a_run_whose_output_s_bind_won_t_come_down_ends_its_slot() {
+        let world = World::new();
+        let output = world.store.join("output");
+        std::fs::create_dir_all(&output).unwrap();
+        let mut slot = world.slot_at(
+            "/store",
+            Leaks {
+                refused_output_unmount: true,
+                ..Leaks::default()
+            },
+        );
+        shikumi_testing::runtime().block_on(async {
+            for run in 0..2 {
+                let mut spec = world.spec("echo x > /store/out/f", Vec::new());
+                spec.output = Some(Entry {
+                    name: OsString::from("out"),
+                    source: output.clone(),
+                });
+                let ran = slot.run(spec, Mode::Run, None).await;
+                assert!(
+                    ran.is_err(),
+                    "run {run} passed though its output's bind stayed: {ran:?}"
+                );
+            }
+        });
     }
 
     // a run's program can't take an input's mount away and leave a tree of its own at its name for
@@ -3311,101 +3524,26 @@ mod tests {
         );
     }
 
-    /// runs in one slot, `leaks` left out of it, the first with the input `first` and the rest
-    /// with the input `deep`, each below a directory of its own in the store view. the run before
-    /// last renames `deep`'s directory, which is no mountpoint, and leaves a tree of its own at
-    /// the input's path; what the last run read there, or why it couldn't run.
-    fn read_after_moving(leaks: Leaks, first: &str) -> String {
-        let bb = bb();
-        let world = World::new();
-        let mut slot = world.slot(leaks);
-        let at = |name: &str| Bind {
-            target: PathBuf::from(format!("/nix/store/{name}/in")),
-            ..world.input(name)
-        };
-        let attack = format!(
-            "{bb} mv /nix/store/deep /nix/store/moved && {bb} mkdir -p /nix/store/deep/in && \
-             echo planted > /nix/store/deep/in/f && echo moved"
-        );
-        let read = format!("{bb} cat /nix/store/deep/in/f");
-        let quiet = format!("{bb} true");
-        let runs = [
-            (&quiet, first),
-            (&quiet, "deep"),
-            (&attack, "deep"),
-            (&read, "deep"),
-        ];
-        shikumi_testing::runtime().block_on(async {
-            let mut logs = Vec::new();
-            for (script, input) in runs {
-                let ran = slot
-                    .run(world.spec(script, vec![at(input)]), Mode::Run, None)
-                    .await;
-                logs.push(match ran {
-                    Ok(ran) => String::from_utf8_lossy(&ran.log).into_owned(),
-                    Err(error) => format!("the run failed: {error}"),
-                });
-            }
-            assert!(
-                logs[2].contains("moved"),
-                "the program couldn't move the directory, so the test can't fail: {}",
-                logs[2]
-            );
-            logs.remove(3)
-        })
-    }
-
-    // a program can rename a directory above an input the slot kept, in the namespace it's given,
-    // and leave a tree of its own at the input's path. no mount changes, so only the name is
-    // heard. the directory is heard whether the slot has watched it since its first run or took
-    // it up later, having let go of another.
+    // a slot whose process is refused its watches hears no name change. it still catches the
+    // tree left at a kept input's name, since it then looks up every entry after every run, as a
+    // slot with no check at all doesn't.
     #[test]
-    fn a_run_can_t_move_an_input_the_slot_kept() {
-        let names_only = Leaks {
-            unheard_mounts: true,
-            ..Leaks::default()
-        };
-        for (leaks, first) in [
-            (Leaks::default(), "deep"),
-            (names_only, "deep"),
-            (Leaks::default(), "other"),
-        ] {
-            let read = read_after_moving(leaks, first);
-            assert_eq!(
-                read, "deep",
-                "the next run lost an input the slot kept, with {leaks:?} after {first}"
-            );
-        }
-        let leaked = read_after_moving(
-            Leaks {
-                unheard_names: true,
-                ..Leaks::default()
-            },
-            "deep",
-        );
-        assert!(
-            leaked.contains("planted"),
-            "the leaky control didn't leak, so the test can't fail: {leaked}"
-        );
-    }
-
-    // a slot whose process is refused its watches hears no name change, and a rename takes no
-    // mount away. it still catches the tree left at a kept input's path, since it then looks up
-    // every bind after every run, as a slot with no check at all doesn't.
-    #[test]
-    fn a_slot_refused_its_watches_still_catches_a_moved_input() {
+    fn a_slot_refused_its_watches_still_catches_a_planted_input() {
         let refused = Leaks {
             refused_watches: true,
             ..Leaks::default()
         };
-        let read = read_after_moving(refused, "deep");
-        assert_eq!(read, "deep", "the next run lost an input the slot kept");
-        let leaked = read_after_moving(
+        let read = read_after_planting(refused, true);
+        assert!(
+            read.contains("aaaa-a") && !read.contains("planted"),
+            "the next run read the tree left at an input the slot kept: {read}"
+        );
+        let leaked = read_after_planting(
             Leaks {
                 unchecked_binds: true,
                 ..refused
             },
-            "deep",
+            true,
         );
         assert!(
             leaked.contains("planted"),
@@ -3419,7 +3557,6 @@ mod tests {
     fn a_slot_refused_its_watches_says_which_limit() {
         let bb = bb();
         let world = World::new();
-        let input = world.input("kept");
         let read = format!("{bb} cat /nix/store/kept/f");
         let refused = Leaks {
             refused_watches: true,
@@ -3430,10 +3567,12 @@ mod tests {
             (Leaks::default(), None),
         ] {
             let mut slot = world.slot(leaks);
+            let mut handing = Handing::default();
             shikumi_testing::runtime().block_on(async {
                 for run in 0..2 {
+                    let spec = world.handed(&read, &mut handing, &["kept"]);
                     let ran = slot
-                        .run(world.spec(&read, vec![input.clone()]), Mode::Run, None)
+                        .run(spec, Mode::Run, None)
                         .await
                         .unwrap_or_else(|error| panic!("run {run} failed: {error}"));
                     assert!(ran.exit.success(), "{}", String::from_utf8_lossy(&ran.log));
@@ -3594,12 +3733,12 @@ mod tests {
     /// what [`unreadable_flags_run`] does when the test below runs it in a process of its own.
     const UNREADABLE_FLAGS: &str = "SHIKUMI_SLOT_UNREADABLE_FLAGS";
 
-    // a cleared directory's inode flags can fail to be read when the slot empties it, as a
-    // filesystem served from elsewhere's can: the slot can't then tell whether a flag a run set is
-    // still there, so the next run fails rather than running with it. a seccomp filter makes the
+    // the view's inode flags can fail to be read when the slot empties it: the slot can't then
+    // tell whether a flag a run set is still there, so the next run fails rather than running
+    // with it. a seccomp filter makes the
     // read fail, set in a process of its own once the slot's process has started.
     #[test]
-    fn a_cleared_directory_whose_flags_cant_be_read_fails_the_next_run() {
+    fn a_view_whose_flags_cant_be_read_fails_the_next_run() {
         let output = shikumi_testing::rerun("linux::slot::tests::unreadable_flags_run")
             .env(UNREADABLE_FLAGS, "1")
             .output()
@@ -3613,20 +3752,19 @@ mod tests {
         );
     }
 
-    /// two probe runs in one slot, the first setting an inode flag on the directory the slot
-    /// empties, the second after this process stops being able to read inode flags: prints how
-    /// the second went. it changes this process for good, so it runs only in a process of its own.
+    /// two probe runs in one slot, the first setting an inode flag on the slot's view, the second
+    /// after this process stops being able to read inode flags: prints how the second went. it
+    /// changes this process for good, so it runs only in a process of its own.
     #[test]
-    #[ignore = "run by a_cleared_directory_whose_flags_cant_be_read_fails_the_next_run alone"]
+    #[ignore = "run by a_view_whose_flags_cant_be_read_fails_the_next_run alone"]
     fn unreadable_flags_run() {
         if std::env::var_os(UNREADABLE_FLAGS).is_none() {
             return;
         }
         let world = World::new();
         shikumi_testing::runtime().block_on(async {
-            let mut slot = world.slot(Leaks::default());
-            slot.cleared = vec![PathBuf::from("/out")];
-            let spec = |action| probe_spec(&world.view, action);
+            let mut slot = probe_slot(&world, Leaks::default());
+            let spec = probe_spec;
             let first = slot.run(spec("meta-leave"), Mode::Run, None).await.unwrap();
             if !String::from_utf8_lossy(&first.log).contains("flagged") {
                 println!("the test directory's filesystem keeps no flags");
@@ -3702,7 +3840,6 @@ mod tests {
         lasting: Lasting,
         written: Written,
         members: Members,
-        recorded: Records,
         watched: Watched,
         runs: u64,
     }
@@ -3713,20 +3850,20 @@ mod tests {
             let previous = Previous {
                 lasting: &self.lasting,
                 written: &self.written,
+                view: None,
                 first: self.runs == 0,
             };
             let carried = Carried {
                 members: &mut self.members,
-                recorded: &mut self.recorded,
                 watched: &mut self.watched,
             };
-            let root = Path::new("/root");
+            let (root, view) = (Path::new("/root"), Target::new("/nix/store".into())?);
             let planned = plan(
                 root,
+                &view,
                 spec,
                 Mode::Run,
                 Leaks::default(),
-                &[],
                 previous,
                 carried,
             )?;
@@ -3737,21 +3874,16 @@ mod tests {
         }
     }
 
-    /// a spec binding `view` writable at `/nix/store`, then `binds`, with `entries`.
-    fn bare(view: &Path, binds: Vec<Bind>, entries: Option<Entries>) -> Spec {
-        let mut all = vec![Bind {
-            source: view.to_owned(),
-            target: PathBuf::from("/nix/store"),
-            writable: true,
-        }];
-        all.extend(binds);
+    /// a spec with `binds` and `entries`, for a slot whose view is at `/nix/store`.
+    fn bare(binds: Vec<Bind>, entries: Option<Entries>) -> Spec {
         Spec {
             program: PathBuf::from("/bin/true"),
             arg0: OsString::from("true"),
             args: Vec::new(),
             env: Vec::new(),
-            binds: all,
+            binds,
             entries,
+            output: None,
             files: Vec::new(),
             dirs: vec![PathBuf::from("/build")],
             cwd: PathBuf::from("/build"),
@@ -3789,7 +3921,8 @@ mod tests {
     }
 
     // a run's work on its entries follows what changed. of a thousand entries the slot has, the
-    // run that adds one and removes one binds one, takes one down and looks up one, and the
+    // run that adds one and removes one binds one, takes one down, renaming its mountpoint for
+    // the one it binds, and looks up one, and the
     // slot's process is given every entry's check to look up only once it hears a change. a run
     // with no entries takes every one down.
     #[test]
@@ -3798,18 +3931,19 @@ mod tests {
         let names: Vec<String> = (0..1001).map(|i| format!("{i:04}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let all = sources(directory.path(), &names);
-        let view = directory.path().join("view");
-        std::fs::create_dir(&view).unwrap();
         let (mut worked, mut handing) = (Worked::default(), Handing::default());
         let mut run = |inputs: Option<&[(&str, PathBuf)]>| {
-            let entries = inputs.map(|inputs| handing.entries("/nix/store", inputs));
-            worked.plan(bare(&view, Vec::new(), entries)).unwrap()
+            let entries = inputs.map(|inputs| handing.entries(inputs));
+            worked.plan(bare(Vec::new(), entries)).unwrap()
         };
         let first = run(Some(&all[..1000]));
-        assert_eq!(first.mounts.len(), 1001);
+        assert_eq!(first.mounts.len(), 1000);
         let next = run(Some(&all[1..]));
         assert_eq!(mounted(&next), ["/root/nix/store/1000"]);
         assert_eq!(unmounted(&next), ["/root/nix/store/0000"]);
+        // the mountpoint the removed entry leaves is the added one's, renamed.
+        let reused = next.unmounts[0].reuse.as_deref().map(text);
+        assert_eq!(reused.as_deref(), Some("/root/nix/store/1000"));
         let made: Vec<String> = next
             .reach
             .made
@@ -3818,7 +3952,6 @@ mod tests {
             .collect();
         assert_eq!(made, ["nix/store/1000"]);
         assert_eq!(next.reach.entries.len(), 1000);
-        assert!(next.reach.kept.is_empty());
         let none = run(None);
         assert!(none.mounts.is_empty());
         assert_eq!(none.unmounts.len(), 1000);
@@ -3829,15 +3962,13 @@ mod tests {
     #[test]
     fn a_changed_entry_is_made_again_and_a_link_each_run() {
         let directory = tempfile::tempdir().unwrap();
-        let view = directory.path().join("view");
-        std::fs::create_dir(&view).unwrap();
         let [one, two] = ["one", "two"].map(|name| sources(directory.path(), &[name]).remove(0).1);
         let link = directory.path().join("link");
         std::os::unix::fs::symlink("elsewhere", &link).unwrap();
         let (mut worked, mut handing) = (Worked::default(), Handing::default());
         let mut run = |inputs: &[(&str, PathBuf)]| {
-            let entries = handing.entries("/nix/store", inputs);
-            worked.plan(bare(&view, Vec::new(), Some(entries))).unwrap()
+            let entries = handing.entries(inputs);
+            worked.plan(bare(Vec::new(), Some(entries))).unwrap()
         };
         let links = |run: &Run| -> Vec<String> {
             run.links
@@ -3863,15 +3994,12 @@ mod tests {
     #[test]
     fn entries_the_slot_can_t_take_are_refused() {
         let directory = tempfile::tempdir().unwrap();
-        let view = directory.path().join("view");
-        std::fs::create_dir(&view).unwrap();
         let a = sources(directory.path(), &["a"]).remove(0).1;
         let entry = |name: &str| Entry {
             name: OsString::from(name),
             source: a.clone(),
         };
         let change = |after, removed: &[&str], added: Vec<Entry>| Entries {
-            within: PathBuf::from("/nix/store"),
             after,
             removed: removed.iter().map(OsString::from).collect(),
             added,
@@ -3881,100 +4009,71 @@ mod tests {
             target: PathBuf::from("/nix/store/b"),
             writable: false,
         };
+        let at_view = Bind {
+            target: PathBuf::from("/nix/store"),
+            writable: true,
+            ..inside.clone()
+        };
         let refused = [
             (
                 "a count from another run",
-                bare(&view, Vec::new(), Some(change(0, &[], Vec::new()))),
+                bare(Vec::new(), Some(change(0, &[], Vec::new()))),
             ),
             (
                 "a name it doesn't have",
-                bare(&view, Vec::new(), Some(change(1, &["b"], Vec::new()))),
+                bare(Vec::new(), Some(change(1, &["b"], Vec::new()))),
             ),
             (
                 "a name it has",
-                bare(&view, Vec::new(), Some(change(1, &[], vec![entry("a")]))),
+                bare(Vec::new(), Some(change(1, &[], vec![entry("a")]))),
             ),
             (
                 "a path for a name",
-                bare(&view, Vec::new(), Some(change(1, &[], vec![entry("b/c")]))),
+                bare(Vec::new(), Some(change(1, &[], vec![entry("b/c")]))),
             ),
             (
                 "a bind among them",
-                bare(&view, vec![inside], Some(change(1, &[], Vec::new()))),
+                bare(vec![inside], Some(change(1, &[], Vec::new()))),
             ),
             (
-                "another directory",
-                bare(
-                    &view,
-                    Vec::new(),
-                    Some(Entries {
-                        within: PathBuf::from("/elsewhere"),
-                        ..change(1, &[], Vec::new())
-                    }),
-                ),
+                "a bind at their view",
+                bare(vec![at_view], Some(change(1, &[], Vec::new()))),
             ),
         ];
         for (what, spec) in refused {
             let mut worked = Worked::default();
             worked
-                .plan(bare(
-                    &view,
-                    Vec::new(),
-                    Some(change(0, &[], vec![entry("a")])),
-                ))
+                .plan(bare(Vec::new(), Some(change(0, &[], vec![entry("a")]))))
                 .unwrap();
             assert!(worked.plan(spec).is_err(), "a run handing {what} was taken");
         }
-        let mut worked = Worked::default();
-        let outside = Entries {
-            within: PathBuf::from("/build/store"),
-            ..change(0, &[], Vec::new())
-        };
-        assert!(
-            worked.plan(bare(&view, Vec::new(), Some(outside))).is_err(),
-            "entries outside a writable directory bind were taken"
-        );
     }
 
-    // entries in a writable directory bound inside a scratch directory, as a store directory under
-    // `/build` is, go with the scratch after every run: each run binds every one of them after the
-    // scratch is made, and none is looked up after it, when the scratch is gone.
+    // nothing empties a writable bind between runs but the view, so a bind in one is refused: it
+    // would find whatever the last run left on its way, such as a link to elsewhere.
     #[test]
-    fn entries_in_a_scratch_directory_are_bound_whole_each_run() {
+    fn a_bind_in_a_writable_bind_is_refused() {
         let directory = tempfile::tempdir().unwrap();
-        let view = directory.path().join("view");
-        std::fs::create_dir(&view).unwrap();
-        let all = sources(directory.path(), &["a", "b"]);
-        let store = Bind {
-            source: view.clone(),
-            target: PathBuf::from("/build/store"),
-            writable: true,
+        let made = sources(directory.path(), &["work", "input"]);
+        let bind = |(_, source): &(&str, PathBuf), target: &str, writable| Bind {
+            source: source.clone(),
+            target: PathBuf::from(target),
+            writable,
         };
-        let spec = |entries| Spec {
-            binds: vec![store.clone()],
-            entries: Some(entries),
-            ..bare(&view, Vec::new(), None)
-        };
-        let (mut worked, mut handing) = (Worked::default(), Handing::default());
-        for inputs in [&all[..1], &all[..]] {
-            let run = worked
-                .plan(spec(handing.entries("/build/store", inputs)))
-                .unwrap();
-            let scratch: Vec<String> = run
-                .scratch_mounts
-                .iter()
-                .map(|mount| text(&mount.target))
-                .collect();
-            let mut wanted = vec!["/root/build/store".to_owned()];
-            wanted.extend(
-                inputs
-                    .iter()
-                    .map(|(name, _)| format!("/root/build/store/{name}")),
-            );
-            assert_eq!(scratch, wanted);
-            assert!(run.reach.made.is_empty() && run.reach.entries.is_empty());
-            assert!(run.unmounts.is_empty());
+        let inside = [
+            bind(&made[0], "/work", true),
+            bind(&made[1], "/work/a/in", false),
+        ];
+        let covered = [
+            bind(&made[1], "/work/a/in", false),
+            bind(&made[0], "/work", true),
+        ];
+        for binds in [inside, covered] {
+            let refused = Worked::default().plan(bare(binds.to_vec(), None));
+            assert!(refused.is_err(), "a bind in a writable one was taken");
         }
+        let beside = vec![bind(&made[0], "/work", true), bind(&made[1], "/in", false)];
+        assert!(Worked::default().plan(bare(beside, None)).is_ok());
     }
 
     // binds stacked at one target are made whole every run, in the order given: which shows a
@@ -3982,8 +4081,6 @@ mod tests {
     #[test]
     fn binds_stacked_at_one_target_are_made_whole_in_order_each_run() {
         let directory = tempfile::tempdir().unwrap();
-        let view = directory.path().join("view");
-        std::fs::create_dir(&view).unwrap();
         let made = sources(directory.path(), &["one", "other", "two", "below"]);
         let source = |name: &str| {
             made.iter()
@@ -4014,8 +4111,8 @@ mod tests {
                 .collect()
         };
         let mut worked = Worked::default();
-        let first = made_by(&worked.plan(bare(&view, binds(), None)).unwrap());
-        let again = worked.plan(bare(&view, binds(), None)).unwrap();
+        let first = made_by(&worked.plan(bare(binds(), None)).unwrap());
+        let again = worked.plan(bare(binds(), None)).unwrap();
         let wanted: Vec<(String, String)> = binds()
             .iter()
             .map(|bind| {

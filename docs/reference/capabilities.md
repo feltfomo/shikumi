@@ -525,9 +525,15 @@ shikumi.lock/toolchain/nixpkgs.jsonl
 - **Queries.** Dependencies, reverse dependencies, and why a unit rebuilt.
 - **Traces.** Every build can record where its time went: evaluation, `.drv` writing, store round
   trips, holds, sandbox setup, compiling and linking, per unit, and which executor ran each unit or
-  that it was reused. Traces are maintained product, not a debugging aid. The format is current: JSON
-  lines with a published schema, `crates/trace/schema/trace.schema.json`, whose steps are the ones a
-  benchmark record's buckets name.
+  that it was reused, and what let each step start: the steps whose data it needed, or the
+  resource it queued for. Its build line names every store path the build added: the sources and
+  derivations it sent, the outputs it added or had built, its snapshots and its roots'
+  generation, so whoever ran it can delete them once nothing needs them. A build that fails still
+  writes its trace, ending in a failed line that names what it added before it stopped, and a
+  benchmark job deletes those as it deletes a finished build's. Traces are maintained
+  product, not a debugging aid. The format is current:
+  JSON lines with a published schema, `crates/trace/schema/trace.schema.json`, whose steps are the
+  ones a benchmark record's buckets name.
 - **Action index.** Each unit's derivation names the content-addressed output it gave, whichever
   executor ran it, so a build reuses an output without running anything once a hold says the store
   still has it. A no-op build whose plan came from its cache, whose outputs are the worktree's
@@ -581,6 +587,7 @@ shikumi.lock/toolchain/nixpkgs.jsonl
 | A crate's metadata and codegen as one process, its metadata released early | Current |
 | One jobserver for the owned sandbox's programs and their threads    | Current         |
 | Seeding a Rust unit's incremental state in the owned sandbox        | Current, Linux  |
+| Every step's wait named in the build's trace, and a late one found  | Current         |
 | Every unit as a derivation on macOS                                 | Current, unverified on macOS |
 
 Two executors run the same actions, and a language backend never knows which one ran a unit.
@@ -591,8 +598,23 @@ Two executors run the same actions, and a language backend never knows which one
 | One derivation per unit | confirmation, CI, the push path and remote builders | built, shareable |
 
 - **Dataflow.** A unit starts as soon as its own inputs have outputs, never by graph level, and at
-  most a build's slot count run at once, whichever executor runs them. Ctrl-C stops a build: every
-  unit's processes are killed, and the daemon stops its builds and drops what the build held.
+  most a build's slot count of processes run at once, whichever executor runs them. A unit holds a
+  slot only while its process runs, and a free slot goes to the unit with the most work still
+  depending on it.
+- **Stopping a build.** The first Ctrl-C stops a build's compilers at once, then saves what it had
+  finished, its outputs, their records and the sessions they left, and the next build reuses them.
+  A second Ctrl-C ends it without saving: every unit's processes are killed, and the daemon stops
+  its builds and drops what the build held. A build killed outright, or by a power loss, loses only
+  its own unsaved work, and never leaves a record of an output the store doesn't have.
+- **Nothing written beside a compiler.** While a build's compilers run, Shikumi writes nothing of
+  its own beyond starting each unit and handing its output back: its store adds, state records,
+  kept sessions and removals wait until its units are done.
+- **No wait without a reason.** A build's steps start as soon as the data they need exists, and
+  wait otherwise only for a resource that's full: every core busy, every pooled connection in use,
+  the state database's write lock, a build slot, the room for unit work around a process, the
+  build's room for the outputs it holds, a session's lock, or the build's quiet, which work held
+  until the last compiler ends queues for. Each step in a build's trace names what released it,
+  and `shikumi-bench waits` names every step that started later than that allows.
 - **The owned sandbox.** Shikumi runs the unit's program itself and adds its output to the store by
   content. A unit sees only its declared inputs and their closure, read-only, and the program sees
   what a daemon's Linux sandbox would show the unit's derivation: the same arguments, environment,
@@ -603,9 +625,14 @@ Two executors run the same actions, and a language backend never knows which one
   run's mounts follow what changed and the rest of what it reads costs a lookup each. Nothing a run
   leaves, in the filesystem, the mount table, its inputs' binds, a process, an IPC object or a
   keyring, reaches the next run in its slot, and an output is taken whatever permissions its
-  program left on it. What a build keeps on disk of its outputs is bounded by its room for outputs
-  waiting for the store, its slots and the inputs of the units holding them, never by how many
-  units are ready or how wide a fan-in is, as
+  program left on it. An owned run's output is a directory the engine makes on disk before the
+  program starts; an action that writes a file as its output is built as a derivation, and the
+  build says so. What a program writes in the store directory beside its output is kept in memory,
+  at most 64 MiB and an inode per KiB of that, and a program past either fails naming the bound it
+  reached. A build keeps the outputs it wrote on disk until it returns, then sets them aside for
+  its worktree's ingest owner to remove, so no removal runs beside a unit's compile; what they
+  take is bounded by the build's room, 256 MiB by default, past which the build adds its oldest
+  outputs and removes their directories as it goes, as
   [the architecture](../explanation/architecture.md#execution) states. It needs unprivileged user
   namespaces and Linux 5.12 or later, and builds against the local daemon's store.
 - **Where the sandbox can't start**, every unit runs as a derivation, and Shikumi says which
@@ -633,7 +660,18 @@ Two executors run the same actions, and a language backend never knows which one
   carries too, such as `max-silent-time` and `substitute`, so Shikumi tells it what the client's Nix
   configuration says, as `nix build` does: a daemon whose own settings differ from the client's gets
   the client's for Shikumi's derivation builds, as it does for `nix build`.
-- **Transport.** Both use the worker protocol over the local daemon's socket by default.
+- **Named libraries.** A Rust unit reads each library at a path named for the library's unit, in
+  the store directory beside the inputs, never at the library's store path, so an edit that
+  rebuilds a library leaves the path every dependent reads it at as it was. The owned sandbox binds
+  it there read-only, as one more input that follows what changed between runs; under a derivation
+  the Rust builder makes it a link in the store directory the daemon's sandbox gives the build.
+- **Reach nodes.** A Rust unit's action names only its direct libraries and their nodes, small
+  files the engine writes, each naming one library's direct libraries and their nodes. The builder
+  gives rustc every library the nodes reach, and the owned sandbox shows the program each of them
+  at its named path, so making a unit's action costs what its direct dependencies cost, and a
+  no-op grows with the crates rather than with what each one reaches.
+- **Transport.** Both use the worker protocol over the local daemon's socket by default. A build
+  reads the client's Nix configuration only once a derivation build needs it.
 
 The build graph's capabilities above hold whichever executor ran a unit. The conformance checks build
 the same actions with both on every implementation, each from an empty start, and compare the bytes;
@@ -654,7 +692,7 @@ The cut points are the ones known so far.
   toolchain identities.
 - **Rust.** Per crate is the baseline, not the end state: the goal is granularity below the crate. A
   Cargo workspace builds through `shikumi build` from `cargo metadata` and `Cargo.lock`, with
-  Cargo's dev profile at opt-level 0, incremental state for path packages on Linux, and wild as the
+  Cargo's dev profile at opt-level 0, incremental state for path packages on Linux, and lld as the
   linker there, and two clean builds from different checkouts give the same bytes. The units are the
   ones Cargo builds for the selection below, each with the features Cargo builds it with; doctests
   aren't built. A test that uses its checkout at run time through the manifest path baked in at
@@ -671,8 +709,13 @@ The cut points are the ones known so far.
 ### Building a Cargo workspace
 
 `shikumi build` builds the workspace a `Cargo.toml` names, through the local daemon, and roots what
-it built in the workspace's next generation under `.shikumi/roots/`. It prints each binary and test
-executable it made, with the package directory Cargo runs a test from. It builds with the toolchain
+it built in the workspace's next generation under `.shikumi/roots/`. Built in the owned sandbox, it
+returns once its units are done, rooting what's in the store, and the worktree's ingest owner,
+which it starts, adds its last outputs and writes the whole generation; the next build in the
+worktree waits only for the pending outputs and snapshots it reads, and `shikumi ingest --wait`
+waits for all of them. It prints each binary and test executable it made, with the
+package directory Cargo runs a test from, an executable whose output is still on its way at its
+stable place under `.shikumi/bin/`. It builds with the toolchain
 the `shikumi` package ships, or the one `--toolchain` names. `--trace` writes the build's trace and
 `--rust-project` its `rust-project.json`. It selects targets as Cargo does:
 
@@ -688,7 +731,16 @@ tasks](#steps-verbs-and-tasks).
 | Capability                                                                         | Status  |
 | ---------------------------------------------------------------------------------- | ------- |
 | A plan taken from the plan cache when nothing Cargo's planning reads has changed   | Current |
+| A workspace member's `[lints]`, given to its units as Cargo gives them             | Current |
+| What a unit's compiler printed, such as its warnings, shown with the build         | Current for the owned sandbox |
 
+- **Lints.** Each unit of a workspace member takes the lint flags Cargo 1.99.0 gives it for the
+  member's `[lints]`, its own or the workspace's it inherits, so a crate Cargo refuses for a denied
+  lint is refused, naming the lint. A package outside the workspace builds with its lints capped,
+  as `--cap-lints allow`.
+- **What a compiler said.** A unit the owned sandbox ran prints what its compiler said, its
+  warnings among them, before the build's summary. A unit built as a derivation, or reused, prints
+  nothing of it.
 - **The plan cache.** A build whose plan's inputs all hold starts neither Cargo nor rustc. A
   workspace whose plan can't be keyed, such as one with a config's `paths` overrides, a build
   target set, an `@file` in rustflags or a `**` member pattern, is planned by Cargo every time, and
@@ -703,6 +755,8 @@ tasks](#steps-verbs-and-tasks).
 | A compile built again only when a file it read changes                      | Current, Linux  |
 | A build script run again as Cargo runs it again, by its `rerun-if` lines    | Current, Linux  |
 | A source's files hashed only when their stat changes                        | Current         |
+| An edit sends none of its package's source unless an output names it        | Current, Linux  |
+| A shared generic supplied by a registry crate before any path package       | Current         |
 | Variables projects and toolchains declare, given to a unit's build          | Limited, waits on declared variables reaching builds |
 
 - **The source.** A path package's source holds its files Git tracks, less `target`, hidden entries
@@ -742,6 +796,13 @@ tasks](#steps-verbs-and-tasks).
   builds, this reopens.
 - **macOS.** A compile there doesn't say what it read, so any change to its package's source
   builds it again.
+- **Sources kept on disk.** In the owned sandbox, a source an edit changed reaches the store only
+  once an output names it; a build of derivations, and any build off Linux, adds it first.
+  Builds of different selections keep each other's kept sources. Confirming an output whose
+  sources no build has added fails, naming them.
+- **Generic supplier.** Verified for the toolchain the flake pins only. A toolchain set through
+  `SHIKUMI_RUST_TOOLCHAIN` whose crate ids rustc derives differently still builds correctly, and
+  an edit to a path package may then move a shared generic's supplier.
 - **Hashing.** A file is hashed only when its stat changes, under a racily clean rule stricter than
   Git's, and a source's NAR only when its files do. Neither a file nor a source's NAR is ever whole
   in memory.
@@ -757,13 +818,14 @@ tasks](#steps-verbs-and-tasks).
 - **Seeded incremental state.** A dev build of a crate starts from the session an earlier compile
   of it left, so an edit reuses rustc's work inside the crate: the worktree's own latest session
   first, and the latest store snapshot when the worktree has none. It runs on plain stable rustc,
-  with Cargo's codegen-unit count and the wild linker. There's no custom codegen driver.
+  with Cargo's codegen-unit count and the lld linker. There's no custom codegen driver.
   `shikumi build` says how many units it seeded and from where, when it doesn't seed and why, and
   what went wrong with a session, which costs speed and never fails a build. A crate whose build
   script generates code or sets variables seeds like any other.
 - **Sessions are trusted input.** rustc doesn't verify its incremental cache, so only Shikumi
-  produces sessions, a worktree's own is checked against the digest recorded when it was kept, and
-  a store snapshot against the hash the store recorded. Only one a sandboxed build produced from an
+  produces sessions, a worktree's own is checked against the stats of its files recorded when it was
+  kept, so a session written after it was kept, a file changed, added or removed, is a miss, and a
+  store snapshot against the hash the store recorded. Only one a sandboxed build produced from an
   empty start may be shared. A session is used only for the same crate, toolchain, target, flags,
   features, cfgs and the environment variables the crate read; anything else is a miss.
 - **Warm-built outputs are asserted** and local. A seeded output is deterministic for its session
@@ -946,6 +1008,9 @@ and records its value beside the daemon's for every check:
   derivation while its `.drv` is deleted between its add and its build, and its output between its
   build and the read that re-addresses it, with every idle pooled connection retired at each point,
   still builds, and both paths stay. The CLI transport holds through `nix-store --serve --write`.
+- **Net zero**: a build of units new to the store, under each executor, gains the store exactly the
+  paths its trace names as added, and deleting those, as a benchmark job deletes its own, leaves
+  the store with the paths it had before, on the CLI and the daemon socket.
 - **Roots**: a manifest rooted through an indirect root keeps itself and everything it names through
   a collection that takes an unrooted control added the same way. Of three root generations in a
   worktree that keeps two, the oldest's own paths are collected. A deleted worktree's dangling root
@@ -999,6 +1064,16 @@ Every candidate's and every backend's speed claims are measured with the same fi
 - **A seeded Cargo workspace generator.** Crate count, depth, dependencies per crate, modules,
   functions and the share of generic functions are tunable, with an optional large crate. A seed gives
   the same bytes on every release, and generating prints the fixture's digest.
+- **A checkout fixture.** A commit of a real repository, built as a developer's checkout of it is.
+  Its directory holds the repository and, for each edit, the file it rewrites and that file's whole
+  contents after it, applied in the scenarios' order, so two edits to one file stack. It can't be
+  regenerated, so a record names the commit, a digest of the tree it built and, for each edit, the
+  file, a digest of its contents and how many packages it rebuilds, which come from Cargo's own
+  unit graph for the selection's command. A round builds the commit afresh with a salt of its own,
+  a `#[used]` static every package's `src/lib.rs` and `src/main.rs` ends with, so its sources and
+  every output that links them, binaries included, are new to the store; a workspace member the
+  salt doesn't reach is refused. Both candidates resolve registry crates offline from a Cargo home
+  given with the checkout.
 - **An overhead fixture.** A graph of units whose builders do nothing but write their output, so a
   measurement of it is the floor cost an executor adds per unit: wide for throughput, a chain for
   latency, or fan-in, where each unit takes the units 1, 2, 4, 8 and so on before it and so reaches
@@ -1007,9 +1082,11 @@ Every candidate's and every backend's speed claims are measured with the same fi
   and cut there, so what an executor hashes, scans and adds is a binary's bytes, with the one
   reference to an input that the program's own path gives, and the graph names how they're made.
 - **The Cargo baseline.** Plain Cargo builds a generated workspace in place, each build reusing the
-  session the previous one left, through five scenarios: cold, no-op, a private function edit, a
-  public signature edit, and an edit to a file in the hub's crate directory that rustc never reads,
-  whose rebuilt output is byte-identical. It runs with incremental compilation on and off, and builds
+  session the previous one left, through six scenarios: cold, no-op, a private function edit, a
+  public signature edit, a public function added to the hub, which changes its interface and
+  nothing it already instantiates, and an edit to a file in the hub's crate directory that rustc
+  never reads, whose rebuilt output is byte-identical. It runs with incremental compilation on and
+  off, and builds
   the target selection it's given with the Cargo command `shikumi build` plans that selection from.
 - **The result record.** One JSON line per measured build, in a published schema at version 7.0, so
   comparing a candidate with the baseline is a join on the record's fields. Each record names the
@@ -1018,18 +1095,22 @@ Every candidate's and every backend's speed claims are measured with the same fi
   compare only within one. It carries its wall and CPU time, the whole machine's CPU over the same
   window when its own counts only its process tree, so the load it ran under shows, a bucket per
   kind of step the build paid for, and the outcome its scenario claims: units built and skipped
-  against the fixture's model, bytes sent, and what its outputs are held to. An executor's outputs
+  against the fixture's model, bytes sent, what its outputs are held to, and every step of its
+  trace that started later than its recorded reasons allow. An executor's outputs
   equal a reference built from an empty start, unless a seeded run made one of them, in the build
   or in an earlier one it kept it from, which the record says rather than compare, since a seeded
   output differs from an empty start's by design; Cargo's have no reference. A row whose units
   compile incrementally says what they started from: how many were seeded, how many of its outputs
   a seeded run made, the work products their sessions hold and how many of those rustc reused.
   Every candidate's model of an edit is the same: a crate rebuilds when a file rustc read for it
-  changed or a crate it depends on rebuilt, never for a file rustc didn't read. A Rust workspace's
-  unit is a crate, built when any of its units ran, and the backend's compiles and links, or its
-  derivations, number at least the crates built. Scenarios cover the Rust fixture, the overhead
-  fixture's per-unit overhead, latency floor and cost against reach, substitution, garbage
-  collection and path registration.
+  changed or a crate it depends on rebuilt, never for a file rustc didn't read. A build that finds
+  every unit by its reads, a no-op or one after an edit to a file no unit read, pays only its
+  action index, its plan, a scan of the sources and its derivations, since it may need no daemon
+  at all. A Rust workspace's unit is a crate, built when any of its units ran, and the backend's
+  compiles and links, or its derivations, number at least the crates built. A checkout validates
+  only against its repository, which `validate --checkout <label>=<dir>` names. Scenarios cover
+  the Rust fixtures, the overhead fixture's per-unit overhead, latency floor and cost against
+  reach, substitution, garbage collection and path registration.
 - **The Rust backend through the product.** `shikumi-bench backend` times `shikumi build` on
   generated workspaces with either executor, as the baseline times `cargo`, and appends a cold
   record per build. Each build's workspace is new to the store and its state directory its own, so
@@ -1037,12 +1118,77 @@ Every candidate's and every backend's speed claims are measured with the same fi
   its state database, and an untimed build by the other executor, with its own state, is the
   reference its outputs are checked against.
 - **The bar against Cargo.** `shikumi-bench bar` takes `shikumi build` and Cargo with incremental
-  on through every Rust scenario in the same rounds. A round generates its own workspace, from the
-  run's seed plus the round, as three committed Git repositories: one each candidate builds in
-  place, each edit stacked on the last as the baseline stacks them, and one for the reference
-  builds a row is held to. The two candidates take turns inside a scenario and no two measured
-  builds overlap. Every row carries the machine's CPU over its window, and a round's records are
-  written only once the round is measured whole.
+  on through every Rust scenario in the same rounds. `bar rust-workspace` generates each round's
+  workspace from the run's seed plus the round, and `bar checkout` builds a checkout fixture's
+  commit salted with the run's salt plus the round. `--second-checkout`, with its own
+  `--second-shikumi` and `--second-toolchain`, times a second Shikumi build in the same rounds,
+  refused as the first is when its checkout doesn't build it, so two builds of Shikumi are compared
+  under the same load. Either way a round is a committed Git repository for each candidate, which
+  it builds in place, each edit stacked on the last as the baseline stacks them, with a state of
+  its own for each Shikumi build, and for each Shikumi build one more for the reference builds its
+  rows are held to. Builds with the same toolchain give the same outputs for the same source, so
+  each Shikumi build's copy and its reference copy end every crate root with a static of their
+  own, which no program reads and which changes each output and nothing else of the work; Cargo's
+  copy has none. A round whose Shikumi builds recorded an output at the same store path is
+  refused, naming the paths, since the second would have built over the first's outputs. The
+  candidates take turns inside a scenario, the first turn moving on with each scenario and round so
+  each goes first as often as any other, and no two measured builds overlap. The disk takes every write before each
+  timed build, outside its timer, so no build pays for the one before it. After the edits, each
+  candidate builds back to back twice for the leaf and twice for the hub: an item the workspace
+  never had goes into the edit's file, a private function for the leaf and a public one for the
+  hub, a build follows, another item goes in at once, and the timed build follows with no pause,
+  so its wall holds whatever it waits for of the first build's late adds. A Shikumi row records
+  how long its worktree's owner was waited for after the build, outside its timer. Every row carries the
+  machine's CPU over its window, and a round's records are written only once the round is measured
+  whole. Once they are, the round's trees go and everything its builds added to the store is
+  deleted in one `nix store delete --skip-live` call, outside every timer, so a bar ends with the
+  store as it began; a path something else roots stays. The cold runs and the overhead
+  measurements do the same for each iteration.
+- **The bar's verdict.** `shikumi-bench verdict` reads the bar's records and gives a row for the
+  cold build and each edit: the medians and ranges of wall time for both candidates, both sides'
+  CPU as the machine's, how many of the rounds Shikumi won, and the same row from the last
+  campaign's records, which `--baseline` names. A fixture names its row by its shape, not its seed
+  or salt, so the rows line up across campaigns. A row is judged on its pairs: in each round the
+  two candidates built one after the other, under whatever load the machine had then, so the
+  table gives Shikumi's wall minus Cargo's for every round, with the median and range of those
+  differences. A row meets when that median is below zero and ties when it's zero. It fails when
+  it's above zero, when Shikumi's median is above the last campaign's, or when a Shikumi build
+  waited for something its trace didn't say, and the table names the steps. None of those has a
+  margin: a spread of differences is answered with more rounds. Each row also sets the floor
+  beside both wall times: rustc's and the linker's own runs along its median round's critical
+  path, which each Shikumi record carries from its trace, and beside it the builder's share of
+  the compile and link steps on that path. The rest of the path is broken down by what it was
+  spent on, and any of it that isn't the compiler, the linker or a full resource is named as a
+  finding. A row whose path crosses a compile that didn't say when its compiler ran isn't
+  measured. Each Shikumi build a run timed has rows of its own, named by its package's and
+  toolchain's store hashes, each paired with the Cargo build of the same round and never with the
+  other Shikumi build's; the two are set against each other only in a table of their own, their
+  difference in each round both built, each on its own salted copy of the one workload, which
+  judges neither.
+- **Operation counts.** After its timed rounds a bar runs `--counted-rounds` more, one by default,
+  whose builds of every candidate run under a seccomp listener that counts the syncs, creates,
+  unlinks, renames, mkdirs, rmdirs, mounts, unmounts and connects their process trees make, the
+  ingest owner's included, by the program that made each. A counted build is slowed by its
+  counting, so a counted round writes one line per build to `--counts`, in a published schema at
+  version 1.0, and no record. `verdict --counts` sets each Shikumi build's counts beside Cargo's,
+  as the
+  counted rounds' median and per crate the scenario builds. Counting needs Linux 5.8 or later.
+- **What a run measures.** `--checkout` names the checkout a bar, a cold run or a comparison
+  measures. The bench builds its flake's `shikumi` and `rust-toolchain` packages, refuses a
+  `--shikumi` or `--toolchain` that isn't one of them, naming both, and writes them, the
+  toolchain's builder and the digest of the checkout's diff into every record and count.
+- **Placed directories, a diagnostic.** `bar --place <directory>=<place>` moves one of Shikumi's
+  own directories for every round, `run-directories` (with the handover's pending directory),
+  `sessions` or `state`, to a directory under the place given, such as a tmpfs, by a link made
+  before the round's first build and removed at its end. The bench checks the state database's
+  write-ahead log and shared memory land in the place. Every record and count names the
+  placement, and `verdict` shows a placed run's rows only as diagnostics, with what their numbers
+  would give; no campaign places anything.
+- **One crate's rustc, compared.** `shikumi-bench compare-rustc` builds a generated workspace cold
+  with Cargo and with `shikumi build`, makes a scenario's edit in both, and sets the named crate's
+  rustc, and the builder that starts it, side by side: every argument, variable and working
+  directory that differs, and every file each created, renamed or removed, by directory, with
+  every link followed and the mount the directory is on.
 - **The engine's overhead.** `shikumi-bench overhead` builds the overhead fixture through the engine
   with either executor, every unit new to the store, and appends a record per build whose buckets
   come from the build's own trace, which `--traces` also writes out. With `--again` it builds the

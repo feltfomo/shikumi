@@ -6,14 +6,17 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
+use shikumi_bench::bar::BarFixture;
 use shikumi_bench::baseline::{self, BaselineConfig};
+use shikumi_bench::counts::Counted;
+use shikumi_bench::fixture::checkout::{Checkout, Checkouts};
 use shikumi_bench::fixture::overhead::{Action, Shape, UnitGraph};
 use shikumi_bench::fixture::rust_workspace::{
-    LargeCrateParams, Percent, RustWorkspace, RustWorkspaceParams,
+    Edit, LargeCrateParams, Percent, RustWorkspace, RustWorkspaceParams,
 };
 use shikumi_bench::record::{Record, Selection};
 use shikumi_bench::{measure, store};
-use shikumi_contract::Text;
+use shikumi_contract::{Identifier, Text};
 
 #[derive(Debug, Parser)]
 #[command(name = "shikumi-bench", version, about = "Shikumi's benchmark harness")]
@@ -36,6 +39,13 @@ enum Command {
     Validate {
         #[arg(help = "A JSON lines file of records")]
         records: PathBuf,
+        #[arg(
+            help = "A checkout fixture's directory, for the records that name its label",
+            long,
+            value_name = "LABEL=DIR",
+            value_parser = labelled
+        )]
+        checkout: Vec<(Identifier, PathBuf)>,
     },
     #[command(
         about = "Measure the store's own operations; these fill or collect the store, so they run only where it's declared disposable",
@@ -51,9 +61,73 @@ enum Command {
     )]
     Backend(BackendArgs),
     #[command(
-        about = "Time `shikumi build` against Cargo with incremental on through every Rust scenario, taking turns in each round, and append one record per build"
+        about = concat!(
+            "Time `shikumi build` against Cargo with incremental on through every Rust scenario, ",
+            "taking turns in each round, and append one record per build"
+        ),
+        subcommand
     )]
-    Bar(BarArgs),
+    Bar(BarCommand),
+    #[command(
+        about = concat!(
+            "Build a generated workspace cold with Cargo and with `shikumi build`, make an edit, ",
+            "and set one crate's rustc under each side by side: every argument, variable and ",
+            "working directory that differs, and the files it created, renamed or removed, by ",
+            "directory and filesystem"
+        )
+    )]
+    CompareRustc(CompareArgs),
+    #[command(
+        about = concat!(
+            "The bar's verdict from records: each edit row's medians and ranges, machine CPU, ",
+            "rounds won and the range test, failing a row whose builds waited for what their ",
+            "traces didn't say"
+        )
+    )]
+    Verdict {
+        #[arg(
+            help = concat!(
+                "A JSON lines file of one job's records, with a label for the rows, such as the ",
+                "environment it was taken in; a label given to several files takes the rounds ",
+                "of each, paired within its own file"
+            ),
+            long,
+            value_name = "LABEL=FILE",
+            value_parser = labelled,
+            required = true
+        )]
+        records: Vec<(Identifier, PathBuf)>,
+        #[arg(
+            help = concat!(
+                "A JSON lines file of the last campaign's records, labelled as the same ",
+                "environment's records are, whose rows each row is set beside"
+            ),
+            long,
+            value_name = "LABEL=FILE",
+            value_parser = labelled
+        )]
+        baseline: Vec<(Identifier, PathBuf)>,
+        #[arg(
+            help = concat!(
+                "A JSON lines file of a bar's operation counts, labelled as its records are, ",
+                "whose rows are set out per crate built after the times"
+            ),
+            long,
+            value_name = "LABEL=FILE",
+            value_parser = labelled
+        )]
+        counts: Vec<(Identifier, PathBuf)>,
+    },
+    #[command(
+        about = concat!(
+            "Name every step of a build's trace that started later than its recorded reasons ",
+            "allow, failing when there's one"
+        )
+    )]
+    Waits {
+        #[arg(help = "A trace `shikumi build --trace` wrote")]
+        trace: PathBuf,
+    },
     #[command(
         about = "Print the published JSON schemas, or write each to its tracked path under a repository root"
     )]
@@ -160,6 +234,8 @@ impl RunArgs {
             commit: shikumi_bench::record::Commit::new(self.commit.clone())
                 .map_err(|e| format!("--commit: {e}"))?,
             repetition: self.repetition,
+            built: None,
+            placement: None,
         })
     }
 }
@@ -227,8 +303,6 @@ fn named<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
 struct ShikumiArgs {
     #[command(flatten)]
     run: RunArgs,
-    #[command(flatten)]
-    workspace: WorkspaceArgs,
     #[arg(
         help = "Which targets to build, as a record names the selection",
         long,
@@ -242,6 +316,14 @@ struct ShikumiArgs {
         value_parser = named::<shikumi_bench::record::NixEnvironment>
     )]
     nix_environment: shikumi_bench::record::NixEnvironment,
+    #[arg(
+        help = concat!(
+            "The checkout measured, whose flake's shikumi and rust-toolchain packages are the ",
+            "only --shikumi and --toolchain a run takes"
+        ),
+        long
+    )]
+    checkout: PathBuf,
     #[arg(help = "The shikumi command to time", long, default_value = "shikumi")]
     shikumi: PathBuf,
     #[arg(
@@ -267,8 +349,6 @@ struct ShikumiArgs {
 
 /// what a measurement through `shikumi build` takes from its command line.
 struct ShikumiParts {
-    /// the first round's or build's workspace, whose seed and parameters the rest follow.
-    workspace: shikumi_bench::fixture::rust_workspace::RustWorkspace,
     shikumi: shikumi_bench::backend::Shikumi,
     work_dir: PathBuf,
     /// the records file.
@@ -277,6 +357,9 @@ struct ShikumiParts {
 
 impl ShikumiArgs {
     fn parts(self) -> Result<ShikumiParts, String> {
+        // what the measured checkout builds is the one shikumi and toolchain a run may measure.
+        let built = shikumi_bench::identity::Built::of(&self.checkout)?;
+        built.check(&self.shikumi, &self.toolchain)?;
         let name = self
             .machine
             .map(Text::new)
@@ -288,12 +371,15 @@ impl ShikumiArgs {
             toolchain: self.toolchain,
             slots: self.slots,
             socket: self.socket,
+            cargo_home: None,
             machine: measure::machine(name).map_err(|e| format!("describing this machine: {e}"))?,
             environment: self.nix_environment,
-            run: self.run.identity()?,
+            run: shikumi_bench::record::RunIdentity {
+                built: Some(built),
+                ..self.run.identity()?
+            },
         };
         Ok(ShikumiParts {
-            workspace: self.workspace.generate()?,
             shikumi,
             work_dir: self.work_dir,
             out: self.out,
@@ -305,6 +391,8 @@ impl ShikumiArgs {
 struct BackendArgs {
     #[command(flatten)]
     shikumi: ShikumiArgs,
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
     #[arg(
         help = "The executor, as a trace names it",
         long,
@@ -319,18 +407,226 @@ struct BackendArgs {
     iterations: u32,
 }
 
+/// what each round of the bar builds, by the fixture kind a record names.
+#[derive(Debug, Subcommand)]
+enum BarCommand {
+    #[command(about = "Each round's workspace generated from the seed plus the round's number")]
+    RustWorkspace {
+        #[command(flatten)]
+        bar: BarArgs,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+    },
+    #[command(
+        about = concat!(
+            "Each round a commit of a checkout fixture's repository, ",
+            "salted with the salt plus the round's number"
+        )
+    )]
+    Checkout {
+        #[command(flatten)]
+        bar: BarArgs,
+        #[command(flatten)]
+        checkout: CheckoutArgs,
+    },
+}
+
+#[derive(Debug, Args)]
+struct CompareArgs {
+    #[command(flatten)]
+    shikumi: ShikumiArgs,
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+    #[arg(help = CARGO, long, default_value = "cargo")]
+    cargo: PathBuf,
+    #[arg(
+        help = "The editing scenario whose edit is made before the compared builds, by its record name",
+        long,
+        value_parser = editing
+    )]
+    scenario: Edit,
+    #[arg(
+        help = "The crate whose rustc is compared, as rustc's --crate-name gives it",
+        long
+    )]
+    crate_name: String,
+}
+
+/// the edit of the editing scenario a record names `name`.
+fn editing(name: &str) -> Result<Edit, String> {
+    baseline::SEQUENCE
+        .iter()
+        .chain(&baseline::BACK_TO_BACK)
+        .find(|scenario| scenario.name() == name)
+        .and_then(|scenario| scenario.edit())
+        .ok_or_else(|| format!("{name} isn't an editing scenario of the bar"))
+}
+
+fn compare_rustc(args: CompareArgs) -> Result<(), String> {
+    let ShikumiParts {
+        shikumi,
+        work_dir,
+        out,
+    } = args.shikumi.parts()?;
+    let comparing = shikumi_bench::compare::Comparing {
+        workspace: args.workspace.generate()?,
+        edit: args.scenario,
+        crate_name: args.crate_name,
+        shikumi,
+        cargo: args.cargo,
+        work_dir,
+    };
+    let shown = current_thread()?.block_on(shikumi_bench::compare::compare(&comparing))?;
+    fs::write(&out, &shown).map_err(|e| format!("writing {}: {e}", out.display()))?;
+    print!("{shown}");
+    Ok(())
+}
+
 #[derive(Debug, Args)]
 struct BarArgs {
     #[command(flatten)]
     shikumi: ShikumiArgs,
-    #[arg(
-        help = "Rounds to time; each one's workspace is generated from the seed plus its number",
-        long,
-        default_value = "3"
-    )]
+    #[arg(help = "Rounds to time", long, default_value = "3")]
     rounds: u32,
+    #[arg(
+        help = concat!(
+            "Rounds after the timed ones whose builds' calls are counted, which slows them, so ",
+            "they give counts and no records"
+        ),
+        long,
+        default_value = "1"
+    )]
+    counted_rounds: u32,
+    #[arg(
+        help = "A JSON lines file to append each counted build's operation counts to",
+        long
+    )]
+    counts: PathBuf,
     #[arg(help = CARGO, long, default_value = "cargo")]
     cargo: PathBuf,
+    #[arg(
+        help = concat!(
+            "A directory to keep every Shikumi build's trace in, as ",
+            "round-<n>-<scenario>-<candidate>.jsonl, the candidate named as its rows name it"
+        ),
+        long
+    )]
+    traces: Option<PathBuf>,
+    #[arg(
+        help = concat!(
+            "A diagnostic: one of Shikumi's own directories, as a record names it, placed under ",
+            "a directory of its own, as <directory>=<place>; every record names the placement, ",
+            "and the verdict shows its rows only as diagnostics"
+        ),
+        long = "place",
+        value_parser = placed
+    )]
+    place: Vec<(shikumi_bench::placement::Placeable, PathBuf)>,
+    #[command(flatten)]
+    second: SecondArgs,
+}
+
+/// a second Shikumi build a bar times beside the first, in the same rounds and against the same
+/// Cargo builds, refused unless its checkout builds it as the first's is.
+#[derive(Debug, Args)]
+struct SecondArgs {
+    #[arg(
+        help = concat!(
+            "A second checkout whose build is timed in the same rounds as --checkout's, each ",
+            "paired with the same Cargo build, and compared with the first as a diagnostic"
+        ),
+        long,
+        requires_all = ["second_shikumi", "second_toolchain"]
+    )]
+    second_checkout: Option<PathBuf>,
+    #[arg(
+        help = "The second checkout's shikumi command",
+        long,
+        requires = "second_checkout"
+    )]
+    second_shikumi: Option<PathBuf>,
+    #[arg(
+        help = "The second checkout's Rust toolchain directory",
+        long,
+        requires = "second_checkout"
+    )]
+    second_toolchain: Option<PathBuf>,
+}
+
+impl SecondArgs {
+    /// the second build, as `first` is but for what its own checkout builds; none without one.
+    fn shikumi(
+        self,
+        first: &shikumi_bench::backend::Shikumi,
+    ) -> Result<Option<shikumi_bench::backend::Shikumi>, String> {
+        let (Some(checkout), Some(shikumi), Some(toolchain)) = (
+            self.second_checkout,
+            self.second_shikumi,
+            self.second_toolchain,
+        ) else {
+            return Ok(None);
+        };
+        let built = shikumi_bench::identity::Built::of(&checkout)?;
+        built.check(&shikumi, &toolchain)?;
+        if Some(&built) == first.run.built.as_ref() {
+            return Err("--second-checkout builds what --checkout does".to_owned());
+        }
+        Ok(Some(shikumi_bench::backend::Shikumi {
+            shikumi,
+            toolchain,
+            run: shikumi_bench::record::RunIdentity {
+                built: Some(built),
+                ..first.run.clone()
+            },
+            ..first.clone()
+        }))
+    }
+}
+
+/// a `--place` value, `<directory>=<place>`, with the directory as a record names it.
+fn placed(text: &str) -> Result<(shikumi_bench::placement::Placeable, PathBuf), String> {
+    let (what, at) = text
+        .split_once('=')
+        .ok_or_else(|| format!("{text}: not <directory>=<place>"))?;
+    Ok((named(what)?, PathBuf::from(at)))
+}
+
+#[derive(Debug, Args)]
+struct CheckoutArgs {
+    #[arg(
+        help = concat!(
+            "The checkout fixture's directory: `repository`, and `edits/<edit>/path` and ",
+            "`edits/<edit>/contents` for every edit"
+        ),
+        long
+    )]
+    checkout: PathBuf,
+    #[arg(help = "The name the records give the repository, an identifier", long)]
+    label: String,
+    #[arg(help = "The checkout's commit to build, as Git names it", long)]
+    revision: String,
+    #[arg(
+        help = "The workspace's manifest, from the repository's root",
+        long,
+        default_value = "Cargo.toml"
+    )]
+    manifest: String,
+    #[arg(
+        help = concat!(
+            "The first round's salt; each later round adds its number, ",
+            "and a salt the store has seen gives rows a record refuses"
+        ),
+        long
+    )]
+    salt: u64,
+    #[arg(
+        help = concat!(
+            "A Cargo home holding every registry crate the commit's lock names, ",
+            "which both candidates use offline"
+        ),
+        long
+    )]
+    cargo_home: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -523,12 +819,92 @@ fn run(command: Command) -> Result<(), String> {
             Ok(())
         }
         Command::CargoBaseline(args) => cargo_baseline(args),
-        Command::Validate { records } => validate(&records),
+        Command::Validate { records, checkout } => validate(&records, checkout),
         Command::Store(command) => store_command(command),
         Command::Overhead(args) => overhead(args),
         Command::Backend(args) => backend(args),
         Command::Bar(args) => bar(args),
+        Command::CompareRustc(args) => compare_rustc(args),
+        Command::Waits { trace } => waits(&trace),
+        Command::Verdict {
+            records,
+            baseline,
+            counts,
+        } => verdict(&records, &baseline, &counts),
         Command::Schema { write } => schema(write),
+    }
+}
+
+fn verdict(
+    records: &[(Identifier, PathBuf)],
+    baseline: &[(Identifier, PathBuf)],
+    counts: &[(Identifier, PathBuf)],
+) -> Result<(), String> {
+    let read = |files: &[(Identifier, PathBuf)]| -> Result<Vec<_>, String> {
+        let mut measured = Vec::new();
+        for (job, (label, path)) in (0..).zip(files) {
+            let file =
+                fs::File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+            for (index, line) in io::BufReader::new(file).lines().enumerate() {
+                let line = line.map_err(|e| format!("reading {}: {e}", path.display()))?;
+                let record = Record::from_json_line(&line)
+                    .map_err(|e| format!("{}:{}: {e}", path.display(), index + 1))?;
+                measured.extend(shikumi_bench::verdict::Measured::of(
+                    label.as_str(),
+                    job,
+                    &record,
+                ));
+            }
+        }
+        Ok(measured)
+    };
+    let measured = read(records)?;
+    let rows = shikumi_bench::verdict::rows(&measured, &read(baseline)?);
+    print!("{}", shikumi_bench::verdict::render(&rows));
+    let between = shikumi_bench::verdict::between(&measured);
+    if !between.is_empty() {
+        print!(
+            "\nShikumi candidates against each other, each on its own salted copy of the round's \
+             one workload, paired within each round, judging neither:\n\n{}",
+            shikumi_bench::verdict::render_between(&between)
+        );
+    }
+    let mut counted = Vec::new();
+    for (label, path) in counts {
+        let file = fs::File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+        for (index, line) in io::BufReader::new(file).lines().enumerate() {
+            let line = line.map_err(|e| format!("reading {}: {e}", path.display()))?;
+            let one = Counted::from_json_line(&line)
+                .map_err(|e| format!("{}:{}: {e}", path.display(), index + 1))?;
+            counted.extend(shikumi_bench::verdict::CountedBuild::of(
+                label.as_str(),
+                &one,
+            ));
+        }
+    }
+    if !counted.is_empty() {
+        print!(
+            "\noperations per build, and per crate it builds:\n\n{}",
+            shikumi_bench::verdict::render_counts(&counted)
+        );
+    }
+    Ok(())
+}
+
+fn waits(trace: &Path) -> Result<(), String> {
+    let text =
+        fs::read_to_string(trace).map_err(|e| format!("reading {}: {e}", trace.display()))?;
+    let lines = shikumi_trace::read(&text).map_err(|e| format!("{}: {e}", trace.display()))?;
+    let late = shikumi_bench::steps::late(&lines);
+    for step in &late {
+        println!("{step}");
+    }
+    match late.len() {
+        0 => Ok(()),
+        count => Err(format!(
+            "{count} steps of {} started later than their recorded reasons allow",
+            trace.display()
+        )),
     }
 }
 
@@ -613,11 +989,11 @@ fn measure_cell(
 
 fn backend(args: BackendArgs) -> Result<(), String> {
     let ShikumiParts {
-        workspace,
         shikumi,
         work_dir,
         out,
     } = args.shikumi.parts()?;
+    let workspace = args.workspace.generate()?;
     let backend = shikumi_bench::backend::Backend {
         seed: workspace.seed(),
         params: workspace.params().clone(),
@@ -626,28 +1002,56 @@ fn backend(args: BackendArgs) -> Result<(), String> {
         work_dir,
         shikumi,
     };
-    appending(&out, |write| {
+    appending(&out, Record::to_json_line, |write| {
         current_thread()?.block_on(shikumi_bench::backend::measure(&backend, write))
     })
 }
 
-fn bar(args: BarArgs) -> Result<(), String> {
+fn bar(command: BarCommand) -> Result<(), String> {
+    let (args, fixture) = match command {
+        BarCommand::RustWorkspace { bar, workspace } => {
+            let workspace = workspace.generate()?;
+            let fixture = BarFixture::RustWorkspace {
+                seed: workspace.seed(),
+                params: workspace.params().clone(),
+            };
+            (bar, fixture)
+        }
+        BarCommand::Checkout { bar, checkout } => {
+            let fixture = BarFixture::Checkout {
+                checkout: Checkout::new(checkout.checkout),
+                label: Identifier::new(checkout.label).map_err(|e| format!("--label: {e}"))?,
+                commit: checkout.revision,
+                manifest: checkout.manifest,
+                salt: checkout.salt,
+                cargo_home: checkout.cargo_home,
+            };
+            (bar, fixture)
+        }
+    };
     let ShikumiParts {
-        workspace,
-        shikumi,
+        mut shikumi,
         work_dir,
         out,
     } = args.shikumi.parts()?;
+    let placement = shikumi_bench::placement::Placement::new(args.place)?;
+    shikumi.run.placement = placement.named().cloned();
+    let second = args.second.shikumi(&shikumi)?;
+    let shikumi = std::iter::once(shikumi).chain(second).collect();
     let bar = shikumi_bench::bar::Bar {
-        seed: workspace.seed(),
-        params: workspace.params().clone(),
+        fixture,
         rounds: args.rounds,
+        counted_rounds: args.counted_rounds,
         cargo: args.cargo,
         work_dir,
         shikumi,
+        traces: args.traces,
+        placement,
     };
-    appending(&out, |write| {
-        current_thread()?.block_on(shikumi_bench::bar::measure(&bar, write))
+    appending(&args.counts, Counted::to_json_line, |count| {
+        appending(&out, Record::to_json_line, |write| {
+            current_thread()?.block_on(shikumi_bench::bar::measure(&bar, write, count))
+        })
     })
 }
 
@@ -659,11 +1063,12 @@ fn current_thread() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| format!("starting the runtime: {e}"))
 }
 
-/// runs `measure` with a writer that appends each record to `out` as a line, flushed at once, so
-/// a run that stops keeps every record it made.
-fn appending(
+/// runs `measure` with a writer that appends each line `line` gives to `out`, flushed at once,
+/// so a run that stops keeps every line it made.
+fn appending<T>(
     out: &Path,
-    measure: impl FnOnce(&mut dyn FnMut(&Record) -> Result<(), String>) -> Result<(), String>,
+    line: impl Fn(&T) -> String,
+    measure: impl FnOnce(&mut dyn FnMut(&T) -> Result<(), String>) -> Result<(), String>,
 ) -> Result<(), String> {
     let file = OpenOptions::new()
         .create(true)
@@ -671,10 +1076,10 @@ fn appending(
         .open(out)
         .map_err(|e| format!("opening {}: {e}", out.display()))?;
     let mut out = BufWriter::new(file);
-    measure(&mut |record| {
-        out.write_all(record.to_json_line().as_bytes())
+    measure(&mut |item| {
+        out.write_all(line(item).as_bytes())
             .and_then(|()| out.flush())
-            .map_err(|e| format!("writing a record: {e}"))
+            .map_err(|e| format!("writing to the file: {e}"))
     })
 }
 
@@ -759,7 +1164,20 @@ fn cargo_baseline(args: BaselineArgs) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-fn validate(path: &PathBuf) -> Result<(), String> {
+/// a checkout's label and directory, as `--checkout <label>=<dir>` gives them.
+fn labelled(text: &str) -> Result<(Identifier, PathBuf), String> {
+    let (label, dir) = text
+        .split_once('=')
+        .ok_or_else(|| format!("{text:?} isn't <label>=<dir>"))?;
+    let label = Identifier::new(label).map_err(|e| e.to_string())?;
+    Ok((label, PathBuf::from(dir)))
+}
+
+fn validate(path: &PathBuf, given: Vec<(Identifier, PathBuf)>) -> Result<(), String> {
+    let mut checkouts = Checkouts::default();
+    for (label, dir) in given {
+        checkouts.insert(label, Checkout::new(dir));
+    }
     let file = fs::File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
     let mut count = 0usize;
     let mut failures = 0usize;
@@ -767,7 +1185,7 @@ fn validate(path: &PathBuf) -> Result<(), String> {
         let line = line.map_err(|e| format!("reading {}: {e}", path.display()))?;
         let checked = Record::from_json_line(&line)
             .map_err(|e| e.to_string())
-            .and_then(|record| record.check_fixture().map_err(|e| e.to_string()));
+            .and_then(|record| record.check_fixture(&checkouts).map_err(|e| e.to_string()));
         match checked {
             Ok(()) => count += 1,
             Err(e) => {

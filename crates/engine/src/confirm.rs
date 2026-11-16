@@ -9,7 +9,7 @@ use std::sync::Arc;
 use shikumi_action::Action;
 use shikumi_derivation::StorePath;
 use shikumi_state::{Confirmation, Provenance};
-use shikumi_trace::{Step, Trace, UnitName, monotonic_ns};
+use shikumi_trace::{Chain, Resource, Step, Trace, UnitName};
 use shikumi_transport::StoreTransport;
 
 use crate::{Core, EngineError};
@@ -19,7 +19,11 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
     asserted: &StorePath,
     action: &Action,
     trace: &Arc<Trace>,
+    mut chain: Chain,
 ) -> Result<(Confirmation, T::Hold), EngineError> {
+    let started = engine
+        .started
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let family = action.family().clone();
     let path = asserted.clone();
     let record = engine
@@ -45,33 +49,51 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
         .map_err(|error| EngineError::Plan(error.to_string()))?;
     let drv = {
         let (action, dir) = (action.clone(), engine.dir.clone());
-        let start = monotonic_ns();
-        let drv = shikumi_parallel::run(move || action.derivation(&dir)).await?;
-        trace.record(Step::DrvSynthesis, Some(&unit), start, monotonic_ns());
-        drv
+        trace
+            .time_step(
+                &mut chain,
+                Step::DrvSynthesis,
+                Some(&unit),
+                shikumi_parallel::run(move || action.derivation(&dir)),
+            )
+            .await?
     };
+    // the daemon refuses a derivation whose input sources it lacks without naming them, and an
+    // edit build leaves a source unadded unless an output refers to it, so they're held here and
+    // a missing one is named.
     let hold = T::Hold::default();
+    let sources: Vec<StorePath> = drv.input_sources().iter().cloned().collect();
+    let valid = engine.store.hold(&hold, &sources).await?;
+    let missing: Vec<StorePath> = sources
+        .into_iter()
+        .filter(|path| !valid.contains(path))
+        .collect();
+    if !missing.is_empty() {
+        return Err(EngineError::Unadded {
+            unit: unit.to_string(),
+            missing,
+        });
+    }
     let asserted = asserted.clone();
     // a confirmation's build runs beside whatever else runs on the engine, so it counts as a
-    // unit does: a build slot, and on an engine whose owned sandbox shares a pool of the
-    // machine's cores, the tokens for the cores the derivation is told, while it's told any.
-    let _slot = engine
-        .slots
-        .acquire()
-        .await
-        .expect("the build-slot semaphore is never closed");
+    // unit does: room for its work around the build, a build slot for the build itself, and on
+    // an engine whose owned sandbox shares a pool of the machine's cores, the tokens for the
+    // cores the derivation is told, while it's told any. it's one claim, ordered among the
+    // engine's builds by when it started.
+    let priority = crate::queue::Priority {
+        build: started,
+        height: 1,
+        unit: 0,
+    };
+    let _room = crate::queue::Claim {
+        queue: &engine.units,
+        priority,
+    }
+    .take(Resource::UnitWork, &mut chain)
+    .await;
     let pool = match &engine.owned {
         Some(owned) if engine.store.local() => Some(owned.pool()?),
         _ => None,
-    };
-    let _tokens = match &pool {
-        Some(pool) => Some(pool.take_many(engine.cores.get() as usize).await.map_err(
-            |source| EngineError::Io {
-                path: pool.path().to_owned(),
-                source,
-            },
-        )?),
-        None => None,
     };
     let (_, answer) = engine
         .run_derivation(
@@ -80,9 +102,17 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
                 action,
                 drv: &drv,
                 rests: false,
+                build_slot: crate::queue::Claim {
+                    queue: &engine.slots,
+                    priority,
+                },
+                tokens: pool
+                    .as_deref()
+                    .map(|pool| (pool, engine.cores.get() as usize)),
             },
             &hold,
             trace,
+            &mut chain,
             move |write, built| {
                 Ok(write
                     .confirm(&family, &[(asserted, built.facts.nar_hash)])?

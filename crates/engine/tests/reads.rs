@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
-use shikumi_action::{Action, Family, Program, Template, Work};
+use shikumi_action::{Action, Family, Program, Template, Work, Writes};
 use shikumi_derivation::{Sha256, StoreName, StorePath};
 use shikumi_engine::{Built, Choice, Config, Engine, Pair, Plan, Unit};
 use shikumi_state::{Database, Provenance};
@@ -80,6 +80,7 @@ impl Plan for Exposing {
             StoreName::new(self.units[unit].name.clone()).map_err(|e| e.to_string())?,
             Family::new("test").map_err(|e| e.to_string())?,
             Work::Compile,
+            Writes::Directory,
             "x86_64-linux",
             Program {
                 package: self.store.busybox.clone(),
@@ -88,7 +89,9 @@ impl Plan for Exposing {
         )
         .arg("sh")
         .arg("-c")
-        .arg(Template::text(self.script(unit, inputs.first())));
+        .arg(Template::text(
+            self.store.in_directory(&self.script(unit, inputs.first())),
+        ));
         if unit == 0 {
             action = action
                 .env("READ", Template::text(self.read.lock().unwrap().clone()))
@@ -131,6 +134,7 @@ struct World {
     _directory: tempfile::TempDir,
     engine: Engine<MemoryStore>,
     store: common::Store,
+    database: Database,
 }
 
 impl World {
@@ -144,14 +148,13 @@ impl World {
         let store = common::Store::new();
         let (engine, fallback) = Engine::new(
             store.shared(),
-            database,
+            database.clone(),
             Config {
                 dir: store.dir().clone(),
                 work_dir: directory.path().join("work"),
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice,
                 queued: shikumi_engine::QUEUED,
-                options: shikumi_transport::MemoryStore::OPTIONS,
                 sessions: None,
             },
         )
@@ -162,12 +165,17 @@ impl World {
             _directory: directory,
             engine,
             store,
+            database,
         }
     }
 
     async fn build<P: Plan>(&self, plan: &Arc<P>) -> Built<MemoryHold> {
         self.engine
-            .build(plan.clone(), &Arc::new(Trace::start()))
+            .build(
+                plan.clone(),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await
             .unwrap()
     }
@@ -212,6 +220,27 @@ fn a_change_to_what_a_unit_doesnt_read_reuses_it_by_what_it_read() {
     });
 }
 
+// reusing a run's reads keeps them fresh, but a set recorded a moment ago is far from its bound,
+// so the build that reuses it writes nothing: only a set older than its share of the bound is
+// refreshed, once, when the build ends.
+#[test]
+fn reusing_freshly_recorded_reads_writes_nothing() {
+    runtime().block_on(async {
+        let world = World::new().await;
+        let plan = Arc::new(Exposing::new(world.store.clone(), true));
+        drop(world.build(&plan).await);
+        plan.set("one", "b");
+        let before = world.database.writes();
+        let second = world.build(&plan).await;
+        assert_eq!(ran(&second), [false, false]);
+        assert_eq!(
+            world.database.writes(),
+            before,
+            "a build that reused fresh reads wrote to the database"
+        );
+    });
+}
+
 // a run that can't say what it read records nothing, so a unit like it runs again whenever its
 // action changes: the control for the reuse above.
 #[test]
@@ -238,6 +267,7 @@ fn shell(
         StoreName::new(name.to_owned()).map_err(|e| e.to_string())?,
         Family::new("test").map_err(|e| e.to_string())?,
         Work::Compile,
+        Writes::Directory,
         "x86_64-linux",
         Program {
             package: store.busybox.clone(),
@@ -246,7 +276,7 @@ fn shell(
     )
     .arg("sh")
     .arg("-c")
-    .arg(Template::text(script));
+    .arg(Template::text(store.in_directory(&script)));
     for (variable, value) in env {
         action = action
             .env(*variable, Template::text(value.clone()))
@@ -319,7 +349,7 @@ impl Plan for Paired {
             ),
             2 => (format!("{bb} cat {}/lib.rmeta > $out", at(0)), false),
             _ => (
-                format!("{bb} cat {}/lib.rmeta {} > $out", at(0), at(1)),
+                format!("{bb} cat {}/lib.rmeta {}/out > $out", at(0), at(1)),
                 false,
             ),
         };

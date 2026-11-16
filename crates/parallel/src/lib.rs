@@ -30,6 +30,19 @@ pub fn limit(cores: NonZeroUsize) -> Result<(), rayon::ThreadPoolBuildError> {
 /// its result back, so it runs where it is; most store paths are far smaller.
 pub const POOL_FROM: usize = 1 << 20;
 
+/// what seeing one file costs, its stat and the little that follows, in the bytes of hashing
+/// [`POOL_FROM`] counts work in.
+pub const STAT: usize = 4 << 10;
+
+/// the fewest items of a batch, each costing `each` bytes of hashing or what costs as much, that
+/// are worth a pool thread of their own: an iterator given this as its least length splits no
+/// finer, so a batch smaller than [`POOL_FROM`]'s worth runs on the thread that holds it and
+/// wakes no other, whose spin waiting for more work would cost more than the batch.
+pub const fn least(each: usize) -> usize {
+    let least = POOL_FROM / each;
+    if least == 0 { 1 } else { least }
+}
+
 /// how many threads the pool runs.
 pub fn threads() -> usize {
     rayon::current_num_threads()
@@ -58,6 +71,18 @@ pub fn run<T: Send + 'static>(
             Err(panic) => resume_unwind(panic),
         }
     }
+}
+
+/// drops `value` on one thread of the pool, and returns a future that ends once it's freed.
+/// freeing what a large build made costs about what making it did, and on an async runtime's
+/// thread it would hold every other task there for that long. like [`run`], the work starts now,
+/// so a caller lets go of what it no longer reads and awaits the freeing beside its other work.
+///
+/// it isn't split across the pool: what the pool made was allocated by many threads, and freeing
+/// it from many more makes each free take the arena of the thread that allocated it, so the
+/// threads queue on each other's arenas and spend more CPU than one thread freeing it all.
+pub fn free<T: Send + 'static>(value: T) -> impl Future<Output = ()> + Send + 'static {
+    run(move || drop(value))
 }
 
 #[cfg(test)]

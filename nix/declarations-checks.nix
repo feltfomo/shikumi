@@ -403,7 +403,8 @@ in
       }
       ''
         bash ${./declarations-no-builds.sh} ${layer} ${nixpkgs} ${fixtures} ${planted} \
-          ${references} ${./declarations/tests/repository.sh} ${nixpkgsHash} $out
+          ${references} ${./declarations/tests/repository.sh} ${nixpkgsHash} \
+          ${lib.getExe shikumi.unwrapped} $out
       ''
   )
 ) implementations

@@ -6,12 +6,14 @@
 mod discover;
 mod key;
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use shikumi_derivation::StoreDir;
+use shikumi_trace::{Release, SpanId, Step, Trace, monotonic_ns};
 
 use crate::{Host, RustError, Selection, Toolchain, lock, metadata, unit_graph};
 
@@ -58,6 +60,8 @@ pub(crate) struct Asked {
     pub(crate) metadata: metadata::Metadata,
     pub(crate) graph: unit_graph::UnitGraph,
     pub(crate) lock: lock::Lock,
+    /// each workspace member's lint flags, by package id.
+    pub(crate) lints: BTreeMap<String, Vec<String>>,
 }
 
 /// how a build's plan was come by.
@@ -99,27 +103,46 @@ impl std::fmt::Display for Missed {
 
 /// the entry's format, which only this one reads: any change to what an entry holds or how its
 /// key is made changes it.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
+/// an entry's first line: its format, and how many bytes each section after the line holds, the
+/// key, what was [`Told`], the metadata and the unit graph, in that order. an entry is that large
+/// a workspace's metadata and graph, so they're kept apart, as Cargo printed them, and each is
+/// read without scanning the others.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Entry {
+struct Header {
     format: u32,
+    sections: [usize; 4],
+}
+
+/// what an entry's key holds: the question it answers and every read the answer rests on.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Keyed {
     question: Vec<key::Input>,
     reads: Vec<key::Input>,
-    printed: Printed,
 }
 
 /// what the planning processes printed, kept as they printed it. a cached plan and a fresh one
-/// are both read from it by [`Printed::read`].
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// are both read from it by [`read`].
+#[derive(Debug)]
 struct Printed {
-    rustc_version: String,
-    rustc_cfg: String,
+    told: Told,
     metadata: Box<RawValue>,
     graph: Box<RawValue>,
+}
+
+/// what was printed beside Cargo's two documents, and the lint flags read from the manifests.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Told {
+    rustc_version: String,
+    rustc_cfg: String,
     lock: String,
+    /// each workspace member's lint flags, by package id, read from the manifests Cargo read,
+    /// since nothing Cargo prints carries them.
+    lints: BTreeMap<String, Vec<String>>,
 }
 
 /// the part of what was printed that didn't read.
@@ -131,14 +154,49 @@ enum Unreadable {
 
 impl Printed {
     fn read(&self) -> Result<Asked, Unreadable> {
-        Ok(Asked {
-            host: Host::read(self.rustc_version.clone(), &self.rustc_cfg)
-                .map_err(Unreadable::Other)?,
-            metadata: metadata::parse(self.metadata.get().as_bytes()).map_err(Unreadable::Other)?,
-            graph: unit_graph::parse(self.graph.get().as_bytes()).map_err(Unreadable::Graph)?,
-            lock: lock::Lock::parse(&self.lock).map_err(Unreadable::Other)?,
-        })
+        read(
+            &self.told,
+            self.metadata.get().as_bytes(),
+            self.graph.get().as_bytes(),
+        )
     }
+}
+
+/// the plan in what was told and printed. the metadata and the graph are a large workspace's
+/// largest parts, so they're parsed side by side on the pool, beside the rest.
+fn read(told: &Told, metadata: &[u8], graph: &[u8]) -> Result<Asked, Unreadable> {
+    use shikumi_parallel::rayon;
+    let ((host, lock), (metadata, graph)) = rayon::join(
+        || {
+            (
+                Host::read(told.rustc_version.clone(), &told.rustc_cfg),
+                lock::Lock::parse(&told.lock),
+            )
+        },
+        || rayon::join(|| metadata::parse(metadata), || unit_graph::parse(graph)),
+    );
+    Ok(Asked {
+        host: host.map_err(Unreadable::Other)?,
+        metadata: metadata.map_err(Unreadable::Other)?,
+        graph: graph.map_err(Unreadable::Graph)?,
+        lock: lock.map_err(Unreadable::Other)?,
+        lints: told.lints.clone(),
+    })
+}
+
+/// an entry's sections after its header line, if its format is this one's and the lengths add up.
+fn sections(bytes: &[u8]) -> Option<[&[u8]; 4]> {
+    let line = bytes.iter().position(|&byte| byte == b'\n')?;
+    let header: Header = serde_json::from_slice(&bytes[..line]).ok()?;
+    let mut rest = &bytes[line + 1..];
+    if header.format != FORMAT || header.sections.iter().sum::<usize>() != rest.len() {
+        return None;
+    }
+    Some(header.sections.map(|length| {
+        let (section, after) = rest.split_at(length);
+        rest = after;
+        section
+    }))
 }
 
 /// where the plan for `selection` of `manifest` is kept.
@@ -151,16 +209,20 @@ fn entry_path(manifest: &Path, selection: Selection) -> PathBuf {
 }
 
 /// the plan of `manifest` for `selection`: from the cache when its key holds, otherwise asked of
-/// Cargo and rustc and kept when it can be keyed. `missed` is called as soon as the cache can't
-/// answer, before Cargo starts.
+/// Cargo and rustc and kept when it can be keyed. checking the cache is one planning span in
+/// `trace`, released by the command's start, and asking Cargo another, released by the check;
+/// `missed` is told the check's span as soon as the cache can't answer, before Cargo starts. the
+/// span that ended planning comes back with the plan.
 pub(crate) async fn ask(
     dir: &StoreDir,
     toolchain: &Toolchain,
     manifest: &Path,
     selection: Selection,
     caller: &Caller,
-    missed: impl FnOnce(),
-) -> Result<(Asked, Planned), RustError> {
+    trace: &Trace,
+    missed: impl FnOnce(SpanId),
+) -> Result<(Asked, Planned, SpanId), RustError> {
+    let checking = monotonic_ns();
     let absolute = shikumi_rust_builder::normalize(&caller.cwd.join(manifest));
     let path = entry_path(&absolute, selection);
     let looked = {
@@ -177,21 +239,37 @@ pub(crate) async fn ask(
         })
         .await
     };
+    let checked = trace.record(
+        Step::Planning,
+        None,
+        &[Release::Start],
+        checking,
+        monotonic_ns(),
+    );
     let (missed_as, question) = match looked {
-        Ok(Ok(asked)) => return Ok((asked, Planned::Cached)),
+        Ok(Ok(asked)) => return Ok((asked, Planned::Cached, checked)),
         Ok(Err(miss)) => miss,
         Err(unkeyed) => {
-            missed();
+            missed(checked);
+            let asking = monotonic_ns();
             tokio::task::spawn_blocking(move || {
                 let _ = std::fs::remove_file(&path);
             })
             .await
             .expect("removing a file doesn't panic");
             let (_, asked) = fresh(dir, toolchain, manifest, selection, caller).await?;
-            return Ok((asked, Planned::Unkeyed(unkeyed)));
+            let asked_span = trace.record(
+                Step::Planning,
+                None,
+                &[Release::After { span: checked }],
+                asking,
+                monotonic_ns(),
+            );
+            return Ok((asked, Planned::Unkeyed(unkeyed), asked_span));
         }
     };
-    missed();
+    missed(checked);
+    let asking = monotonic_ns();
     // the read set is seen before the processes start, so what's kept is what they read, and
     // seen again once they're done, so a read that changed while they ran isn't kept.
     let before = {
@@ -212,12 +290,20 @@ pub(crate) async fn ask(
         }
         Err(unkeyed) => Err(unkeyed),
     };
+    let asked_span = trace.record(
+        Step::Planning,
+        None,
+        &[Release::After { span: checked }],
+        asking,
+        monotonic_ns(),
+    );
     Ok((
         asked,
         Planned::Asked {
             missed: missed_as,
             unkept: kept.err(),
         },
+        asked_span,
     ))
 }
 
@@ -228,17 +314,16 @@ fn check(path: &Path, question: &[key::Input]) -> Result<Asked, Missed> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(Missed::Empty),
         Err(_) => return Err(Missed::Unread),
     };
-    let entry: Entry = serde_json::from_slice(&bytes).map_err(|_| Missed::Unread)?;
-    if entry.format != FORMAT {
-        return Err(Missed::Unread);
-    }
-    if let Some(changed) = first_different(&entry.question, question) {
+    let [keyed, told, metadata, graph] = sections(&bytes).ok_or(Missed::Unread)?;
+    let keyed: Keyed = serde_json::from_slice(keyed).map_err(|_| Missed::Unread)?;
+    if let Some(changed) = first_different(&keyed.question, question) {
         return Err(Missed::Changed(changed));
     }
-    if let Some(changed) = key::first_changed(&entry.reads) {
+    if let Some(changed) = key::first_changed(&keyed.reads) {
         return Err(Missed::Changed(changed));
     }
-    entry.printed.read().map_err(|_| Missed::Unread)
+    let told: Told = serde_json::from_slice(told).map_err(|_| Missed::Unread)?;
+    read(&told, metadata, graph).map_err(|_| Missed::Unread)
 }
 
 /// the kind of the first question input that differs, or the question's first kind when one has
@@ -282,13 +367,21 @@ fn keep(
     let kept = covered
         .and_then(|()| key::settled(&reads, began))
         .and_then(|()| {
-            let entry = Entry {
+            let keyed = serde_json::to_vec(&Keyed { question, reads }).expect("a key serializes");
+            let told = serde_json::to_vec(&printed.told).expect("what was told serializes");
+            let (metadata, graph) = (
+                printed.metadata.get().as_bytes(),
+                printed.graph.get().as_bytes(),
+            );
+            let mut bytes = serde_json::to_vec(&Header {
                 format: FORMAT,
-                question,
-                reads,
-                printed,
-            };
-            let bytes = serde_json::to_vec(&entry).expect("an entry serializes");
+                sections: [keyed.len(), told.len(), metadata.len(), graph.len()],
+            })
+            .expect("a header serializes");
+            bytes.push(b'\n');
+            for section in [&keyed[..], &told[..], metadata, graph] {
+                bytes.extend_from_slice(section);
+            }
             shikumi_stat::replace(path, &bytes)
                 .map_err(|error| Unkeyed::Unwritable(format!("{}: {error}", path.display())))
         });
@@ -329,20 +422,47 @@ async fn fresh(
                 detail: "its output isn't JSON".to_owned(),
             })
     };
-    let printed = Printed {
-        rustc_version,
-        rustc_cfg,
+    let mut printed = Printed {
+        told: Told {
+            rustc_version,
+            rustc_cfg,
+            lock,
+            lints: BTreeMap::new(),
+        },
         metadata: raw(printed_metadata, "metadata")?,
         graph: raw(printed_graph, "--unit-graph")?,
-        lock,
     };
     match printed.read() {
-        Ok(asked) => Ok((printed, asked)),
+        Ok(mut asked) => {
+            let lints = {
+                let members = members(&asked.metadata);
+                let root = root.join("Cargo.toml");
+                shikumi_parallel::run(move || crate::lints::flags(members, &root)).await?
+            };
+            printed.told.lints = lints.clone();
+            asked.lints = lints;
+            Ok((printed, asked))
+        }
         Err(Unreadable::Graph(detail)) => {
             Err(unit_graph::failed(toolchain, selection, detail).await)
         }
         Err(Unreadable::Other(error)) => Err(error),
     }
+}
+
+/// each workspace member's package id and manifest.
+fn members(metadata: &metadata::Metadata) -> Vec<(String, PathBuf)> {
+    let members: std::collections::HashSet<&str> = metadata
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+    metadata
+        .packages
+        .iter()
+        .filter(|package| members.contains(package.id.as_str()))
+        .map(|package| (package.id.clone(), package.manifest_path.clone()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -470,16 +590,18 @@ mod tests {
             selection: Selection,
             caller: &Caller,
         ) -> (Asked, Planned) {
-            runtime()
+            let (asked, planned, _) = runtime()
                 .block_on(ask(
                     &StoreDir::default(),
                     toolchain,
                     &self.path(manifest),
                     selection,
                     caller,
-                    || {},
+                    &Trace::start(),
+                    |_| {},
                 ))
-                .unwrap()
+                .unwrap();
+            (asked, planned)
         }
 
         fn ask(&self) -> (Asked, Planned) {
@@ -554,12 +676,13 @@ mod tests {
         each(InputKind::ALL, |&kind| {
             let world = World::new();
             world.kept();
-            let entry: Entry =
-                serde_json::from_slice(&std::fs::read(world.entry()).unwrap()).unwrap();
-            let held: Vec<InputKind> = entry
+            let bytes = std::fs::read(world.entry()).unwrap();
+            let [keyed, ..] = sections(&bytes).expect("the kept entry reads as this format");
+            let keyed: Keyed = serde_json::from_slice(keyed).unwrap();
+            let held: Vec<InputKind> = keyed
                 .question
                 .iter()
-                .chain(&entry.reads)
+                .chain(&keyed.reads)
                 .map(key::Input::kind)
                 .collect();
             assert!(held.contains(&kind), "the kept entry has no {kind} input");
@@ -752,10 +875,13 @@ mod tests {
             }
         );
         // the plan that missed kept a whole entry again, which is made older here.
-        let mut older: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&entry).unwrap()).unwrap();
-        older["format"] = (FORMAT - 1).into();
-        std::fs::write(&entry, serde_json::to_vec(&older).unwrap()).unwrap();
+        let bytes = std::fs::read(&entry).unwrap();
+        let line = bytes.iter().position(|&byte| byte == b'\n').unwrap();
+        let mut header: serde_json::Value = serde_json::from_slice(&bytes[..line]).unwrap();
+        header["format"] = (FORMAT - 1).into();
+        let mut older = serde_json::to_vec(&header).unwrap();
+        older.extend_from_slice(&bytes[line..]);
+        std::fs::write(&entry, older).unwrap();
         assert!(matches!(
             world.ask().1,
             Planned::Asked {
@@ -809,5 +935,30 @@ mod tests {
             discover::covered(&without_core, &asked.metadata),
             Err(Unkeyed::Uncovered(path)) if path.ends_with("core/Cargo.toml")
         ));
+    }
+
+    // the caller's override of rustc's printed version doesn't reach the version a plan hashes
+    // into crate ids and `-C metadata`, which is what rustc hashes whatever the variable says.
+    #[test]
+    fn rustc_s_version_override_in_the_caller_s_environment_is_ignored() {
+        let world = World::new();
+        let mut overridden = Caller::current().unwrap();
+        overridden.environment.push((
+            crate::VERSION_OVERRIDE.into(),
+            "9.9.9 (planted 2000-01-01)".into(),
+        ));
+        let dir = StoreDir::default();
+        let probe = |caller: &Caller| {
+            let (version, cfg) = runtime()
+                .block_on(Host::probe(&dir, &world.toolchain, caller))
+                .unwrap();
+            Host::read(version, &cfg).unwrap()
+        };
+        let (plain, planted) = (probe(&world.caller), probe(&overridden));
+        assert_eq!(
+            planted.crate_id_version().unwrap(),
+            plain.crate_id_version().unwrap()
+        );
+        assert_eq!(planted.version, plain.version);
     }
 }

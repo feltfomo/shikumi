@@ -15,6 +15,12 @@
 //! a package inside the workspace is laid out from the workspace's root, holding only its own
 //! files at their places there, so a path a crate builds from `CARGO_MANIFEST_DIR`, such as a
 //! test's `../..`, lands where it does in the checkout rather than above the store path.
+//!
+//! for a build that may run in the owned sandbox, each source read from disk is also kept as a
+//! tree beside its caches, which [`trees`] owns, and added to the store from there. no other
+//! executor reads a tree, so any other build adds the source from the checkout.
+
+mod trees;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -26,14 +32,14 @@ use shikumi_derivation::{
     Derivation, FixedHash, Hashing, Ingestion, Leaf, Outputs, References, Sha256, SourceAddress,
     StoreDir, StoreName, StorePath, dump_tree,
 };
-use shikumi_engine::Input;
+use shikumi_engine::{Input, Tree};
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_rust_builder::{normalize, relative};
 use shikumi_stat::{Fresh, Seen, StatCache};
-use shikumi_trace::{Step, Trace, monotonic_ns};
+use shikumi_trace::{Release, SpanId, Step, Trace, monotonic_ns};
 
 use crate::lock::{Key, Lock};
-use crate::metadata::Metadata;
+use crate::metadata::{Metadata, Origin};
 use crate::scan::{Name, Scanner};
 use crate::{RustError, Toolchain};
 
@@ -195,31 +201,55 @@ struct Nar {
 pub(crate) struct Sources {
     /// each registry crate's download, by package id.
     fetched: Vec<(String, shikumi_derivation::StoreDerivation)>,
-    /// each source read from disk, with its NAR and the address its bytes give.
-    addressed: Vec<(Arc<Laid>, Nar, SourceAddress)>,
+    /// each source read from disk, with its NAR, the address its bytes give and its tree, if
+    /// it's kept as one.
+    addressed: Vec<(Arc<Laid>, Nar, SourceAddress, Option<Tree>)>,
 }
 
-/// scans every package in `wanted`: its files hashed where their stat changed and its source's
-/// address computed, and each registry crate's download written in memory, saying through
-/// `needed` as soon as a source's bytes changed. timed in `trace` as the source scan.
+/// what a build wants of its sources: the packages, by id, and whether each one read from disk
+/// is kept as a tree, which only a build that may run in the owned sandbox reads.
+#[derive(Debug)]
+pub(crate) struct Wants<'a> {
+    pub(crate) packages: BTreeSet<&'a str>,
+    pub(crate) trees: bool,
+}
+
+/// where a scan's spans go, what released it, and whom it tells once it has seen a file change.
+pub(crate) struct Told<'a, F> {
+    pub(crate) released: &'a [Release],
+    pub(crate) trace: &'a Trace,
+    pub(crate) changed: F,
+}
+
+/// scans every package `wanted` names: its files hashed where their stat changed and its
+/// source's address computed, and each registry crate's download written in memory. timed in
+/// `trace` as the source scan, in two runs: the look at every file, released by `released`, which
+/// `changed` is told of when it found a file changed, and the rest, whose span comes back with
+/// the sources.
 pub(crate) async fn scan(
     dir: &StoreDir,
     toolchain: &Toolchain,
     metadata: &Metadata,
-    wanted: &BTreeSet<&str>,
+    wanted: &Wants<'_>,
     lock: &Lock,
-    needed: crate::Needed,
-    trace: &Trace,
-) -> Result<Sources, RustError> {
+    told: Told<'_, impl FnOnce(SpanId)>,
+) -> Result<(Sources, SpanId), RustError> {
+    let Told {
+        released,
+        trace,
+        changed,
+    } = told;
+    let scan_from = monotonic_ns();
     let mut fetched = Vec::new();
     let mut on_disk = Vec::new();
     for package in metadata
         .packages
         .iter()
-        .filter(|package| wanted.contains(package.id.as_str()))
+        .filter(|package| wanted.packages.contains(package.id.as_str()))
     {
-        match package.source.as_deref() {
-            Some(source) if source.starts_with("registry+") => {
+        match package.origin() {
+            Origin::Registry => {
+                let source = package.source.as_deref().unwrap_or_default();
                 if source != CRATES_IO {
                     return Err(RustError::Workspace(format!(
                         "{} {} comes from the registry {source}, and only crates.io is supported",
@@ -240,7 +270,7 @@ pub(crate) async fn scan(
                 let drv = download(dir, toolchain, &package.name, &package.version, checksum)?;
                 fetched.push((package.id.clone(), drv));
             }
-            _ => on_disk.push(OnDisk {
+            Origin::Path | Origin::Git => on_disk.push(OnDisk {
                 id: package.id.clone(),
                 name: format!("{}-{}-source", package.name, package.version),
                 package: package
@@ -257,25 +287,46 @@ pub(crate) async fn scan(
         }
     }
     let root = metadata.workspace_root.clone();
-    let scan_from = monotonic_ns();
-    let listings = listings(&root, &on_disk).await?;
     let caches = root.join(CACHES);
+    let kept_in = caches.clone();
+    // the stat cache needs nothing Git lists, and what each package wants needs nothing the stat
+    // cache holds, so each starts as soon as its own input is there.
+    let loading = {
+        let (caches, root) = (caches.clone(), root.clone());
+        shikumi_parallel::run(move || {
+            let _ = std::fs::create_dir_all(&caches);
+            StatCache::<Scanner>::load(caches.join("stat.json"), &root.to_string_lossy())
+        })
+    };
+    let listings = listings(&root, &on_disk).await?;
+    let wanting = {
+        let root = root.clone();
+        shikumi_parallel::run(move || wanted_of(&root, on_disk, &listings))
+    };
+    let (packages, cache) = (wanting.await?, loading.await);
+    let (laid, fresh, cache) = shikumi_parallel::run(move || {
+        let (laid, fresh) = lay_out(&root, &cache, packages)?;
+        Ok::<_, RustError>((laid, fresh, cache))
+    })
+    .await?;
+    // a file that changed since the stat cache last saw it is one the build's units may read,
+    // so the build is told it will ask the store as soon as the files are seen.
+    let seen = trace.record(Step::SourceScan, None, released, scan_from, monotonic_ns());
+    if !fresh.is_empty() {
+        changed(seen);
+    }
+    let rest_from = monotonic_ns();
     let (laid, nars) = shikumi_parallel::run(move || {
-        let wanted = wanted_of(&root, on_disk, &listings)?;
-        let _ = std::fs::create_dir_all(&caches);
-        let cache = StatCache::<Scanner>::load(caches.join("stat.json"), &root.to_string_lossy());
-        let (laid, fresh) = lay_out(&root, &cache, wanted)?;
         let kept: HashSet<&str> = laid
             .iter()
             .flat_map(|source| source.files.iter())
             .map(|file| file.key.as_str())
             .collect();
         cache.save(|file| kept.contains(file), fresh);
-        let nars = hash_all(&caches.join("nars.json"), &laid, &needed)?;
+        let nars = hash_all(&caches.join("nars.json"), &laid)?;
         Ok::<_, RustError>((laid, nars))
     })
     .await?;
-    trace.record(Step::SourceScan, None, scan_from, monotonic_ns());
     let addressed: Vec<(Arc<Laid>, Nar, SourceAddress)> = laid
         .into_iter()
         .zip(nars)
@@ -288,7 +339,42 @@ pub(crate) async fn scan(
             Ok((Arc::new(laid), nar, address))
         })
         .collect::<Result<_, RustError>>()?;
-    Ok(Sources { fetched, addressed })
+    let addressed = if wanted.trees {
+        let workspace: Vec<String> = metadata
+            .packages
+            .iter()
+            .map(|package| package.id.clone())
+            .collect();
+        shikumi_parallel::run(move || {
+            let sources: Vec<(&Laid, &SourceAddress)> = addressed
+                .iter()
+                .map(|(laid, _, address)| (laid.as_ref(), address))
+                .collect();
+            let workspace: Vec<&str> = workspace.iter().map(String::as_str).collect();
+            let made = trees::keep(&kept_in, &sources, &workspace)?;
+            Ok::<_, RustError>(
+                addressed
+                    .into_iter()
+                    .zip(made)
+                    .map(|((laid, nar, address), tree)| (laid, nar, address, Some(tree)))
+                    .collect(),
+            )
+        })
+        .await?
+    } else {
+        addressed
+            .into_iter()
+            .map(|(laid, nar, address)| (laid, nar, address, None))
+            .collect()
+    };
+    let scanned = trace.record(
+        Step::SourceScan,
+        None,
+        &[Release::After { span: seen }],
+        rest_from,
+        monotonic_ns(),
+    );
+    Ok((Sources { fetched, addressed }, scanned))
 }
 
 impl Sources {
@@ -296,7 +382,7 @@ impl Sources {
     /// is made from before the store is reached.
     pub(crate) fn sources(&self) -> HashMap<String, Source> {
         let mut sources = HashMap::new();
-        for (laid, _, address) in &self.addressed {
+        for (laid, _, address, _) in &self.addressed {
             let files: Files = laid
                 .files
                 .iter()
@@ -322,20 +408,38 @@ impl Sources {
         sources
     }
 
-    /// what the engine puts in the store before any unit runs: each source read from disk, added
-    /// by content from a stream of its files, each held to the digest its address was computed
-    /// from, so a file changed since is refused rather than sent under the wrong address; and
-    /// each registry crate's download.
+    /// what the engine puts in the store when it needs to: each source read from disk, and each
+    /// registry crate's download. a source kept as a tree is streamed from it, since its files
+    /// were held to the digests its address was computed from as they were copied there, and
+    /// it's what the owned sandbox shows in its place; any other is streamed from the checkout,
+    /// and the store refuses it if a file changed since it was addressed.
     pub(crate) fn inputs(&self) -> Vec<Input> {
-        let added = self.addressed.iter().map(|(laid, nar, address)| {
-            let laid = laid.clone();
+        let added = self.addressed.iter().map(|(laid, nar, address, tree)| {
+            let produce: Arc<dyn Fn() -> shikumi_transport::NarReader + Send + Sync> = match tree {
+                Some(tree) => {
+                    let tree = tree.clone();
+                    Arc::new(move || {
+                        let tree = tree.clone();
+                        shikumi_transport::produced(move |mut out| {
+                            shikumi_derivation::dump_into(tree.path(), &mut out)
+                        })
+                    })
+                }
+                None => {
+                    let laid = laid.clone();
+                    Arc::new(move || {
+                        let laid = laid.clone();
+                        shikumi_transport::produced(move |mut out| {
+                            dump_tree(laid.leaves(), &mut out)
+                        })
+                    })
+                }
+            };
             Input::Added {
                 address: address.clone(),
                 nar_size: nar.size,
-                nar: Arc::new(move || {
-                    let laid = laid.clone();
-                    shikumi_transport::produced(move |mut out| dump_tree(laid.leaves(), &mut out))
-                }),
+                nar: produce,
+                tree: tree.clone(),
             }
         });
         let fetched = self
@@ -344,6 +448,46 @@ impl Sources {
             .map(|(_, drv)| Input::Fetched(Box::new(drv.clone())));
         added.chain(fetched).collect()
     }
+}
+
+/// whether `bytes`, a path's after its leading slash, hold no empty, `.` or `..` component: a path
+/// [`normalize`] would give back unchanged.
+fn clean(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes
+            .split(|&byte| byte == b'/')
+            .all(|part| !part.is_empty() && part != b"." && part != b"..")
+}
+
+/// [`relative`] as a string. a large workspace asks it for every file it has, nearly all of them
+/// clean and under `base` as written, so those take their bytes after `base`'s instead of walking
+/// both paths' components.
+fn relative_text(base: &Path, path: &Path) -> String {
+    let (base_bytes, path_bytes) = (
+        base.as_os_str().as_encoded_bytes(),
+        path.as_os_str().as_encoded_bytes(),
+    );
+    if base_bytes.len() > 1
+        && base_bytes[0] == b'/'
+        && path_bytes.len() > base_bytes.len() + 1
+        && path_bytes.starts_with(base_bytes)
+        && path_bytes[base_bytes.len()] == b'/'
+        && clean(&base_bytes[1..])
+        && clean(&path_bytes[base_bytes.len() + 1..])
+        && let Ok(rest) = std::str::from_utf8(&path_bytes[base_bytes.len() + 1..])
+    {
+        return rest.to_owned();
+    }
+    relative(base, path).to_string_lossy().into_owned()
+}
+
+/// [`normalize`], giving back a path that's already what it gives as it is.
+fn normalized(path: PathBuf) -> PathBuf {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.len() > 1 && bytes[0] == b'/' && clean(&bytes[1..]) {
+        return path;
+    }
+    normalize(&path)
 }
 
 /// a package read from disk, by its id, the name its source's store path takes, its directory and
@@ -492,7 +636,7 @@ fn wanted_of(
     listings: &Listings,
 ) -> Result<Vec<Wanted>, RustError> {
     on_disk
-        .into_iter()
+        .into_par_iter()
         .map(
             |OnDisk {
                  id,
@@ -508,18 +652,11 @@ fn wanted_of(
                 let listing = listings
                     .get(from)
                     .expect("every package's directory or the workspace's root was listed");
-                let inside = relative(from, &package).to_string_lossy().into_owned();
+                let inside = relative_text(from, &package);
                 let listed = owned(&listing.0, &inside)
-                    .map(|file| {
-                        relative(root, &package.join(file))
-                            .to_string_lossy()
-                            .into_owned()
-                    })
+                    .map(|file| relative_text(root, &package.join(file)))
                     .collect();
-                let roots = roots
-                    .iter()
-                    .map(|path| relative(root, path).to_string_lossy().into_owned())
-                    .collect();
+                let roots = roots.iter().map(|path| relative_text(root, path)).collect();
                 Ok(Wanted {
                     id,
                     name,
@@ -631,7 +768,7 @@ fn lay_out(
     )?;
     // a crate root Git doesn't track yet, a new binary's say, is read like any file it reaches.
     let mut members: Vec<BTreeSet<String>> = wanted
-        .iter()
+        .par_iter()
         .map(|w| {
             w.listed
                 .iter()
@@ -642,7 +779,7 @@ fn lay_out(
         })
         .collect();
     let mut frontier: Vec<Vec<(String, Reading)>> = wanted
-        .iter()
+        .par_iter()
         .map(|w| {
             w.roots
                 .iter()
@@ -652,12 +789,12 @@ fn lay_out(
         })
         .collect();
     let mut followed: Vec<HashSet<(String, Reading)>> = frontier
-        .iter()
+        .par_iter()
         .map(|reached| reached.iter().cloned().collect())
         .collect();
     while frontier.iter().any(|reached| !reached.is_empty()) {
         let named: Vec<Vec<(String, Reading)>> = wanted
-            .iter()
+            .par_iter()
             .zip(&frontier)
             .map(|(w, reached)| {
                 reached
@@ -670,33 +807,34 @@ fn lay_out(
             named.iter().flatten().map(|(key, _)| key.clone()).collect(),
             &mut seen,
         )?;
-        for (((member, next), followed), named) in members
-            .iter_mut()
+        let seen = &seen;
+        members
+            .par_iter_mut()
             .zip(&mut frontier)
             .zip(&mut followed)
             .zip(named)
-        {
-            next.clear();
-            for (key, reading) in named {
-                if entry(&seen[&key]).is_none() {
-                    continue;
+            .for_each(|(((member, next), followed), named)| {
+                next.clear();
+                for (key, reading) in named {
+                    if entry(&seen[&key]).is_none() {
+                        continue;
+                    }
+                    member.insert(key.clone());
+                    if followed.insert((key.clone(), reading)) {
+                        next.push((key, reading));
+                    }
                 }
-                member.insert(key.clone());
-                if followed.insert((key.clone(), reading)) {
-                    next.push((key, reading));
-                }
-            }
-        }
+            });
     }
     let laid = wanted
-        .into_iter()
+        .into_par_iter()
         .zip(members)
         .map(|(w, member)| {
             let disk: Vec<(String, PathBuf, Entry)> = member
                 .into_iter()
                 .map(|key| {
                     let entry = entry(&seen[&key]).expect("a member is a file or a symlink");
-                    let disk = normalize(&root.join(&key));
+                    let disk = normalized(root.join(&key));
                     (key, disk, entry)
                 })
                 .collect();
@@ -781,19 +919,15 @@ fn names(
                     (base.join(path), reached)
                 }
             };
-            Some((
-                relative(root, &named).to_string_lossy().into_owned(),
-                reached,
-            ))
+            Some((relative_text(root, &named), reached))
         })
         .collect()
 }
 
 /// each source's NAR hash and size: from the workspace's cache of them by what each source holds,
-/// or streamed from disk, side by side, for a source that changed, which is said through
-/// `needed`: its store path is new, so the build can't be a guarded no-op. the cache keeps only
-/// the sources this plan has, and is written into place as the stat cache is.
-fn hash_all(path: &Path, laid: &[Laid], needed: &crate::Needed) -> Result<Vec<Nar>, RustError> {
+/// or streamed from disk, side by side, for a source that changed. the cache keeps only the
+/// sources this plan has, and is written into place as the stat cache is.
+fn hash_all(path: &Path, laid: &[Laid]) -> Result<Vec<Nar>, RustError> {
     shikumi_stat::sweep(path);
     let cached: HashMap<Sha256, Nar> = std::fs::read(path)
         .ok()
@@ -806,10 +940,7 @@ fn hash_all(path: &Path, laid: &[Laid], needed: &crate::Needed) -> Result<Vec<Na
         .zip(&manifests)
         .map(|(laid, manifest)| match cached.get(manifest) {
             Some(nar) => Ok(*nar),
-            None => {
-                needed.say();
-                laid.nar()
-            }
+            None => laid.nar(),
         })
         .collect::<Result<_, _>>()?;
     let kept: BTreeMap<&Sha256, &Nar> = manifests.iter().zip(&nars).collect();
@@ -927,6 +1058,42 @@ mod tests {
     use shikumi_testing::peak_rss;
 
     use super::*;
+
+    // the fast paths give exactly what the walks they skip give, on paths that take them and on
+    // every kind of path that doesn't.
+    #[test]
+    fn a_relative_or_normalized_path_is_what_the_walk_gives() {
+        let paths = [
+            "/w/crates/a/src/lib.rs",
+            "/w/crates/a",
+            "/w",
+            "/w/",
+            "/w//x",
+            "/w/./x",
+            "/w/a/../b",
+            "/wx/a",
+            "/elsewhere/a",
+            "/w/a/.",
+            "/w/a/..",
+        ];
+        for base in ["/w", "/w/crates", "/w/", "/w/./crates", "/"] {
+            for path in paths {
+                let (base, path) = (Path::new(base), Path::new(path));
+                assert_eq!(
+                    relative_text(base, path),
+                    relative(base, path).to_string_lossy(),
+                    "{path:?} from {base:?}"
+                );
+            }
+        }
+        for path in paths {
+            assert_eq!(
+                normalized(PathBuf::from(path)),
+                normalize(Path::new(path)),
+                "{path:?}"
+            );
+        }
+    }
 
     fn write(root: &Path, files: &[(&str, &str)]) {
         for (path, contents) in files {
@@ -1306,6 +1473,49 @@ mod tests {
         );
     }
 
+    // a plan's inputs keep their trees for as long as they live, whatever else of the scan has
+    // gone: a build after an edit, which holds the trees' lock alone while nothing else does,
+    // would otherwise remove a tree the plan still shows its units or adds from.
+    #[test]
+    fn a_plan_s_inputs_keep_their_trees_from_the_next_build_s_sweep() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            root,
+            &[
+                ("Cargo.toml", "[package]\nname = \"p\"\n"),
+                ("src/lib.rs", "pub fn f() {}\n"),
+            ],
+        );
+        let caches = root.join(CACHES);
+        let addressed = |laid: Laid| {
+            let nar = laid.nar().unwrap();
+            let name = StoreName::new(laid.name.clone()).unwrap();
+            let address = StoreDir::default()
+                .source_address(&name, nar.hash, References::default())
+                .unwrap();
+            (laid, nar, address)
+        };
+        let (laid, nar, address) = addressed(lay(root, root).0);
+        let tree = trees::keep(&caches, &[(&laid, &address)], &[""])
+            .unwrap()
+            .remove(0);
+        let shown = tree.path().to_owned();
+        let sources = Sources {
+            fetched: Vec::new(),
+            addressed: vec![(Arc::new(laid), nar, address, Some(tree))],
+        };
+        let inputs = sources.inputs();
+        drop(sources);
+        write(root, &[("src/lib.rs", "pub fn g() {}\n")]);
+        let (edited, _, edited_at) = addressed(lay(root, root).0);
+        drop(trees::keep(&caches, &[(&edited, &edited_at)], &[""]).unwrap());
+        assert!(shown.exists(), "a tree the plan's inputs show was swept");
+        drop(inputs);
+        drop(trees::keep(&caches, &[(&edited, &edited_at)], &[""]).unwrap());
+        assert!(!shown.exists(), "a tree nothing shows was kept");
+    }
+
     // a temporary NAR cache a killed build left beside the workspace's goes at the next plan.
     #[test]
     fn a_dead_build_s_temporary_nar_cache_is_swept() {
@@ -1318,46 +1528,7 @@ mod tests {
         let dead = caches.join(format!("nars.json.tmp-{}-0", (1 << 22) + 1));
         std::fs::write(&dead, "x").unwrap();
         let (laid, _) = lay(root, &root.join("a"));
-        hash_all(
-            &caches.join("nars.json"),
-            &[laid],
-            &crate::Needed::new(|| {}),
-        )
-        .unwrap();
+        hash_all(&caches.join("nars.json"), &[laid]).unwrap();
         assert!(!dead.exists(), "a dead build's temporary file was left");
-    }
-
-    // a source hashed afresh is new to the store, so the scan says the build needs it, and one
-    // whose bytes the cache has, as every source of a no-op is, says nothing.
-    #[test]
-    fn only_a_source_whose_bytes_changed_says_the_store_is_needed() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        write(root, &[("a/Cargo.toml", "[package]\n")]);
-        let caches = root.join(CACHES);
-        std::fs::create_dir_all(&caches).unwrap();
-        let scanned = |contents: &str| {
-            write(root, &[("a/lib.rs", contents)]);
-            let said = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let needed = crate::Needed::new({
-                let said = said.clone();
-                move || said.store(true, std::sync::atomic::Ordering::Relaxed)
-            });
-            let (laid, _) = lay(root, &root.join("a"));
-            hash_all(&caches.join("nars.json"), &[laid], &needed).unwrap();
-            said.load(std::sync::atomic::Ordering::Relaxed)
-        };
-        assert!(
-            scanned("one"),
-            "a first scan didn't say the store is needed"
-        );
-        assert!(
-            !scanned("one"),
-            "an unchanged scan said the store is needed"
-        );
-        assert!(
-            scanned("two"),
-            "a changed source didn't say the store is needed"
-        );
     }
 }

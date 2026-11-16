@@ -9,10 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use shikumi_action::{Action, Family, Program, Template, Work};
-use shikumi_derivation::{StoreDir, StoreName, StorePath};
-use shikumi_engine::layout::{ENGINES, JOBSERVER, LOCK, SLOTS, STAGING};
-use shikumi_engine::{Choice, Config, Engine, EngineError, Executor, Pair, Plan, Unit};
+use shikumi_action::{Action, Family, Program, Template, Work, Writes};
+use shikumi_derivation::{StoreName, StorePath};
+use shikumi_engine::layout::{ENGINES, JOBSERVER, LOCK, STAGING};
+use shikumi_engine::{
+    Choice, Config, Engine, EngineError, Executor, Input, Node, Pair, Plan, Unit,
+};
 use shikumi_state::{Database, Provenance};
 use shikumi_testing::{assert_all_gone, running, runtime};
 use shikumi_trace::{Line, Outcome, Run, Step, Trace};
@@ -29,6 +31,27 @@ struct Shells {
     names: Vec<String>,
     store: common::Store,
     pairs: Vec<Pair>,
+    /// the units that are nodes, naming each input that's a node as one, and every other input
+    /// by its unit's name.
+    nodes: BTreeSet<usize>,
+    /// a fault planted in a node's first input, by the node's unit.
+    planted: Vec<(usize, Plant)>,
+    /// the plan's one input, if it has one, which its first unit reads and a script names as
+    /// `{source}`.
+    inputs: Vec<Input>,
+    /// the units whose actions write a file as their output, as written.
+    files: BTreeSet<usize>,
+}
+
+/// a fault a backend could make in a node, about the node's first input.
+#[derive(Debug, Clone, Copy)]
+enum Plant {
+    /// the node names it as a node, though it's none of the build's.
+    NotANode,
+    /// the node's file names it, and the node doesn't refer to it.
+    Unreferenced,
+    /// the node names it under this name rather than its unit's.
+    Named(&'static str),
 }
 
 impl Shells {
@@ -51,7 +74,72 @@ impl Shells {
                 .collect(),
             store: world.store.clone(),
             pairs: Vec::new(),
+            nodes: BTreeSet::new(),
+            planted: Vec::new(),
+            inputs: Vec::new(),
+            files: BTreeSet::new(),
         }
+    }
+
+    /// the same units, with `unit`'s action writing a file as its output, its script as it is.
+    fn writing_a_file(mut self, unit: usize) -> Self {
+        self.files.insert(unit);
+        self
+    }
+
+    /// the same units, with a source of `files` the plan adds, kept on disk as a tree in `dir`.
+    fn sourced(mut self, dir: &Path, files: &[(&str, &str)]) -> Self {
+        let nar = shikumi_derivation::NarNode::directory_of(
+            files
+                .iter()
+                .map(|(path, text)| (*path, text.as_bytes().to_vec())),
+        )
+        .to_nar()
+        .unwrap();
+        let address = self
+            .store
+            .dir()
+            .source_address(
+                &StoreName::new("source").unwrap(),
+                nar.hash,
+                shikumi_derivation::References::default(),
+            )
+            .unwrap();
+        for (path, text) in files {
+            std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(path), text).unwrap();
+        }
+        let bytes: Arc<[u8]> = nar.bytes.into();
+        self.inputs.push(Input::Added {
+            address,
+            nar_size: bytes.len() as u64,
+            nar: Arc::new(move || Box::new(std::io::Cursor::new(bytes.clone()))),
+            tree: Some(shikumi_engine::Tree::new(
+                dir.to_owned(),
+                Arc::new(()),
+                dir.join("lock"),
+            )),
+        });
+        self
+    }
+
+    fn source(&self) -> Option<&StorePath> {
+        self.inputs.first().map(|input| match input {
+            Input::Added { address, .. } => address.path(),
+            Input::Fetched(_) => unreachable!("the plan only adds"),
+        })
+    }
+
+    /// the same units, with `plant` in the node `unit`.
+    fn planted(mut self, unit: usize, plant: Plant) -> Self {
+        self.planted.push((unit, plant));
+        self
+    }
+
+    /// the same units, with `unit` a node naming each of its inputs by its unit's name.
+    fn node(mut self, unit: usize) -> Self {
+        self.nodes.insert(unit);
+        self
     }
 
     /// the same units, with `unit`'s action, and so its output, named `name`.
@@ -75,28 +163,92 @@ impl Shells {
 
 const RELEASED: &str = "metadata written";
 
+/// the line a test's program prints to say its tool ran; the plan reads it as having run for the
+/// last millisecond, which is after the build's trace began.
+const TOOL_RAN: &str = "tool ran";
+
 impl Plan for Shells {
     fn units(&self) -> &[Unit] {
         &self.units
+    }
+
+    fn tool_ran(&self, line: &str) -> Option<(u64, u64)> {
+        let now = shikumi_trace::monotonic_ns();
+        (line == TOOL_RAN).then(|| (now - 1_000_000, now))
     }
 
     fn pairs(&self) -> &[Pair] {
         &self.pairs
     }
 
+    fn inputs(&self) -> &[Input] {
+        &self.inputs
+    }
+
+    fn node(&self, unit: usize, inputs: &[StorePath]) -> Result<Option<Node>, String> {
+        if !self.nodes.contains(&unit) {
+            return Ok(None);
+        }
+        let dir = self.store.dir();
+        let mut node = Node::default();
+        let plant = self
+            .planted
+            .iter()
+            .find_map(|&(planted, plant)| (planted == unit).then_some(plant));
+        for (at, (&input, path)) in self.units[unit].inputs.iter().zip(inputs).enumerate() {
+            let shown = dir.display(path);
+            match (at, plant) {
+                (0, Some(Plant::NotANode)) => node.nodes.push(path.clone()),
+                (0, Some(Plant::Unreferenced)) => {}
+                (0, Some(Plant::Named(name))) => node.named.push((name.to_owned(), path.clone())),
+                _ if self.nodes.contains(&input) => node.nodes.push(path.clone()),
+                _ => node.named.push((self.names[input].clone(), path.clone())),
+            }
+            node.text
+                .push_str(&format!("{} {shown}\n", self.names[input]));
+        }
+        Ok(Some(node))
+    }
+
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
         let dir = self.store.dir();
         let bb = self.store.busybox_program();
+        // the owned sandbox makes a program's output as a directory, so a unit whose script
+        // writes a file writes it as `out` inside, and its dependents read it there.
+        let writes_file =
+            |unit: usize| !self.scripts[unit].contains("$out/") && !self.files.contains(&unit);
         let mut script = self.scripts[unit]
             .replace("{bb}", &bb)
             .replace("{store}", dir.as_str());
         if let Some(input) = inputs.first() {
-            script = script.replace("{input}", &dir.display(input));
+            let mut shown = dir.display(input);
+            if self.units[unit]
+                .inputs
+                .first()
+                .is_some_and(|&first| writes_file(first))
+            {
+                shown.push_str("/out");
+            }
+            script = script.replace("{input}", &shown);
+        }
+        if !self.files.contains(&unit) {
+            script = self.store.in_directory(&script);
+        }
+        let source = self
+            .source()
+            .filter(|_| unit == 0 || self.scripts[unit].contains("{source}"));
+        if let Some(source) = source {
+            script = script.replace("{source}", &dir.display(source));
         }
         let mut action = Action::new(
             StoreName::new(self.names[unit].clone()).map_err(|e| e.to_string())?,
             Family::new("test").map_err(|e| e.to_string())?,
             Work::Compile,
+            if self.files.contains(&unit) {
+                Writes::File
+            } else {
+                Writes::Directory
+            },
             "x86_64-linux",
             Program {
                 package: self.store.busybox.clone(),
@@ -106,7 +258,7 @@ impl Plan for Shells {
         .arg("sh")
         .arg("-c")
         .arg(Template::text(script));
-        for input in inputs {
+        for input in source.into_iter().chain(inputs) {
             action = action.input(input.clone());
         }
         Ok(action)
@@ -157,7 +309,6 @@ impl World {
                 slots,
                 choice: Choice::Edit,
                 queued,
-                options: MemoryStore::OPTIONS,
                 sessions: None,
             },
         )
@@ -169,7 +320,7 @@ impl World {
     }
 }
 
-/// what's in the `below` directory, [`STAGING`] for run directories and [`SLOTS`] for views, of
+/// what's in the `below` directory, [`STAGING`] for run directories, of
 /// every engine's own directory in the work directory `work`, which each engine names for itself.
 fn engine_entries(work: &Path, below: &str) -> Vec<PathBuf> {
     let Ok(engines) = std::fs::read_dir(work.join(ENGINES)) else {
@@ -178,6 +329,16 @@ fn engine_entries(work: &Path, below: &str) -> Vec<PathBuf> {
     engines
         .flatten()
         .filter_map(|engine| std::fs::read_dir(engine.path().join(below)).ok())
+        .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
+        .collect()
+}
+
+/// every run directory of every engine in the work directory `work`: each build's directory under
+/// [`STAGING`] holds its runs'.
+fn run_dirs(work: &Path) -> Vec<PathBuf> {
+    engine_entries(work, STAGING)
+        .into_iter()
+        .filter_map(|build| std::fs::read_dir(build).ok())
         .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
         .collect()
 }
@@ -205,6 +366,45 @@ fn spans<'a>(lines: &'a [Line], step: Step, unit: &str) -> Vec<&'a shikumi_trace
         .collect()
 }
 
+// the line a program prints to say when its tool ran is the engine's: it goes into the unit's line
+// in the trace, and never into what the program printed for the user, which keeps the rest.
+#[test]
+fn a_program_s_tool_line_goes_to_the_trace_not_to_what_it_printed() {
+    let world = World::new();
+    let plan = Arc::new(world.shells(&[(
+        "a",
+        &[],
+        "echo for the user >&2; echo tool ran >&2; echo a > $out",
+    )]));
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(plan.clone(), &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let printed: String = built
+            .printed
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert!(printed.contains("for the user"), "{printed:?}");
+        assert!(
+            !printed.contains(TOOL_RAN),
+            "the tool's line was shown: {printed:?}"
+        );
+        let unit = lines(trace)
+            .into_iter()
+            .find_map(|line| match line {
+                Line::Unit(unit) if unit.unit.as_str() == "a" => Some(unit),
+                _ => None,
+            })
+            .expect("the unit has its line");
+        let tool = unit.tool.expect("the unit's line says when its tool ran");
+        assert_eq!(tool.end_ns - tool.start_ns, 1_000_000);
+    });
+}
+
 // a chain builds in order, each unit reading its input's output, and every output is asserted,
 // recorded in its family and added to the store. the trace the build wrote validates against its
 // published contract, and names a compile for every unit.
@@ -219,7 +419,10 @@ fn a_chain_builds_with_asserted_outputs_and_a_valid_trace() {
     runtime().block_on(async {
         let engine = world.engine().await;
         let trace = Arc::new(Trace::start());
-        let built = engine.build(plan.clone(), &trace).await.unwrap();
+        let built = engine
+            .build(plan.clone(), &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
         let outputs: Vec<&StorePath> = built.units.iter().map(|u| &u.output).collect();
         for (unit, produced) in built.units.iter().enumerate() {
             assert_eq!(
@@ -273,11 +476,18 @@ fn a_no_op_build_runs_nothing() {
     runtime().block_on(async {
         let engine = world.engine().await;
         let first = engine
-            .build(plan.clone(), &Arc::new(Trace::start()))
+            .build(
+                plan.clone(),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await
             .unwrap();
         let trace = Arc::new(Trace::start());
-        let second = engine.build(plan.clone(), &trace).await.unwrap();
+        let second = engine
+            .build(plan.clone(), &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
         assert!(
             second
                 .units
@@ -307,14 +517,22 @@ fn an_output_found_valid_survives_a_collection_right_after() {
     runtime().block_on(async {
         let engine = world.engine().await;
         let first = engine
-            .build(plan.clone(), &Arc::new(Trace::start()))
+            .build(
+                plan.clone(),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await
             .unwrap();
         let outputs = first.outputs();
         drop(first);
         world.store.collect_after_next_query();
         let second = engine
-            .build(plan.clone(), &Arc::new(Trace::start()))
+            .build(
+                plan.clone(),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await
             .unwrap();
         assert!(
@@ -337,8 +555,8 @@ fn an_output_found_valid_survives_a_collection_right_after() {
 }
 
 // the dataflow rule: c needs only b, so it runs once b is done while a, unrelated, still runs. a
-// never ends here, so a schedule by graph level would never start c: c's output reaching the
-// store while a's process lives is the proof, with no timing in it.
+// never ends here, so a schedule by graph level would never start c: c's run directory appearing
+// while a's process lives is the proof, with no timing in it.
 #[test]
 fn a_unit_starts_when_its_own_inputs_are_done_not_its_level() {
     let world = World::new();
@@ -352,125 +570,29 @@ fn a_unit_starts_when_its_own_inputs_are_done_not_its_level() {
         ("b", &[], "echo b > $out"),
         ("c", &[1], "{bb} cat {input} > $out"),
     ]));
-    let before = world.store.len();
+    let work = world.work();
     runtime().block_on(async {
         let engine = world.engine().await;
         let trace = Arc::new(Trace::start());
-        let build = engine.build(plan, &trace);
+        let build = engine.build(plan, &trace, shikumi_trace::Chain::start());
         tokio::pin!(build);
-        // b's and c's outputs, added by the adder while the build runs.
-        let both_added = tokio::time::timeout(Duration::from_secs(30), async {
+        // a's, b's and c's run directories, each made as its unit starts.
+        let all_started = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 tokio::select! {
                     ended = &mut build => panic!("the build ended by itself: {:?}", ended.map(|b| b.units)),
                     () = tokio::time::sleep(Duration::from_millis(20)) => {}
                 }
-                if world.store.len() >= before + 2 {
+                if run_dirs(&work).len() >= 3 {
                     break;
                 }
             }
         })
         .await;
-        assert!(both_added.is_ok(), "c never ran while a did");
+        assert!(all_started.is_ok(), "c never ran while a did");
         assert!(!running(&marker).is_empty(), "a ended before c ran");
     });
     assert_all_gone(&marker);
-}
-
-// a unit's output waits on disk, in its run directory, until the store has taken it. when the store
-// adds more slowly than units finish, the outputs waiting are held to the build's room, and units
-// past it wait with their slots: here the store's add is stopped and the room holds one output, so
-// beside the one in the stopped add, only the units in the two slots can have run.
-#[test]
-fn a_slow_store_holds_the_outputs_waiting_for_it_to_the_build_s_room() {
-    let world = World::new();
-    let units: Vec<(String, Vec<usize>, String)> = (0..12)
-        .map(|i| (format!("u{i}"), Vec::new(), format!("echo {i} > $out")))
-        .collect();
-    let units: Vec<(&str, &[usize], &str)> = units
-        .iter()
-        .map(|(name, inputs, script)| (name.as_str(), inputs.as_slice(), script.as_str()))
-        .collect();
-    let plan = Arc::new(world.shells(&units));
-    let paused = world.store.pause(shikumi_transport::Operation::AddSources);
-    let work = world.work();
-    let runs = || engine_entries(&work, STAGING).len();
-    runtime().block_on(async {
-        let engine = world
-            .engine_with(NonZeroUsize::new(2).unwrap(), NonZeroUsize::MIN)
-            .await;
-        let trace = Arc::new(Trace::start());
-        let build = engine.build(plan, &trace);
-        tokio::pin!(build);
-        tokio::select! {
-            ended = &mut build => panic!("the build ended with its add stopped: {:?}", ended.map(|b| b.units)),
-            () = paused.entered.notified() => {}
-        }
-        // with the add stopped, a build without a bound runs every unit within this.
-        let settled = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                tokio::select! {
-                    ended = &mut build => panic!("the build ended with its add stopped: {:?}", ended.map(|b| b.units)),
-                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
-                }
-                if runs() >= 12 {
-                    break;
-                }
-            }
-        })
-        .await;
-        let ran = runs();
-        paused.release.notify_one();
-        build.await.unwrap();
-        assert!(
-            settled.is_err() && ran <= 3,
-            "{ran} of 12 units ran while the store's add was stopped and the room held one output"
-        );
-    });
-}
-
-/// how many outputs the room test's fan-in has, and each one's size.
-const WIDE: usize = 64;
-const MIB: u64 = 1 << 20;
-
-/// the room test's plan: [`WIDE`] units writing a MiB each, a slow unit, and one unit reading them
-/// all. the slow unit's warm hook, which the engine calls before its run, waits until the store has
-/// every wide output and then measures the run directories' bytes, at the moment a build that
-/// kept them for the reader would hold them all and the reader still hasn't started.
-struct FanIn {
-    shells: Shells,
-    store: Arc<MemoryStore>,
-    work: PathBuf,
-    /// the run directories' bytes once every wide output was in the store.
-    at_gate: std::sync::Mutex<Option<u64>>,
-}
-
-impl Plan for FanIn {
-    fn units(&self) -> &[Unit] {
-        self.shells.units()
-    }
-
-    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
-        self.shells.action(unit, inputs)
-    }
-
-    fn warm(
-        &self,
-        unit: usize,
-        _: &[StorePath],
-        _: &Action,
-        _: &std::collections::BTreeMap<String, String>,
-        _: &dyn Fn(&StorePath) -> PathBuf,
-    ) -> Option<shikumi_engine::Warm> {
-        if unit == WIDE {
-            // busybox and the wide outputs; nothing else is added before the slow unit runs.
-            let added =
-                shikumi_testing::within(Duration::from_secs(120), || self.store.len() > WIDE);
-            assert!(added, "the wide outputs never all reached the store");
-            *self.at_gate.lock().unwrap() = Some(run_bytes(&self.work));
-        }
-        None
-    }
 }
 
 /// the bytes of every regular file in the run directories under the work directory `work`.
@@ -487,7 +609,7 @@ fn run_bytes(work: &Path) -> u64 {
                     .into_iter()
                     .flatten()
                     .flatten()
-                    .map(|e| e.path()),
+                    .map(|entry| entry.path()),
             );
         } else {
             bytes += metadata.len();
@@ -496,45 +618,32 @@ fn run_bytes(work: &Path) -> u64 {
     bytes
 }
 
-// a build's run directories hold at most its room's outputs and the one each unit waiting for the
-// room has written, however many outputs wait for a reader that hasn't started: a reader that
-// starts after the store has an output binds it from there. here the fan-in is far wider than the
-// room, and the slow unit holds the one reader back until every wide output is in the store, where
-// a build keeping them for that reader would hold them all; the bytes are also sampled throughout
-// the build.
+// the outputs a build holds until its compilers are done fit its room: one whose outputs are
+// several times the room makes room as it goes, adding its oldest outputs and removing their run
+// directories, so it finishes, every output lands, and its run directories never hold more than
+// the room and an output for each unit the engine's room for work around a process holds, twice
+// the slots, since a unit waiting for room holds no slot.
 #[test]
-fn a_wide_fan_in_keeps_its_run_directories_within_the_room() {
+fn a_build_larger_than_its_room_makes_room_and_finishes() {
+    const MIB: u64 = 1 << 20;
     let world = World::new();
-    let wide: Vec<(String, Vec<usize>, String)> = (0..WIDE)
+    let units: Vec<(String, Vec<usize>, String)> = (0..8)
         .map(|i| {
             (
-                format!("wide{i}"),
+                format!("big{i}"),
                 Vec::new(),
                 format!("{{bb}} dd if=/dev/urandom of=$out bs={MIB} count=1 2>/dev/null"),
             )
         })
-        .chain([
-            ("slow".to_owned(), Vec::new(), "echo slow > $out".to_owned()),
-            (
-                "top".to_owned(),
-                (0..=WIDE).collect(),
-                "{bb} cat {input} > $out".to_owned(),
-            ),
-        ])
         .collect();
-    let units: Vec<(&str, &[usize], &str)> = wide
+    let units: Vec<(&str, &[usize], &str)> = units
         .iter()
         .map(|(name, inputs, script)| (name.as_str(), inputs.as_slice(), script.as_str()))
         .collect();
-    let slots = 4;
-    let room = 2 * MIB;
-    let plan = Arc::new(FanIn {
-        shells: world.shells(&units),
-        store: world.store.shared(),
-        work: world.work(),
-        at_gate: std::sync::Mutex::new(None),
-    });
-    let sampled = runtime().block_on(async {
+    let plan = Arc::new(world.shells(&units));
+    let (slots, room) = (2, 2 * MIB);
+    let work = world.work();
+    let (most, built) = runtime().block_on(async {
         let engine = world
             .engine_with(
                 NonZeroUsize::new(slots).unwrap(),
@@ -542,67 +651,264 @@ fn a_wide_fan_in_keeps_its_run_directories_within_the_room() {
             )
             .await;
         let trace = Arc::new(Trace::start());
-        let build = engine.build(plan.clone(), &trace);
+        let build = engine.build(plan, &trace, shikumi_trace::Chain::start());
         tokio::pin!(build);
         let mut most = 0;
-        let built = tokio::time::timeout(Duration::from_secs(300), async {
-            loop {
-                tokio::select! {
-                    built = &mut build => break built,
-                    () = tokio::time::sleep(Duration::from_millis(20)) => {
-                        most = most.max(run_bytes(&world.work()));
-                    }
+        let built = loop {
+            tokio::select! {
+                built = &mut build => break built,
+                () = tokio::time::sleep(Duration::from_millis(20)) => {
+                    most = most.max(run_bytes(&work));
                 }
             }
-        })
-        .await
-        .expect("the fan-in's build never finished");
-        let built = built.expect("the fan-in's build failed");
-        assert!(world.store.holds(&built.units[WIDE + 1].output));
-        most
+        };
+        (most, built.expect("a build larger than its room failed"))
     });
-    let at_gate = plan
-        .at_gate
-        .lock()
-        .unwrap()
-        .expect("the slow unit never ran");
-    // the room, and an output written by each slot's unit while it waits for the room.
-    let bound = room + slots as u64 * MIB;
+    for unit in &built.units {
+        assert!(
+            world.store.holds(&unit.output),
+            "{} never landed",
+            unit.output
+        );
+    }
+    let bound = room + 2 * slots as u64 * MIB;
     assert!(
-        at_gate <= bound,
-        "the run directories held {at_gate} bytes once every wide output was in the store, past \
-         the {bound} the room and the slots allow"
-    );
-    assert!(
-        sampled <= bound,
-        "the run directories held {sampled} bytes during the build, past the {bound} the room \
-         and the slots allow"
+        most <= bound,
+        "the run directories held {most} bytes, past the {bound} the room and the units' room allow"
     );
 }
 
-/// the plan of the test below: `a`, then `holder`, which holds the one slot and, from its warm
-/// hook, waits for `a`'s run directory to go, and `reader`, which reads `a`.
-struct SlotWait {
+/// a plan of two quick units and a third that runs `third`.
+fn finished_two(world: &World, third: &str) -> Shells {
+    world.shells(&[
+        ("a", &[], "echo a > $out"),
+        ("b", &[], "echo b > $out"),
+        ("c", &[], third),
+    ])
+}
+
+/// starts a rooted build of `plan`, traced to `trace`, waits until its three units have started,
+/// the third still running as `marker`, and gives what the build returned within ten seconds of
+/// `stop` being called on it, or none if it hadn't by then, when it's dropped.
+async fn stopped_part_way(
+    world: &World,
+    engine: &Engine<MemoryStore>,
+    plan: Arc<Shells>,
+    rooting: &shikumi_engine::Rooting,
+    (trace, marker): (&Arc<Trace>, &str),
+    stop: impl FnOnce(),
+) -> Option<Result<shikumi_engine::Built<shikumi_transport::MemoryHold>, EngineError>> {
+    let work = world.work();
+    let build = engine.build_rooted(plan, trace, shikumi_trace::Chain::start(), rooting);
+    tokio::pin!(build);
+    let started = async {
+        while run_dirs(&work).len() < 3 || running(marker).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // a and b end in milliseconds; this is their whole run many times over.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    tokio::select! {
+        ended = &mut build => panic!("the build ended by itself: {:?}", ended.map(|b| b.units)),
+        () = started => {}
+    }
+    stop();
+    tokio::time::timeout(Duration::from_secs(10), build)
+        .await
+        .ok()
+}
+
+// a build asked to stop, as a first Ctrl-C asks, stops its compilers at once and then, with
+// nothing compiling, saves what it had finished: the next build reuses both units that finished,
+// and runs the one that was stopped.
+#[test]
+fn a_build_asked_to_stop_saves_what_it_finished() {
+    let world = World::new();
+    let marker = format!("shikumi-engine-saved-{}", std::process::id());
+    let held = format!("{}={marker} {{bb}} sleep 1000", shikumi_testing::MARKER);
+    let (ask, asked) = tokio::sync::watch::channel(false);
+    let rooting = shikumi_engine::Rooting {
+        interrupt: Some(asked),
+        ..handing_rooting(&world)
+    };
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let plan = Arc::new(finished_two(&world, &held));
+        let trace = Arc::new(Trace::start());
+        let stopped = stopped_part_way(&world, &engine, plan, &rooting, (&trace, &marker), || {
+            ask.send_replace(true);
+        })
+        .await;
+        assert!(
+            matches!(stopped, Some(Err(EngineError::Interrupted))),
+            "the build didn't stop and say so: {stopped:?}"
+        );
+        assert_all_gone(&marker);
+        // what it saved waited for its compilers to stop, which its trace says: no step starts
+        // later than its reasons allow by more than any scheduling noise, the saving included.
+        let late: Vec<_> = shikumi_trace::late(&trace.finish().unwrap().spans)
+            .into_iter()
+            .filter(|late| late.at_ns - late.allowed_ns >= 50_000_000)
+            .collect();
+        assert_eq!(late, Vec::new());
+        let next = Arc::new(finished_two(&world, "echo c > $out"));
+        let built = engine
+            .build_rooted(
+                next,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &handing_rooting(&world),
+            )
+            .await
+            .unwrap();
+        for unit in &built.units[..2] {
+            assert_eq!(
+                unit.outcome,
+                Outcome::Reused,
+                "a unit the stopped build had finished ran again"
+            );
+        }
+        assert!(matches!(built.units[2].outcome, Outcome::Ran { .. }));
+    });
+}
+
+// a build dropped without being asked to stop, as a second Ctrl-C drops one, saves nothing: no
+// record of an output the store doesn't have is left, and the next build runs every unit again.
+#[test]
+fn a_build_dropped_without_asking_saves_nothing_and_leaves_no_record_without_its_output() {
+    let world = World::new();
+    let marker = format!("shikumi-engine-unsaved-{}", std::process::id());
+    let held = format!("{}={marker} {{bb}} sleep 1000", shikumi_testing::MARKER);
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let plan = Arc::new(finished_two(&world, &held));
+        let trace = Arc::new(Trace::start());
+        let stopped =
+            stopped_part_way(&world, &engine, plan, &rooting, (&trace, &marker), || {}).await;
+        assert!(stopped.is_none(), "the build ended unasked: {stopped:?}");
+        // a dropped build's processes end as the runtime runs what the drop left, so this waits
+        // on the runtime rather than blocking it.
+        let gone = tokio::time::timeout(Duration::from_secs(10), async {
+            while !running(&marker).is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "the dropped build's process outlived it");
+        // a's and b's outputs, as the next build makes them again.
+        let finished: Vec<StorePath> = [("a", b"a\n"), ("b", b"b\n")]
+            .into_iter()
+            .map(|(name, bytes)| {
+                let nar = shikumi_derivation::NarNode::directory_of([("out", bytes.to_vec())])
+                    .to_nar()
+                    .unwrap();
+                world
+                    .store
+                    .dir()
+                    .source_address(
+                        &StoreName::new(name.to_owned()).unwrap(),
+                        nar.hash,
+                        shikumi_derivation::References::default(),
+                    )
+                    .unwrap()
+                    .path()
+                    .clone()
+            })
+            .collect();
+        let asked = finished.clone();
+        let recorded = world
+            .database
+            .read(move |read| read.outputs(&asked))
+            .unwrap();
+        for path in recorded.keys() {
+            assert!(
+                world.store.holds(path),
+                "{path} has a record and isn't in the store"
+            );
+        }
+        let next = Arc::new(finished_two(&world, "echo c > $out"));
+        let built = engine
+            .build_rooted(
+                next,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting,
+            )
+            .await
+            .unwrap();
+        for unit in &built.units[..2] {
+            assert!(
+                matches!(unit.outcome, Outcome::Ran { .. }),
+                "a unit the dropped build finished was reused"
+            );
+        }
+        let made: Vec<StorePath> = built.units[..2]
+            .iter()
+            .map(|unit| unit.output.clone())
+            .collect();
+        assert_eq!(made, finished, "the outputs checked weren't the units' own");
+    });
+}
+
+/// how many units of a build that was dropped before it finished started a process, by its trace.
+fn processes_started(trace: &Trace) -> usize {
+    trace.failed();
+    let finished = trace.finish().unwrap();
+    finished
+        .spans
+        .iter()
+        .filter(|span| span.step() == Step::ProcessStart)
+        .filter_map(|span| span.unit().map(|unit| unit.as_str().to_owned()))
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+// a build slot is the process's alone: a unit waiting for the build's room for its output, after
+// its process has exited, holds none. with one slot and room for one output whose add never
+// answers, the second unit waits for room, and the third still gets the slot and runs.
+#[test]
+fn a_unit_waiting_for_its_output_s_room_holds_no_build_slot() {
+    let world = World::new();
+    let plan = Arc::new(world.shells(&[
+        ("a", &[], "echo a > $out"),
+        ("b", &[], "echo b > $out"),
+        ("c", &[], "echo c > $out"),
+    ]));
+    let _unheard = world.store.unheard_add();
+    let trace = Arc::new(Trace::start());
+    runtime().block_on(async {
+        let engine = world
+            .engine_with(NonZeroUsize::MIN, NonZeroUsize::MIN)
+            .await;
+        let build = engine.build(plan, &trace, shikumi_trace::Chain::start());
+        let ended = tokio::time::timeout(Duration::from_secs(5), build).await;
+        assert!(
+            ended.is_err(),
+            "the build finished with its first add unanswered"
+        );
+    });
+    let started = processes_started(&trace);
+    assert_eq!(
+        started, 3,
+        "a unit waiting for room kept the only build slot, so {started} of 3 units ran"
+    );
+}
+
+/// a plan whose unit 0's warm state, which the engine asks for before its process runs, waits
+/// until a process carrying `marker` runs, and says whether one did.
+struct SeedsWhile {
     shells: Shells,
-    store: common::Store,
-    work: PathBuf,
-    /// set once the engine has made the reader's action, which it does before the reader waits
-    /// for a slot.
-    reader_made: std::sync::atomic::AtomicBool,
-    /// whether `a`'s run directory went while the reader waited, once the holder looked.
-    gone: std::sync::Mutex<Option<bool>>,
+    marker: String,
+    seen: std::sync::Mutex<Option<bool>>,
 }
 
-impl Plan for SlotWait {
+impl Plan for SeedsWhile {
     fn units(&self) -> &[Unit] {
         self.shells.units()
     }
 
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
-        if unit == 2 {
-            self.reader_made
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
         self.shells.action(unit, inputs)
     }
 
@@ -614,389 +920,128 @@ impl Plan for SlotWait {
         _: &std::collections::BTreeMap<String, String>,
         _: &dyn Fn(&StorePath) -> PathBuf,
     ) -> Option<shikumi_engine::Warm> {
-        if unit == 1 {
-            let added = shikumi_testing::within(Duration::from_secs(60), || self.store.len() > 1);
-            assert!(added, "a's output never reached the store");
-            let gone = shikumi_testing::within(Duration::from_secs(10), || {
-                run_bytes(&self.work) == 0 && engine_entries(&self.work, STAGING).is_empty()
+        if unit == 0 {
+            let seen = shikumi_testing::within(Duration::from_secs(10), || {
+                !running(&self.marker).is_empty()
             });
-            *self.gone.lock().unwrap() = Some(gone);
+            *self.seen.lock().unwrap() = Some(seen);
         }
         None
     }
 }
 
-// a unit that's ready but waiting for a slot holds no lease: its inputs' run directories go once
-// the store has them, and it binds them from there when it runs. otherwise every ready unit
-// queued behind the slots keeps its inputs on disk, and a build with more ready readers than
-// slots keeps far more than its room. here the one slot goes to `a`, then to `holder`; `a`'s add
-// waits until the engine has made the reader, which then waits for the slot `holder` keeps until
-// `a`'s directory is gone.
+// a build slot is the process's alone: a unit working out its warm state, before its process,
+// holds none. with one slot, x waits in its warm hook until y's process runs, which it can only
+// while x holds no slot.
 #[test]
-fn a_reader_waiting_for_a_slot_keeps_no_run_directory() {
+fn a_unit_preparing_its_run_holds_no_build_slot() {
     let world = World::new();
-    let plan = Arc::new(SlotWait {
+    let marker = format!("shikumi-engine-preparing-{}", std::process::id());
+    let plan = Arc::new(SeedsWhile {
         shells: world.shells(&[
-            ("a", &[], "echo a > $out"),
-            ("holder", &[], "echo holder > $out"),
-            ("reader", &[0], "{bb} cat {input} > $out"),
+            ("x", &[], "echo x > $out"),
+            (
+                "y",
+                &[],
+                &format!("{}={marker} {{bb}} sleep 1000", shikumi_testing::MARKER),
+            ),
         ]),
-        store: world.store.clone(),
-        work: world.work(),
-        reader_made: std::sync::atomic::AtomicBool::new(false),
-        gone: std::sync::Mutex::new(None),
+        marker: marker.clone(),
+        seen: std::sync::Mutex::new(None),
     });
-    let paused = world.store.pause(shikumi_transport::Operation::AddSources);
     runtime().block_on(async {
         let engine = world
             .engine_with(NonZeroUsize::MIN, shikumi_engine::QUEUED)
             .await;
         let trace = Arc::new(Trace::start());
-        let build = engine.build(plan.clone(), &trace);
-        tokio::pin!(build);
-        let gated = tokio::time::timeout(Duration::from_secs(60), async {
-            tokio::select! {
-                ended = &mut build => panic!("the build ended early: {}", ended.is_ok()),
-                () = paused.entered.notified() => {}
-            }
-            while !plan.reader_made.load(std::sync::atomic::Ordering::SeqCst) {
-                tokio::select! {
-                    ended = &mut build => panic!("the build ended early: {}", ended.is_ok()),
-                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
-                }
-            }
-        })
-        .await;
-        assert!(gated.is_ok(), "a's add or the reader never came");
-        paused.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(120), &mut build)
-            .await
-            .expect("the build never finished")
-            .expect("the build failed");
-    });
-    let gone = plan.gone.lock().unwrap().expect("the holder never looked");
-    assert!(
-        gone,
-        "a's run directory stayed while its reader only waited for a slot"
-    );
-}
-
-// early cutoff: a changed unit whose bytes come out the same lands on the address it had, so its
-// dependent's action is the one already built, and the dependent is reused.
-#[test]
-fn a_changed_unit_with_the_same_bytes_stops_the_rebuild_there() {
-    let world = World::new();
-    let first = Arc::new(world.shells(&[
-        ("a", &[], "echo same > $out"),
-        ("b", &[0], "{bb} cat {input} > $out; echo b >> $out"),
-    ]));
-    let changed = Arc::new(world.shells(&[
-        (
-            "a",
-            &[],
-            "echo same > $out # a change that writes the same bytes",
-        ),
-        ("b", &[0], "{bb} cat {input} > $out; echo b >> $out"),
-    ]));
-    runtime().block_on(async {
-        let engine = world.engine().await;
-        let before = engine
-            .build(first, &Arc::new(Trace::start()))
-            .await
-            .unwrap();
-        let after = engine
-            .build(changed, &Arc::new(Trace::start()))
-            .await
-            .unwrap();
-        assert!(
-            matches!(after.units[0].outcome, Outcome::Ran { .. }),
-            "the changed unit has to run"
-        );
-        assert_eq!(after.units[0].output, before.units[0].output);
-        assert_eq!(after.units[1].outcome, Outcome::Reused);
-        assert_eq!(after.units[1].output, before.units[1].output);
-    });
-}
-
-/// confines the calling thread, and the runtime and processes it starts, to two of the cores it
-/// may use, so an engine made after sizes itself for a machine of two.
-fn confine_to_two_cores() {
-    let size = std::mem::size_of::<libc::cpu_set_t>();
-    // SAFETY: a cpu_set_t is plain bits, which zeroed is the empty set.
-    let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    // SAFETY: sched_getaffinity writes one set of the size it's given into a live local.
-    let got = unsafe { libc::sched_getaffinity(0, size, &mut allowed) };
-    assert_eq!(got, 0);
-    // SAFETY: as `allowed`.
-    let mut two: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    let cores = (0..libc::CPU_SETSIZE as usize).filter(|&cpu| {
-        // SAFETY: CPU_ISSET reads one bit of a live set, and cpu is below CPU_SETSIZE.
-        unsafe { libc::CPU_ISSET(cpu, &allowed) }
-    });
-    for cpu in cores.take(2) {
-        // SAFETY: CPU_SET writes one bit of a live set, and cpu is below CPU_SETSIZE.
-        unsafe { libc::CPU_SET(cpu, &mut two) };
-    }
-    // SAFETY: CPU_COUNT reads a live set.
-    let count = unsafe { libc::CPU_COUNT(&two) };
-    assert_eq!(count, 2, "this test needs two cores");
-    // SAFETY: sched_setaffinity reads one set of the size it's given, for this thread.
-    let set = unsafe { libc::sched_setaffinity(0, size, &two) };
-    assert_eq!(set, 0);
-}
-
-// whatever runs on one engine at once shares its pool of the machine's cores: a confirmation's
-// derivation holds a token for each core it's told while it builds, so the owned sandbox's
-// programs beside it take only what's left. on two cores with four slots, every unit and
-// confirmation is told one core, so a confirmation held in its build leaves room for one program.
-#[test]
-fn a_confirmation_beside_a_build_shares_the_machine_s_cores_with_it() {
-    confine_to_two_cores();
-    let world = World::new();
-    let marker = format!("shikumi-engine-shared-cores-{}", std::process::id());
-    let asserting = world.shells(&[("asserted", &[], "echo asserted > $out")]);
-    let sleeping = format!(
-        "{}={marker} {{bb}} sleep 1; echo $0 > $out",
-        shikumi_testing::MARKER
-    );
-    let beside = Arc::new(world.shells(&[
-        ("one", &[], &sleeping),
-        ("two", &[], &sleeping),
-        ("three", &[], &sleeping),
-    ]));
-    let most = runtime().block_on(async {
-        let engine = world.engine().await;
-        assert_eq!(engine.cores().get(), 1, "two cores over four slots");
-        let trace = Arc::new(Trace::start());
-        let asserted = engine
-            .build(Arc::new(asserting), &trace)
-            .await
-            .unwrap()
-            .units[0]
-            .output
-            .clone();
-        let action = world
-            .shells(&[("asserted", &[], "echo asserted > $out")])
-            .action(0, &[])
-            .unwrap();
-        let building = world.store.pause(shikumi_transport::Operation::Build);
-        let confirming = engine.confirm(&asserted, &action, &trace);
-        let alongside = async {
-            building.entered.notified().await;
-            let build = engine.build(beside, &trace);
-            tokio::pin!(build);
-            let mut most = 0;
-            loop {
-                tokio::select! {
-                    built = &mut build => {
-                        built.unwrap();
-                        break;
-                    }
-                    () = tokio::time::sleep(Duration::from_millis(20)) => {
-                        most = most.max(running(&marker).len());
-                    }
-                }
-            }
-            building.release.notify_one();
-            most
-        };
-        let (confirmed, most) = tokio::join!(confirming, alongside);
-        confirmed.unwrap();
-        most
-    });
-    assert!(
-        most < 2,
-        "{most} programs ran beside a confirmation told one core, on two cores"
-    );
-    assert!(most >= 1, "no program of the build was seen running");
-}
-
-// the owned sandbox's invariant, through the engine: a unit that reads a store path it didn't
-// declare fails, since only its declared inputs' closure is there to read.
-#[test]
-fn a_unit_that_reads_an_undeclared_store_path_fails() {
-    let world = World::new();
-    // valid in the store and on its disk, as a toolchain the unit doesn't declare would be.
-    let dir = world.store.dir();
-    let undeclared = dir
-        .parse(&format!(
-            "{}/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-undeclared",
-            dir.as_str()
-        ))
-        .unwrap();
-    let nar = shikumi_derivation::NarNode::regular(false, b"undeclared\n".to_vec());
-    world.store.insert(
-        undeclared.clone(),
-        BTreeSet::new(),
-        nar.to_nar().unwrap().bytes,
-    );
-    let undeclared = dir.display(&undeclared);
-    assert!(
-        Path::new(&undeclared).exists(),
-        "the undeclared path isn't on disk"
-    );
-    let plan =
-        Arc::new(world.shells(&[("reader", &[], &format!("{{bb}} cat {undeclared} > $out"))]));
-    runtime().block_on(async {
-        let engine = world.engine().await;
-        let error = engine
-            .build(plan, &Arc::new(Trace::start()))
-            .await
-            .expect_err("a unit read a store path it didn't declare");
-        assert!(
-            matches!(&error, EngineError::Unit { unit, .. } if unit == "reader"),
-            "{error}"
-        );
-    });
-}
-
-// cancelling a build drops it, and that has to leave nothing behind: no process of a unit, and no
-// hold keeping paths from collection.
-#[test]
-fn dropping_a_build_leaves_no_process_and_no_hold() {
-    let world = World::new();
-    let marker = format!("shikumi-engine-drop-{}", std::process::id());
-    let plan = Arc::new(world.shells(&[
-        ("quick", &[], "echo quick > $out"),
-        (
-            "slow",
-            &[0],
-            &format!("{}={marker} {{bb}} sleep 1000", shikumi_testing::MARKER),
-        ),
-    ]));
-    runtime().block_on(async {
-        let engine = world.engine().await;
-        let trace = Arc::new(Trace::start());
-        let build = engine.build(plan, &trace);
-        tokio::pin!(build);
-        let started = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                tokio::select! {
-                    ended = &mut build => panic!("the build ended by itself: {:?}", ended.map(|b| b.units)),
-                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
-                }
-                if !running(&marker).is_empty() {
-                    break;
-                }
-            }
-        })
-        .await;
-        assert!(started.is_ok(), "the slow unit never started");
-        assert!(world.store.open_holds() > 0, "the build held nothing while it ran");
+        let build = engine.build(plan.clone(), &trace, shikumi_trace::Chain::start());
+        // y never ends, so the build doesn't either; it's dropped once x has had its answer.
+        let _ = tokio::time::timeout(Duration::from_secs(15), build).await;
     });
     assert_all_gone(&marker);
     assert_eq!(
-        world.store.open_holds(),
-        0,
-        "a dropped build left a hold open"
+        *plan.seen.lock().unwrap(),
+        Some(true),
+        "x kept the only build slot while it worked out its warm state, so y never ran"
     );
 }
 
-const FALLBACK_WORK: &str = "SHIKUMI_ENGINE_FALLBACK_WORK";
-
-/// prints the fallback an engine reports, run by the test below in a process the kernel won't
-/// let create a user namespace.
-#[test]
-#[ignore = "a child process of an_engine_that_cant_sandbox_says_why_and_falls_back"]
-fn engine_and_print() {
-    let Some(work) = std::env::var_os(FALLBACK_WORK) else {
-        return;
-    };
-    let work = PathBuf::from(work);
-    runtime().block_on(async {
-        let database = Database::open(&work.join("state.sqlite")).unwrap();
-        let (engine, fallback) = Engine::new(
-            Arc::new(MemoryStore::default()),
-            database,
-            Config {
-                dir: StoreDir::default(),
-                work_dir: work.join("work"),
-                slots: NonZeroUsize::MIN,
-                choice: Choice::Edit,
-                queued: shikumi_engine::QUEUED,
-                options: shikumi_transport::MemoryStore::OPTIONS,
-                sessions: None,
-            },
-        )
-        .await
-        .unwrap();
-        println!("executor: {:?}", engine.executor());
-        println!(
-            "fallback: {}",
-            fallback.map_or_else(|| "none".to_owned(), |f| f.to_string())
-        );
-    });
+/// a plan whose unit `late` takes its action a while after the rest, so it asks for a build slot
+/// after them.
+struct AsksLate {
+    shells: Shells,
+    late: usize,
 }
 
-// where the owned sandbox can't start, the engine says so, says why and what would
-// let it, and builds every unit as a derivation instead. the kernel refuses a user namespace to a
-// process whose user has no mapping in its own, which is how this makes it unavailable for real.
-#[test]
-fn an_engine_that_cant_sandbox_says_why_and_falls_back() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command
-        .args(["--exact", "engine_and_print", "--ignored", "--nocapture"])
-        .env(FALLBACK_WORK, directory.path());
-    let unshare = || {
-        // SAFETY: unshare takes a plain value and touches no memory.
-        if unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
+impl Plan for AsksLate {
+    fn units(&self) -> &[Unit] {
+        self.shells.units()
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        if unit == self.late {
+            std::thread::sleep(Duration::from_millis(300));
         }
-    };
-    // SAFETY: the hook makes one system call, as a child may between the fork and the exec.
-    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, unshare) };
-    let output = command.output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "{stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(stdout.contains("executor: Derivation"), "{stdout}");
-    let fallback = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("fallback: "))
-        .unwrap_or_else(|| panic!("no fallback line: {stdout}"));
-    assert!(fallback.contains("can't start"), "{fallback}");
-    assert!(fallback.contains("creating its namespaces"), "{fallback}");
-    assert!(
-        fallback.contains("security module"),
-        "the fallback says nothing of what would lift it: {fallback}"
-    );
+        self.shells.action(unit, inputs)
+    }
 }
 
-// the walk makes every unit whose inputs it knows into its action and looks it up, and a unit
-// that starts from those same inputs takes that. making and looking it up again as it started
-// cost a derivation and a database read per unit, which a wide graph paid a thousand times over.
-// c's input isn't known to the walk, so c is made once, when it starts.
+// a free build slot, and the room for a unit's work around its process, go to the unit with the
+// most work still depending on it, not to the one that asked first: with one slot and room for two
+// units, three ready leaves ask at once and the head of a chain three units long asks last, while
+// the first two leaves hold the room, and the head runs before the third leaf, which asked first.
 #[test]
-fn a_unit_the_walk_made_is_not_made_again_when_it_starts() {
+fn a_free_slot_goes_to_the_head_of_the_longest_chain_however_late_it_asks() {
     let world = World::new();
-    let plan = Arc::new(world.shells(&[
-        ("a", &[], "echo a > $out"),
-        ("b", &[], "echo b > $out"),
-        ("c", &[0], "{bb} cat {input} > $out"),
-    ]));
-    runtime().block_on(async {
-        let engine = world.engine().await;
-        let trace = Arc::new(Trace::start());
-        engine.build(plan, &trace).await.unwrap();
-        let lines = lines(trace);
-        for unit in ["a", "b", "c"] {
-            let made = spans(&lines, Step::DrvSynthesis, unit).len();
-            assert_eq!(made, 1, "unit {unit} was made into its action {made} times");
-        }
+    let plan = Arc::new(AsksLate {
+        shells: world.shells(&[
+            ("leaf0", &[], "{bb} sleep 0.5; echo 0 > $out"),
+            ("leaf1", &[], "{bb} sleep 0.5; echo 1 > $out"),
+            ("leaf2", &[], "{bb} sleep 0.5; echo 2 > $out"),
+            ("head", &[], "echo head > $out"),
+            ("chain0", &[3], "{bb} cat {input} > $out"),
+            ("chain1", &[4], "{bb} cat {input} > $out"),
+        ]),
+        late: 3,
     });
+    let order = runtime().block_on(async {
+        let engine = world
+            .engine_with(NonZeroUsize::MIN, shikumi_engine::QUEUED)
+            .await;
+        let trace = Arc::new(Trace::start());
+        engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let lines = lines(trace);
+        let mut started: Vec<(u64, &str)> = ["leaf0", "leaf1", "leaf2", "head"]
+            .into_iter()
+            .map(|unit| {
+                let start = spans(&lines, Step::ProcessStart, unit)
+                    .first()
+                    .unwrap_or_else(|| panic!("{unit} never started a process"))
+                    .start_ns();
+                (start, unit)
+            })
+            .collect();
+        started.sort();
+        started
+            .into_iter()
+            .map(|(_, unit)| unit.to_owned())
+            .collect::<Vec<_>>()
+    });
+    let at = |unit: &str| order.iter().position(|ran| ran == unit).unwrap();
+    assert!(
+        at("head") < at("leaf2"),
+        "a leaf that asked first went ahead of the chain's head: {order:?}"
+    );
 }
 
-// a build's disk doesn't keep every output it has made: once a's output is in the store and no
-// running unit leases it, a's run directory goes while the build still runs. here c never ends, so
-// the build can't be what cleaned it.
+// no run directory goes while its build runs, so no removal is beside a unit's compile: with a
+// and b done and c running, all three run directories are still there. here c never ends, so the
+// build can't have reached the end that sets them aside.
 #[test]
-fn a_run_s_directory_goes_once_its_output_is_added_and_unbound() {
+fn no_run_directory_goes_while_its_build_runs() {
     let world = World::new();
     let marker = format!("shikumi-engine-staging-{}", std::process::id());
     let plan = Arc::new(world.shells(&[
@@ -1009,35 +1054,28 @@ fn a_run_s_directory_goes_once_its_output_is_added_and_unbound() {
         ),
     ]));
     let work = world.work();
-    let runs = |work: &Path| engine_entries(work, STAGING).len();
-    let before = world.store.len();
     runtime().block_on(async {
         let engine = world.engine().await;
         let trace = Arc::new(Trace::start());
-        let build = engine.build(plan, &trace);
+        let build = engine.build(plan, &trace, shikumi_trace::Chain::start());
         tokio::pin!(build);
-        let retired = tokio::time::timeout(Duration::from_secs(30), async {
+        let running = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 tokio::select! {
                     ended = &mut build => panic!("the build ended by itself: {:?}", ended.map(|b| b.units)),
                     () = tokio::time::sleep(Duration::from_millis(20)) => {}
                 }
-                // a's and b's outputs are in the store, c runs, and at most c's directory and
-                // b's, which c may still bind, are left.
-                if world.store.len() >= before + 2
-                    && !running(&marker).is_empty()
-                    && runs(&work) <= 2
-                {
+                if run_dirs(&work).len() >= 3 && !running(&marker).is_empty() {
                     break;
                 }
             }
         })
         .await;
-        assert!(
-            retired.is_ok(),
-            "{} run directories stayed while c ran, a's among them",
-            runs(&work)
-        );
+        assert!(running.is_ok(), "c never ran after a and b");
+        // a and b ended long before this, many times over.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let runs = run_dirs(&work).len();
+        assert_eq!(runs, 3, "{runs} run directories were left while c ran");
     });
     assert_all_gone(&marker);
 }
@@ -1064,7 +1102,11 @@ fn two_units_with_the_same_output_send_it_to_the_store_once() {
     runtime().block_on(async {
         let engine = world.engine().await;
         let built = engine
-            .build(plan, &Arc::new(Trace::start()))
+            .build(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await
             .expect("a build whose units share an output failed");
         let [a, b, c] = &built.units[..] else {
@@ -1072,7 +1114,7 @@ fn two_units_with_the_same_output_send_it_to_the_store_once() {
         };
         assert_eq!(a.output, b.output, "the two outputs have one address");
         let nar = |contents: &[u8]| {
-            shikumi_derivation::NarNode::regular(false, contents.to_vec())
+            shikumi_derivation::NarNode::directory_of([("out", contents.to_vec())])
                 .to_nar()
                 .unwrap()
                 .bytes
@@ -1136,7 +1178,10 @@ fn a_fused_pair_runs_one_process_and_releases_its_metadata_early() {
     let (built, lines) = runtime().block_on(async {
         let engine = world.engine().await;
         let trace = Arc::new(Trace::start());
-        let built = engine.build(plan.clone(), &trace).await.unwrap();
+        let built = engine
+            .build(plan.clone(), &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
         drop(engine);
         (built, lines(trace))
     });
@@ -1176,7 +1221,11 @@ fn a_fused_pair_runs_one_process_and_releases_its_metadata_early() {
         alone
             .engine()
             .await
-            .build(unpaired, &Arc::new(Trace::start()))
+            .build(
+                unpaired,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await
             .unwrap()
     });
@@ -1184,6 +1233,87 @@ fn a_fused_pair_runs_one_process_and_releases_its_metadata_early() {
         built.units[0].output, ran_alone.units[0].output,
         "the released metadata isn't what the metadata unit's own program gives"
     );
+}
+
+// a pair's line is the run's: the release it carries is when the slot read it, which is before
+// the slot saw the program end. here the runtime's one thread is held while the program says its
+// line and exits: the program waits for a signal the test sends only once it holds the thread, and
+// the hold lasts until the program is gone, so the line, the end of its output and its exit are
+// all there when the engine looks. timing the release by when the engine got to it put it after
+// the compile it names, and the build's trace no longer read.
+#[test]
+fn a_line_read_with_its_programs_exit_falls_inside_its_compile() {
+    let world = World::new();
+    let token = format!("shikumi-line-at-exit-{}", std::process::id());
+    let plan = Arc::new(
+        world
+            .shells(&[
+                (
+                    "meta",
+                    &[],
+                    "{bb} mkdir $out; echo interface > $out/lib.rmeta",
+                ),
+                (
+                    "code",
+                    &[],
+                    &format!(
+                        ": {token}; trap 'go=1' USR1; \
+                         while [ -z \"$go\" ]; do {{bb}} usleep 10000; done; \
+                         {{bb}} mkdir $out; echo interface > $out/lib.rmeta; \
+                         echo code > $out/lib.rlib; echo '{RELEASED}'"
+                    ),
+                ),
+                ("reader", &[0], "{bb} cat {input}/lib.rmeta > $out"),
+            ])
+            .paired(0, 1),
+    );
+    let lines = runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let holding = tokio::spawn(async move {
+            let pid = loop {
+                if let Some(pid) = program(&token) {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            // from here the runtime's thread is this task's until the program has gone.
+            // SAFETY: kill takes plain values; the pid is the program this test started.
+            unsafe { libc::kill(pid, libc::SIGUSR1) };
+            let gone =
+                shikumi_testing::within(Duration::from_secs(30), || program(&token).is_none());
+            assert!(gone, "the program never said its line and exited");
+        });
+        let built = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        holding.await.unwrap();
+        assert!(matches!(
+            built.units[0].outcome,
+            Outcome::Ran {
+                run: Run::OwnedSandbox { fused: true, .. },
+                ..
+            }
+        ));
+        drop(engine);
+        lines(trace)
+    });
+    compile_window(&lines, "code");
+}
+
+/// the process whose command line holds `token`, if one is running.
+fn program(token: &str) -> Option<libc::pid_t> {
+    std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .find_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            let line = std::fs::read(entry.path().join("cmdline")).ok()?;
+            line.windows(token.len())
+                .any(|window| window == token.as_bytes())
+                .then_some(pid)
+        })
 }
 
 // the pair's process takes one slot, its codegen unit's, from the moment the pair starts until
@@ -1198,10 +1328,13 @@ fn a_fused_pair_holds_one_slot_from_its_start_to_its_process_s_exit() {
             .engine_with(NonZeroUsize::new(1).unwrap(), shikumi_engine::QUEUED)
             .await;
         let trace = Arc::new(Trace::start());
-        let built = tokio::time::timeout(Duration::from_secs(60), engine.build(plan, &trace))
-            .await
-            .expect("a fused pair with one slot never finished: it waited for a second slot")
-            .unwrap();
+        let built = tokio::time::timeout(
+            Duration::from_secs(60),
+            engine.build(plan, &trace, shikumi_trace::Chain::start()),
+        )
+        .await
+        .expect("a fused pair with one slot never finished: it waited for a second slot")
+        .unwrap();
         assert!(matches!(
             built.units[0].outcome,
             Outcome::Ran {
@@ -1231,13 +1364,14 @@ fn dropping_a_build_after_its_metadata_is_released_stops_the_fused_process() {
         &world,
         &format!("{}={marker} {{bb}} sleep 1000", shikumi_testing::MARKER),
     ));
+    let work = world.work();
     runtime().block_on(async {
         let engine = world
             .engine_with(NonZeroUsize::new(1).unwrap(), shikumi_engine::QUEUED)
             .await;
         {
             let trace = Arc::new(Trace::start());
-            let build = engine.build(plan, &trace);
+            let build = engine.build(plan, &trace, shikumi_trace::Chain::start());
             tokio::pin!(build);
             let released = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
@@ -1245,8 +1379,9 @@ fn dropping_a_build_after_its_metadata_is_released_stops_the_fused_process() {
                         ended = &mut build => panic!("the build ended by itself: {:?}", ended.map(|b| b.units)),
                         () = tokio::time::sleep(Duration::from_millis(20)) => {}
                     }
-                    // the metadata unit's output reaches the store only once it's done.
-                    if world.store.len() > 1 && !running(&marker).is_empty() {
+                    // the metadata unit's output is copied into a run directory of its own once the
+                    // process says it's written.
+                    if run_dirs(&work).len() > 1 && !running(&marker).is_empty() {
                         break;
                     }
                 }
@@ -1259,7 +1394,7 @@ fn dropping_a_build_after_its_metadata_is_released_stops_the_fused_process() {
         let again = Arc::new(world.shells(&[("after", &[], "echo after > $out")]));
         tokio::time::timeout(
             Duration::from_secs(60),
-            engine.build(again, &Arc::new(Trace::start())),
+            engine.build(again, &Arc::new(Trace::start()), shikumi_trace::Chain::start()),
         )
         .await
         .expect("the dropped build's fused process kept its slot")
@@ -1279,7 +1414,11 @@ fn an_entry_whose_built_output_was_collected_gives_way_to_the_next_run() {
     runtime().block_on(async {
         let engine = world.engine().await;
         let first = engine
-            .build(plan.clone(), &Arc::new(Trace::start()))
+            .build(
+                plan.clone(),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await
             .unwrap();
         let lost = first.units[0].output.clone();
@@ -1301,7 +1440,11 @@ fn an_entry_whose_built_output_was_collected_gives_way_to_the_next_run() {
             .unwrap();
         world.store.remove(&lost);
         let second = engine
-            .build(plan.clone(), &Arc::new(Trace::start()))
+            .build(
+                plan.clone(),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await
             .unwrap();
         let now = second.units[0].output.clone();
@@ -1328,9 +1471,32 @@ fn an_entry_whose_built_output_was_collected_gives_way_to_the_next_run() {
     });
 }
 
+/// the descriptors this process holds of a filesystem no mount in its own namespace shows: a
+/// slot's view is a tmpfs mounted only in the slot's namespace, which Shikumi holds through a
+/// descriptor of a detached copy of it, and only such a descriptor is one.
+fn views_held() -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let mounted: std::collections::HashSet<u64> = std::fs::read_to_string("/proc/self/mountinfo")
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let (major, minor) = line.split(' ').nth(2)?.split_once(':')?;
+            Some(libc::makedev(major.parse().ok()?, minor.parse().ok()?))
+        })
+        .collect();
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|fd| {
+            std::fs::metadata(fd).is_ok_and(|held| held.is_dir() && !mounted.contains(&held.dev()))
+        })
+        .collect()
+}
+
 // a slot's view goes with its build whatever the last program to run in it left there, a directory
-// it made unwritable included: an engine that runs for weeks would otherwise keep a view per slot
-// for every build.
+// it made unwritable included: it's memory, and an engine that runs for weeks would otherwise keep
+// a view per slot for every build.
 #[test]
 fn a_slot_s_view_goes_with_its_build_whatever_its_program_left() {
     let world = World::new();
@@ -1341,20 +1507,194 @@ fn a_slot_s_view_goes_with_its_build_whatever_its_program_left() {
          && {bb} chmod 500 {store}/left/inside && echo out > $out",
     )]));
     let runtime = runtime();
+    let held_before = views_held();
     runtime.block_on(async {
         let engine = world.engine().await;
-        engine.build(plan, &Arc::new(Trace::start())).await.unwrap();
+        engine
+            .build(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .unwrap();
     });
-    let work = world.work();
-    let views = || engine_entries(&work, SLOTS);
-    // the views go off the runtime's workers, so the runtime stays up while they do.
-    let gone = shikumi_testing::within(Duration::from_secs(5), || views().is_empty());
-    assert!(gone, "a slot's view outlived its build: {:?}", views());
+    // the slots go off the runtime's workers, so the runtime stays up while they do.
+    let gone = shikumi_testing::within(Duration::from_secs(5), || views_held() == held_before);
+    assert!(gone, "a slot's view outlived its build: {:?}", views_held());
     drop(runtime);
 }
 
-// a build killed outright leaves its engine's directory behind: its run directories, its slots'
-// views and its jobserver. the next engine on the work directory removes those of every engine
+// the owned sandbox makes a program's output as a directory, so an action that writes a file is
+// built as its own derivation, once what it reads is in the store, and the build says which unit
+// went that way and why; the units around it still run in the sandbox.
+#[test]
+fn an_action_that_writes_a_file_is_built_as_a_derivation_and_says_so() {
+    let world = World::new();
+    let plan = Arc::new(
+        world
+            .shells(&[
+                ("a", &[], "echo a > $out"),
+                ("file", &[0], "{bb} cat {input} > $out; echo file >> $out"),
+                ("c", &[1], "{bb} cat {input} > $out; echo c >> $out"),
+            ])
+            .writing_a_file(1),
+    );
+    runtime().block_on(async {
+        let built = world
+            .engine()
+            .await
+            .build(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .expect("a build with a file output failed");
+        let ran = |unit: usize| match &built.units[unit].outcome {
+            Outcome::Ran { run, .. } => *run,
+            other => panic!("unit {unit} didn't run: {other:?}"),
+        };
+        assert!(matches!(ran(0), Run::OwnedSandbox { .. }));
+        assert_eq!(ran(1), Run::Derivation);
+        assert!(matches!(ran(2), Run::OwnedSandbox { .. }));
+        let said: Vec<&String> = built
+            .warnings
+            .iter()
+            .filter(|w| w.starts_with("file:"))
+            .collect();
+        assert_eq!(said.len(), 1, "{:?}", built.warnings);
+        assert!(said[0].contains("writes a file"), "{}", said[0]);
+        // the derivation's output, whatever the store built it as, is what the next unit read.
+        let dir = world.store.dir();
+        let file = std::fs::read_to_string(dir.display(&built.units[1].output)).unwrap();
+        let read = std::fs::read_to_string(dir.display(&built.units[2].output) + "/out").unwrap();
+        assert_eq!(read, format!("{file}c\n"));
+    });
+}
+
+/// what [`unmountable_view`] does when the test below runs it in a process of its own.
+const UNMOUNTABLE: &str = "SHIKUMI_ENGINE_UNMOUNTABLE_VIEW";
+
+// a view that can't mount makes the owned sandbox unavailable, as any step of its setup does: the
+// engine says, once, that every unit is built as its own derivation and is slower for it, naming
+// the view's mount and its error, and the build goes on that way. a seccomp filter refuses the
+// view's mount, which its flags alone pick out, in a process of its own.
+#[test]
+fn a_view_that_can_t_mount_turns_the_owned_sandbox_off_and_says_why() {
+    let output = shikumi_testing::rerun("unmountable_view")
+        .env(UNMOUNTABLE, "1")
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && printed.contains("built as derivations"),
+        "{printed}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// an engine made once the view's mount is refused, and a build on it: prints the fallback's
+/// notice and how the build went. it filters this process's system calls for good, so it runs
+/// only in a process of its own.
+#[test]
+#[ignore = "run by a_view_that_can_t_mount_turns_the_owned_sandbox_off_and_says_why alone"]
+fn unmountable_view() {
+    if std::env::var_os(UNMOUNTABLE).is_none() {
+        return;
+    }
+    refuse_view_mounts();
+    let world = World::new();
+    runtime().block_on(async {
+        let (engine, fallback) = Engine::new(
+            world.store.shared(),
+            world.database.clone(),
+            Config {
+                dir: world.store.dir().clone(),
+                work_dir: world.work(),
+                slots: NonZeroUsize::new(2).unwrap(),
+                choice: Choice::Edit,
+                queued: shikumi_engine::QUEUED,
+                sessions: None,
+            },
+        )
+        .await
+        .unwrap();
+        let notice = fallback
+            .expect("the owned sandbox started with its view refused")
+            .to_string();
+        assert!(
+            notice.contains("slower") && notice.contains("mounting its view in memory failed"),
+            "{notice}"
+        );
+        assert!(notice.contains(&std::io::Error::from_raw_os_error(libc::EPERM).to_string()));
+        assert_eq!(engine.executor(), Executor::Derivation);
+        let plan = Arc::new(world.shells(&[("unit", &[], "echo built > $out")]));
+        let built = engine
+            .build(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .expect("the build failed with the owned sandbox off");
+        assert_eq!(built.units.len(), 1);
+        println!("built as derivations: {notice}");
+    });
+}
+
+/// makes every `mount` this process makes with the view's flags fail with EPERM, through a
+/// seccomp filter on the call's number and the low half of its fourth argument, the flags (`struct
+/// seccomp_data` in Linux 5.12 include/uapi/linux/seccomp.h).
+fn refuse_view_mounts() {
+    let load = |at: u32| libc::sock_filter {
+        code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+        jt: 0,
+        jf: 0,
+        k: at,
+    };
+    let unless = |value: u32, skip: u8| libc::sock_filter {
+        code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+        jt: 0,
+        jf: skip,
+        k: value,
+    };
+    let give = |value: u32| libc::sock_filter {
+        code: (libc::BPF_RET | libc::BPF_K) as u16,
+        jt: 0,
+        jf: 0,
+        k: value,
+    };
+    let flags = (libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME) as u32;
+    let mut filter = [
+        load(0),
+        unless(libc::SYS_mount as u32, 3),
+        load(16 + 3 * 8),
+        unless(flags, 1),
+        give(libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        give(libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: prctl with these options takes plain values.
+    let set_no_new_privs = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    assert_eq!(set_no_new_privs, 0);
+    // SAFETY: the program points at the live filter, of the length it gives.
+    let set = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_SET_MODE_FILTER,
+            libc::SECCOMP_FILTER_FLAG_TSYNC,
+            &program as *const libc::sock_fprog,
+        )
+    };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
+// a build killed outright leaves its engine's directory behind: its run directories and its
+// jobserver. the next engine on the work directory removes those of every engine
 // that has ended, the read-only directories a program made among them included, one whose pid
 // the kernel has since given this engine among them, and leaves a running engine's alone, whose
 // lock it can't take, and one whose lock something else removed.
@@ -1370,7 +1710,12 @@ fn an_ended_engine_s_leftovers_go_with_the_next_engine() {
         engines.join("2-lock-gone"),
         engines.join("3-live"),
     );
-    let made = |engine: &Path| [engine.join(STAGING).join("0"), engine.join(SLOTS).join("1")];
+    let made = |engine: &Path| {
+        [
+            engine.join(STAGING).join("0"),
+            engine.join(STAGING).join("1"),
+        ]
+    };
     for engine in [&ended, &unlocked, &live] {
         for dir in made(engine) {
             std::fs::create_dir_all(dir.join("made/below")).unwrap();
@@ -1388,7 +1733,11 @@ fn an_ended_engine_s_leftovers_go_with_the_next_engine() {
         world
             .engine()
             .await
-            .build(plan, &Arc::new(Trace::start()))
+            .build(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await
             .expect("an ended engine's leftovers failed the build");
     });
@@ -1426,7 +1775,11 @@ fn an_output_its_program_locked_is_taken_and_read() {
     runtime().block_on(async {
         let engine = world.engine().await;
         engine
-            .build(plan, &Arc::new(Trace::start()))
+            .build(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await
             .expect("an output its program locked failed the build");
     });
@@ -1463,7 +1816,11 @@ fn a_released_link_doesnt_copy_a_host_file() {
         world
             .engine()
             .await
-            .build(plan, &Arc::new(Trace::start()))
+            .build(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await
     });
     let error = built.expect_err("a release through a link was handed over");
@@ -1497,7 +1854,11 @@ fn an_output_that_s_a_link_shows_its_readers_no_host_file() {
         let built = world
             .engine()
             .await
-            .build(plan, &Arc::new(Trace::start()))
+            .build(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await
             .expect("a build whose output is a link failed");
         let info = world
@@ -1510,7 +1871,7 @@ fn an_output_that_s_a_link_shows_its_readers_no_host_file() {
             .unwrap();
         bytes
     });
-    let unread = shikumi_derivation::NarNode::regular(false, b"unread\n".to_vec())
+    let unread = shikumi_derivation::NarNode::directory_of([("out", b"unread\n".to_vec())])
         .to_nar()
         .unwrap()
         .bytes;
@@ -1522,8 +1883,9 @@ fn an_output_that_s_a_link_shows_its_readers_no_host_file() {
     );
 }
 
-// an engine that ends cleanly leaves nothing of its own in the work directory, its lock included:
-// an engine runs once per command, and the work directory outlives thousands of them.
+// an engine that ends cleanly leaves nothing of its own in the work directory, its lock included,
+// beside what its build set aside for a remover: an engine runs once per command, and the work
+// directory outlives thousands of them.
 #[test]
 fn an_engine_that_ends_cleanly_leaves_nothing_behind() {
     let world = World::new();
@@ -1531,7 +1893,14 @@ fn an_engine_that_ends_cleanly_leaves_nothing_behind() {
     let runtime = runtime();
     runtime.block_on(async {
         let engine = world.engine().await;
-        engine.build(plan, &Arc::new(Trace::start())).await.unwrap();
+        engine
+            .build(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .unwrap();
     });
     let work = world.work();
     let left = || -> Vec<PathBuf> {
@@ -1540,7 +1909,10 @@ fn an_engine_that_ends_cleanly_leaves_nothing_behind() {
         while let Some(dir) = walking.pop() {
             for entry in std::fs::read_dir(&dir).unwrap().flatten() {
                 let path = entry.path();
-                if path == work.join("root") || path == work.join("warm") {
+                if path == work.join("root")
+                    || path == work.join("warm")
+                    || path == work.join(shikumi_engine::layout::SET_ASIDE_LOCK)
+                {
                     continue;
                 }
                 if entry.file_type().unwrap().is_dir() {
@@ -1552,7 +1924,10 @@ fn an_engine_that_ends_cleanly_leaves_nothing_behind() {
         }
         left
     };
-    // what goes with the engine goes off the runtime's workers.
+    // the build set its run directories aside for a remover; the rest goes with the engine, off
+    // the runtime's workers.
+    assert!(shikumi_engine::has_set_aside(&work));
+    shikumi_engine::remove_set_aside(&work).unwrap();
     let gone = shikumi_testing::within(Duration::from_secs(5), || left().is_empty());
     assert!(gone, "an engine that ended cleanly left {:?}", left());
     drop(runtime);
@@ -1572,8 +1947,1337 @@ fn two_engines_with_one_pid_build_side_by_side() {
     runtime().block_on(async {
         let (one, two) = tokio::join!(world.engine(), world.engine());
         let (first, second) = (Arc::new(Trace::start()), Arc::new(Trace::start()));
-        let (one, two) = tokio::join!(one.build(plan(), &first), two.build(plan(), &second));
+        let (one, two) = tokio::join!(
+            one.build(plan(), &first, shikumi_trace::Chain::start()),
+            two.build(plan(), &second, shikumi_trace::Chain::start())
+        );
         one.expect("the first engine's build failed beside the second's");
         two.expect("the second engine's build failed beside the first's");
+    });
+}
+
+// a unit that reads a node is shown, at its named path, each input the node names, though its
+// action names only the node: the node stands for them. the node is written, not run, and it
+// reaches the store after what it names: a daemon refuses a path whose references it doesn't
+// hold, as this store does, so every output landing shows the order held.
+#[test]
+fn a_node_shows_what_it_names_and_reaches_the_store_after_it() {
+    let world = World::new();
+    let plan = Arc::new(
+        world
+            .shells(&[
+                ("lib", &[], "echo lib > $out"),
+                ("lib-node", &[0], ""),
+                ("reader", &[1], "{bb} cat {store}/.shikumi-lib/out > $out"),
+            ])
+            .node(1),
+    );
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(plan.clone(), &trace, shikumi_trace::Chain::start())
+            .await;
+        let built = built.expect("the node is added once what it names is");
+        assert_eq!(built.units[1].outcome, Outcome::Written);
+        let read =
+            std::fs::read_to_string(world.store.dir().display(&built.units[2].output) + "/out");
+        assert_eq!(
+            read.unwrap(),
+            "lib\n",
+            "the reader didn't see the library the node names"
+        );
+        for produced in &built.units {
+            assert!(
+                world.store.holds(&produced.output),
+                "{:?} isn't in the store",
+                produced
+            );
+        }
+        assert!(
+            world
+                .store
+                .shared()
+                .referrers(&built.units[0].output)
+                .contains(&built.units[1].output),
+            "the node doesn't refer to what it names"
+        );
+    });
+}
+
+// a node may name another node, and a unit reading the first is shown what both name, two
+// levels down, though its action names only the first.
+#[test]
+fn a_node_naming_a_node_shows_what_both_name() {
+    let world = World::new();
+    let plan = Arc::new(
+        world
+            .shells(&[
+                ("deep", &[], "echo deep > $out"),
+                ("deep-node", &[0], ""),
+                ("mid", &[], "echo mid > $out"),
+                ("mid-node", &[2, 1], ""),
+                (
+                    "reader",
+                    &[3],
+                    "{bb} cat {store}/.shikumi-mid/out {store}/.shikumi-deep/out > $out",
+                ),
+            ])
+            .node(1)
+            .node(3),
+    );
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .expect("a reader through two nodes builds");
+        let read =
+            std::fs::read_to_string(world.store.dir().display(&built.units[4].output) + "/out");
+        assert_eq!(read.unwrap(), "mid\ndeep\n");
+        lines(trace);
+    });
+}
+
+// a node that names a path as a node the build has no node at is refused before anything reads
+// it, naming the path, rather than leaving the reader without what that node would have named.
+#[test]
+fn a_node_naming_what_isn_t_a_node_is_refused() {
+    let world = World::new();
+    let plan = Arc::new(
+        world
+            .shells(&[
+                ("lib", &[], "echo lib > $out"),
+                ("lib-node", &[0], ""),
+                ("reader", &[1], "echo read > $out"),
+            ])
+            .node(1)
+            .planted(1, Plant::NotANode),
+    );
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let refused = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .expect_err("a node naming a library as a node built");
+        assert!(
+            matches!(&refused, EngineError::Plan(message) if message.contains("-lib ")),
+            "{refused}"
+        );
+    });
+}
+
+// a node whose file names a path the node doesn't refer to is refused before it's addressed:
+// that path would be outside the node's closure, so a reader could find it collected.
+#[test]
+fn a_node_whose_file_names_what_it_doesn_t_refer_to_is_refused() {
+    let world = World::new();
+    let plan = Arc::new(
+        world
+            .shells(&[
+                ("lib", &[], "echo lib > $out"),
+                ("lib-node", &[0], ""),
+                ("reader", &[1], "echo read > $out"),
+            ])
+            .node(1)
+            .planted(1, Plant::Unreferenced),
+    );
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let refused = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .expect_err("a node naming what it doesn't refer to built");
+        assert!(
+            matches!(&refused, EngineError::Plan(message) if message.contains("doesn't refer to")),
+            "{refused}"
+        );
+    });
+}
+
+// a node's named input is shown at a path of its name's, so a name that isn't a store name,
+// such as a path, an empty or an overlong one, is refused as the plan's fault when the node is
+// written, by the rule an action's named input takes, never reaching the sandbox as something
+// to bind.
+#[test]
+fn a_node_naming_an_input_by_what_isn_t_a_store_name_is_refused() {
+    let long: &'static str = Box::leak("n".repeat(300).into_boxed_str());
+    for bad in ["", "a/b", "../../x", "a\nb", "a b", long] {
+        let world = World::new();
+        let plan = Arc::new(
+            world
+                .shells(&[
+                    ("lib", &[], "echo lib > $out"),
+                    ("lib-node", &[0], ""),
+                    ("reader", &[1], "echo read > $out"),
+                ])
+                .node(1)
+                .planted(1, Plant::Named(bad)),
+        );
+        runtime().block_on(async {
+            let engine = world.engine().await;
+            let trace = Arc::new(Trace::start());
+            let refused = engine
+                .build(plan, &trace, shikumi_trace::Chain::start())
+                .await
+                .expect_err("a node naming an input by a bad name built");
+            // the refusal says why the name isn't one, in the store name's own words.
+            let why = shikumi_derivation::StoreName::new(bad)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                matches!(&refused, EngineError::Plan(message)
+                    if message.contains("store name") && message.contains(&why)),
+                "{bad:?} was refused as {refused}, without {why:?}"
+            );
+        });
+    }
+}
+
+// a source kept on disk as a tree is shown to the units that read it from there, and the build
+// sends none of it while nothing it keeps refers to it: an edit to it costs no add.
+#[test]
+fn a_source_kept_on_disk_is_read_from_its_tree_and_not_added() {
+    let world = World::new();
+    let tree = tempfile::tempdir().unwrap();
+    let plan = Arc::new(
+        world
+            .shells(&[("reader", &[], "{bb} cat {source}/src/lib.rs > $out")])
+            .sourced(tree.path(), &[("src/lib.rs", "fn f() {}\n")]),
+    );
+    let source = plan.source().unwrap().clone();
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .expect("a unit reads its source from the tree");
+        let read =
+            std::fs::read_to_string(world.store.dir().display(&built.units[0].output) + "/out");
+        assert_eq!(read.unwrap(), "fn f() {}\n");
+        assert_eq!(built.source_bytes, 0, "the build sent the source");
+        assert!(!world.store.holds(&source), "the store has the source");
+        lines(trace);
+    });
+}
+
+// a tree is shown read-only: a unit writing under its source's path fails, and the tree keeps
+// the bytes its address says, so the next unit shown it reads what the source holds.
+#[test]
+fn a_unit_writing_into_its_source_fails_and_leaves_the_tree_as_it_was() {
+    let world = World::new();
+    let tree = tempfile::tempdir().unwrap();
+    let plan = Arc::new(
+        world
+            .shells(&[(
+                "writer",
+                &[],
+                "echo changed > {source}/src/lib.rs && echo wrote > $out",
+            )])
+            .sourced(tree.path(), &[("src/lib.rs", "fn f() {}\n")]),
+    );
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let refused = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .expect_err("a unit wrote into its source");
+        assert!(matches!(refused, EngineError::Unit { .. }), "{refused}");
+    });
+    let kept = std::fs::read_to_string(tree.path().join("src/lib.rs")).unwrap();
+    assert_eq!(kept, "fn f() {}\n", "the tree was written");
+}
+
+// outputs of two units that both refer to a source kept on disk bring it to the store once,
+// whichever batches they reach the adder in.
+#[test]
+fn outputs_of_two_units_naming_one_kept_source_add_it_once() {
+    let world = World::new();
+    let tree = tempfile::tempdir().unwrap();
+    let plan = Arc::new(
+        world
+            .shells(&[
+                ("first", &[], "echo {source} > $out"),
+                ("second", &[0], "echo {source} {input} > $out"),
+                ("third", &[], "echo {source} third > $out"),
+            ])
+            .sourced(tree.path(), &[("src/lib.rs", "fn f() {}\n")]),
+    );
+    let (source, size) = match &plan.inputs[0] {
+        Input::Added {
+            address, nar_size, ..
+        } => (address.path().clone(), *nar_size),
+        Input::Fetched(_) => unreachable!("the plan only adds"),
+    };
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .expect("outputs naming their source are kept");
+        assert!(world.store.holds(&source), "the source wasn't added");
+        assert_eq!(
+            built.source_bytes, size,
+            "the source was sent more than once"
+        );
+        lines(trace);
+    });
+}
+
+// confirming an output whose action reads a source the edit build never added is refused before
+// anything is built, naming the source, rather than left to the daemon's refusal of the
+// derivation, which doesn't say why.
+#[test]
+fn confirming_what_reads_an_unadded_source_names_the_source() {
+    let world = World::new();
+    let tree = tempfile::tempdir().unwrap();
+    let plan = world
+        .shells(&[("reader", &[], "{bb} cat {source}/src/lib.rs > $out")])
+        .sourced(tree.path(), &[("src/lib.rs", "fn f() {}\n")]);
+    let source = plan.source().unwrap().clone();
+    let action = plan.action(0, &[]).unwrap();
+    let plan = Arc::new(plan);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let asserted = built.units[0].output.clone();
+        let refused = engine
+            .confirm(&asserted, &action, &trace, shikumi_trace::Chain::start())
+            .await
+            .expect_err("a confirmation built a derivation whose source the store lacks");
+        match &refused {
+            EngineError::Unadded { missing, .. } => {
+                assert_eq!(missing, std::slice::from_ref(&source));
+            }
+            other => panic!("refused as {other}, not by naming the source"),
+        }
+        assert!(
+            refused.to_string().contains(&source.to_string()),
+            "{refused}"
+        );
+        assert!(!world.store.holds(&source), "the refusal added the source");
+    });
+}
+
+// an output that refers to a source kept on disk reaches the store only after the source, which
+// the build adds then, once, and counts as source bytes it sent.
+#[test]
+fn an_output_naming_a_source_kept_on_disk_brings_the_source_first() {
+    let world = World::new();
+    let tree = tempfile::tempdir().unwrap();
+    let plan = Arc::new(
+        world
+            .shells(&[
+                ("keeper", &[], "echo {source} > $out"),
+                ("other", &[0], "echo {input} > $out"),
+            ])
+            .sourced(tree.path(), &[("src/lib.rs", "fn f() {}\n")]),
+    );
+    let source = plan.source().unwrap().clone();
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .expect("an output naming its source is kept");
+        assert!(world.store.holds(&source), "the source wasn't added");
+        assert!(
+            world
+                .store
+                .shared()
+                .referrers(&source)
+                .contains(&built.units[0].output),
+            "the output doesn't refer to its source"
+        );
+        assert!(built.source_bytes > 0, "the source's bytes weren't counted");
+        lines(trace);
+    });
+}
+
+/// where a rooted build in `world` roots, with a pending directory of the world's own to hand
+/// what it hasn't added to.
+fn handing_rooting(world: &World) -> shikumi_engine::Rooting {
+    shikumi_engine::Rooting {
+        generations: shikumi_outputs::Generations::for_worktree(
+            &world.directory.path().join("worktree"),
+            NonZeroUsize::new(2).unwrap(),
+        ),
+        cached: false,
+        late: Some(shikumi_engine::Late {
+            pending: pending_dir(world),
+        }),
+        interrupt: None,
+    }
+}
+
+fn pending_dir(world: &World) -> PathBuf {
+    world.directory.path().join("pending")
+}
+
+/// a library and a binary reading it, which refers to it and to busybox, a path nothing roots.
+fn handed_plan(world: &World) -> Shells {
+    world.shells(&[
+        ("lib", &[], "{bb} mkdir $out; echo lib > $out/lib"),
+        (
+            "bin",
+            &[0],
+            "{bb} mkdir $out; {bb} cat {input}/lib > $out/bin; echo {bb} {input} > $out/uses",
+        ),
+    ])
+}
+
+/// a rooted build of `plan`, which adds nothing while its units run and so hands every output to
+/// the worktree's owner, and returns.
+async fn handed_over(
+    engine: &Engine<MemoryStore>,
+    plan: Arc<Shells>,
+    rooting: &shikumi_engine::Rooting,
+) -> shikumi_engine::Built<shikumi_transport::MemoryHold> {
+    let built = engine
+        .build_rooted(
+            plan,
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+            rooting,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        built.pending.len(),
+        2,
+        "the build didn't hand its outputs over, so the test can't fail"
+    );
+    built
+}
+
+/// which of `paths` the world's store has.
+async fn valid(world: &World, paths: &[StorePath]) -> BTreeSet<StorePath> {
+    world.store.query_valid(paths).await.unwrap()
+}
+
+/// the worktree's owner, holding what its pending paths need.
+async fn owner(
+    world: &World,
+    rooting: &shikumi_engine::Rooting,
+) -> shikumi_engine::Owner<MemoryStore> {
+    shikumi_engine::Owner::hold(
+        world.store.shared(),
+        world.database.clone(),
+        world.store.dir().clone(),
+        rooting.generations.dir(),
+        pending_dir(world),
+    )
+    .await
+    .unwrap()
+}
+
+/// the paths pending for the worktree `rooting` roots in.
+async fn rows(world: &World, rooting: &shikumi_engine::Rooting) -> Vec<StorePath> {
+    let roots = rooting.generations.dir().to_owned();
+    world
+        .database
+        .read_blocking(move |read| read.pending(&roots))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.path)
+        .collect()
+}
+
+/// every file under the world's pending directory but the builds' own locks.
+fn staged_copies(world: &World) -> Vec<PathBuf> {
+    let Ok(dirs) = std::fs::read_dir(pending_dir(world)) else {
+        return Vec::new();
+    };
+    dirs.flat_map(|dir| std::fs::read_dir(dir.unwrap().path()).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name() != Some(".live".as_ref()))
+        .collect()
+}
+
+/// the lock an adder of the pending path `path` holds, taken here.
+fn adding_lock(rooting: &shikumi_engine::Rooting, path: &StorePath) -> std::fs::File {
+    let adding = rooting.generations.dir().join("adding");
+    std::fs::create_dir_all(&adding).unwrap();
+    let lock = std::fs::File::create(adding.join(path.base_name())).unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+/// why each of what an owner or a build discarded was, by path.
+fn discards(
+    discarded: &[shikumi_engine::Discard],
+) -> std::collections::BTreeMap<StorePath, shikumi_engine::Discarded> {
+    discarded
+        .iter()
+        .map(|discard| (discard.path.clone(), discard.why.clone()))
+        .collect()
+}
+
+// a build killed between returning and its owner's adds, so no owner ever runs, leaves nothing
+// asserted: its pending outputs aren't in the store and no generation names them. the next build
+// in the worktree adds them before it reads anything, reuses them and leaves no staged copy.
+#[test]
+fn a_build_killed_before_its_adds_land_leaves_nothing_asserted_and_the_next_recovers() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let built = handed_over(&engine, plan.clone(), &rooting).await;
+        let pending: Vec<StorePath> = built.pending.keys().cloned().collect();
+        let written = built
+            .generation
+            .clone()
+            .expect("a handing build roots what's in the store");
+        drop(built);
+        drop(engine);
+        assert!(valid(&world, &pending).await.is_empty());
+        assert_eq!(rooting.generations.list().unwrap(), vec![written]);
+        let engine = world.engine().await;
+        let next = engine
+            .build_rooted(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting,
+            )
+            .await
+            .unwrap();
+        assert!(
+            next.units
+                .iter()
+                .all(|unit| unit.outcome == Outcome::Reused),
+            "the next build ran what the killed one had handed over"
+        );
+        assert_eq!(valid(&world, &pending).await.len(), 2);
+        assert_eq!(rooting.generations.list().unwrap().len(), 2);
+        assert!(!rooting.generations.has_pending());
+        assert_eq!(staged_copies(&world), Vec::<PathBuf>::new());
+    });
+}
+
+// a build needing what an earlier one handed over waits while another adder has it, here only
+// holding its lock, says so in its trace, and reuses the output once it's in rather than running
+// again.
+#[test]
+fn a_build_needing_a_pending_output_waits_for_it() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let built = handed_over(&engine, plan.clone(), &rooting).await;
+        let lib = built.units[0].output.clone();
+        drop(built);
+        let lock = adding_lock(&rooting, &lib);
+        let trace = Arc::new(Trace::start());
+        let building = engine.build_rooted(plan, &trace, shikumi_trace::Chain::start(), &rooting);
+        let adding = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(lock);
+        };
+        let (next, ()) = tokio::join!(building, adding);
+        let next = next.unwrap();
+        assert!(
+            next.units
+                .iter()
+                .all(|unit| unit.outcome == Outcome::Reused),
+            "the build ran what it should have waited for"
+        );
+        drop(next);
+        let waited = lines(trace).iter().any(|line| match line {
+            Line::Span(span) => span.released().iter().any(|released| {
+                matches!(
+                    released,
+                    shikumi_trace::Release::Queued {
+                        resource: shikumi_trace::Resource::Ingest,
+                        ..
+                    }
+                )
+            }),
+            _ => false,
+        });
+        assert!(waited, "the build's trace doesn't say it waited");
+    });
+}
+
+// a build that reads none of what an earlier one handed over doesn't wait for it, however long
+// its adds take.
+#[test]
+fn a_build_reading_no_pending_output_doesnt_wait_for_one() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let built = handed_over(&engine, plan, &rooting).await;
+        let pending: Vec<StorePath> = built.pending.keys().cloned().collect();
+        let locks: Vec<std::fs::File> = pending
+            .iter()
+            .map(|path| adding_lock(&rooting, path))
+            .collect();
+        drop(built);
+        let other = Arc::new(world.shells(&[("other", &[], "{bb} mkdir $out")]));
+        let trace = Arc::new(Trace::start());
+        let building = engine.build_rooted(other, &trace, shikumi_trace::Chain::start(), &rooting);
+        let built = tokio::time::timeout(Duration::from_secs(20), building)
+            .await
+            .expect("the build waited for pending outputs it doesn't read")
+            .unwrap();
+        assert!(matches!(built.units[0].outcome, Outcome::Ran { .. }));
+        let left = rows(&world, &rooting).await;
+        assert!(
+            pending.iter().all(|path| left.contains(path)),
+            "the build added pending paths it doesn't read"
+        );
+        drop(locks);
+    });
+}
+
+// a collection between a build's return and its owner's adds deletes nothing a pending output
+// refers to: the owner holds those paths before the build lets its own hold go.
+#[test]
+fn a_collection_between_return_and_add_deletes_nothing_a_pending_output_needs() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let built = handed_over(&engine, plan.clone(), &rooting).await;
+        let pending: Vec<StorePath> = built.pending.keys().cloned().collect();
+        let owner = owner(&world, &rooting).await;
+        drop(built);
+        world.store.collect_garbage();
+        let ingested = owner
+            .run(&Trace::start(), &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert_eq!(discards(&ingested.added.discarded), Default::default());
+        assert_eq!(valid(&world, &pending).await.len(), 2);
+        assert!(ingested.generation.is_some());
+        assert!(
+            ingested.added.output_bytes > 0,
+            "the owner didn't count the outputs it sent"
+        );
+        assert!(!rooting.generations.has_pending());
+        assert_eq!(staged_copies(&world), Vec::<PathBuf>::new());
+    });
+}
+
+// a staged copy that changed after it was recorded, as one a user's program wrote to, is never
+// added: the store refuses it, its record and what refers to it go, and its unit runs again.
+#[test]
+fn a_staged_copy_that_changed_is_discarded_and_its_unit_runs_again() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let built = handed_over(&engine, plan.clone(), &rooting).await;
+        let (lib, bin) = (built.units[0].output.clone(), built.units[1].output.clone());
+        let staged = built.pending[&lib].join("lib");
+        std::fs::set_permissions(&staged, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .unwrap();
+        std::fs::write(&staged, "changed\n").unwrap();
+        let owner = owner(&world, &rooting).await;
+        drop(built);
+        let ingested = owner
+            .run(&Trace::start(), &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let discarded = discards(&ingested.added.discarded);
+        // the owner's lock goes with what it did, before the next build writes a generation.
+        drop(ingested);
+        assert!(
+            matches!(discarded[&lib], shikumi_engine::Discarded::Refused(_)),
+            "{discarded:?}"
+        );
+        assert_eq!(
+            discarded[&bin],
+            shikumi_engine::Discarded::Under(lib.clone())
+        );
+        assert!(valid(&world, &[lib, bin]).await.is_empty());
+        let next = engine
+            .build_rooted(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting,
+            )
+            .await
+            .unwrap();
+        assert!(
+            next.units
+                .iter()
+                .all(|unit| matches!(unit.outcome, Outcome::Ran { .. })),
+            "a discarded copy's unit didn't run again"
+        );
+    });
+}
+
+// a build that records what it hands over while the worktree's owner finishes, with no row left
+// and the generation the last build named being written, keeps what it recorded: the owner
+// clears only what it wrote, so the build's paths are still pending after, with the worktree
+// saying so.
+#[test]
+fn a_build_handing_over_while_the_owner_finishes_keeps_what_it_recorded() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let built = handed_over(&engine, plan.clone(), &rooting).await;
+        let owner = owner(&world, &rooting).await;
+        drop(built);
+        // the owner adds the library, then the binary, a level each; its next store call is the
+        // hold on what the last build named, as it goes to write it with no row left.
+        let library = world.store.pause(shikumi_transport::Operation::AddSources);
+        let store = world.store.shared();
+        // what the owner wrote.
+        let running = async {
+            let ingested = owner
+                .run(&Trace::start(), &mut shikumi_trace::Chain::start())
+                .await
+                .unwrap();
+            ingested.generation.clone()
+        };
+        let second = async {
+            library.entered.notified().await;
+            let binary = store.pause(shikumi_transport::Operation::AddSources);
+            library.release.notify_one();
+            binary.entered.notified().await;
+            let writing = store.pause(shikumi_transport::Operation::Hold);
+            binary.release.notify_one();
+            writing.entered.notified().await;
+            // the owner has read what the last build named and added every row. another build of
+            // the worktree hands over now, as every rooted build does.
+            let named = rooting.generations.pending().unwrap();
+            let other = Arc::new(world.shells(&[
+                ("other", &[], "{bb} mkdir $out; echo o > $out/o"),
+                ("slow", &[], "{bb} sleep 0.3; {bb} mkdir $out"),
+            ]));
+            let trace = Arc::new(Trace::start());
+            let building =
+                engine.build_rooted(other, &trace, shikumi_trace::Chain::start(), &rooting);
+            let named_its_own = async {
+                // the owner goes on once the build has named its set, or once a bounded wait shows
+                // it can't while the owner finishes.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while rooting.generations.pending().unwrap() == named
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                writing.release.notify_one();
+            };
+            let (built, ()) = tokio::join!(building, named_its_own);
+            built.unwrap()
+        };
+        let (generation, built) = tokio::join!(running, second);
+        assert!(generation.is_some());
+        let handed: Vec<StorePath> = built.pending.keys().cloned().collect();
+        assert!(
+            handed.contains(&built.units[0].output),
+            "the second build didn't hand over"
+        );
+        assert!(
+            rooting.generations.has_pending(),
+            "the owner cleared what the second build recorded"
+        );
+        assert_eq!(rows(&world, &rooting).await, handed);
+    });
+}
+
+// a record whose staged copy isn't there, as a build killed between recording a path and moving
+// its bytes leaves one, is discarded with what refers to it, and the build's directories go
+// once no build holds them and no record names them; a running build's stays.
+#[test]
+fn a_record_without_its_copy_is_discarded_and_stray_handing_directories_go() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let built = handed_over(&engine, plan, &rooting).await;
+        let (lib, bin) = (built.units[0].output.clone(), built.units[1].output.clone());
+        let copy = built.pending[&lib].clone();
+        shikumi_tree::remove_tree(&copy).unwrap();
+        let stray = pending_dir(&world).join("1-2");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("left"), "").unwrap();
+        let live = pending_dir(&world).join("3-4");
+        std::fs::create_dir_all(&live).unwrap();
+        let held = std::fs::File::create(live.join(".live")).unwrap();
+        held.lock().unwrap();
+        let owner = owner(&world, &rooting).await;
+        drop(built);
+        let ingested = owner
+            .run(&Trace::start(), &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let discarded = discards(&ingested.added.discarded);
+        assert_eq!(discarded[&lib], shikumi_engine::Discarded::Gone(copy));
+        assert_eq!(discarded[&bin], shikumi_engine::Discarded::Under(lib));
+        assert_eq!(rows(&world, &rooting).await, Vec::<StorePath>::new());
+        assert!(
+            !stray.exists(),
+            "a stray handing directory outlived its sweep"
+        );
+        assert!(live.exists(), "a running build's directory was swept");
+        let mut left: Vec<PathBuf> = std::fs::read_dir(pending_dir(&world))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        left.sort();
+        assert_eq!(left, vec![live]);
+        drop(held);
+    });
+}
+
+// the rows of a worktree that's gone, removed or moved, are forgotten with their staged copies
+// by any owner's sweep, rather than waiting for a build that never comes.
+#[test]
+fn a_gone_worktree_s_pending_rows_are_swept() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let built = handed_over(&engine, plan, &rooting).await;
+        let gone = world
+            .directory
+            .path()
+            .join("gone")
+            .join(".shikumi")
+            .join("roots");
+        let copy = pending_dir(&world).join("5-6").join("orphan");
+        std::fs::create_dir_all(&copy).unwrap();
+        let orphan = StorePath::from_base_name("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-orphan").unwrap();
+        let row = shikumi_state::Pending {
+            path: orphan.clone(),
+            nar_hash: shikumi_derivation::Sha256::from_bytes([0; 32]),
+            nar_size: 0,
+            references: Vec::new(),
+            staged: shikumi_state::Staged::Output(copy.clone()),
+        };
+        let at = gone.clone();
+        world
+            .database
+            .write_blocking(move |write| write.record_pending(&at, &[row]))
+            .await
+            .unwrap();
+        let owner = owner(&world, &rooting).await;
+        drop(built);
+        let ingested = owner
+            .run(&Trace::start(), &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert_eq!(
+            discards(&ingested.added.discarded).get(&orphan),
+            Some(&shikumi_engine::Discarded::Orphaned)
+        );
+        let left = world
+            .database
+            .read_blocking(move |read| read.pending(&gone))
+            .await
+            .unwrap();
+        assert!(left.is_empty());
+        assert!(!copy.exists(), "an orphaned row's copy outlived it");
+    });
+}
+
+// a pending source whose kept tree has lost its lock is discarded, since nothing keeps its bytes
+// from changing, and the owner goes on; it doesn't fail every later build in the worktree.
+#[test]
+fn a_pending_source_without_its_tree_lock_is_discarded() {
+    let world = World::new();
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let tree = world.directory.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        let source = StorePath::from_base_name("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-source").unwrap();
+        let lock = world.directory.path().join("no-lock");
+        let row = shikumi_state::Pending {
+            path: source.clone(),
+            nar_hash: shikumi_derivation::Sha256::from_bytes([0; 32]),
+            nar_size: 0,
+            references: Vec::new(),
+            staged: shikumi_state::Staged::Source {
+                tree: tree.clone(),
+                lock: lock.clone(),
+            },
+        };
+        rooting.generations.begin_pending().unwrap();
+        let roots = rooting.generations.dir().to_owned();
+        world
+            .database
+            .write_blocking(move |write| write.record_pending(&roots, &[row]))
+            .await
+            .unwrap();
+        let ingested = owner(&world, &rooting)
+            .await
+            .run(&Trace::start(), &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert_eq!(
+            discards(&ingested.added.discarded)[&source],
+            shikumi_engine::Discarded::Unkept(lock)
+        );
+        assert!(tree.exists(), "an owner removed a kept tree");
+        assert!(!rooting.generations.has_pending());
+    });
+}
+
+/// the store paths `trace` names as added, as its delete reads them.
+fn named_added(trace: &Trace) -> Vec<String> {
+    trace.failed();
+    trace
+        .finish()
+        .unwrap()
+        .end
+        .expect("a failed trace ends")
+        .added()
+        .to_vec()
+}
+
+// a path a build handed over can be in the store before its owner adds it, as when an add the
+// daemon had read whole registers after the build that stopped it let go. the build last held it
+// missing, so whoever finds it in the store, here the owner, names it as added, so a delete of
+// what traces name takes it. the path is put in the store by hand, from its staged copy.
+#[test]
+fn an_add_that_lands_after_the_build_let_go_is_named_by_whoever_finds_it() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let built = engine
+            .build_rooted(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting,
+            )
+            .await
+            .unwrap();
+        let lib = built.units[0].output.clone();
+        let staged = built
+            .pending
+            .get(&lib)
+            .expect("the build didn't hand its library over, so the test can't fail");
+        let nar = shikumi_derivation::dump(staged).unwrap();
+        world.store.insert(lib.clone(), BTreeSet::new(), nar);
+        let owner = owner(&world, &rooting).await;
+        drop(built);
+        let trace = Trace::start();
+        let ingested = owner
+            .run(&trace, &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert!(
+            ingested.added.added.contains(&lib),
+            "the owner forgot an add that landed late without naming it"
+        );
+        let added = named_added(&trace);
+        assert!(
+            added.contains(&world.store.dir().display(&lib).to_string()),
+            "the owner's trace doesn't name an add that landed late: {added:?}"
+        );
+    });
+}
+
+// a path the store had before the build isn't the build's: a batch that held it and found it
+// valid as the build's adds stopped leaves it out of the trace, so a delete of what the trace
+// names never takes a path someone else made. the store holds the same bytes from another
+// action, and every hold is slowed so the units are done while the batch holds it.
+#[test]
+fn a_path_the_store_had_before_the_build_is_never_named_added() {
+    let world = World::new();
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let first = Arc::new(world.shells(&[("lib", &[], "{bb} mkdir $out; echo lib > $out/lib")]));
+        let before = engine
+            .build(
+                first,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .unwrap();
+        let lib = before.units[0].output.clone();
+        drop(before);
+        let plan = Arc::new(world.shells(&[
+            ("lib", &[], "{bb} mkdir $out;  echo lib > $out/lib"),
+            (
+                "bin",
+                &[0],
+                "{bb} mkdir $out; {bb} cat {input}/lib > $out/bin; echo {input} > $out/uses",
+            ),
+        ]));
+        world.store.delay(
+            shikumi_transport::Operation::Hold,
+            Duration::from_millis(400),
+        );
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build_rooted(plan, &trace, shikumi_trace::Chain::start(), &rooting)
+            .await;
+        world
+            .store
+            .delay(shikumi_transport::Operation::Hold, Duration::ZERO);
+        let built = built.unwrap();
+        assert_eq!(
+            built.units[0].output, lib,
+            "the two actions' outputs differ, so the test can't fail"
+        );
+        assert!(
+            !built.pending.contains_key(&lib),
+            "a valid path was handed over"
+        );
+        drop(built);
+        let added = named_added(&trace);
+        assert!(
+            !added.contains(&world.store.dir().display(&lib).to_string()),
+            "the trace names a path the store had before the build: {added:?}"
+        );
+    });
+}
+
+// the generations the worktree's owner writes keep as many as the build that handed over was
+// told to, whoever writes them.
+#[test]
+fn the_owner_keeps_as_many_generations_as_the_build_said() {
+    let world = World::new();
+    let rooting = shikumi_engine::Rooting {
+        generations: shikumi_outputs::Generations::for_worktree(
+            &world.directory.path().join("worktree"),
+            NonZeroUsize::new(3).unwrap(),
+        ),
+        ..handing_rooting(&world)
+    };
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        for round in ["one", "two", "three"] {
+            let lib = format!("{{bb}} mkdir $out; echo {round} > $out/lib");
+            let bin =
+                "{bb} mkdir $out; {bb} cat {input}/lib > $out/bin; echo {bb} {input} > $out/uses";
+            let plan = Arc::new(world.shells(&[("lib", &[], &lib), ("bin", &[0], bin)]));
+            drop(handed_over(&engine, plan, &rooting).await);
+            let ingested = owner(&world, &rooting)
+                .await
+                .run(&Trace::start(), &mut shikumi_trace::Chain::start())
+                .await
+                .unwrap();
+            assert!(ingested.generation.is_some());
+        }
+        assert_eq!(rooting.generations.list().unwrap().len(), 3);
+    });
+}
+
+// a wait for the worktree's owners returns only once each has finished and written down what it
+// did: not while one is adding, which it does without the ingest lock, nor while it writes down
+// what it did, which it does while it still holds what it ran with, so whoever waited reads its
+// trace whole.
+#[test]
+fn a_wait_for_the_owners_outlasts_every_owner_s_record() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        drop(handed_over(&engine, plan, &rooting).await);
+        let owner = owner(&world, &rooting).await;
+        let adding = world.store.pause(shikumi_transport::Operation::AddSources);
+        let waiting = shikumi_engine::wait_for_owner(&rooting.generations);
+        tokio::pin!(waiting);
+        let running = async {
+            owner
+                .run(&Trace::start(), &mut shikumi_trace::Chain::start())
+                .await
+                .unwrap()
+        };
+        let early = async {
+            adding.entered.notified().await;
+            let early = tokio::time::timeout(Duration::from_millis(300), &mut waiting).await;
+            adding.release.notify_one();
+            early.is_err()
+        };
+        let (ingested, waited_while_adding) = tokio::join!(running, early);
+        assert!(
+            waited_while_adding,
+            "the wait returned while an owner was adding"
+        );
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut waiting).await;
+        assert!(
+            early.is_err(),
+            "the wait returned while an owner was still writing"
+        );
+        drop(ingested);
+        tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("the wait outlived the owner")
+            .unwrap();
+    });
+}
+
+// an owner adds what it was handed in one add, after one hold, however many levels of paths
+// referring to each other it holds, rather than a level at a time, each waiting on the last.
+#[test]
+fn an_owner_adds_a_chain_of_pending_paths_in_one_add() {
+    let world = World::new();
+    let rooting = handing_rooting(&world);
+    let plan = Arc::new(world.shells(&[
+        ("lib", &[], "{bb} mkdir $out; echo lib > $out/lib"),
+        ("mid", &[0], "{bb} mkdir $out; echo {input} > $out/uses"),
+        ("top", &[1], "{bb} mkdir $out; echo {input} > $out/uses"),
+    ]));
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        // the build adds nothing while its units run, so it hands the whole chain over.
+        let built = engine
+            .build_rooted(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            built.pending.len(),
+            3,
+            "the build didn't hand the chain over"
+        );
+        let pending: Vec<StorePath> = built.pending.keys().cloned().collect();
+        let owner = owner(&world, &rooting).await;
+        drop(built);
+        let trace = Trace::start();
+        let ingested = owner
+            .run(&trace, &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert_eq!(discards(&ingested.added.discarded), Default::default());
+        assert_eq!(valid(&world, &pending).await.len(), 3);
+        // the generation the owner writes adds its own manifests, which aren't the rows' adds.
+        let adds = trace
+            .finish()
+            .unwrap()
+            .spans
+            .iter()
+            .filter(|span| span.step() == shikumi_trace::Step::OutputAdd)
+            .count();
+        assert_eq!(adds, 1, "the owner added the chain a level at a time");
+    });
+}
+
+// a build no owner takes adds from adds what its units made itself once they're done, in one add,
+// each path after what it refers to: the store refuses a path whose references it lacks.
+#[test]
+fn a_build_without_an_owner_adds_what_s_left_after_what_it_refers_to() {
+    let world = World::new();
+    let plan = Arc::new(world.shells(&[
+        ("c0", &[], "{bb} mkdir $out; echo 0 > $out/v"),
+        ("c1", &[0], "{bb} mkdir $out; echo {input} > $out/uses"),
+        ("c2", &[1], "{bb} mkdir $out; echo {input} > $out/uses"),
+        ("c3", &[2], "{bb} mkdir $out; echo {input} > $out/uses"),
+        ("c4", &[3], "{bb} mkdir $out; echo {input} > $out/uses"),
+    ]));
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .expect("the chain was added in an order the store refused");
+        let outputs: Vec<StorePath> = built.units.iter().map(|unit| unit.output.clone()).collect();
+        assert_eq!(valid(&world, &outputs).await.len(), 5);
+        assert_eq!(
+            world.store.calls(shikumi_transport::Operation::AddSources),
+            1,
+            "the chain wasn't added in one add"
+        );
+    });
+}
+
+// a handover larger than the locks an adder can hold at once, against the process's descriptor
+// limit, is added a chunk at a time, so the owner adds every path rather than running out.
+#[test]
+fn an_owner_adds_more_pending_paths_than_it_could_lock_at_once() {
+    // nextest runs each test in a process of its own, so the lowered limit is this test's alone.
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes a whole rlimit into the one it's given, which lives for the call.
+    let got = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(got, 0, "the test can't read its descriptor limit");
+    limit.rlim_cur = 200;
+    // SAFETY: setrlimit reads the rlimit it's given, which lives for the call.
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    assert_eq!(set, 0, "the test can't lower its descriptor limit");
+    let world = World::new();
+    let rooting = handing_rooting(&world);
+    let names: Vec<String> = (0..250).map(|unit| format!("user{unit}")).collect();
+    let mut units: Vec<(&str, &[usize], &str)> =
+        vec![("lib", &[], "{bb} mkdir $out; echo lib > $out/lib")];
+    for name in &names {
+        units.push((name, &[0], "{bb} mkdir $out; echo {input} > $out/uses"));
+    }
+    let plan = Arc::new(world.shells(&units));
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let built = engine
+            .build_rooted(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            built.pending.len(),
+            251,
+            "the build didn't hand everything over"
+        );
+        let pending: Vec<StorePath> = built.pending.keys().cloned().collect();
+        let owner = owner(&world, &rooting).await;
+        drop(built);
+        let ingested = owner
+            .run(&Trace::start(), &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert_eq!(discards(&ingested.added.discarded), Default::default());
+        assert_eq!(valid(&world, &pending).await.len(), 251);
+    });
+}
+
+// a rooted build adds none of its outputs itself, however small they are: they go to the
+// worktree's owner, so a daemon held back, as an idle-priority one is under load, holds back no
+// build's return for them.
+#[test]
+fn a_build_whose_last_adds_are_small_returns_without_waiting_on_them() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build_rooted(plan, &trace, shikumi_trace::Chain::start(), &rooting)
+            .await
+            .unwrap();
+        let outputs: Vec<StorePath> = built.units.iter().map(|unit| unit.output.clone()).collect();
+        assert!(
+            valid(&world, &outputs).await.is_empty(),
+            "the build added an output itself"
+        );
+        assert!(
+            outputs
+                .iter()
+                .all(|output| built.pending.contains_key(output)),
+            "a small add wasn't handed over"
+        );
+        assert!(rooting.generations.has_pending());
+    });
+}
+
+// a build's handover is a step of its own, which its rooting waits for: the rooting names a span
+// that starts once every hold and add of the build has ended, so the time the handover takes is
+// never a wait its trace leaves unsaid.
+#[test]
+fn a_build_s_rooting_waits_for_its_handover_and_says_so() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        engine
+            .build_rooted(plan, &trace, shikumi_trace::Chain::start(), &rooting)
+            .await
+            .unwrap();
+        let spans = trace.finish().unwrap().spans;
+        let adds_end = spans
+            .iter()
+            .filter(|span| {
+                matches!(
+                    span.step(),
+                    shikumi_trace::Step::Hold | shikumi_trace::Step::OutputAdd
+                )
+            })
+            .map(|span| span.end_ns())
+            .max()
+            .unwrap_or(0);
+        let rooted = spans
+            .iter()
+            .find(|span| span.step() == shikumi_trace::Step::Rooting)
+            .expect("a rooted build has a rooting step");
+        let named_after: Vec<&shikumi_trace::Span> = rooted
+            .released()
+            .iter()
+            .filter_map(|release| match release {
+                shikumi_trace::Release::After { span } => Some(&spans[span.index()]),
+                _ => None,
+            })
+            .filter(|span| span.start_ns() >= adds_end)
+            .collect();
+        assert!(
+            named_after
+                .iter()
+                .any(|span| span.step() == shikumi_trace::Step::State),
+            "the rooting names no step after the build's holds and adds, so its handover went \
+             unrecorded"
+        );
+    });
+}
+
+// a build that hands its adds over while one of them is holding its paths lets that hold finish:
+// the hold's connection keeps the build's temporary roots, and a call cut short leaves it unusable
+// for the holds and publishes after it.
+#[test]
+fn handing_over_lets_a_hold_in_progress_finish() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        world.store.delay(
+            shikumi_transport::Operation::Hold,
+            Duration::from_millis(400),
+        );
+        let built = engine
+            .build_rooted(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting,
+            )
+            .await;
+        world
+            .store
+            .delay(shikumi_transport::Operation::Hold, Duration::ZERO);
+        let built = built.expect("the build failed after its handover");
+        assert!(
+            built
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains("part way")),
+            "{:?}",
+            built.warnings
+        );
     });
 }

@@ -5,7 +5,9 @@
 //!
 //! it also owns what any cache that trusts a stat shares with it: [`Stat`] and its rule for a
 //! change made in the tick a run began, [`replace`], which writes a cache file whole, [`clock`],
-//! which takes a run's start, and [`sweep`], which removes what a killed process left of either.
+//! which takes a run's start, and [`Clock`], which reads the time for as long as its reader lives,
+//! [`boot`], the boot a cache vouches for, [`sweep`], which removes what a killed process left of
+//! any of them, and [`temporary`], the one way any of them names what it hasn't finished.
 //!
 //! one cache per checkout, since inode numbers and times belong to one checkout's files. where a
 //! cache lives, and which entries outlive a run, are its caller's. a file is read through a fixed
@@ -53,6 +55,21 @@ impl Stat {
             device: metadata.dev(),
             mode: metadata.mode(),
         }
+    }
+
+    /// the file's inode, which a hard link to it shares.
+    pub fn inode(&self) -> u64 {
+        self.inode
+    }
+
+    /// the last time the file's data or its inode changed.
+    pub fn changed(&self) -> i128 {
+        self.mtime.max(self.ctime)
+    }
+
+    /// whether the stat is a symlink's own.
+    pub fn link(&self) -> bool {
+        rustix::fs::FileType::from_raw_mode(self.mode) == rustix::fs::FileType::Symlink
     }
 
     /// whether the file could have changed while, or after, it was read without its stat
@@ -107,7 +124,9 @@ impl Reader for Nothing {
 #[serde(deny_unknown_fields)]
 struct Entry<A> {
     stat: Stat,
-    digest: Sha256,
+    /// none for an entry recorded by its stat alone, which vouches for the file's stat and not
+    /// its bytes: [`StatCache::holds`] trusts it, and [`StatCache::see`] hashes the file again.
+    digest: Option<Sha256>,
     derived: A,
     /// when the run that hashed the file began, which the entry is judged racy against: it stays
     /// with the entry, whichever run writes the cache next, so a run that keeps an entry without
@@ -121,6 +140,10 @@ struct Entry<A> {
 struct Written<A> {
     /// the checkout the entries are for, so a cache of a checkout that's gone can be told apart.
     root: String,
+    /// the [`boot`] the entries were recorded in. nothing a cache writes is synced, and an unclean
+    /// end can leave a file with the stat it had and other bytes, so an entry vouches for a file
+    /// only in the boot that recorded it.
+    boot: Option<String>,
     /// the [`Reader::IDENTITY`] of what derived the entries' values.
     reader: String,
     files: HashMap<String, Entry<A>>,
@@ -148,7 +171,8 @@ where
     R::Out: Clone + Serialize + DeserializeOwned + Send + Sync,
 {
     /// the cache at `path` for the checkout at `root`. a cache that's missing, unreadable, for
-    /// another root or for another reader starts empty: it only ever saves work. loading takes
+    /// another root, for another reader or from another boot starts empty: it only ever saves
+    /// work. loading takes
     /// when this run began, marks the cache used beside it, and removes temporary files beside it
     /// that a process that's gone left.
     pub fn load(path: PathBuf, root: &str) -> Self {
@@ -158,10 +182,19 @@ where
         let read = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Written<R::Out>>(&bytes).ok());
+        let boot = boot();
         let cached = match read {
-            Some(cached) if cached.root == root && cached.reader == R::IDENTITY => cached,
+            Some(cached)
+                if cached.root == root
+                    && cached.reader == R::IDENTITY
+                    && cached.boot.is_some()
+                    && cached.boot == boot =>
+            {
+                cached
+            }
             _ => Written {
                 root: root.to_owned(),
+                boot,
                 reader: R::IDENTITY.to_owned(),
                 files: HashMap::new(),
             },
@@ -185,6 +218,7 @@ where
         let behind = behind_symlinks(root, files);
         let seen: Vec<Looked<R::Out>> = files
             .par_iter()
+            .with_min_len(shikumi_parallel::least(shikumi_parallel::STAT))
             .map(|file| {
                 if ancestors(file).any(|directory| behind.contains(directory)) {
                     Ok((Seen::Absent, None))
@@ -228,12 +262,13 @@ where
         let stat = Stat::of(&metadata);
         let executable = stat.mode & 0o100 != 0;
         if let Some(entry) = self.cached.files.get(file)
+            && let Some(digest) = entry.digest
             && entry.stat == stat
             && !stat.racy(entry.hashed)
         {
             return Ok((
                 Seen::File {
-                    digest: entry.digest,
+                    digest,
                     executable,
                     derived: entry.derived.clone(),
                 },
@@ -243,7 +278,7 @@ where
         let (digest, derived) = read(path, start(file))?;
         let entry = Entry {
             stat,
-            digest,
+            digest: Some(digest),
             derived: derived.clone(),
             hashed: self.began,
         };
@@ -274,6 +309,133 @@ where
     }
 }
 
+impl StatCache<Nothing> {
+    /// the cache at `path` for the checkout at `root`, read to be checked with
+    /// [`StatCache::holds`] and nothing else: it isn't marked used, nothing beside it is swept,
+    /// and no clock is read, since a check hashes nothing it would record.
+    pub fn read(path: PathBuf, root: &str) -> Self {
+        let read = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Written<()>>(&bytes).ok());
+        let boot = boot();
+        let cached = match read {
+            Some(cached)
+                if cached.root == root
+                    && cached.reader == Nothing::IDENTITY
+                    && cached.boot.is_some()
+                    && cached.boot == boot =>
+            {
+                cached
+            }
+            _ => Written {
+                root: root.to_owned(),
+                boot,
+                reader: Nothing::IDENTITY.to_owned(),
+                files: HashMap::new(),
+            },
+        };
+        Self {
+            path,
+            began: None,
+            cached,
+        }
+    }
+
+    /// an empty cache to [`StatCache::record`] into and write at `path`, for the checkout at
+    /// `root`, begun once `clock` has passed `after`, so what's recorded of a file last changed by
+    /// then isn't racy and needn't be hashed. what `path` held is replaced whole, so it's never
+    /// read. a clock that can't be read leaves the start unknown, which makes every entry racy.
+    pub fn recording(path: PathBuf, root: &str, clock: &Clock, after: i128) -> Self {
+        Self {
+            path,
+            began: clock.after(after).ok(),
+            cached: Written {
+                root: root.to_owned(),
+                boot: boot(),
+                reader: Nothing::IDENTITY.to_owned(),
+                files: HashMap::new(),
+            },
+        }
+    }
+
+    /// records `files`, relative to `root`, each with the stat its caller took of it, and no
+    /// other: a file changed in the tick this cache was loaded in could change again without its
+    /// stat showing it, so it's hashed too, and only it. what isn't hashed vouches for its stat,
+    /// which [`StatCache::holds`] checks. each is a regular file or a symlink, which is known by
+    /// its target, never by what it points at.
+    pub fn record(&mut self, root: &Path, files: &[(String, Stat)]) -> io::Result<()> {
+        let began = self.began;
+        let entries: Vec<io::Result<(String, Entry<()>)>> = files
+            .par_iter()
+            .with_min_len(shikumi_parallel::least(shikumi_parallel::STAT))
+            .map(|&(ref file, stat)| {
+                let digest = match stat.racy(began) {
+                    true => Some(own_digest(&root.join(file), &stat)?),
+                    false => None,
+                };
+                let entry = Entry {
+                    stat,
+                    digest,
+                    derived: (),
+                    hashed: began,
+                };
+                Ok((file.clone(), entry))
+            })
+            .collect();
+        self.cached.files = entries.into_iter().collect::<io::Result<_>>()?;
+        Ok(())
+    }
+
+    /// whether `files`, relative to `root`, each with the stat its caller took of it, are exactly
+    /// the files recorded, each as its entry says: the same stat, and, for one recorded in the
+    /// tick it was changed in, the bytes it had then. a file added, removed or changed since is
+    /// a mismatch.
+    pub fn holds(&self, root: &Path, files: &[(String, Stat)]) -> io::Result<bool> {
+        if files.len() != self.cached.files.len() {
+            return Ok(false);
+        }
+        files
+            .par_iter()
+            .with_min_len(shikumi_parallel::least(shikumi_parallel::STAT))
+            .map(|(file, stat)| {
+                let Some(entry) = self.cached.files.get(file) else {
+                    return Ok(false);
+                };
+                if *stat != entry.stat {
+                    return Ok(false);
+                }
+                if !entry.stat.racy(entry.hashed) {
+                    return Ok(true);
+                }
+                let Some(digest) = entry.digest else {
+                    return Ok(false);
+                };
+                match own_digest(&root.join(file), stat) {
+                    Ok(now) => Ok(now == digest),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(error),
+                }
+            })
+            .try_reduce(|| true, |all, held| Ok(all && held))
+    }
+
+    /// writes what [`StatCache::record`] recorded, whole.
+    pub fn write(&self) -> io::Result<()> {
+        let bytes = serde_json::to_vec(&self.cached).expect("the stat cache serializes");
+        replace(&self.path, &bytes)
+    }
+}
+
+/// the digest of a regular file's bytes, or of a symlink's target as it reads, as `stat` says the
+/// path is: a link is never read through.
+fn own_digest(path: &Path, stat: &Stat) -> io::Result<Sha256> {
+    if stat.link() {
+        let target = std::fs::read_link(path)?;
+        return Ok(Sha256::digest(target.as_os_str().as_encoded_bytes()));
+    }
+    Ok(read(path, Nothing)?.0)
+}
+
 /// a file's digest and what `reader` derived from it, read through a fixed buffer.
 fn read<R: Reader>(path: &Path, mut reader: R) -> io::Result<(Sha256, R::Out)> {
     let mut file = std::fs::File::open(path)?;
@@ -297,8 +459,10 @@ fn read<R: Reader>(path: &Path, mut reader: R) -> io::Result<(Sha256, R::Out)> {
 /// symlink, or anything else. each directory is checked once, on Rayon's pool.
 fn behind_symlinks<'f>(root: &Path, files: &'f [String]) -> HashSet<&'f str> {
     let directories: HashSet<&str> = files.iter().flat_map(|file| ancestors(file)).collect();
+    let directories: Vec<&str> = directories.into_iter().collect();
     directories
         .into_par_iter()
+        .with_min_len(shikumi_parallel::least(shikumi_parallel::STAT))
         .filter(|directory| {
             std::fs::symlink_metadata(root.join(directory))
                 .map_or(true, |metadata| !metadata.file_type().is_dir())
@@ -336,6 +500,51 @@ impl<A> Fresh<A> {
     }
 }
 
+/// names the boot the system is in, so whatever a cache wrote without syncing it can be told from
+/// what an earlier boot left, which an unclean end may have torn. none where the system gives no
+/// such name, which leaves nothing an earlier run wrote trusted.
+pub fn boot() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_boot()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// the time macOS says it booted, which names the boot as Linux's boot id does.
+#[cfg(target_os = "macos")]
+fn macos_boot() -> Option<String> {
+    let mut time = std::mem::MaybeUninit::<libc::timeval>::zeroed();
+    let mut size = std::mem::size_of::<libc::timeval>();
+    // SAFETY: the name is NUL-terminated, and the buffer is a timeval of the size given, which
+    // `kern.boottime` writes whole.
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            time.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 || size != std::mem::size_of::<libc::timeval>() {
+        return None;
+    }
+    // SAFETY: the buffer was zeroed and sysctl filled it, so it holds a timeval.
+    let time = unsafe { time.assume_init() };
+    Some(format!("{}.{:06}", time.tv_sec, time.tv_usec))
+}
+
 /// the marker beside a stat cache that its last load touches, which eviction goes by.
 pub fn used(path: &Path) -> PathBuf {
     path.with_extension("used")
@@ -349,12 +558,15 @@ mod temporary {
         /// it, which [`super::sweep`] removes once that process is gone.
         Temporary {
             Replace = "tmp": "what `replace` writes, then renames over the path",
-            Clock = "clock": "what `clock` writes for its time and removes",
+            Clock = "clock": "what `clock` writes for its time and removes, and the file a `Clock` \
+                keeps open while its reader lives",
+            Making = "making": "a file or tree a cache makes under its own lock, then renames \
+                into place, which that cache removes once it holds the lock alone",
         }
     }
 }
 
-use temporary::Temporary;
+pub use temporary::Temporary;
 
 /// what a temporary file of `path`'s of `kind` is named before its process: `<name>.<kind>-`.
 fn temporary_prefix(path: &Path, kind: Temporary) -> String {
@@ -364,7 +576,7 @@ fn temporary_prefix(path: &Path, kind: Temporary) -> String {
     format!("{name}.{kind}-")
 }
 
-/// a file beside `path` named for this process and this write, `<name>.<kind>-<pid>-<n>`.
+/// a name beside `path` for this process and this write, `<name>.<kind>-<pid>-<n>`.
 fn temporary(path: &Path, kind: Temporary) -> PathBuf {
     let count = WRITES.fetch_add(1, Ordering::Relaxed);
     path.with_file_name(format!(
@@ -374,30 +586,148 @@ fn temporary(path: &Path, kind: Temporary) -> PathBuf {
     ))
 }
 
+/// a temporary beside `path` of `kind`, made by `make`, which has to refuse a name that's taken,
+/// as `File::create_new` and `create_dir` do. another process can hold the name this one would
+/// take, from a reused pid or a pid namespace of its own, so a taken name is passed over, never
+/// written through.
+pub fn fresh<T>(
+    path: &Path,
+    kind: Temporary,
+    mut make: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, T)> {
+    loop {
+        let name = temporary(path, kind);
+        match make(&name) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            made => return made.map(|made| (name, made)),
+        }
+    }
+}
+
+/// a new file at a [`fresh`] name, holding its lock, which says to [`sweep`] that its writer is
+/// alive for as long as the file stays open, in whatever pid namespace and with whatever pid. the
+/// file is made before it's locked, and a sweep removes a temporary only while it holds that lock,
+/// so one that took this file in between leaves the name pointing elsewhere: the writer checks it
+/// still names its file and takes another name if not.
+fn fresh_file(path: &Path, kind: Temporary) -> io::Result<(PathBuf, std::fs::File)> {
+    loop {
+        let (at, file) = fresh(path, kind, |at| std::fs::File::create_new(at))?;
+        file.lock()?;
+        if same_file(&at, &file)? {
+            return Ok((at, file));
+        }
+    }
+}
+
+/// whether `path` still names `file`.
+fn same_file(path: &Path, file: &std::fs::File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let held = file.metadata()?;
+    match std::fs::symlink_metadata(path) {
+        Ok(named) => Ok(named.dev() == held.dev() && named.ino() == held.ino()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// writes `bytes` to `path` whole: to a file beside it named for this process and write,
 /// `<name>.tmp-<pid>-<n>`, then renamed over it, so a reader in another process sees the old file
 /// or the new one and never part of either. one left by a killed process is removed by [`sweep`].
 pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = temporary(path, Temporary::Replace);
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
-    })
+    // the file stays open, and its lock held, until its name is gone.
+    let (temporary, mut file) = fresh_file(path, Temporary::Replace)?;
+    std::io::Write::write_all(&mut file, bytes)
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+        })
 }
 
 /// the time now on the clock of the file system `path` is on: the mtime of a file written beside
 /// it, under a name only this write uses, and removed. one left by a killed process is removed
 /// by [`sweep`].
 pub fn clock(path: &Path) -> io::Result<i128> {
-    let own = temporary(path, Temporary::Clock);
-    std::fs::write(&own, [])?;
-    let metadata = std::fs::metadata(&own);
+    let (own, file) = fresh_file(path, Temporary::Clock)?;
+    let metadata = file.metadata();
     let _ = std::fs::remove_file(&own);
     Ok(Stat::of(&metadata?).mtime)
 }
 
+/// the clock of a file system, read through one file kept open for as long as its reader lives,
+/// so each read is a stamp and a stat of that file rather than a file made and removed. the file
+/// holds its lock while it's open, so [`sweep`] removes it only once its reader is gone.
+#[derive(Debug)]
+pub struct Clock {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl Clock {
+    /// a clock read through a file named for `name`, beside it, removing any that a reader that's
+    /// gone left there.
+    pub fn open(name: &Path) -> io::Result<Self> {
+        sweep(name);
+        let (path, file) = fresh_file(name, Temporary::Clock)?;
+        Ok(Self { path, file })
+    }
+
+    /// the time on the clock once it's past `after`: whatever a stat recorded then says of a file
+    /// last changed by `after` can't be racy. between looks it waits a tick of the system's
+    /// coarse clock rather than spinning, so it looks a few times at most; the file's time alone
+    /// decides when the clock is past `after`, whatever its own granularity.
+    pub fn after(&self, after: i128) -> io::Result<i128> {
+        let tick = tick();
+        loop {
+            rustix::fs::futimens(&self.file, &NOW)?;
+            let read = Stat::of(&self.file.metadata()?).mtime;
+            if read > after {
+                return Ok(read);
+            }
+            std::thread::sleep(tick);
+        }
+    }
+}
+
+impl Drop for Clock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// both of a file's times set to the time now.
+const NOW: rustix::fs::Timestamps = rustix::fs::Timestamps {
+    last_access: rustix::fs::Timespec {
+        tv_sec: 0,
+        tv_nsec: rustix::fs::UTIME_NOW,
+    },
+    last_modification: rustix::fs::Timespec {
+        tv_sec: 0,
+        tv_nsec: rustix::fs::UTIME_NOW,
+    },
+};
+
+/// a tick of the coarse realtime clock where the system has one, and otherwise the realtime
+/// clock's resolution, never less than [`LOOK`].
+fn tick() -> std::time::Duration {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let clock = rustix::time::ClockId::RealtimeCoarse;
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let clock = rustix::time::ClockId::Realtime;
+    let resolution = rustix::time::clock_getres(clock);
+    std::time::Duration::new(
+        u64::try_from(resolution.tv_sec).unwrap_or(0),
+        u32::try_from(resolution.tv_nsec).unwrap_or(0),
+    )
+    .max(LOOK)
+}
+
+/// the least [`Clock::after`] waits between looks at the file system's clock.
+const LOOK: std::time::Duration = std::time::Duration::from_micros(200);
+
 /// removes every temporary file of `path`'s that [`replace`] or [`clock`] left in a process
-/// that's gone.
+/// that's gone. a writer holds its temporary's lock while it has the file open, and the kernel
+/// drops the lock when the writer ends, killed or not, so a temporary whose lock this can take is
+/// a gone writer's, whatever pid namespace either is in, and a pid used again changes nothing.
 pub fn sweep(path: &Path) {
     let Some(directory) = path.parent() else {
         return;
@@ -411,24 +741,23 @@ pub fn sweep(path: &Path) {
     };
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name();
-        let owner = name
-            .to_str()
-            .and_then(|name| prefixes.iter().find_map(|prefix| name.strip_prefix(prefix)))
-            .and_then(|rest| rest.split_once('-'))
-            .and_then(|(pid, _)| pid.parse::<i32>().ok())
-            .and_then(rustix::process::Pid::from_raw);
-        if owner.is_some_and(|pid| !alive(pid)) {
-            let _ = std::fs::remove_file(entry.path());
+        let temporary = name.to_str().is_some_and(|name| {
+            prefixes
+                .iter()
+                .any(|prefix| name.starts_with(prefix.as_str()))
+        });
+        if !temporary {
+            continue;
         }
-    }
-}
-
-/// whether a process is running: signal 0 checks it exists without sending anything, and a
-/// process of another user's still exists, though it refuses the signal.
-fn alive(pid: rustix::process::Pid) -> bool {
-    match rustix::process::test_kill_process(pid) {
-        Ok(()) => true,
-        Err(error) => error == rustix::io::Errno::PERM,
+        let path = entry.path();
+        let Ok(file) = std::fs::File::options().write(true).open(&path) else {
+            continue;
+        };
+        // removed only while its lock is held here, and only if the name still names the file
+        // locked, so no writer's live temporary goes.
+        if file.try_lock().is_ok() && same_file(&path, &file).unwrap_or(false) {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -555,18 +884,29 @@ mod tests {
     /// the entry was hashed by a run that began at `hashed`, or by default in the tick the file
     /// was written. a test can't make a real write keep ctime, so it writes that cache itself.
     fn stale(root: &Path, cache: &Path, hashed: Option<i128>) -> (Vec<String>, PathBuf, Sha256) {
+        stale_from(root, cache, hashed, boot())
+    }
+
+    /// [`stale`], recorded in the boot `recorded`.
+    fn stale_from(
+        root: &Path,
+        cache: &Path,
+        hashed: Option<i128>,
+        recorded: Option<String>,
+    ) -> (Vec<String>, PathBuf, Sha256) {
         let files = vec!["a.nix".to_owned()];
         std::fs::write(root.join("a.nix"), "bbbb").unwrap();
         let stat = Stat::of(&std::fs::symlink_metadata(root.join("a.nix")).unwrap());
         let old = Sha256::digest(b"aaaa");
         let cached = Written {
             root: "/root".to_owned(),
+            boot: recorded,
             reader: Nothing::IDENTITY.to_owned(),
             files: HashMap::from([(
                 "a.nix".to_owned(),
                 Entry {
                     stat,
-                    digest: old,
+                    digest: Some(old),
                     derived: (),
                     hashed: Some(hashed.unwrap_or(stat.mtime)),
                 },
@@ -575,6 +915,30 @@ mod tests {
         let path = cache.join("stat.json");
         std::fs::write(&path, serde_json::to_vec(&cached).unwrap()).unwrap();
         (files, path, old)
+    }
+
+    // an entry another boot recorded is never trusted, however old its file's last change: an
+    // unclean end can leave a file with its stat and other bytes, since nothing a cache records
+    // is synced. the same entry recorded in this boot is trusted, which is what makes the boot
+    // the reason.
+    #[test]
+    fn an_entry_another_boot_recorded_is_hashed_again() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        // hashed by a run that began long after the file's last change, so it isn't racy.
+        let after = Some(i128::MAX);
+        let (files, path, old) =
+            stale_from(root.path(), cache.path(), after, Some("another".to_owned()));
+        let (seen, fresh) = StatCache::<Nothing>::load(path, "/root")
+            .see(root.path(), &files, |_| Nothing)
+            .unwrap();
+        assert_eq!(digest_of(&seen[0]), Sha256::digest(b"bbbb"));
+        assert_eq!(fresh.len(), 1);
+        let (files, path, _) = stale_from(root.path(), cache.path(), after, boot());
+        let (seen, _) = StatCache::<Nothing>::load(path, "/root")
+            .see(root.path(), &files, |_| Nothing)
+            .unwrap();
+        assert_eq!(digest_of(&seen[0]), old, "this boot's entry wasn't trusted");
     }
 
     // hashed by a run that began in the same tick as the file's last change, the entry is racily
@@ -628,6 +992,100 @@ mod tests {
             old,
             "a run that never hashed a racy file vouched for its stale digest"
         );
+    }
+
+    /// each of `files` under `root` that's there, with its stat now, as a caller's walk takes it.
+    fn stated(root: &Path, files: &[&str]) -> Vec<(String, Stat)> {
+        files
+            .iter()
+            .filter_map(|file| {
+                let metadata = std::fs::symlink_metadata(root.join(file)).ok()?;
+                Some(((*file).to_owned(), Stat::of(&metadata)))
+            })
+            .collect()
+    }
+
+    // a tree recorded by its stats holds until a file in it is written, added or removed, and
+    // recording it hashes nothing whose stat it can trust.
+    #[test]
+    fn a_recorded_tree_holds_until_a_file_is_changed_added_or_removed() {
+        let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(root.path().join("a"), "a").unwrap();
+        std::fs::write(root.path().join("b"), "b").unwrap();
+        let path = cache.path().join("stats.json");
+        let after = clock(&path).unwrap();
+        let held = Clock::open(&cache.path().join("clock")).unwrap();
+        let mut recorded = StatCache::<Nothing>::recording(path.clone(), "session", &held, after);
+        recorded
+            .record(root.path(), &stated(root.path(), &["a", "b"]))
+            .unwrap();
+        assert!(
+            recorded
+                .cached
+                .files
+                .values()
+                .all(|entry| entry.digest.is_none()),
+            "a file whose stat could be trusted was hashed"
+        );
+        recorded.write().unwrap();
+        let holds = |files: &[&str]| {
+            load(&path, "session")
+                .holds(root.path(), &stated(root.path(), files))
+                .unwrap()
+        };
+        assert!(holds(&["a", "b"]));
+        std::fs::write(root.path().join("c"), "c").unwrap();
+        assert!(!holds(&["a", "b", "c"]), "an added file held");
+        std::fs::remove_file(root.path().join("c")).unwrap();
+        std::fs::remove_file(root.path().join("b")).unwrap();
+        assert!(!holds(&["a"]), "a removed file held");
+        assert!(!holds(&["a", "b"]), "a removed file held");
+        std::fs::write(root.path().join("b"), "b").unwrap();
+        assert!(!holds(&["a", "b"]), "a file written again held");
+    }
+
+    // an entry recorded in the tick its file changed holds only while the file has the bytes it
+    // had: a same-size write in that tick keeps every stat field.
+    #[test]
+    fn a_racy_recorded_entry_holds_only_with_its_bytes() {
+        let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (files, path, _) = stale(root.path(), cache.path(), None);
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let files = stated(root.path(), &files);
+        assert!(!load(&path, "/root").holds(root.path(), &files).unwrap());
+        let mut written: Written<()> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        written.files.get_mut("a.nix").unwrap().digest = Some(Sha256::digest(b"bbbb"));
+        std::fs::write(&path, serde_json::to_vec(&written).unwrap()).unwrap();
+        assert!(load(&path, "/root").holds(root.path(), &files).unwrap());
+    }
+
+    // a link recorded in the tick it was made is known by its target, as the tree holds it: the
+    // file it points at is outside what was recorded, so writing that file isn't a change, and
+    // pointing the link elsewhere is.
+    #[test]
+    fn a_recorded_link_is_known_by_its_target_not_what_it_points_at() {
+        let (root, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let path = cache.path().join("stats.json");
+        std::fs::write(root.path().join("t"), "one").unwrap();
+        let mut recorded = StatCache::<Nothing>::load(path.clone(), "session");
+        std::os::unix::fs::symlink("t", root.path().join("l")).unwrap();
+        let files = stated(root.path(), &["l"]);
+        recorded.record(root.path(), &files).unwrap();
+        assert!(
+            recorded.cached.files["l"].digest.is_some(),
+            "a link made in the tick the record began wasn't hashed"
+        );
+        recorded.write().unwrap();
+        std::fs::write(root.path().join("t"), "two").unwrap();
+        assert!(
+            load(&path, "session").holds(root.path(), &files).unwrap(),
+            "a link was checked through the file it points at"
+        );
+        std::fs::remove_file(root.path().join("l")).unwrap();
+        std::os::unix::fs::symlink("u", root.path().join("l")).unwrap();
+        let moved = stated(root.path(), &["l"]);
+        assert!(!load(&path, "session").holds(root.path(), &moved).unwrap());
     }
 
     // a file whose index entry Git still holds, in a directory since replaced by a symlink to one
@@ -777,28 +1235,31 @@ mod tests {
         assert!(matches!(seen[0], Seen::File { derived: 0, .. }));
     }
 
-    // a temporary file a killed writer left beside the cache goes at the next load, and a live
-    // process's doesn't, nor another file's.
+    // a temporary file a killed writer left beside the cache goes at the next load, whatever pid
+    // its name carries, and a live writer's stays, though its pid is one no process here has, as
+    // a writer's in another pid namespace looks. another file's name is never taken for one.
     #[test]
     fn a_dead_writer_s_temporary_file_is_swept_and_a_live_one_s_kept() {
         let cache = tempfile::tempdir().unwrap();
         let path = cache.path().join("stat.json");
-        // 2^22 + 1 is above Linux's largest pid, so no process has it.
+        // 2^22 + 1 is above Linux's largest pid, so no process here has it.
+        let absent = (1 << 22) + 1;
         let dead = cache
             .path()
-            .join(format!("stat.json.tmp-{}-0", (1 << 22) + 1));
-        let live = cache
-            .path()
             .join(format!("stat.json.tmp-{}-0", std::process::id()));
-        let other = cache
-            .path()
-            .join(format!("other.json.tmp-{}-0", (1 << 22) + 1));
+        let live = cache.path().join(format!("stat.json.tmp-{absent}-1"));
+        let other = cache.path().join(format!("other.json.tmp-{absent}-0"));
         for file in [&dead, &live, &other] {
             std::fs::write(file, "x").unwrap();
         }
+        // the live writer holds its temporary's lock as a writer does while it has the file.
+        let writing = std::fs::File::options().write(true).open(&live).unwrap();
+        writing.lock().unwrap();
         load(&path, "/root");
         assert!(!dead.exists(), "a dead writer's temporary file was left");
-        assert!(live.exists() && other.exists());
+        assert!(live.exists(), "a live writer's temporary file was taken");
+        assert!(other.exists(), "another file's temporary was taken");
+        drop(writing);
     }
 
     // a file far larger than the buffer is hashed through it: the process's peak memory grows by

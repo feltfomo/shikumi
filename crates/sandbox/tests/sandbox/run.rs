@@ -21,7 +21,7 @@ fn a_program_can_read_only_what_it_was_given() {
     runtime().block_on(async {
         let sandbox = Sandbox::new(root.clone());
         let undeclared = sandbox
-            .slot(Vec::new())
+            .slot(view())
             .run(spec(&["cat", &file], Vec::new()), None)
             .await
             .unwrap();
@@ -31,7 +31,7 @@ fn a_program_can_read_only_what_it_was_given() {
             String::from_utf8_lossy(&undeclared.log)
         );
         let declared = sandbox
-            .slot(Vec::new())
+            .slot(view())
             .run(
                 spec(
                     &["cat", &file],
@@ -51,6 +51,27 @@ fn a_program_can_read_only_what_it_was_given() {
             String::from_utf8_lossy(&declared.log)
         );
         assert_eq!(declared.log, b"not yours\n");
+        // named in a view, as a library is, the input is read there and nowhere else.
+        let by_name = format!("{}/file", Given::Named.path());
+        let script = format!("{bb} cat {by_name}; {bb} cat {file}", bb = bb());
+        let named = sandbox
+            .slot(view())
+            .run(
+                Given::Named.give(shell(&script, Vec::new()), secret.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            named.log.starts_with(b"not yours\n"),
+            "a named input wasn't read at its name: {}",
+            String::from_utf8_lossy(&named.log)
+        );
+        assert!(
+            !named.exit.success(),
+            "a named input was readable at its host path too: {}",
+            String::from_utf8_lossy(&named.log)
+        );
     });
 }
 
@@ -76,13 +97,13 @@ fn a_read_only_input_cant_be_written_and_the_output_can() {
     runtime().block_on(async {
         let sandbox = Sandbox::new(root.clone());
         let written = sandbox
-            .slot(Vec::new())
+            .slot(view())
             .run(spec(&["touch", "/in/x"], binds.clone()), None)
             .await
             .unwrap();
         assert!(!written.exit.success(), "a read-only input took a write");
         let made = sandbox
-            .slot(Vec::new())
+            .slot(view())
             .run(spec(&["touch", "/out/x"], binds), None)
             .await
             .unwrap();
@@ -96,11 +117,15 @@ fn a_read_only_input_cant_be_written_and_the_output_can() {
     assert!(output.join("x").exists());
 }
 
-// the sandbox makes each target's directories once for every bind that shares them, so a mount
-// laid over directories it already made hides them: a later target below that mount has to get
-// its directories again, inside the mount, or its bind has nowhere to land.
+// the program is exec'd from arguments and an environment the sandbox prepares itself, after
+// its processes have blocked every signal: it has to start as any spawned process does, with
+// what it was given, nothing blocked and SIGPIPE at its default though Rust ignores it. the
+// shells that kill themselves aren't PID 1, which ignores signals it has no handler for.
+// read-only binds can cover one another: a bind laid over the directories made for an earlier one
+// hides them, and a later target below it lands inside it, at a directory its source has, showing
+// its own source.
 #[test]
-fn a_target_below_a_mount_that_hid_its_directories_still_lands() {
+fn a_target_below_a_bind_that_hid_its_directories_still_lands() {
     let (directory, root) = root();
     let (deep, over, below) = (
         directory.path().join("deep"),
@@ -111,25 +136,22 @@ fn a_target_below_a_mount_that_hid_its_directories_still_lands() {
         std::fs::create_dir(dir).unwrap();
         std::fs::write(dir.join(file), file).unwrap();
     }
-    let bind = |source: &PathBuf, target: &str, writable: bool| Bind {
+    std::fs::create_dir_all(over.join("b/d")).unwrap();
+    let bind = |source: &PathBuf, target: &str| Bind {
         source: source.clone(),
         target: PathBuf::from(target),
-        writable,
+        writable: false,
     };
     let binds = vec![
-        bind(&deep, "/a/b/c", false),
-        bind(&over, "/a", true),
-        bind(&below, "/a/b/d", false),
+        bind(&deep, "/a/b/c"),
+        bind(&over, "/a"),
+        bind(&below, "/a/b/d"),
     ];
     let ran = ran(&root, spec(&["cat", "/a/over", "/a/b/d/below"], binds));
     assert!(ran.exit.success(), "{}", log(&ran));
     assert_eq!(ran.log, b"overbelow");
 }
 
-// the program is exec'd from arguments and an environment the sandbox prepares itself, after
-// its processes have blocked every signal: it has to start as any spawned process does, with
-// what it was given, nothing blocked and SIGPIPE at its default though Rust ignores it. the
-// shells that kill themselves aren't PID 1, which ignores signals it has no handler for.
 #[test]
 fn a_program_starts_with_its_arguments_environment_and_default_signals() {
     let (_directory, root) = root();
@@ -154,7 +176,7 @@ fn a_program_that_isnt_there_fails_the_run_with_the_exec_s_error() {
     let (_directory, root) = root();
     let mut spec = spec(&[], Vec::new());
     spec.program = PathBuf::from("/nowhere/program");
-    let ended = runtime().block_on(Sandbox::new(root.clone()).slot(Vec::new()).run(spec, None));
+    let ended = runtime().block_on(Sandbox::new(root.clone()).slot(view()).run(spec, None));
     let Err(SandboxError::Run(error)) = ended else {
         panic!("a missing program didn't fail the run: {ended:?}");
     };
@@ -178,7 +200,7 @@ fn a_run_copies_none_of_the_caller_s_memory() {
         usage.ru_minflt
     };
     let faulted = runtime().block_on(async {
-        let mut slot = Sandbox::new(root.clone()).slot(Vec::new());
+        let mut slot = Sandbox::new(root.clone()).slot(view());
         let run = slot.run(spec(&["sleep", "1"], Vec::new()), None);
         let rewrite = async {
             // long enough for the run's processes to have started and set up.
@@ -204,7 +226,7 @@ fn a_program_s_exit_code_and_output_come_back() {
     let (_directory, root) = root();
     runtime().block_on(async {
         let ran = Sandbox::new(root.clone())
-            .slot(Vec::new())
+            .slot(view())
             .run(
                 spec(&["sh", "-c", "echo out; echo err >&2; exit 3"], Vec::new()),
                 None,
@@ -234,9 +256,10 @@ const PROBE_ROOT: &str = "SHIKUMI_SANDBOX_PROBE_ROOT";
 #[test]
 #[ignore = "a child process of a_probe_the_kernel_refuses_says_why"]
 fn probe_and_print() {
-    let Some(root) = std::env::var_os(PROBE_ROOT) else {
-        return;
-    };
+    // run on its own, as `--run-ignored` would, it has nothing to do, and passing then
+    // would vouch for nothing.
+    let root = std::env::var_os(PROBE_ROOT)
+        .expect("a_probe_the_kernel_refuses_says_why runs this; it's no test alone");
     let availability = runtime().block_on(Sandbox::new(PathBuf::from(root)).probe());
     println!("probe: {availability:?}");
 }

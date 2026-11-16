@@ -1,14 +1,18 @@
 //! what the core does with a unit's outputs once they're built, over either store transport:
 //! re-addressing them as content-addressed sources, which early cutoff rests on; rooting the live
-//! ones in a worktree's root generations so the daemon's garbage collector keeps them; and keeping
-//! recently used ones rooted for every worktree through the warm manifest, which is eviction.
+//! ones in a worktree's root generations so the daemon's garbage collector keeps them, and naming
+//! the next one while its paths are on their way to the store; and keeping recently used ones
+//! rooted for every worktree through the warm manifest, which is eviction.
 
 mod guards;
+pub mod lock;
+mod pending;
 mod readdress;
 mod roots;
 mod warm;
 
 pub use guards::Guard;
+pub use pending::PendingGeneration;
 pub use readdress::{ReaddressError, Readdressed, output_address, readdress, readdress_with};
-pub use roots::{FANOUT, Generation, Generations, Rooted, add_manifest, root_manifest};
+pub use roots::{FANOUT, Generation, Generations, Rooted, Written, add_manifest, root_manifest};
 pub use warm::{EvictionError, Refreshed, WarmManifest};

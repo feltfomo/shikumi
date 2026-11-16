@@ -1,11 +1,11 @@
 //! what's done to a tree a program left or Shikumi made: removing it, emptying a directory of it
-//! but for what the caller keeps, giving its owner back the permissions it took away, making it
-//! read-only as a store path is, taking an entry out of it and copying a file out of it. a program
-//! owns the tree, so it can take any permission off anything in it, and while it still runs it can
-//! swap any directory for a link to anywhere its user can write. so every walk here goes by
-//! descriptor: each entry is opened or acted on relative to its parent's descriptor, never
-//! following a link, and a directory's owner permissions are put back through its own descriptor,
-//! so nothing here ever reaches outside the tree.
+//! but for what the caller keeps, giving its owner back the permissions a program took off it,
+//! making it read-only as a store path is, and copying a file out of it. a program owns the tree,
+//! so it can take any permission off anything in it, and while it still runs it can swap any
+//! directory for a link to anywhere its user can write. so every walk here goes by descriptor:
+//! each entry is opened or acted on relative to its parent's descriptor, never following a link,
+//! and a directory's owner permissions are put back through its own descriptor, so nothing here
+//! ever reaches outside the tree.
 //!
 //! Shikumi removes every tree through [`remove_tree`], which the gate's `lint-removal` check holds;
 //! its rule, in `tools/repo-check/src/removal.rs`, names the one exception. std's remover walks by
@@ -60,7 +60,7 @@ fn open_at(at: BorrowedFd<'_>, name: &CStr, flags: OFlags) -> Result<OwnedFd, Er
 }
 
 /// adds `bits` to the mode of the file a descriptor holds, which may be one opened with `O_PATH`.
-fn grant(fd: &OwnedFd, stat: &Stat, bits: Mode) -> io::Result<()> {
+fn grant(fd: BorrowedFd<'_>, stat: &Stat, bits: Mode) -> io::Result<()> {
     let mode = Mode::from_raw_mode(stat.st_mode) & Mode::from_raw_mode(0o7777);
     if mode.contains(bits) {
         return Ok(());
@@ -84,7 +84,7 @@ fn open_dir(at: BorrowedFd<'_>, name: &CStr) -> io::Result<Option<(OwnedFd, Stat
         Err(error) => return Err(error.into()),
     };
     let stat = rustix::fs::fstat(&held)?;
-    grant(&held, &stat, OWNER_ALL)?;
+    grant(held.as_fd(), &stat, OWNER_ALL)?;
     let listing = open_at(held.as_fd(), c".", OFlags::RDONLY | OFlags::DIRECTORY)?;
     Ok(Some((listing, stat)))
 }
@@ -105,6 +105,15 @@ fn open_parent(path: &Path) -> io::Result<(OwnedFd, CString)> {
         OFlags::RDONLY | OFlags::DIRECTORY,
     )?;
     Ok((parent, cstring(name.as_bytes())?))
+}
+
+/// the directory open at `dir` as [`open_dir`] opens one, for a caller that holds it open, as the
+/// view of a slot's namespace is held, which no path on the host reaches.
+fn open_top(dir: BorrowedFd<'_>) -> io::Result<(OwnedFd, Stat)> {
+    let stat = rustix::fs::fstat(dir)?;
+    grant(dir, &stat, OWNER_ALL)?;
+    let listing = open_at(dir, c".", OFlags::RDONLY | OFlags::DIRECTORY)?;
+    Ok((listing, stat))
 }
 
 /// opens the directory at `path` as [`open_dir`] does, its parents being the caller's.
@@ -343,10 +352,10 @@ pub enum Keep {
     Way,
 }
 
-/// empties the directory at `path` but for what `keep` keeps. the directory's owner gets its
+/// empties the directory open at `dir` but for what `keep` keeps. the directory's owner gets its
 /// permissions on it back first.
-pub fn empty(path: &Path, keep: &mut dyn FnMut(&[u8]) -> Keep) -> io::Result<()> {
-    let (top, stat) = open_dir_path(path)?;
+pub fn empty(dir: BorrowedFd<'_>, keep: &mut dyn FnMut(&[u8]) -> Keep) -> io::Result<()> {
+    let (top, stat) = open_top(dir)?;
     walk(top, &stat, Some(keep), &mut |_, _| Act::Remove)
 }
 
@@ -429,7 +438,7 @@ fn readable(at: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
     if kind(&stat) != FileType::RegularFile {
         return Ok(());
     }
-    grant(&file, &stat, Mode::RUSR)
+    grant(file.as_fd(), &stat, Mode::RUSR)
 }
 
 /// gives the owner back read on every regular file and read, write and search on every directory
@@ -444,34 +453,31 @@ fn grant_below(top: OwnedFd, stat: &Stat) -> io::Result<()> {
     })
 }
 
-/// moves the entry `name` a program left in the directory `from` to `to`, whatever permissions
-/// it left on either: the directory gets its owner's back, and so does everything in the entry,
-/// so whoever reads it next can, as a daemon's builder's output can be read by the daemon. moving
-/// a directory to another parent needs write on it too, for its `..`. the directories above
-/// `from` and `to` are the caller's.
-pub fn take_out(from: &Path, name: &OsStr, to: &Path) -> io::Result<()> {
-    let name = cstring(name.as_bytes())?;
-    let (directory, _) = open_dir_path(from)?;
-    let Some(stat) = stat_at(directory.as_fd(), &name)? else {
+/// gives the owner back what a program took off the output it left at `path`, its own run's, so
+/// whoever reads it next can, as a daemon's builder's output can be read by the daemon: read on
+/// every regular file, and read, write and search on every directory, at any depth. the
+/// directories above `path` are the caller's.
+pub fn reclaim(path: &Path) -> io::Result<()> {
+    let (parent, name) = open_parent(path)?;
+    let Some(stat) = stat_at(parent.as_fd(), &name)? else {
         return Err(io::Error::from(Errno::NOENT));
     };
     if kind(&stat) == FileType::Directory {
-        if let Some((entry, entry_stat)) = open_dir(directory.as_fd(), &name)? {
+        if let Some((entry, entry_stat)) = open_dir(parent.as_fd(), &name)? {
             grant_below(entry, &entry_stat)?;
         }
+        Ok(())
     } else {
-        readable(directory.as_fd(), &name)?;
+        readable(parent.as_fd(), &name)
     }
-    rustix::fs::renameat(&directory, &name, CWD, to)?;
-    Ok(())
 }
 
-/// copies the regular file at `relative` below the directory `from` to a new file at `to`, with
-/// its executable bits, while the program that wrote it may still run: every directory on the way
-/// is opened without following a link, and the file has to be a regular file, so nothing outside
-/// `from` is ever read, and nothing that never ends, such as a FIFO, is waited on. the directories
-/// above `from` and `to` are the caller's.
-pub fn copy_out(from: &Path, relative: &Path, to: &Path) -> io::Result<()> {
+/// copies the regular file at `relative` below the directory open at `from` to a new file at
+/// `to`, with its executable bits, while the program that wrote it may still run: every directory
+/// on the way is opened without following a link, and the file has to be a regular file, so
+/// nothing outside `from` is ever read, and nothing that never ends, such as a FIFO, is waited
+/// on. the directories above `to` are the caller's.
+pub fn copy_out(from: BorrowedFd<'_>, relative: &Path, to: &Path) -> io::Result<()> {
     let refused = |why: &str| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -488,11 +494,7 @@ pub fn copy_out(from: &Path, relative: &Path, to: &Path) -> io::Result<()> {
     let Some((file, directories)) = parts.split_last() else {
         return Err(refused("names nothing"));
     };
-    let mut current = open_at(
-        CWD,
-        &cstring(from.as_os_str().as_bytes())?,
-        OFlags::RDONLY | OFlags::DIRECTORY,
-    )?;
+    let mut current = open_at(from, c".", OFlags::RDONLY | OFlags::DIRECTORY)?;
     for directory in directories {
         let name = cstring(directory.as_bytes())?;
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
@@ -643,6 +645,7 @@ mod tests {
         std::fs::write(top.join("kept-file"), "x").unwrap();
         std::os::unix::fs::symlink("nowhere", top.join("kept-link")).unwrap();
         mode(&top.join("way"), 0o100);
+        let held = std::fs::File::open(&top).unwrap();
         mode(&top, 0);
         let kept: [&[u8]; 5] = [
             b"kept",
@@ -651,7 +654,7 @@ mod tests {
             b"way/kept",
             b"gone/kept",
         ];
-        empty(&top, &mut |relative| {
+        empty(held.as_fd(), &mut |relative| {
             if kept.contains(&relative) {
                 Keep::Whole
             } else if relative == b"way" {
@@ -675,22 +678,19 @@ mod tests {
         assert_eq!(left, ["kept", "kept", "kept-file", "kept-link", "way", "|"]);
     }
 
-    // an entry taken out of a directory the program locked, holding files and directories it
-    // locked, lands where it's taken and can be read whole.
+    // an output a program locked, holding files and directories it locked, can be read whole
+    // once it's reclaimed.
     #[test]
-    fn an_entry_taken_out_of_a_locked_directory_can_be_read() {
+    fn an_output_its_program_locked_can_be_read_once_reclaimed() {
         let directory = tempfile::tempdir().unwrap();
-        let from = directory.path().join("from");
-        std::fs::create_dir_all(from.join("out/d")).unwrap();
-        std::fs::write(from.join("out/d/f"), "inside").unwrap();
-        mode(&from.join("out/d/f"), 0);
-        mode(&from.join("out/d"), 0);
-        mode(&from.join("out"), 0o500);
-        mode(&from, 0);
-        let to = directory.path().join("to");
-        take_out(&from, OsStr::new("out"), &to).unwrap();
-        assert_eq!(std::fs::read_to_string(to.join("d/f")).unwrap(), "inside");
-        mode(&from, 0o700);
+        let out = directory.path().join("out");
+        std::fs::create_dir_all(out.join("d")).unwrap();
+        std::fs::write(out.join("d/f"), "inside").unwrap();
+        mode(&out.join("d/f"), 0);
+        mode(&out.join("d"), 0);
+        mode(&out, 0o500);
+        reclaim(&out).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("d/f")).unwrap(), "inside");
     }
 
     // a file released through a link, or a link on its way, is refused, never read through.
@@ -706,12 +706,14 @@ mod tests {
         std::fs::write(from.join("out/plain"), "written").unwrap();
         for relative in ["out/linked", "out/way/secret"] {
             let to = directory.path().join("copied");
-            let refused = copy_out(&from, Path::new(relative), &to);
+            let held = std::fs::File::open(&from).unwrap();
+            let refused = copy_out(held.as_fd(), Path::new(relative), &to);
             assert!(refused.is_err(), "{relative} was copied");
             assert!(!to.exists(), "{relative} left a copy");
         }
         let to = directory.path().join("copied");
-        copy_out(&from, Path::new("out/plain"), &to).unwrap();
+        let held = std::fs::File::open(&from).unwrap();
+        copy_out(held.as_fd(), Path::new("out/plain"), &to).unwrap();
         assert_eq!(std::fs::read_to_string(&to).unwrap(), "written");
     }
 }

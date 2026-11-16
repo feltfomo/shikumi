@@ -3,7 +3,10 @@
 # of paths and collects garbage in it, builds the overhead fixture through the engine with
 # `shikumi-bench overhead`, whose units run the busybox the flake defines for tests, or builds a
 # generated workspace with `shikumi build`, alone or against Cargo with `shikumi-bench bar`, which
-# keeps each workspace in a Git repository of its own and runs the toolchain's own cargo. its daemon
+# keeps each workspace in a Git repository of its own and runs the toolchain's own cargo. the VM has
+# no network, so a plan that builds a checkout fixture with registry crates first adds each `.crate`
+# from the fixture's Cargo home to the store by content, as the fixed-output download it stands
+# for, which an untrusted user may do. its daemon
 # keeps NixOS's default `cores` of 0, which gives a build the whole machine unless its client says
 # otherwise.
 #

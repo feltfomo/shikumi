@@ -94,6 +94,16 @@ impl GraphTarget {
     pub(crate) fn is(&self, kind: TargetKind) -> bool {
         self.kind.contains(&kind)
     }
+
+    pub(crate) fn crate_name(&self) -> String {
+        crate_name(&self.name)
+    }
+}
+
+/// the name rustc gives the crate of a target Cargo names `target`, which its id is computed
+/// from, its dependents name it by and its file is named for: each `-` as `_`.
+pub(crate) fn crate_name(target: &str) -> String {
+    target.replace('-', "_")
 }
 
 /// the arguments that ask a cargo for the graph of the selection's targets in the workspace at

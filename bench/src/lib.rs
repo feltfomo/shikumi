@@ -4,21 +4,27 @@
 pub mod backend;
 pub mod bar;
 pub mod baseline;
+pub mod compare;
+pub mod counts;
 pub mod fixture;
+pub mod identity;
 pub mod measure;
 pub mod nix;
 pub mod overhead;
+pub mod placement;
 pub mod record;
 pub mod steps;
 pub mod store;
+pub mod verdict;
 
 mod rng;
 
 /// the benchmark contracts' schemas, by the path each is tracked under from the repository's
 /// root.
-pub fn schemas() -> [(&'static str, schemars::Schema); 2] {
+pub fn schemas() -> [(&'static str, schemars::Schema); 3] {
     [
         ("bench/schema/record.schema.json", record::record_schema()),
+        ("bench/schema/counts.schema.json", counts::counts_schema()),
         (
             "bench/schema/overhead-units.schema.json",
             fixture::overhead::unit_graph_schema(),

@@ -9,14 +9,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use shikumi_contract::{Identifier, Text};
+use shikumi_contract::Text;
+use shikumi_sandbox::count::Counts;
 use shikumi_trace::Trace;
 
 use crate::fixture::rust_workspace::{Edits, RustWorkspace};
 use crate::measure::{Measurement, run_measured};
 use crate::record::{
-    Candidate, Cpu, Fixture, Identity, Machine, Mechanism, Outcome, Record, RecordParts,
-    RunIdentity, Scenario, Selection, unmet,
+    Candidate, Cpu, Fixture, Identity, Machine, Outcome, Record, RecordParts, RunIdentity,
+    Scenario, Selection, unmet,
 };
 use crate::steps::{self, Step};
 
@@ -115,23 +116,33 @@ const SCRUBBED_ENV: &[&str] = &[
 pub(crate) struct Isolation {
     /// every `CARGO_PROFILE_` variable in this process's environment, read once per run.
     profile_vars: Vec<OsString>,
+    /// the Cargo home every build shares, when the fixture brings one: a checkout's, which holds
+    /// the registry crates it resolves offline. without one, each build directory has its own.
+    home: Option<PathBuf>,
 }
 
 impl Isolation {
-    pub(crate) fn new(work_dir: &Path) -> Result<Self, BaselineError> {
+    /// a home's Cargo config is held to the same rules as one above the work directory, since
+    /// every build reads it.
+    pub(crate) fn new(work_dir: &Path, home: Option<&Path>) -> Result<Self, BaselineError> {
         refuse_configs(work_dir)?;
+        if let Some(home) = home {
+            refuse_config_in(home)?;
+        }
         Ok(Self {
             profile_vars: std::env::vars_os()
                 .map(|(name, _)| name)
                 .filter(|name| name.to_string_lossy().starts_with("CARGO_PROFILE_"))
                 .collect(),
+            home: home.map(Path::to_owned),
         })
     }
 
     fn apply(&self, command: &mut Command, dir: &Path) {
+        let home = self.home.clone().unwrap_or_else(|| dir.join(".cargo-home"));
         command
             .args(["--target-dir", "target"])
-            .env("CARGO_HOME", dir.join(".cargo-home"));
+            .env("CARGO_HOME", home);
         for name in SCRUBBED_ENV {
             command.env_remove(name);
         }
@@ -149,17 +160,21 @@ impl Isolation {
 /// refuses a Cargo config in `dir` or any directory above it that sets what the baseline can't
 /// override.
 fn refuse_configs(dir: &Path) -> Result<(), BaselineError> {
-    for ancestor in dir.ancestors() {
-        for name in ["config", "config.toml"] {
-            let config = ancestor.join(".cargo").join(name);
-            let text = match std::fs::read_to_string(&config) {
-                Ok(text) => text,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(io_error(format!("reading {}", config.display()))(e)),
-            };
-            if let Some(key) = configures_build(&text) {
-                return Err(BaselineError::Refused { config, key });
-            }
+    dir.ancestors()
+        .try_for_each(|ancestor| refuse_config_in(&ancestor.join(".cargo")))
+}
+
+/// refuses a Cargo config directly in `dir`, as Cargo reads one from `.cargo` or a home.
+fn refuse_config_in(dir: &Path) -> Result<(), BaselineError> {
+    for name in ["config", "config.toml"] {
+        let config = dir.join(name);
+        let text = match std::fs::read_to_string(&config) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_error(format!("reading {}", config.display()))(e)),
+        };
+        if let Some(key) = configures_build(&text) {
+            return Err(BaselineError::Refused { config, key });
         }
     }
     Ok(())
@@ -243,13 +258,18 @@ pub(crate) fn check_incremental(dir: &Path, incremental: bool) -> Result<(), Bas
 
 /// the scenarios in the only order that makes them meaningful: each one builds on the state the
 /// previous one left, and the edits stack.
-pub const SEQUENCE: [Scenario; 5] = [
+pub const SEQUENCE: [Scenario; 6] = [
     Scenario::Cold,
     Scenario::NoOp,
     Scenario::OneFunctionEdit,
     Scenario::PublicSignatureEdit,
+    Scenario::PublicItemEdit,
     Scenario::IdenticalOutputEdit,
 ];
+
+/// what the bar times after [`SEQUENCE`], each an edit the sequence made, built straight after a
+/// build without it.
+pub const BACK_TO_BACK: [Scenario; 2] = [Scenario::BackToBackLeafEdit, Scenario::BackToBackHubEdit];
 
 /// runs every scenario and hands each record to `sink` as soon as it's measured, so an interrupted
 /// run keeps what it finished.
@@ -257,12 +277,8 @@ pub fn run(
     config: &BaselineConfig,
     sink: &mut dyn FnMut(&Record) -> io::Result<()>,
 ) -> Result<(), BaselineError> {
-    let candidate = Candidate {
-        name: Identifier::new("cargo").expect("a literal identifier"),
-        version: cargo_version(&config.cargo)?,
-        mechanism: Mechanism::Cargo,
-    };
-    let isolation = Isolation::new(&config.work_dir)?;
+    let candidate = Candidate::cargo(cargo_version(&config.cargo)?);
+    let isolation = Isolation::new(&config.work_dir, None)?;
     let workspace = &config.workspace;
     let base = workspace.render();
     let fixture = Fixture::RustWorkspace {
@@ -299,13 +315,14 @@ pub fn run(
                 let expected = scenario
                     .expected_built(&model)
                     .expect("every scenario in the sequence is a build");
-                let (measurement, compiled) = build(
+                let (measurement, compiled, _) = build(
                     &config.cargo,
                     &dir,
                     config.selection,
                     incremental,
                     scenario,
                     &isolation,
+                    false,
                 )?;
                 check_compiled(scenario, compiled, expected)?;
                 if scenario == Scenario::Cold {
@@ -374,7 +391,13 @@ impl Measured {
             machine: machine_cpu,
         } = measurement;
         let trace = Trace::starting_at(start_ns);
-        trace.record(Step::Compile, None, start_ns, start_ns + wall_time_ns);
+        trace.record(
+            Step::Compile,
+            None,
+            &[shikumi_trace::Release::Start],
+            start_ns,
+            start_ns + wall_time_ns,
+        );
         let invalid = |detail: String| BaselineError::Record { scenario, detail };
         let steps = steps::of(trace).map_err(|e| invalid(e.to_string()))?;
         Record::new(RecordParts {
@@ -405,6 +428,9 @@ impl Measured {
                 output_bytes_sent: 0,
                 identity: Identity::Unreferenced,
                 warm: None,
+                late: None,
+                critical_path: None,
+                owner_wait_ns: None,
             },
             store_valid_paths: None,
         })
@@ -413,14 +439,14 @@ impl Measured {
 }
 
 /// builds and returns the measurement with the number of crates Cargo reported compiling.
-pub(crate) fn build(
+/// the Cargo command [`build`] runs.
+fn command(
     cargo: &Path,
     dir: &Path,
     selection: Selection,
     incremental: bool,
-    scenario: Scenario,
     isolation: &Isolation,
-) -> Result<(Measurement, u32), BaselineError> {
+) -> Command {
     let mut command = Command::new(cargo);
     command
         .args(selection.cargo())
@@ -431,7 +457,43 @@ pub(crate) fn build(
         .env("CARGO_TERM_QUIET", "false")
         .env("CARGO_TERM_VERBOSE", "false");
     isolation.apply(&mut command, dir);
-    let (measurement, output) = run_measured(&mut command).map_err(io_error("running cargo"))?;
+    command
+}
+
+/// one incremental Cargo build of `dir`, untimed, following each process `follow` picks.
+pub(crate) fn traced(
+    cargo: &Path,
+    dir: &Path,
+    selection: Selection,
+    isolation: &Isolation,
+    scenario: Scenario,
+    follow: impl Fn(&[String]) -> bool + Send,
+) -> Result<Vec<shikumi_sandbox::count::Followed>, BaselineError> {
+    let mut command = command(cargo, dir, selection, true, isolation);
+    let (output, _, followed) = shikumi_sandbox::count::trace(|| command.output(), follow)
+        .map_err(io_error("running cargo"))?;
+    let output = output.map_err(io_error("running cargo"))?;
+    if !output.status.success() {
+        return Err(BaselineError::Build {
+            scenario,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    Ok(followed)
+}
+
+pub(crate) fn build(
+    cargo: &Path,
+    dir: &Path,
+    selection: Selection,
+    incremental: bool,
+    scenario: Scenario,
+    isolation: &Isolation,
+    counted: bool,
+) -> Result<(Measurement, u32, Option<Counts>), BaselineError> {
+    let mut command = command(cargo, dir, selection, incremental, isolation);
+    let (measurement, output, counts) =
+        run_measured(&mut command, counted).map_err(io_error("running cargo"))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         return Err(BaselineError::Build {
@@ -443,7 +505,11 @@ pub(crate) fn build(
         .lines()
         .filter(|line| line.trim_start().starts_with("Compiling "))
         .count();
-    Ok((measurement, u32::try_from(compiled).unwrap_or(u32::MAX)))
+    Ok((
+        measurement,
+        u32::try_from(compiled).unwrap_or(u32::MAX),
+        counts,
+    ))
 }
 
 /// a scenario that compiled other than the fixture's dependency model predicts measured
@@ -485,8 +551,8 @@ mod tests {
     use crate::measure::machine;
     use std::num::NonZeroU32;
 
-    // the sequence is the only place a Rust-build scenario is run from, so one missing from it
-    // would compile and never be measured. every scenario comes from the contract's own schema,
+    // the sequence and the back-to-back rows are the only places a Rust-build scenario is run
+    // from, so one missing from both would compile and never be measured. every scenario comes from the contract's own schema,
     // so the check holds whatever's added to it.
     #[test]
     fn the_sequence_holds_every_rust_build_scenario_once() {
@@ -507,10 +573,17 @@ mod tests {
             .filter(|scenario: &Scenario| scenario.compiles())
             .collect();
         for scenario in &builds {
-            let times = SEQUENCE.iter().filter(|s| *s == scenario).count();
-            assert_eq!(times, 1, "{scenario:?} is in the sequence {times} times");
+            let times = SEQUENCE
+                .iter()
+                .chain(&BACK_TO_BACK)
+                .filter(|s| *s == scenario)
+                .count();
+            assert_eq!(
+                times, 1,
+                "{scenario:?} is in the sequence and the back-to-back rows {times} times"
+            );
         }
-        assert_eq!(SEQUENCE.len(), builds.len());
+        assert_eq!(SEQUENCE.len() + BACK_TO_BACK.len(), builds.len());
     }
 
     // runs real Cargo builds of a tiny workspace, so it proves the scenario order, the edit
@@ -545,6 +618,8 @@ mod tests {
                     commit: crate::record::Commit::new("3a0bd5a0b432f2d07237e04e4c460cdd7939ce6d")
                         .unwrap(),
                     repetition: 2,
+                    built: None,
+                    placement: None,
                 },
             };
             let mut lines = Vec::new();

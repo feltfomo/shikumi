@@ -1,0 +1,683 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Shikumi operation counts",
+  "description": "one counted build.",
+  "type": "object",
+  "properties": {
+    "built": {
+      "description": "the crates the scenario builds again, the same for every candidate, which a count is\ndivided by to give it per crate.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "candidate": {
+      "$ref": "#/$defs/Candidate"
+    },
+    "checkout": {
+      "description": "what the measured checkout builds, as the run's records say it.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Built"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "commit": {
+      "description": "the Shikumi commit whose code took the count.",
+      "$ref": "#/$defs/Commit"
+    },
+    "fixture": {
+      "$ref": "#/$defs/Fixture"
+    },
+    "operations": {
+      "$ref": "#/$defs/Operations"
+    },
+    "placement": {
+      "description": "where a diagnostic run placed Shikumi's own directories, as the run's records say it;\nabsent for the layout Shikumi makes.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Placement"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "programs": {
+      "description": "each program's share of `operations`, by the name of the file it ran, such as `rustc`;\n`unknown` for calls whose caller had ended before it was named.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Operations"
+      }
+    },
+    "repetition": {
+      "description": "which run of its campaign the count came from, from 0.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "scenario": {
+      "$ref": "#/$defs/Scenario"
+    },
+    "schema_version": {
+      "$ref": "#/$defs/CountsVersion"
+    },
+    "selection": {
+      "$ref": "#/$defs/Selection"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "built",
+    "candidate",
+    "checkout",
+    "commit",
+    "fixture",
+    "operations",
+    "placement",
+    "programs",
+    "repetition",
+    "scenario",
+    "schema_version",
+    "selection"
+  ],
+  "$defs": {
+    "Action": {
+      "description": "what a unit's builder does, which is also how its output's bytes are made. an executor must not\nadd a setup environment, such as nixpkgs' stdenv, whose own cost would hide the floor being\nmeasured.",
+      "oneOf": [
+        {
+          "description": "create an empty output and nothing else.",
+          "type": "string",
+          "const": "empty-output"
+        },
+        {
+          "description": "create an output file of `bytes` bytes: the unit's own program, a static binary, copied end\nto end as often as it takes and cut there. it's for what an executor pays to hash, scan and\nadd an output the size of a library or a linked test, so the bytes are a real binary's:\nzeros are the reference scanner's cheapest input and a sparse file on disk. the program\nnames its own store path, so each output refers to one path its unit declares, as a linked\nbinary refers to its libraries.",
+          "type": "object",
+          "properties": {
+            "repeated-program": {
+              "type": "object",
+              "properties": {
+                "bytes": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "bytes"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "repeated-program"
+          ]
+        }
+      ]
+    },
+    "Built": {
+      "description": "the store paths a checkout builds, and the tree they're built from.",
+      "type": "object",
+      "properties": {
+        "builder": {
+          "description": "the builder the toolchain links, which every Rust unit runs.",
+          "$ref": "#/$defs/Text"
+        },
+        "shikumi": {
+          "description": "the flake's `shikumi` package.",
+          "$ref": "#/$defs/Text"
+        },
+        "toolchain": {
+          "description": "the flake's `rust-toolchain` package.",
+          "$ref": "#/$defs/Text"
+        },
+        "tree": {
+          "description": "the digest of `git diff` from the checkout's commit, empty when it's clean.",
+          "$ref": "#/$defs/Sha256"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "shikumi",
+        "toolchain",
+        "builder",
+        "tree"
+      ]
+    },
+    "Candidate": {
+      "description": "the executor being measured.",
+      "type": "object",
+      "properties": {
+        "mechanism": {
+          "$ref": "#/$defs/Mechanism"
+        },
+        "name": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "version": {
+          "description": "the version line the candidate's tool reports.",
+          "$ref": "#/$defs/Text"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "mechanism"
+      ]
+    },
+    "CheckoutEdit": {
+      "description": "one edit of a checkout fixture, which a record can't regenerate.",
+      "type": "object",
+      "properties": {
+        "contents": {
+          "description": "the digest of the file's contents after the edit, and after the edits ahead of it, before\nany salt.",
+          "$ref": "#/$defs/Sha256"
+        },
+        "edit": {
+          "$ref": "#/$defs/Edit"
+        },
+        "path": {
+          "description": "the file the edit rewrites, from the repository's root.",
+          "$ref": "#/$defs/Text"
+        },
+        "rebuilt": {
+          "description": "the packages a build after the edit compiles.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "edit",
+        "path",
+        "contents",
+        "rebuilt"
+      ]
+    },
+    "Commit": {
+      "description": "a Git commit's full hash in lowercase hex.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "CountsVersion": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "const": 1
+        },
+        "minor": {
+          "const": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "major",
+        "minor"
+      ]
+    },
+    "Edit": {
+      "description": "a scenario's change to a workspace's source, by the name a checkout's edits directory and\na record call it. each edit rewrites exactly one file, and the same edit always produces\nthe same bytes.",
+      "oneOf": [
+        {
+          "description": "in a generated workspace, the body of a private function in a leaf: the large crate\nwhen there is one, otherwise the last crate of the top layer.",
+          "type": "string",
+          "const": "one-function"
+        },
+        {
+          "description": "in a generated workspace, the hub's public `api` made generic over `Into<u64>`. every\ncaller still compiles, but the hub's interface changes, so everything that depends on\nit has to be checked again.",
+          "type": "string",
+          "const": "public-signature"
+        },
+        {
+          "description": "in a generated workspace, a public function added to the hub. the hub's interface\nchanges, so everything that depends on it has to be checked again, but nothing it\nalready had changes: not one generic is instantiated differently, so which upstream\ncrate supplies a shared generic can't turn on this edit as it can on the one above.",
+          "type": "string",
+          "const": "public-item"
+        },
+        {
+          "description": "in a generated workspace, the notes file in the hub's crate directory, which rustc\nnever reads, so no unit that reads its package's source for what rustc read rebuilds.\nit's the only edit that can't change an rlib: rustc 1.99 hashes the raw bytes of every\nsource file it reads into the crate's metadata, so changing a read file, even a\ncomment of the same length, changes it.",
+          "type": "string",
+          "const": "identical-output"
+        }
+      ]
+    },
+    "Fixture": {
+      "description": "what was built, with enough to regenerate it and a digest to prove the regeneration matches.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "digest": {
+              "description": "the digest of the generated tree before any scenario edit.",
+              "$ref": "#/$defs/Sha256"
+            },
+            "kind": {
+              "type": "string",
+              "const": "rust-workspace"
+            },
+            "parameters": {
+              "$ref": "#/$defs/RustWorkspaceParams"
+            },
+            "seed": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "seed",
+            "parameters",
+            "digest"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "description": "what every unit's builder does, which says how long its output is and how its bytes\nwere made.",
+              "$ref": "#/$defs/Action"
+            },
+            "digest": {
+              "description": "the digest of the unit graph's canonical JSON.",
+              "$ref": "#/$defs/Sha256"
+            },
+            "kind": {
+              "type": "string",
+              "const": "overhead"
+            },
+            "shape": {
+              "$ref": "#/$defs/Shape"
+            },
+            "units": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "shape",
+            "units",
+            "action",
+            "digest"
+          ]
+        },
+        {
+          "description": "a commit of a real repository, which can't be regenerated: the record carries what a\ngenerated workspace's model would give, and `validate` checks its digests against the\nrepository. docs/reference/capabilities.md says how a round salts it.",
+          "type": "object",
+          "properties": {
+            "commit": {
+              "$ref": "#/$defs/Commit"
+            },
+            "depth": {
+              "description": "the longest chain of normal and build dependencies among them, in edges.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "digest": {
+              "description": "the digest of the commit's tree with the salt applied, before any scenario edit.",
+              "$ref": "#/$defs/Sha256"
+            },
+            "edits": {
+              "description": "the edits measured on it, in the order the scenarios name them, each at most once; a\nbar names every edit.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/CheckoutEdit"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "checkout"
+            },
+            "label": {
+              "description": "a name for the repository, given by whoever measured it, since its own needn't be\npublic.",
+              "$ref": "#/$defs/Identifier"
+            },
+            "manifest": {
+              "description": "the workspace's manifest, from the repository's root.",
+              "$ref": "#/$defs/Text"
+            },
+            "salt": {
+              "description": "what the round's crate roots end with, so its sources and outputs are new to the store.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "units": {
+              "description": "the packages the record's selection compiles, the registry's included.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "label",
+            "commit",
+            "manifest",
+            "salt",
+            "digest",
+            "units",
+            "depth",
+            "edits"
+          ]
+        }
+      ]
+    },
+    "Identifier": {
+      "description": "an identifier: a lowercase letter, then lowercase letters, digits and hyphens",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "LargeCrateParams": {
+      "type": "object",
+      "properties": {
+        "dependencies": {
+          "description": "how many of the other crates it depends on directly; at most `crates`.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "functions_per_module": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "modules": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "modules",
+        "functions_per_module",
+        "dependencies"
+      ]
+    },
+    "Mechanism": {
+      "description": "how a candidate runs a unit, which decides the steps it pays for.",
+      "oneOf": [
+        {
+          "description": "plain Cargo, in place, with its own target directory.",
+          "type": "string",
+          "const": "cargo"
+        },
+        {
+          "description": "one derivation per unit, built by the daemon in its sandbox.",
+          "type": "string",
+          "const": "derivation-per-unit"
+        },
+        {
+          "description": "the executor runs the compiler in a sandbox it owns and adds outputs by content.",
+          "type": "string",
+          "const": "owned-sandbox"
+        },
+        {
+          "description": "the store's own operations, which no executor changes: collection and registration.",
+          "type": "string",
+          "const": "store"
+        }
+      ]
+    },
+    "Operations": {
+      "description": "each operation's count, every one of them named.",
+      "type": "object",
+      "properties": {
+        "connections": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "creates": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "fsyncs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "mkdirs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "mounts": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "renames": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rmdirs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "unlinks": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "unmounts": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "Percent": {
+      "type": "integer",
+      "maximum": 100,
+      "minimum": 0
+    },
+    "Placement": {
+      "description": "where a run placed each directory it placed, by the directory it was given.",
+      "type": "object",
+      "properties": {
+        "run-directories": {
+          "$ref": "#/$defs/Text"
+        },
+        "sessions": {
+          "$ref": "#/$defs/Text"
+        },
+        "state": {
+          "$ref": "#/$defs/Text"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RustWorkspaceParams": {
+      "description": "the shape of a generated workspace. the types hold each count above zero; [`Self::validate`]\nholds the rules between counts, and a record checks them when it's read.",
+      "type": "object",
+      "properties": {
+        "crates": {
+          "description": "crates besides the large one, the hub included. must exceed `depth`.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "dependencies_per_crate": {
+          "description": "the most direct dependencies a crate takes: one from the layer below, the rest from any\nlower layer.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "depth": {
+          "description": "the longest dependency chain, in edges from a top-layer crate down to the hub.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "functions_per_module": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "generic_percent": {
+          "description": "the share of functions that are generic, so their code is generated in the calling crate.",
+          "$ref": "#/$defs/Percent"
+        },
+        "large_crate": {
+          "description": "one crate much larger than the rest, for work below the crate; null for none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LargeCrateParams"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "modules_per_crate": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "crates",
+        "dependencies_per_crate",
+        "depth",
+        "functions_per_module",
+        "generic_percent",
+        "large_crate",
+        "modules_per_crate"
+      ]
+    },
+    "Scenario": {
+      "oneOf": [
+        {
+          "description": "a build from an empty target directory, or of units none of which are in the store.",
+          "type": "string",
+          "const": "cold"
+        },
+        {
+          "description": "a build straight after a successful one, with nothing changed.",
+          "type": "string",
+          "const": "no-op"
+        },
+        {
+          "description": "a build after one private function's body changed.",
+          "type": "string",
+          "const": "one-function-edit"
+        },
+        {
+          "description": "a build after a public signature changed in a crate many others depend on.",
+          "type": "string",
+          "const": "public-signature-edit"
+        },
+        {
+          "description": "a build after a public function was added to a crate many others depend on, which\nchanges its interface and nothing it already instantiates.",
+          "type": "string",
+          "const": "public-item-edit"
+        },
+        {
+          "description": "a build after an edit to a file in a crate's directory that rustc never reads, the hub's\nin a generated workspace, so nothing has to compile again: whatever an executor rebuilds\nof that crate gives byte-identical output, and everything downstream has to be skipped.",
+          "type": "string",
+          "const": "identical-output-edit"
+        },
+        {
+          "description": "after the edits above, a build after a private function is added to the leaf's edited\nfile, straight after a build after another was, with no pause between: whatever the\nsecond waits for of the first's late adds is in its wall.",
+          "type": "string",
+          "const": "back-to-back-leaf-edit"
+        },
+        {
+          "description": "the same for a public function added to the hub's edited file, twice, back to back.",
+          "type": "string",
+          "const": "back-to-back-hub-edit"
+        },
+        {
+          "description": "a wide graph of do-nothing units, every one built: the fixed cost an executor adds per unit.",
+          "type": "string",
+          "const": "unit-overhead"
+        },
+        {
+          "description": "a chain of do-nothing units, every one built in turn: the latency an executor adds per\nlevel of depth.",
+          "type": "string",
+          "const": "latency-floor"
+        },
+        {
+          "description": "a fan-in graph of do-nothing units, each reaching every earlier unit and declaring them all\nas its inputs, as a crate does the libraries it reaches, every one built: what an executor\nadds per unit as its reach grows.",
+          "type": "string",
+          "const": "reach-overhead"
+        },
+        {
+          "description": "fetching every unit's sources and outputs, through their root manifest, from a local\nbinary cache into a store that has none of them.",
+          "type": "string",
+          "const": "substitution"
+        },
+        {
+          "description": "collecting garbage in a store where rooted manifests keep some unit paths and the rest\nare unrooted.",
+          "type": "string",
+          "const": "garbage-collection"
+        },
+        {
+          "description": "the same store as garbage collection, freed by one candidate-scoped delete instead: the\ndaemon is named the unrooted unit paths, the dropped generations' manifests and some unit\npaths that are still rooted, and deletes only what it's named and nothing roots.",
+          "type": "string",
+          "const": "candidate-deletion"
+        },
+        {
+          "description": "adding a batch of new content-addressed paths to the store.",
+          "type": "string",
+          "const": "path-registration"
+        }
+      ]
+    },
+    "Selection": {
+      "description": "which of a workspace's targets a build makes. each is named after Cargo's selection and\nplanned from the Cargo command that builds the same set, which is also the command a\nbenchmark's Cargo baseline runs, so a comparison is always like for like.",
+      "type": "string",
+      "enum": [
+        "default",
+        "tests",
+        "all-targets"
+      ]
+    },
+    "Sha256": {
+      "description": "a SHA-256 digest in lowercase hex.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "Shape": {
+      "oneOf": [
+        {
+          "description": "independent units with no inputs, for throughput.",
+          "type": "string",
+          "const": "wide"
+        },
+        {
+          "description": "each unit takes the one before it as its only input, for latency.",
+          "type": "string",
+          "const": "chain"
+        },
+        {
+          "description": "each unit takes the units 1, 2, 4, 8 and so on before it, so it reaches every earlier\nunit through a few direct inputs, as a crate reaches the libraries below it: for a unit's\ncost against its reach.",
+          "type": "string",
+          "const": "fan-in"
+        }
+      ]
+    },
+    "Text": {
+      "description": "non-blank text",
+      "type": "string",
+      "pattern": "\\S"
+    }
+  }
+}

@@ -1,7 +1,8 @@
 //! what a backend gives the engine: its units, which units each one reads the output of, a way to
 //! make a unit's action once those outputs are known, the pairs of units the owned sandbox may run
 //! as one process, the warm state a unit's program keeps between runs, and what a unit's runs read
-//! of a source its action exposes more of than that. a unit's inputs are content addressed, so its
+//! of a source its action exposes more of than that, and the nodes a unit's program finds what its
+//! direct inputs reach through. a unit's inputs are content addressed, so its
 //! action, and with it its derivation and identity, exist only once every input has finished;
 //! that's what makes the schedule dataflow.
 
@@ -53,8 +54,12 @@ pub struct Warm {
     /// everything that makes one run's directory unusable for another, digested by the backend:
     /// two units with one key may seed each other.
     pub key: Sha256,
-    /// where the program finds the directory, inside the sandbox.
-    pub at: PathBuf,
+    /// the name, inside the unit's output, the owned sandbox lends the program the directory
+    /// under for its run: the directory is renamed there before the program starts and back
+    /// before anything reads the output, so the program's work in it and its moves into the
+    /// output are on one filesystem. a program that finds nothing there, as under a derivation,
+    /// keeps its own.
+    pub in_output: PathBuf,
     /// the file, inside the directory, where a run that finished records what it read, in the
     /// backend's words; a run that left none, as one stopped part way through, left nothing worth
     /// keeping.
@@ -65,30 +70,111 @@ pub struct Warm {
     pub env: BTreeMap<String, String>,
 }
 
+/// a unit the engine writes rather than runs: a file naming what a program reading one of the
+/// node's dependents needs beside it, so an action names only its direct inputs and the nodes of
+/// those, never everything they reach. the node's store path refers to every path it names, so a
+/// node's dependents' actions stand for everything below them, and a derivation's build is given
+/// that whole closure. the owned sandbox shows a program each input every node it reads names,
+/// through the nodes they name in turn, at its named path, as it does an action's named inputs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Node {
+    /// the file, in the backend's words, which the program reads. it names, by store path, each
+    /// path the fields below name and no other, which the engine checks before it addresses the
+    /// node: a path the file names that the node doesn't refer to is outside its closure.
+    pub text: String,
+    /// the inputs a program reading the node sees at their named paths, by name.
+    pub named: Vec<(String, StorePath)>,
+    /// the nodes this one names, whose named inputs a program reading it sees too.
+    pub nodes: Vec<StorePath>,
+    /// the other paths it names, which a program reading it may read at their store paths.
+    pub others: Vec<StorePath>,
+}
+
+impl Node {
+    /// every path the node names, which are its references.
+    pub fn references(&self) -> std::collections::BTreeSet<StorePath> {
+        self.named
+            .iter()
+            .map(|(_, path)| path)
+            .chain(&self.nodes)
+            .chain(&self.others)
+            .cloned()
+            .collect()
+    }
+}
+
 /// a path the plan's units read that no unit of it makes, such as a package's source, which a
 /// build puts in the store when the store lacks it.
 #[derive(Clone)]
 pub enum Input {
     /// added by content, from the NAR `nar` gives, which has to be the one `address` was
     /// computed from, `nar_size` bytes long.
+    ///
+    /// with a `tree`, the owned sandbox shows its units the tree, and the build adds the input
+    /// only once an output that refers to it is added, so a build that changes it sends none of
+    /// it unless something keeps it. a derivation reads its inputs from the store, so a build of
+    /// derivations adds it before any unit runs, as it does an input without one.
     Added {
         address: SourceAddress,
         nar_size: u64,
         nar: Arc<dyn Fn() -> NarReader + Send + Sync>,
+        tree: Option<Tree>,
     },
     /// a fixed-output derivation's output, such as a download, built when it's missing.
     Fetched(Box<StoreDerivation>),
+}
+
+/// a directory laid out as an added input's NAR, with whatever keeps it from changing or going.
+/// it can only be made with that keeper, which every clone holds, so the directory stays as it
+/// is for as long as anything that can show it lives. the keeper is a shared lock on the file
+/// `lock`, which another process keeps it with too, as a worktree's ingest owner does while it
+/// adds a tree a build handed it.
+#[derive(Clone)]
+pub struct Tree {
+    path: PathBuf,
+    lock: PathBuf,
+    _kept: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl Tree {
+    /// the tree at `path`, which stays as it is while `kept`, a shared lock on `lock`, lives.
+    pub fn new(path: PathBuf, kept: Arc<dyn std::any::Any + Send + Sync>, lock: PathBuf) -> Self {
+        Self {
+            path,
+            lock,
+            _kept: kept,
+        }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// the file whose shared lock keeps the tree.
+    pub fn lock(&self) -> &std::path::Path {
+        &self.lock
+    }
+}
+
+impl fmt::Debug for Tree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Tree").field(&self.path).finish()
+    }
 }
 
 impl fmt::Debug for Input {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Added {
-                address, nar_size, ..
+                address,
+                nar_size,
+                tree,
+                ..
             } => f
                 .debug_struct("Added")
                 .field("address", address)
                 .field("nar_size", nar_size)
+                .field("tree", tree)
                 .finish_non_exhaustive(),
             Self::Fetched(drv) => f.debug_tuple("Fetched").field(drv.path()).finish(),
         }
@@ -109,6 +195,12 @@ pub trait Plan: Send + Sync + 'static {
     /// lists them.
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String>;
 
+    /// the node `unit` is, given the output of each of its inputs as [`Plan::action`] is: none
+    /// for a unit that runs an action, which is every unit of a plan that has no nodes.
+    fn node(&self, _unit: usize, _inputs: &[StorePath]) -> Result<Option<Node>, String> {
+        Ok(None)
+    }
+
     /// the units the owned sandbox may run as one process. checked once, with the units.
     fn pairs(&self) -> &[Pair] {
         &[]
@@ -126,6 +218,15 @@ pub trait Plan: Send + Sync + 'static {
         _env: &BTreeMap<String, String>,
         _on_disk: &dyn Fn(&StorePath) -> std::path::PathBuf,
     ) -> Option<Warm> {
+        None
+    }
+
+    /// when the tool a unit's program runs, such as a compiler, started and exited, as two
+    /// monotonic-clock readings in nanoseconds, if `line`, one its program printed, is the line it
+    /// says that in. the engine keeps that line out of what the program printed for the user and
+    /// puts the run in the build's trace, where it splits the program's step into the tool's time
+    /// and the program's own.
+    fn tool_ran(&self, _line: &str) -> Option<(u64, u64)> {
         None
     }
 
@@ -176,6 +277,14 @@ pub(crate) struct Graph {
     pub(crate) dependents: Vec<Vec<usize>>,
     /// the units in an order where each comes after its inputs.
     pub(crate) order: Vec<usize>,
+    /// each unit's height: the units on the longest chain of dependents from it to a unit nothing
+    /// reads, itself included, a pair's units each the taller of the two, since the pair asks for
+    /// one build slot for both. a free slot goes to the tallest unit waiting, the one with the
+    /// most work still behind it. no unit's cost is known before it runs, so a unit counts as
+    /// one: the critical-path priority of Hu's list scheduling, linear in units and edges, where
+    /// Cargo's own, a sum over every transitive dependent (`src/cargo/util/dependency_queue.rs`,
+    /// `queue_finished`, at Cargo's rust-1.80.0 branch), grows with their product on a wide graph.
+    pub(crate) heights: Vec<u32>,
 }
 
 impl Graph {
@@ -218,7 +327,21 @@ impl Graph {
             )));
         }
         check_pairs(units, pairs)?;
-        Ok(Self { dependents, order })
+        let mut heights = vec![1u32; units.len()];
+        for &unit in order.iter().rev() {
+            let below = dependents[unit].iter().map(|&d| heights[d]).max();
+            heights[unit] = below.map_or(1, |below| below.saturating_add(1));
+        }
+        for pair in pairs {
+            let taller = heights[pair.metadata].max(heights[pair.codegen]);
+            heights[pair.metadata] = taller;
+            heights[pair.codegen] = taller;
+        }
+        Ok(Self {
+            dependents,
+            order,
+            heights,
+        })
     }
 }
 
@@ -291,6 +414,31 @@ mod tests {
         let cycle = Graph::new(&[unit("a", &[1]), unit("b", &[0]), unit("c", &[])], &[]);
         assert!(matches!(cycle, Err(EngineError::Plan(message)) if message.contains("a, b")));
         assert!(Graph::new(&[unit("a", &[7])], &[]).is_err());
+    }
+
+    // a unit's height counts the units on the longest chain of dependents from it, itself
+    // included; a pair's units both take the taller one's, since they ask for one slot.
+    #[test]
+    fn a_unit_s_height_is_its_longest_chain_of_dependents() {
+        // b and d read a, c reads b; nothing reads c or d.
+        let units = [
+            unit("a", &[]),
+            unit("b", &[0]),
+            unit("c", &[1]),
+            unit("d", &[0]),
+        ];
+        assert_eq!(Graph::new(&units, &[]).unwrap().heights, [3, 2, 1, 1]);
+        // m and g read a, r reads m: g, m's pair, is as tall as m.
+        let paired = [
+            unit("a", &[]),
+            unit("m", &[0]),
+            unit("g", &[0]),
+            unit("r", &[1]),
+        ];
+        assert_eq!(
+            Graph::new(&paired, &[pair(1, 2)]).unwrap().heights,
+            [3, 2, 2, 1]
+        );
     }
 
     fn pair(metadata: usize, codegen: usize) -> Pair {

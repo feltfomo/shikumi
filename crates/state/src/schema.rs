@@ -57,6 +57,24 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (key, digest)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX source_reads_by_age ON source_reads (recorded_ms);",
+    // the paths a build returned before their adds landed, each with what its add reads and the
+    // worktree whose ingest owner adds it. `kind` is 0 for an output's staged tree, 1 for a kept
+    // source tree, with the lock that keeps it, and 2 for a snapshot's NAR, with the record its
+    // add is followed by.
+    "CREATE TABLE pending (
+        path TEXT NOT NULL,
+        nar_hash BLOB NOT NULL CHECK (length(nar_hash) = 32),
+        nar_size INTEGER NOT NULL CHECK (nar_size >= 0),
+        refs TEXT NOT NULL,
+        kind INTEGER NOT NULL CHECK (kind IN (0, 1, 2)),
+        staged TEXT NOT NULL,
+        tree_lock TEXT CHECK ((kind = 1) = (tree_lock IS NOT NULL)),
+        snapshot_key BLOB CHECK ((kind = 2) = (snapshot_key IS NOT NULL)),
+        snapshot_reads TEXT CHECK ((kind = 2) = (snapshot_reads IS NOT NULL)),
+        snapshot_shareable INTEGER CHECK ((kind = 2) = (snapshot_shareable IS NOT NULL)),
+        worktree TEXT NOT NULL,
+        PRIMARY KEY (worktree, path)
+    ) STRICT, WITHOUT ROWID;",
 ];
 
 /// the schema version this build of Shikumi writes.
@@ -299,7 +317,7 @@ mod tests {
             })
             .unwrap();
         let found = database.read(|read| read.source_reads(&[key])).unwrap();
-        assert_eq!(found[&key], vec![record]);
+        assert_eq!(found[&key][0].reads, record);
         let connection = Connection::open(&copy).unwrap();
         assert_eq!(version(&connection, &copy).unwrap(), VERSION);
     }

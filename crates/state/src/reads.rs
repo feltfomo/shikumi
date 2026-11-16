@@ -27,16 +27,35 @@ const PER_KEY: i64 = 8;
 /// how long a set of reads is kept after it was recorded, in milliseconds.
 const KEPT_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
+/// what share of [`KEPT_MS`] a reused set may go unrefreshed: a set reused on every build is
+/// written about once per share rather than every time, and never comes near its expiry.
+const REFRESHED_PER_KEPT: i64 = 4;
+
+/// a set of reads as the index holds it, with when it was last recorded or refreshed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    pub reads: SourceReads,
+    recorded_ms: i64,
+}
+
+impl Recorded {
+    /// whether a build that reuses the set at `now_ms` refreshes it: only once it's older than
+    /// its share of the bound, so most builds that reuse it write nothing.
+    pub fn due(&self, now_ms: i64) -> bool {
+        now_ms.saturating_sub(self.recorded_ms) >= KEPT_MS / REFRESHED_PER_KEPT
+    }
+}
+
 impl Read<'_> {
     /// every set of reads recorded for each of `keys`, newest first, for the keys that have any.
     pub fn source_reads<'k>(
         &self,
         keys: impl IntoIterator<Item = &'k Sha256>,
-    ) -> Result<HashMap<Sha256, Vec<SourceReads>>, StateError> {
+    ) -> Result<HashMap<Sha256, Vec<Recorded>>, StateError> {
         let mut statement = self
             .connection
             .prepare_cached(
-                "SELECT reads, output FROM source_reads WHERE key = ?1
+                "SELECT reads, output, recorded_ms FROM source_reads WHERE key = ?1
                  ORDER BY recorded_ms DESC, output",
             )
             .map_err(self.fail("prepare a source-reads lookup"))?;
@@ -44,18 +63,26 @@ impl Read<'_> {
         for key in keys {
             let rows = statement
                 .query_map([key.as_bytes().as_slice()], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
                 })
                 .map_err(self.fail("look up source reads"))?;
             let mut records = Vec::new();
             for row in rows {
-                let (reads, output) = row.map_err(self.fail("read a source-reads row"))?;
+                let (reads, output, recorded_ms) =
+                    row.map_err(self.fail("read a source-reads row"))?;
                 let output =
                     StorePath::from_base_name(&output).map_err(|error| StateError::Row {
                         path: self.path.to_owned(),
                         detail: format!("a source-reads row names '{output}': {error}"),
                     })?;
-                records.push(SourceReads { reads, output });
+                records.push(Recorded {
+                    reads: SourceReads { reads, output },
+                    recorded_ms,
+                });
             }
             if !records.is_empty() {
                 found.insert(*key, records);
@@ -75,52 +102,54 @@ impl Write<'_> {
         records: &[(Sha256, SourceReads)],
         now_ms: i64,
     ) -> Result<(), StateError> {
-        let mut insert = self
-            .connection
-            .prepare_cached(
-                "INSERT INTO source_reads (key, digest, reads, output, recorded_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (key, digest) DO UPDATE
-                     SET output = excluded.output, recorded_ms = excluded.recorded_ms
-                 WHERE NOT (
-                     EXISTS (SELECT 1 FROM outputs
-                         WHERE outputs.path = source_reads.output AND outputs.provenance = ?6)
-                     AND EXISTS (SELECT 1 FROM outputs
-                         WHERE outputs.path = excluded.output AND outputs.provenance = ?7)
-                 )",
-            )
-            .map_err(self.fail("prepare a source-reads record"))?;
-        let mut trim = self
-            .connection
-            .prepare_cached(
-                "DELETE FROM source_reads WHERE key = ?1 AND digest NOT IN (
-                     SELECT digest FROM source_reads WHERE key = ?1
-                     ORDER BY recorded_ms DESC, digest LIMIT ?2)",
-            )
-            .map_err(self.fail("prepare a source-reads trim"))?;
-        let (built, asserted) = (Column(Provenance::Built), Column(Provenance::Asserted));
-        for (key, record) in records {
-            let digest = Sha256::digest(record.reads.as_bytes());
-            insert
-                .execute(params![
-                    key.as_bytes().as_slice(),
-                    digest.as_bytes().as_slice(),
-                    record.reads,
-                    record.output.base_name(),
-                    now_ms,
-                    built,
-                    asserted,
-                ])
-                .map_err(self.fail("record source reads"))?;
-            trim.execute(params![key.as_bytes().as_slice(), PER_KEY])
-                .map_err(self.fail("trim a key's source reads"))?;
-        }
-        self.connection
-            .prepare_cached("DELETE FROM source_reads WHERE recorded_ms < ?1")
-            .map_err(self.fail("prepare a source-reads expiry"))?
-            .execute([now_ms.saturating_sub(KEPT_MS)])
-            .map_err(self.fail("expire source reads"))?;
-        Ok(())
+        self.writing(crate::durability::Kind::SourceReads, || {
+            let mut insert = self
+                .connection
+                .prepare_cached(
+                    "INSERT INTO source_reads (key, digest, reads, output, recorded_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT (key, digest) DO UPDATE
+                         SET output = excluded.output, recorded_ms = excluded.recorded_ms
+                     WHERE NOT (
+                         EXISTS (SELECT 1 FROM outputs
+                             WHERE outputs.path = source_reads.output AND outputs.provenance = ?6)
+                         AND EXISTS (SELECT 1 FROM outputs
+                             WHERE outputs.path = excluded.output AND outputs.provenance = ?7)
+                     )",
+                )
+                .map_err(self.fail("prepare a source-reads record"))?;
+            let mut trim = self
+                .connection
+                .prepare_cached(
+                    "DELETE FROM source_reads WHERE key = ?1 AND digest NOT IN (
+                         SELECT digest FROM source_reads WHERE key = ?1
+                         ORDER BY recorded_ms DESC, digest LIMIT ?2)",
+                )
+                .map_err(self.fail("prepare a source-reads trim"))?;
+            let (built, asserted) = (Column(Provenance::Built), Column(Provenance::Asserted));
+            for (key, record) in records {
+                let digest = Sha256::digest(record.reads.as_bytes());
+                insert
+                    .execute(params![
+                        key.as_bytes().as_slice(),
+                        digest.as_bytes().as_slice(),
+                        record.reads,
+                        record.output.base_name(),
+                        now_ms,
+                        built,
+                        asserted,
+                    ])
+                    .map_err(self.fail("record source reads"))?;
+                trim.execute(params![key.as_bytes().as_slice(), PER_KEY])
+                    .map_err(self.fail("trim a key's source reads"))?;
+            }
+            self.connection
+                .prepare_cached("DELETE FROM source_reads WHERE recorded_ms < ?1")
+                .map_err(self.fail("prepare a source-reads expiry"))?
+                .execute([now_ms.saturating_sub(KEPT_MS)])
+                .map_err(self.fail("expire source reads"))?;
+            Ok(())
+        })
     }
 
     /// marks each key's rows that name `output` recorded at `now_ms`: a build reused that output
@@ -131,37 +160,41 @@ impl Write<'_> {
         entries: &[(Sha256, StorePath)],
         now_ms: i64,
     ) -> Result<(), StateError> {
-        let mut statement = self
-            .connection
-            .prepare_cached(
-                "UPDATE source_reads SET recorded_ms = MAX(recorded_ms, ?3)
-                 WHERE key = ?1 AND output = ?2",
-            )
-            .map_err(self.fail("prepare a source-reads refresh"))?;
-        for (key, output) in entries {
-            statement
-                .execute(params![
-                    key.as_bytes().as_slice(),
-                    output.base_name(),
-                    now_ms
-                ])
-                .map_err(self.fail("refresh source reads"))?;
-        }
-        Ok(())
+        self.writing(crate::durability::Kind::RefreshSourceReads, || {
+            let mut statement = self
+                .connection
+                .prepare_cached(
+                    "UPDATE source_reads SET recorded_ms = MAX(recorded_ms, ?3)
+                     WHERE key = ?1 AND output = ?2",
+                )
+                .map_err(self.fail("prepare a source-reads refresh"))?;
+            for (key, output) in entries {
+                statement
+                    .execute(params![
+                        key.as_bytes().as_slice(),
+                        output.base_name(),
+                        now_ms
+                    ])
+                    .map_err(self.fail("refresh source reads"))?;
+            }
+            Ok(())
+        })
     }
 
     /// drops each key's rows that name `output`, which a build found the store no longer has.
     pub fn forget_source_reads(&self, entries: &[(Sha256, StorePath)]) -> Result<(), StateError> {
-        let mut statement = self
-            .connection
-            .prepare_cached("DELETE FROM source_reads WHERE key = ?1 AND output = ?2")
-            .map_err(self.fail("prepare a source-reads removal"))?;
-        for (key, output) in entries {
-            statement
-                .execute(params![key.as_bytes().as_slice(), output.base_name()])
-                .map_err(self.fail("forget source reads"))?;
-        }
-        Ok(())
+        self.writing(crate::durability::Kind::ForgetSourceReads, || {
+            let mut statement = self
+                .connection
+                .prepare_cached("DELETE FROM source_reads WHERE key = ?1 AND output = ?2")
+                .map_err(self.fail("prepare a source-reads removal"))?;
+            for (key, output) in entries {
+                statement
+                    .execute(params![key.as_bytes().as_slice(), output.base_name()])
+                    .map_err(self.fail("forget source reads"))?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -207,7 +240,7 @@ mod tests {
         let found = database.read(|read| read.source_reads(&[key])).unwrap();
         let outputs: Vec<String> = found[&key]
             .iter()
-            .map(|record| record.output.base_name().to_owned())
+            .map(|record| record.reads.output.base_name().to_owned())
             .collect();
         assert_eq!(outputs.len(), PER_KEY as usize);
         assert!(outputs[0].ends_with("-again"), "{outputs:?}");
@@ -244,7 +277,8 @@ mod tests {
             })
             .unwrap();
         let found = database.read(|read| read.source_reads(&[key])).unwrap();
-        assert_eq!(found[&key], vec![record("file\ta", "built")]);
+        let found: Vec<&SourceReads> = found[&key].iter().map(|record| &record.reads).collect();
+        assert_eq!(found, vec![&record("file\ta", "built")]);
     }
 
     // a set a build reused is as fresh as one recorded then, so a unit reused through its reads
@@ -270,8 +304,8 @@ mod tests {
             .read(|read| read.source_reads(&[reused, idle]))
             .unwrap();
         assert_eq!(
-            found.get(&reused),
-            Some(&vec![record("file\ta", "reused")]),
+            found.get(&reused).map(|records| sets(records)),
+            Some(vec![record("file\ta", "reused")]),
             "a set reused within the bound expired with its run"
         );
         assert!(!found.contains_key(&idle));
@@ -298,6 +332,40 @@ mod tests {
             .read(|read| read.source_reads(&[old, kept]))
             .unwrap();
         assert!(!found.contains_key(&old));
-        assert_eq!(found[&kept], vec![record("file\tb", "kept")]);
+        assert_eq!(sets(&found[&kept]), vec![record("file\tb", "kept")]);
+    }
+
+    // a set reused on every build is written once per share of the bound, not on every build: it
+    // isn't due until it's that old, and a refresh makes it new again.
+    #[test]
+    fn a_reused_set_is_due_for_a_refresh_only_once_its_share_of_the_bound_has_passed() {
+        let (_directory, database) = database();
+        let key = Sha256::from_bytes([7; 32]);
+        let share = KEPT_MS / REFRESHED_PER_KEPT;
+        database
+            .write(move |write| write.record_source_reads(&[(key, record("file\ta", "a"))], 0))
+            .unwrap();
+        let found = |database: &Database| {
+            database
+                .read(|read| read.source_reads(&[key]))
+                .unwrap()
+                .remove(&key)
+                .unwrap()
+                .remove(0)
+        };
+        let recorded = found(&database);
+        assert!(!recorded.due(share - 1));
+        assert!(recorded.due(share));
+        database
+            .write(move |write| write.refresh_source_reads(&[(key, path("a"))], share))
+            .unwrap();
+        assert!(
+            !found(&database).due(share + 1),
+            "a refreshed set was due again at once"
+        );
+    }
+
+    fn sets(records: &[Recorded]) -> Vec<SourceReads> {
+        records.iter().map(|record| record.reads.clone()).collect()
     }
 }

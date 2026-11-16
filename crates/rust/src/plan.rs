@@ -7,15 +7,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use shikumi_action::{Action, Family, Piece, Program, Template, Work, builder::BUILD_DIR};
+use shikumi_action::{Action, Family, Piece, Program, Template, Work, Writes, builder::BUILD_DIR};
 use shikumi_derivation::{Labelled, Sha256, StoreDir, StoreName, StorePath};
 use shikumi_engine::{Input, Pair, Plan, Unit, Warm};
 use shikumi_rust_builder::{
-    Command, Compile, Directive, Kind, RELEASED, RunBuildScript, SEPARATOR, SOURCE, SOURCE_READS,
-    Stage,
+    Command, Compile, Directive, Kind, Node, RELEASED, RunBuildScript, SEPARATOR, SOURCE,
+    SOURCE_READS, Stage,
 };
 
-use crate::metadata::{Metadata, Package};
+use crate::metadata::{Origin, Package};
 use crate::source::{Files, Source};
 use crate::unit_graph::{GraphUnit, Mode, Profile, TargetKind, UnitGraph};
 use crate::{BUILDER, Host, RustError, Toolchain};
@@ -30,9 +30,10 @@ shikumi_contract::closed_set! {
     }
 }
 
-/// where in a unit's working directory rustc keeps an incremental session: a fixed path, since
-/// rustc 1.99.0 hashes the working directory into a session and drops one made under another
-/// (`working_dir` is a tracked option, `rustc_session/src/options.rs`).
+/// where in a unit's working directory rustc keeps an incremental session when its run isn't lent
+/// one in its output, as under a derivation, whose session goes with the build. the working
+/// directory is fixed, since rustc 1.99.0 hashes it into a session and drops one made under
+/// another (`working_dir` is a tracked option, `rustc_session/src/options.rs`).
 fn incremental_dir() -> String {
     format!("{BUILD_DIR}/incremental")
 }
@@ -95,6 +96,9 @@ pub(crate) struct Pkg {
     /// the path rustc names the package's directory by in what it writes: the same in any checkout.
     remap: String,
     declared: Vec<String>,
+    /// the lint flags Cargo gives each of its units: a member's own, none for a package outside
+    /// the workspace, whose lints are capped.
+    lints: Vec<String>,
     links: Option<String>,
     pub(crate) env: Vec<(String, String)>,
     /// the package's name, version and origin, which every one of its units' hashes start from.
@@ -102,6 +106,9 @@ pub(crate) struct Pkg {
     /// whether its compiles keep an incremental session, as Cargo's dev profile does for a path
     /// package.
     incremental: bool,
+    /// where it comes from: a path package's libraries' crate ids go above every other
+    /// package's, since only an edit changes one (see [`crate::crate_id`]).
+    origin: Origin,
 }
 
 #[derive(Debug)]
@@ -160,6 +167,8 @@ enum What {
         profile: Profile,
     },
     Compile(Compiled),
+    /// a library's node, which the engine writes rather than runs.
+    Node,
 }
 
 #[derive(Debug)]
@@ -184,12 +193,13 @@ enum Role {
     Script,
     /// a dependency's build script run, with its `links` name.
     Links(String),
-    /// a library: the file a compile reads it from, and the name the code calls it by when direct.
-    Library {
-        file: String,
-        direct: Option<String>,
-    },
-    /// a dependency's build script run, whose search paths a link takes.
+    /// a direct library: the file a compile reads it from, and the name the code calls it by.
+    Library { file: String, direct: String },
+    /// a library a node names, as a direct library of the node's own.
+    Reached,
+    /// a library's node, whose libraries a compile reads beside its direct ones.
+    Node,
+    /// a direct library's build script run, whose search paths a link takes.
     LinkSearch,
     /// a binary of the package, which its integration tests find through `CARGO_BIN_EXE_<name>`.
     Bin(String),
@@ -226,6 +236,13 @@ fn library_file(crate_name: &str, kind: LibraryKind) -> String {
         LibraryKind::Rlib => format!("lib{crate_name}.rlib"),
         LibraryKind::ProcMacro => format!("lib{crate_name}.so"),
     }
+}
+
+/// a library's nodes: the one a compile reading its metadata reads, and the one a link reads.
+#[derive(Debug, Clone, Copy, Default)]
+struct Nodes {
+    metadata: Option<usize>,
+    rlib: Option<usize>,
 }
 
 /// what a graph unit became.
@@ -368,6 +385,8 @@ fn links(kind: Kind) -> bool {
 struct Making<'a> {
     graph: &'a UnitGraph,
     host: &'a Host,
+    /// the version string rustc hashes into every crate's id.
+    rustc_version: &'a str,
     packages: Vec<Pkg>,
     /// each graph unit's package.
     pkg_of: Vec<usize>,
@@ -375,9 +394,8 @@ struct Making<'a> {
     made: Vec<Made>,
     /// each graph unit's `-C metadata`, filled dependencies first.
     hashes: Vec<String>,
-    /// for each library's graph unit, every library it reaches: its own direct ones and theirs,
-    /// stopping at proc macros, which a compile loads rather than reads through.
-    reached: HashMap<usize, BTreeSet<usize>>,
+    /// each library graph unit's nodes, for what reads its metadata and what reads its rlib.
+    nodes: HashMap<usize, Nodes>,
     /// each library graph unit's package's build script run.
     run_of: HashMap<usize, usize>,
     units: Vec<Unit>,
@@ -430,7 +448,7 @@ impl Making<'_> {
         })?;
         Ok(TargetInfo {
             name: unit.target.name.clone(),
-            crate_name: unit.target.name.replace('-', "_"),
+            crate_name: unit.target.crate_name(),
             root: root.to_string_lossy().into_owned(),
             edition: unit.target.edition.clone(),
             binary: unit.target.is(TargetKind::Bin),
@@ -440,7 +458,9 @@ impl Making<'_> {
     /// `-C metadata` for a graph unit: its package's identity, target, mode, features and profile,
     /// the compiler, and its dependencies' hashes, as Cargo keys its own (Cargo 0.100.0
     /// `compute_metadata`, `src/compiler/build_runner/compilation_files.rs`). nothing in it
-    /// depends on where the workspace is checked out, so neither do the symbols it names.
+    /// depends on where the workspace is checked out, so neither do the symbols it names. a
+    /// library's is the first digest of that, and then of it with a count, that puts its crate
+    /// id in its kind of package's half of the range (see [`crate::crate_id`]).
     fn hash(&self, g: usize) -> String {
         let unit = &self.graph.units[g];
         let mut deps: Vec<&str> = unit
@@ -462,7 +482,16 @@ impl Making<'_> {
             self.host.version,
             deps.join(",")
         );
-        Sha256::digest(text.as_bytes()).to_hex()
+        match self.shapes[g] {
+            Shape::Library { proc_macro: false } => crate::crate_id::metadata(
+                &text,
+                &unit.target.crate_name(),
+                self.packages[self.pkg_of[g]].origin == Origin::Path,
+                self.rustc_version,
+            ),
+            _ => Sha256::digest(text.as_bytes()),
+        }
+        .to_hex()
     }
 
     fn source_input(&self, inputs: &mut Inputs, pkg: usize) {
@@ -471,55 +500,103 @@ impl Making<'_> {
         }
     }
 
-    /// the libraries a graph unit reads directly, with the names the code calls them by, and
-    /// every library those reach.
-    fn reach(&self, g: usize) -> (HashMap<usize, String>, BTreeSet<usize>) {
-        let mut direct = HashMap::new();
-        let mut reached = BTreeSet::new();
+    /// the libraries a graph unit reads directly, each with the name the code calls it by, the
+    /// unit a compile reads it from, the file it reads there, and its node, when it reaches
+    /// further: its metadata when the compile doesn't link and its rlib when it does, and a proc
+    /// macro's library either way. a proc macro's node is never read, since a compile loads a
+    /// proc macro rather than reading through it.
+    fn direct(&self, g: usize, linking: bool) -> Vec<(String, usize, String, Option<usize>)> {
+        let mut direct = Vec::new();
         for dep in &self.graph.units[g].dependencies {
-            if let Made::Library { proc_macro, .. } = self.made[dep.index] {
-                direct.insert(dep.index, dep.extern_crate_name.clone());
-                reached.insert(dep.index);
-                if !proc_macro {
-                    reached.extend(self.reached.get(&dep.index).into_iter().flatten());
-                }
-            }
-        }
-        (direct, reached)
-    }
-
-    /// a compile's inputs from libraries: every library it reaches, their metadata when it
-    /// doesn't link and their rlibs when it does, every proc macro among them, and the build
-    /// script runs whose search paths a link needs. a library records the proc macros it used, so
-    /// whatever loads it has to find those too.
-    fn library_inputs(&self, inputs: &mut Inputs, g: usize, linking: bool) {
-        let (direct, reached) = self.reach(g);
-        for library in reached {
             let Made::Library {
                 metadata,
                 codegen,
                 proc_macro,
-            } = self.made[library]
+            } = self.made[dep.index]
             else {
                 continue;
             };
-            let crate_name = self.graph.units[library].target.name.replace('-', "_");
+            let crate_name = self.graph.units[dep.index].target.crate_name();
             let (unit, kind) = match (proc_macro, linking, metadata) {
                 (true, _, _) => (codegen, LibraryKind::ProcMacro),
                 (false, false, Some(metadata)) => (metadata, LibraryKind::Metadata),
                 (false, _, _) => (codegen, LibraryKind::Rlib),
             };
-            inputs.add(
+            let node = self
+                .nodes
+                .get(&dep.index)
+                .and_then(|nodes| if linking { nodes.rlib } else { nodes.metadata });
+            direct.push((
+                dep.extern_crate_name.clone(),
                 unit,
-                Role::Library {
-                    file: library_file(&crate_name, kind),
-                    direct: direct.get(&library).cloned(),
-                },
-            );
-            if linking && let Some(&run) = self.run_of.get(&library) {
+                library_file(&crate_name, kind),
+                node.filter(|_| !proc_macro),
+            ));
+        }
+        direct
+    }
+
+    /// a compile's inputs from libraries: its direct ones, with the nodes that name what they
+    /// reach, and when it links, the build script runs whose search paths it needs. a library
+    /// records the proc macros it used, so whatever loads it has to find those too, which its
+    /// node names.
+    fn library_inputs(&self, inputs: &mut Inputs, g: usize, linking: bool) {
+        for (name, unit, file, node) in self.direct(g, linking) {
+            inputs.add(unit, Role::Library { file, direct: name });
+            if let Some(node) = node {
+                inputs.add(node, Role::Node);
+            }
+        }
+        if linking {
+            self.search_inputs(inputs, g);
+        }
+    }
+
+    /// the build script runs of a graph unit's direct libraries, whose search paths a link takes.
+    fn search_inputs(&self, inputs: &mut Inputs, g: usize) {
+        for dep in &self.graph.units[g].dependencies {
+            if matches!(self.made[dep.index], Made::Library { .. })
+                && let Some(&run) = self.run_of.get(&dep.index)
+            {
                 inputs.add(run, Role::LinkSearch);
             }
         }
+    }
+
+    /// a library's two nodes, each naming what a compile reading the library needs beside it:
+    /// the library's own direct libraries and their nodes, as metadata or as rlibs, and for a
+    /// link the runs whose search paths it takes. none for a library with no library below it.
+    fn make_nodes(&mut self, g: usize, pkg: usize) -> Nodes {
+        let mut nodes = Nodes::default();
+        for linking in [false, true] {
+            let mut inputs = Inputs::default();
+            for (_, unit, _, node) in self.direct(g, linking) {
+                inputs.add(unit, Role::Reached);
+                if let Some(node) = node {
+                    inputs.add(node, Role::Node);
+                }
+            }
+            if inputs.units.is_empty() {
+                continue;
+            }
+            if linking {
+                self.search_inputs(&mut inputs, g);
+            }
+            let name = self.name(
+                g,
+                if linking {
+                    "rlib-node"
+                } else {
+                    "metadata-node"
+                },
+            );
+            let unit = self.push(name, pkg, What::Node, inputs);
+            match linking {
+                false => nodes.metadata = Some(unit),
+                true => nodes.rlib = Some(unit),
+            }
+        }
+        nodes
     }
 
     /// the package's own build script run, if this graph unit reads one.
@@ -635,8 +712,10 @@ impl Making<'_> {
                     });
                     (Some(metadata), codegen)
                 };
-                let (_, reached) = self.reach(g);
-                self.reached.insert(g, reached);
+                if !proc_macro {
+                    let nodes = self.make_nodes(g, pkg);
+                    self.nodes.insert(g, nodes);
+                }
                 if let Some(run) = run {
                     self.run_of.insert(g, run);
                 }
@@ -713,15 +792,22 @@ impl Making<'_> {
 }
 
 impl RustPlan {
+    /// the plan of what Cargo and rustc answered, `asked`, with each package's source.
     pub(crate) fn new(
         dir: &StoreDir,
         toolchain: Toolchain,
-        host: Host,
-        metadata: &Metadata,
-        graph: &UnitGraph,
+        asked: crate::ask::Asked,
         mut sources: HashMap<String, Source>,
         inputs: Vec<Input>,
     ) -> Result<Self, RustError> {
+        let crate::ask::Asked {
+            host,
+            metadata,
+            graph,
+            lints,
+            ..
+        } = asked;
+        let (metadata, graph) = (&metadata, &graph);
         let members: BTreeSet<&str> = metadata
             .workspace_members
             .iter()
@@ -734,15 +820,17 @@ impl RustPlan {
             .collect();
         let mut index: HashMap<&str, usize> = HashMap::new();
         let fixed_paths = toolchain.system.ends_with("-linux");
+        let rustc_version = host.crate_id_version()?;
         let mut making = Making {
             graph,
             host: &host,
+            rustc_version,
             packages: Vec::new(),
             pkg_of: Vec::with_capacity(graph.units.len()),
             shapes: graph.units.iter().map(shape).collect::<Result<_, _>>()?,
             made: vec![Made::Skipped; graph.units.len()],
             hashes: vec![String::new(); graph.units.len()],
-            reached: HashMap::new(),
+            nodes: HashMap::new(),
             run_of: HashMap::new(),
             units: Vec::new(),
             recipes: Vec::new(),
@@ -792,10 +880,13 @@ impl RustPlan {
                     rel if rel.is_empty() => ".".to_owned(),
                     rel => rel,
                 });
-            let origin = match (&source, member) {
-                (PkgSource::Store { .. }, true) => "path",
-                (PkgSource::Store { .. }, false) => "local",
-                (PkgSource::Unit(_), _) => "registry",
+            let origin = package.origin();
+            // what a unit's identity calls where its package comes from; a change here changes
+            // every unit's hash.
+            let named = match (origin, member) {
+                (Origin::Path, true) => "path",
+                (Origin::Path | Origin::Git, _) => "local",
+                (Origin::Registry, _) => "registry",
             };
             making.packages.push(Pkg {
                 name: package.name.clone(),
@@ -806,12 +897,14 @@ impl RustPlan {
                     .unwrap_or_else(|| format!("{}-{}", package.name, package.version)),
                 disk,
                 declared: package.features.keys().cloned().collect(),
+                lints: lints.get(id).cloned().unwrap_or_default(),
                 links: package.links.clone(),
                 env: package_env(package),
-                identity: format!("{}\n{}\n{origin}", package.name, package.version),
+                identity: format!("{}\n{}\n{named}", package.name, package.version),
                 // Cargo keeps incremental state for a path package, never a registry or git one
                 // (Cargo 0.100.0 `profiles.rs`).
-                incremental: fixed_paths && package.source.is_none(),
+                incremental: fixed_paths && origin == Origin::Path,
+                origin,
             });
             index.insert(id, p);
             making.pkg_of.push(p);
@@ -973,6 +1066,18 @@ impl Plan for RustPlan {
         self.make(unit, inputs).map_err(|error| error.to_string())
     }
 
+    fn node(
+        &self,
+        unit: usize,
+        inputs: &[StorePath],
+    ) -> Result<Option<shikumi_engine::Node>, String> {
+        let recipe = &self.recipes[unit];
+        let What::Node = recipe.what else {
+            return Ok(None);
+        };
+        reach_node(&self.dir, &recipe.roles, inputs).map(Some)
+    }
+
     fn warm(
         &self,
         unit: usize,
@@ -995,10 +1100,14 @@ impl Plan for RustPlan {
         }
         Some(Warm {
             key,
-            at: PathBuf::from(incremental_dir()),
+            in_output: PathBuf::from(shikumi_rust_builder::SESSION_IN_OUTPUT),
             reads: PathBuf::from(shikumi_rust_builder::READS),
             env,
         })
+    }
+
+    fn tool_ran(&self, line: &str) -> Option<(u64, u64)> {
+        shikumi_rust_builder::tool_ran(line)
     }
 
     // a session's reads name the source's store path when the crate read CARGO_MANIFEST_DIR, and
@@ -1057,7 +1166,7 @@ impl Plan for RustPlan {
                 crate::reads::compiled(&text, files)?
             }
             What::RunBuildScript { .. } => crate::reads::ran(&directives(output)?, rel, files),
-            What::Unpack { .. } => return None,
+            What::Unpack { .. } | What::Node => return None,
         };
         crate::reads::render(&reads)
     }
@@ -1131,6 +1240,50 @@ impl SessionKey {
     }
 }
 
+/// the action that unpacks a registry crate's `.crate` file into its output: GNU tar, under the
+/// builder's `wait`.
+fn unpack(
+    toolchain: &Toolchain,
+    dir: &StoreDir,
+    name: StoreName,
+    family: Family,
+    file: &StorePath,
+) -> Result<Action, RustError> {
+    let mut action = Action::new(
+        name,
+        family,
+        Work::Compile,
+        Writes::Directory,
+        toolchain.system.clone(),
+        builder(toolchain),
+    );
+    for arg in Command::Wait.args() {
+        action = action.arg(Template::text(arg));
+    }
+    Ok(action
+        .arg(SEPARATOR)
+        .arg(Template::text(format!(
+            "{}/bin/tar",
+            dir.display(&toolchain.tar)
+        )))
+        .arg("--extract")
+        .arg("--gzip")
+        .arg("--file")
+        .arg(Template::text(dir.display(file)))
+        .arg("--strip-components=1")
+        .arg(Template::new(vec![
+            Piece::Text("--one-top-level=".to_owned()),
+            Piece::Output,
+        ]))
+        .env(
+            "PATH",
+            Template::text(format!("{}/bin", dir.display(&toolchain.gzip))),
+        )?
+        .input(file.clone())
+        .input(toolchain.tar.clone())
+        .input(toolchain.gzip.clone()))
+}
+
 /// the builder as an action's program.
 fn builder(toolchain: &Toolchain) -> Program {
     Program {
@@ -1156,7 +1309,9 @@ impl RustPlan {
     fn family(&self, recipe: &Recipe) -> RustFamily {
         match &recipe.what {
             What::Compile(_) if self.packages[recipe.pkg].incremental => RustFamily::DevIncremental,
-            What::Compile(_) | What::Unpack { .. } | What::RunBuildScript { .. } => RustFamily::Dev,
+            What::Compile(_) | What::Unpack { .. } | What::RunBuildScript { .. } | What::Node => {
+                RustFamily::Dev
+            }
         }
     }
 
@@ -1204,7 +1359,7 @@ impl RustPlan {
             Some(&self.toolchain.rustc),
             Some(&self.toolchain.cc),
             Some(&self.toolchain.bintools),
-            self.toolchain.wild.as_ref(),
+            self.toolchain.lld.as_ref(),
             Some(&self.toolchain.builder),
         ]
         .into_iter()
@@ -1341,31 +1496,12 @@ impl RustPlan {
             .expect("a Rust family's name is a family name");
         let system = self.toolchain.system.clone();
         let action = match &recipe.what {
-            What::Unpack { file } => Action::new(
-                name,
-                family,
-                Work::Compile,
-                system,
-                Program {
-                    package: self.toolchain.tar.clone(),
-                    path: "bin/tar".to_owned(),
-                },
-            )
-            .arg("--extract")
-            .arg("--gzip")
-            .arg("--file")
-            .arg(Template::text(self.display(file)))
-            .arg("--strip-components=1")
-            .arg(Template::new(vec![
-                Piece::Text("--one-top-level=".to_owned()),
-                Piece::Output,
-            ]))
-            .env(
-                "PATH",
-                Template::text(format!("{}/bin", self.display(&self.toolchain.gzip))),
-            )?
-            .input(file.clone())
-            .input(self.toolchain.gzip.clone()),
+            What::Unpack { file } => unpack(&self.toolchain, &self.dir, name, family, file)?,
+            What::Node => {
+                return Err(RustError::Workspace(format!(
+                    "{name} is a node, which the engine writes and nothing runs"
+                )));
+            }
             What::RunBuildScript { features, profile } => {
                 let mut script = None;
                 let mut deps = Vec::new();
@@ -1382,6 +1518,7 @@ impl RustPlan {
                     name,
                     family,
                     Work::Compile,
+                    Writes::Directory,
                     system,
                     builder(&self.toolchain),
                 );
@@ -1407,7 +1544,14 @@ impl RustPlan {
                 } else {
                     Work::Compile
                 };
-                let action = Action::new(name, family, work, system, builder(&self.toolchain));
+                let action = Action::new(
+                    name,
+                    family,
+                    work,
+                    Writes::Directory,
+                    system,
+                    builder(&self.toolchain),
+                );
                 self.compile(action, recipe, inputs, compiled)?
             }
         };
@@ -1469,6 +1613,29 @@ impl RustPlan {
         } else {
             (None, from, source.clone())
         };
+        // each direct library, named for its unit, as the builder names each one their nodes
+        // reach: rustc 1.99.0 hashes every dependency's path into each codegen unit of a crate
+        // that links (`used_crate_source`, read in `rustc_codegen_ssa/src/base.rs`), after
+        // canonicalizing a crate's location (`rustc_metadata/src/locator.rs`), so a rebuilt
+        // library at a new store path, or a link to it, would make every one of them again.
+        let named: Vec<(StoreName, &StorePath, String)> = recipe
+            .roles
+            .iter()
+            .zip(inputs)
+            .filter(|(role, _)| matches!(role, Role::Library { .. }))
+            .map(|(_, input)| {
+                let unit = input.store_name();
+                let at = shikumi_action::named_path(&self.dir, unit.as_str());
+                (unit, input, at)
+            })
+            .collect();
+        let nodes = recipe
+            .roles
+            .iter()
+            .zip(inputs)
+            .filter(|(role, _)| matches!(role, Role::Node))
+            .map(|(_, input)| self.display(input))
+            .collect();
         let command = Command::Compile(Compile {
             stage: *stage,
             kind,
@@ -1477,6 +1644,11 @@ impl RustPlan {
             link_search,
             source: link,
             incremental: pkg.incremental.then(incremental_dir),
+            libraries: named
+                .iter()
+                .map(|(_, input, at)| (at.clone(), self.display(input)))
+                .collect(),
+            nodes,
         });
         let on = |set: bool| if set { "on" } else { "off" };
         let mut args = command.args();
@@ -1503,10 +1675,14 @@ impl RustPlan {
             format!("-Cdebug-assertions={}", on(profile.debug_assertions)),
             format!("-Coverflow-checks={}", on(profile.overflow_checks)),
             "-Cembed-bitcode=no".to_owned(),
-            format!("-Cmetadata={}", &metadata[..16]),
+            format!("-Cmetadata={}", &metadata[..crate::crate_id::METADATA_LEN]),
             format!("--remap-path-prefix={from}={to}"),
             "--remap-path-scope=all".to_owned(),
         ]);
+        // after the codegen options and before the cfgs, where Cargo 1.99.0 puts them
+        // (`build_base_args` in `src/compiler/mod.rs`): rustc takes the last of the lint flags
+        // that name a lint.
+        args.extend(pkg.lints.iter().cloned());
         for feature in features {
             args.push("--cfg".to_owned());
             args.push(format!("feature=\"{feature}\""));
@@ -1526,47 +1702,31 @@ impl RustPlan {
         if kind != Kind::BuildScript && self.is_proc_macro_package(recipe.pkg) {
             args.extend(["--extern".to_owned(), "proc_macro".to_owned()]);
         }
-        // by the unit's name, not its store path, so an edit that changes a dependency's output
-        // leaves the order rustc is given them in as it was.
-        let mut search = BTreeMap::new();
         let mut env = self.package_env(recipe, &source);
         for (role, input) in recipe.roles.iter().zip(inputs) {
             let at = self.display(input);
             match role {
                 Role::Library { file, direct } => {
-                    if let Some(direct) = direct {
-                        args.push("--extern".to_owned());
-                        args.push(format!("{direct}={at}/{file}"));
-                    }
-                    search.insert(input.store_name(), at);
+                    let at = shikumi_action::named_path(&self.dir, input.store_name().as_str());
+                    args.push("--extern".to_owned());
+                    args.push(format!("{direct}={at}/{file}"));
                 }
                 Role::Bin(bin) => {
                     env.insert(
                         format!("CARGO_BIN_EXE_{bin}"),
-                        format!("{at}/{}", bin.replace('-', "_")),
+                        format!("{at}/{}", crate::unit_graph::crate_name(bin)),
                     );
                 }
                 _ => {}
             }
         }
-        for at in search.into_values() {
-            args.push("-L".to_owned());
-            args.push(format!("dependency={at}"));
-        }
         if links(kind) {
-            args.push(format!("-Clinker={}", self.toolchain.cc_program(&self.dir)));
+            args.extend(link_args(&self.toolchain, &self.dir));
             action = action
                 .input(self.toolchain.cc.clone())
                 .input(self.toolchain.bintools.clone());
-            // gcc 16.2's collect2 runs the `wild` that `-fuse-ld=wild` names from the directories
-            // `-B` gives before `PATH` (`gcc/collect2.cc`). wild
-            // 0.11.0 linking on several threads gave a test harness's merged `.rodata` an entry
-            // size of 0 or 1 from run to run, so it links on one, which gives the same bytes.
-            if let Some(wild) = &self.toolchain.wild {
-                args.push("-Clink-arg=-fuse-ld=wild".to_owned());
-                args.push(format!("-Clink-arg=-B{}/bin", self.display(wild)));
-                args.push("-Clink-arg=-Wl,--no-threads".to_owned());
-                action = action.input(wild.clone());
+            if let Some(lld) = &self.toolchain.lld {
+                action = action.input(lld.clone());
             }
         }
         env.insert("CARGO_CRATE_NAME".to_owned(), target.crate_name.clone());
@@ -1575,6 +1735,9 @@ impl RustPlan {
         }
         if kind == Kind::Bin && target.binary {
             env.insert("CARGO_BIN_NAME".to_owned(), target.name.clone());
+        }
+        for (unit, input, _) in named {
+            action = action.named(unit.as_str(), input.clone())?;
         }
         for arg in args {
             action = action.arg(Template::text(arg));
@@ -1654,9 +1817,224 @@ impl RustPlan {
     }
 }
 
+/// what rustc is told to link with: the toolchain's C compiler, and lld through it where the
+/// toolchain has lld. gcc 16.2's collect2 runs the `ld.lld` that `-fuse-ld=lld` names from the
+/// directories `-B` gives before `PATH` (`gcc/collect2.cc`). lld links on every core, and its
+/// output is the same bytes whatever its thread count, which
+/// `an_executable_links_to_the_same_bytes_on_one_thread_and_on_every_core` holds.
+fn link_args(toolchain: &Toolchain, dir: &StoreDir) -> Vec<String> {
+    let mut args = vec![format!("-Clinker={}", toolchain.cc_program(dir))];
+    if let Some(lld) = &toolchain.lld {
+        args.push("-Clink-arg=-fuse-ld=lld".to_owned());
+        args.push(format!("-Clink-arg=-B{}/bin", dir.display(lld)));
+    }
+    args
+}
+
+/// the reach node a unit with `roles` is, given its inputs' outputs in `dir`: its file, and the
+/// paths that file names, each by the role that names it.
+fn reach_node(
+    dir: &StoreDir,
+    roles: &[Role],
+    inputs: &[StorePath],
+) -> Result<shikumi_engine::Node, String> {
+    let (mut node, mut written) = (shikumi_engine::Node::default(), Node::default());
+    for (role, input) in roles.iter().zip(inputs) {
+        match role {
+            Role::Reached => {
+                let unit = input.store_name();
+                written.libraries.push((
+                    shikumi_action::named_path(dir, unit.as_str()),
+                    dir.display(input),
+                ));
+                node.named.push((unit.as_str().to_owned(), input.clone()));
+            }
+            Role::LinkSearch => {
+                written.searched.push(dir.display(input));
+                node.others.push(input.clone());
+            }
+            Role::Node => {
+                written.nodes.push(dir.display(input));
+                node.nodes.push(input.clone());
+            }
+            Role::Source
+            | Role::OwnRun
+            | Role::Script
+            | Role::Links(_)
+            | Role::Library { .. }
+            | Role::Bin(_) => {}
+        }
+    }
+    node.text = written.render()?;
+    Ok(node)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a store of its own, in `root`, holding the real toolchain's builder and a stand-in tar
+    /// whose shell body is `body`, run by the test busybox, which `$BUSYBOX` names in it.
+    fn unpack_store(root: &Path, body: &str) -> (StoreDir, Toolchain, StorePath) {
+        use std::os::unix::fs::PermissionsExt;
+        let variable = std::env::var_os(crate::TOOLCHAIN_VARIABLE)
+            .expect("SHIKUMI_RUST_TOOLCHAIN isn't set; run the tests in `nix develop`");
+        let busybox = std::env::var("SHIKUMI_TEST_BUSYBOX")
+            .expect("SHIKUMI_TEST_BUSYBOX isn't set; run the tests in `nix develop`");
+        let real = Toolchain::from_links(Path::new(&variable), &StoreDir::default()).unwrap();
+        let dir = StoreDir::new(root.to_str().unwrap()).unwrap();
+        let path = |name: &str| StorePath::from_base_name(&format!("{}-{name}", "0".repeat(32)));
+        let (builder, tar, gzip, file) = (
+            path("builder").unwrap(),
+            path("tar").unwrap(),
+            path("gzip").unwrap(),
+            path("a.crate").unwrap(),
+        );
+        std::os::unix::fs::symlink(
+            StoreDir::default().display(&real.builder),
+            root.join(builder.base_name()),
+        )
+        .unwrap();
+        let bin = root.join(tar.base_name()).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(root.join(gzip.base_name()).join("bin")).unwrap();
+        std::fs::write(root.join(file.base_name()), "").unwrap();
+        let script = format!("#!{busybox} sh\nBUSYBOX={busybox}\n{body}\n");
+        std::fs::write(bin.join("tar"), script).unwrap();
+        std::fs::set_permissions(bin.join("tar"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let toolchain = Toolchain {
+            builder,
+            tar,
+            gzip,
+            ..real
+        };
+        (dir, toolchain, file)
+    }
+
+    /// runs the unpack action as a daemon runs a derivation's builder, with its stdout and stderr
+    /// on one pipe, and says what it wrote, how long the pipe stayed open, and how it exited.
+    fn run_unpack(body: &str) -> (String, std::time::Duration, std::process::ExitStatus) {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        let root = tempfile::tempdir().unwrap();
+        let (dir, toolchain, file) = unpack_store(root.path(), body);
+        let name = StoreName::new("a-0.1.0-unpack").unwrap();
+        let family = Family::new(RustFamily::Dev.as_str()).unwrap();
+        let action = unpack(&toolchain, &dir, name, family, &file).unwrap();
+        let out = root.path().join("out");
+        let out = out.to_str().unwrap();
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let started = std::time::Instant::now();
+        let mut child = std::process::Command::new(action.program().absolute(&dir))
+            .arg0(action.program().arg0())
+            .args(action.args(out))
+            .env_clear()
+            .envs(action.environment(&dir, out, 1))
+            .stdin(std::process::Stdio::null())
+            .stdout(writer.try_clone().unwrap())
+            .stderr(writer)
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        reader.read_to_string(&mut said).unwrap();
+        let open = started.elapsed();
+        (said, open, child.wait().unwrap())
+    }
+
+    // a daemon takes EOF on a builder's log for its end and kills it, and GNU tar closes its
+    // stdout and stderr just before it exits, so an unpack whose builder was tar was killed
+    // whenever the kill landed in between. the stand-in holds that gap open for half a second:
+    // the log has to stay open until tar has exited, with everything tar wrote in it.
+    #[test]
+    fn an_unpack_s_log_stays_open_until_tar_has_exited() {
+        let (said, open, status) = run_unpack(
+            "echo unpacked; echo warned >&2; exec 1>&- 2>&-; $BUSYBOX sleep 0.5; exit 0",
+        );
+        assert!(
+            open >= std::time::Duration::from_millis(500),
+            "the log closed after {open:?}, while tar was still running; it said {said:?} and \
+             ended {status:?}"
+        );
+        assert!(status.success(), "{status:?}");
+        assert!(
+            said.contains("unpacked") && said.contains("warned"),
+            "{said:?}"
+        );
+    }
+
+    // a tar killed by a signal is a failed unpack that says which signal, and a tar that fails
+    // gives its own exit code.
+    #[test]
+    fn an_unpack_says_how_tar_ended() {
+        use std::os::unix::process::ExitStatusExt;
+        let (said, _, status) = run_unpack("kill -9 $$");
+        assert_eq!(
+            status.signal(),
+            None,
+            "the builder itself was killed: {status:?}"
+        );
+        assert!(!status.success());
+        assert!(said.contains("signal 9"), "{said:?}");
+        let (_, _, status) = run_unpack("exit 3");
+        assert_eq!(status.code(), Some(3));
+    }
+
+    // a store directory may hold a space, which no node's line can carry. a unit whose node
+    // would name such a path is refused as a plan the store can't take, not a panic.
+    #[test]
+    fn a_node_in_a_store_directory_with_a_space_is_refused() {
+        let dir = StoreDir::new("/tmp/a store").unwrap();
+        let library = StorePath::from_base_name(&format!("{}-a-lib", "0".repeat(32))).unwrap();
+        let refused = reach_node(&dir, &[Role::Reached], &[library])
+            .expect_err("a node naming a path with a space was written");
+        assert!(refused.contains("whitespace"), "{refused}");
+    }
+
+    // lld links on every core, so a link that came out other bytes with another thread count would
+    // make a test harness's store path depend on the machine that built it. the same executable,
+    // linked on one thread and on every core, comes out byte for byte the same.
+    #[test]
+    fn an_executable_links_to_the_same_bytes_on_one_thread_and_on_every_core() {
+        let variable = std::env::var_os(crate::TOOLCHAIN_VARIABLE)
+            .expect("SHIKUMI_RUST_TOOLCHAIN isn't set; run the tests in `nix develop`");
+        let dir = StoreDir::default();
+        let toolchain = Toolchain::from_links(Path::new(&variable), &dir).unwrap();
+        if toolchain.lld.is_none() {
+            return;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let source = work.path().join("main.rs");
+        let mut text = String::new();
+        for n in 0..400 {
+            text.push_str(&format!(
+                "#[inline(never)] pub fn f{n}(x: &[u64]) -> String {{ format!(\"{n}{{:?}}\", x) }}\n"
+            ));
+        }
+        text.push_str("fn main() { let v = vec![1u64, 2, 3];");
+        for n in 0..400 {
+            text.push_str(&format!(" println!(\"{{}}\", f{n}(&v));"));
+        }
+        text.push_str(" }\n");
+        std::fs::write(&source, text).unwrap();
+        let cores = std::thread::available_parallelism().unwrap().get().max(2);
+        let link = |threads: usize| {
+            let out = work.path().join(format!("main-{threads}"));
+            let status = std::process::Command::new(toolchain.rustc_program(&dir))
+                .args(link_args(&toolchain, &dir))
+                .arg(format!("-Clink-arg=-Wl,--threads={threads}"))
+                .args(["-Cdebuginfo=2", "--edition=2024", "-o"])
+                .arg(&out)
+                .arg(&source)
+                .status()
+                .unwrap();
+            assert!(status.success(), "linking on {threads} threads failed");
+            std::fs::read(out).unwrap()
+        };
+        assert!(
+            link(1) == link(cores),
+            "lld gave other bytes on {cores} threads than on one"
+        );
+    }
 
     fn key() -> SessionKey {
         SessionKey {

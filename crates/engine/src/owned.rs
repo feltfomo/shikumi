@@ -1,27 +1,18 @@
-//! the owned sandbox as an executor: a unit's program runs in Shikumi's own sandbox, seeing
-//! exactly what a daemon's Linux sandbox would show the action's derivation's builder, and its
-//! output is addressed by content and added to the store. the output is asserted: no derivation
-//! produced it, so it stays local until one confirms it.
+//! the owned sandbox as an executor: a unit's program runs in one of the build's slots, in
+//! Shikumi's own sandbox, seeing exactly what a daemon's Linux sandbox would show the action's
+//! derivation's builder, and its output is addressed by content and added to the store. the
+//! output is asserted: no derivation produced it, so it stays local until one confirms it. what a
+//! run sees, its slot's view and what bounds the view are in docs/explanation/architecture.md,
+//! under Execution.
 //!
-//! a unit runs in one of the build's slots, whose sandbox keeps its namespaces for the build. the
-//! store directory a program sees is the slot's view, a host directory of the slot's own, with
-//! only the closure of the unit's declared inputs bound into it, read-only, changed between runs by
-//! the difference. the program writes its output there at the path the action's derivation would
-//! give it, as a file or a directory, as it would under the daemon, and the output is taken out
-//! into a run directory of its own once the program exits; the slot empties the view of anything
-//! else before its next run.
-//!
-//! until the build's adder has added an output, a dependent binds it from the directory it was
-//! written in, at the content-addressed path it's being added under; once the store has it, a
-//! dependent that starts binds it from the store. [`Staging`] owns those directories. when a view
-//! and a run directory go, and what bounds the run directories' bytes, is in
-//! docs/explanation/architecture.md, under Execution.
+//! [`Staging`] owns the run directories outputs are written in, and where a dependent binds an
+//! output from until the store has it. when each directory goes is under Execution too.
 //!
 //! it also runs a fused pair's codegen unit with a [`Release`], and keeps the engine's jobserver.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -30,13 +21,13 @@ use shikumi_derivation::{
     Hashing, ReferenceScanner, References, Sha256, SourceAddress, StoreDerivation, StoreDir,
     StorePath,
 };
-use shikumi_sandbox::{Bind, Entries, Entry, Sandbox, Slot, Spec, Watch, WatchLimit};
-use shikumi_trace::{Step, Trace, UnitName, monotonic_ns};
+use shikumi_sandbox::{Bind, Entries, Entry, Full, Sandbox, Slot, Spec, View, Watch, WatchLimit};
+use shikumi_trace::{Chain, Resource, Step, Trace, UnitName, monotonic_ns};
 use shikumi_transport::StoreTransport;
 use tokio::sync::oneshot;
 
 use crate::jobserver::{self, Jobserver};
-use crate::warm::{WarmDir, WarmStore};
+use crate::warm::{Loan, WarmDir, WarmStore};
 use crate::workdir::{Claim, WorkDir};
 use crate::{Core, EngineError, blocking};
 
@@ -46,7 +37,7 @@ const DEVICES: [&str; 5] = ["null", "zero", "full", "random", "urandom"];
 #[derive(Debug)]
 pub(crate) struct Owned {
     sandbox: Sandbox,
-    /// where each run's directory, slot view and jobserver is made.
+    /// where each run's directory and jobserver is made.
     work: WorkDir,
     next: AtomicU64,
     /// what every run is given whatever its unit: the builder's `/etc` files and the devices.
@@ -64,6 +55,9 @@ pub(crate) struct Owned {
 pub(crate) struct Running<'a> {
     pub(crate) unit: &'a UnitName,
     pub(crate) action: &'a Action,
+    /// what the program sees at named paths, by entry name: the action's named inputs and those
+    /// of every node it reads.
+    pub(crate) named: BTreeMap<OsString, StorePath>,
     pub(crate) drv: &'a StoreDerivation,
     /// the warm directory the program keeps, bound at its fixed path, if it keeps one.
     pub(crate) warm: Option<&'a WarmDir>,
@@ -71,14 +65,31 @@ pub(crate) struct Running<'a> {
     pub(crate) out: String,
     /// the program's whole environment.
     pub(crate) env: std::collections::BTreeMap<String, String>,
+    /// the plan, for reading a line the program printed that says when its tool ran.
+    pub(crate) tool: &'a dyn ToolRan,
+}
+
+/// [`crate::Plan::tool_ran`], for a run that holds its plan without knowing its type.
+pub(crate) trait ToolRan: Sync {
+    fn tool_ran(&self, line: &str) -> Option<(u64, u64)>;
+}
+
+impl<P: crate::Plan> ToolRan for P {
+    fn tool_ran(&self, line: &str) -> Option<(u64, u64)> {
+        crate::Plan::tool_ran(self, line)
+    }
 }
 
 /// what a fused pair's codegen unit hands its metadata unit.
 #[derive(Debug)]
 pub(crate) enum Handoff {
     /// the released files, alone in a run directory of the metadata unit's own, under
-    /// [`RELEASED`].
-    Released { number: u64, dir: PathBuf },
+    /// [`RELEASED`], and the span that copied them there, which releases the metadata unit.
+    Released {
+        number: u64,
+        dir: PathBuf,
+        said: shikumi_trace::SpanId,
+    },
     /// a file couldn't be copied out.
     Failed(String),
     /// the codegen unit runs, or was reused, without the metadata unit.
@@ -119,6 +130,11 @@ impl Owned {
         warm: WarmStore,
         tokens: usize,
     ) -> std::io::Result<Self> {
+        // a run killed while its session was lent to its output left the session in an ended
+        // engine's run directory, which claiming the work directory removes, so ended runs give
+        // their sessions back first.
+        warm.sweep_ended()?;
+        warm.make_dirs()?;
         let work = WorkDir::claim_in(&work)?;
         Ok(Self {
             sandbox,
@@ -146,11 +162,100 @@ impl Owned {
     }
 }
 
+/// what one slot's view may hold. a program's output is a directory on disk the slot binds into
+/// the view, so what the view holds in memory is its entries' mountpoints, an inode each, and
+/// whatever a program writes in the store directory beside its output, which a daemon's builder
+/// would leave behind unread and the Rust builder doesn't write beyond a link. this leaves that
+/// ample room while the machine's slots together hold a small fraction of any machine's memory.
+const VIEW_SIZE: std::num::NonZeroU64 = std::num::NonZeroU64::new(64 << 20).expect("64 MiB");
+
+/// a slot's view, at the store's directory `store`.
+fn view(store: &str) -> View {
+    View {
+        target: PathBuf::from(store),
+        size: VIEW_SIZE,
+    }
+}
+
+/// why a program failed that reached `full`, one of its slot's `view`'s bounds: what the view
+/// holds, and that its output isn't counted in it.
+fn view_filled(view: &View, full: Full) -> String {
+    let bound = match full {
+        Full::Bytes => format!("more than {} MiB", view.size.get() >> 20),
+        Full::Inodes => format!("more than {} files, directories and links", view.inodes()),
+    };
+    format!(
+        "\nit wrote {bound} into the store directory beside its output, which the owned sandbox \
+         keeps in memory and bounds at that; its output, the directory the engine binds there \
+         from disk, isn't counted"
+    )
+}
+
 /// what a build lends each owned unit it runs: its run directories and its slots.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Lending<'a> {
     pub(crate) staging: &'a Staging,
     pub(crate) slots: &'a Slots,
+    /// the engine's pool of tokens, which the build holds while it runs.
+    pub(crate) jobserver: &'a Jobserver,
+    /// the unit's claim on a build slot, taken just before its process starts and given back
+    /// when it exits.
+    pub(crate) build_slot: crate::queue::Claim<'a>,
+}
+
+/// `closures` ordered by how many paths each differs from `closure` by, fewest first: the bind and
+/// unmount count a run on a slot that last had it would cost. each comparison walks both in order
+/// and stops once it's past the best so far.
+fn nearest_first(
+    closures: Vec<Arc<BTreeSet<StorePath>>>,
+    closure: &BTreeSet<StorePath>,
+) -> Vec<Arc<BTreeSet<StorePath>>> {
+    let mut best = usize::MAX;
+    let mut scored: Vec<(usize, Arc<BTreeSet<StorePath>>)> = closures
+        .into_iter()
+        .map(|had| {
+            let differs = differing(&had, closure, best);
+            best = best.min(differs);
+            (differs, had)
+        })
+        .collect();
+    scored.sort_by_key(|(differs, _)| *differs);
+    scored.into_iter().map(|(_, had)| had).collect()
+}
+
+/// how many paths are in one of `a` and `b` and not the other, counted no further than past
+/// `bound`.
+fn differing(a: &BTreeSet<StorePath>, b: &BTreeSet<StorePath>, bound: usize) -> usize {
+    let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
+    let mut differs = 0;
+    while differs <= bound {
+        match (a.peek(), b.peek()) {
+            (None, None) => break,
+            (Some(_), None) => {
+                differs += a.len();
+                break;
+            }
+            (None, Some(_)) => {
+                differs += b.len();
+                break;
+            }
+            (Some(x), Some(y)) => match x.cmp(y) {
+                std::cmp::Ordering::Equal => {
+                    a.next();
+                    b.next();
+                }
+                std::cmp::Ordering::Less => {
+                    differs += 1;
+                    a.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    differs += 1;
+                    b.next();
+                }
+            },
+        }
+    }
+    differs
 }
 
 /// a build's slots that no unit holds now. a slot is made when a unit finds none free, so a build
@@ -162,14 +267,12 @@ pub(crate) struct Slots {
     unwatched: std::sync::OnceLock<WatchLimit>,
 }
 
-/// a slot's sandbox and its store view, the host directory bound as the store's directory in every
-/// run it makes, which goes with it, and the engine's claim on its work directory, held until the
-/// view is gone.
+/// a slot's sandbox, whose view is the store's directory in every run it makes, and the engine's
+/// claim on its work directory, held until the slot's processes are gone.
 #[derive(Debug)]
 pub(crate) struct Lent {
     /// only ever taken by the drop.
     slot: Option<Slot>,
-    view: PathBuf,
     claim: Arc<Claim>,
     handed: Handed,
 }
@@ -181,14 +284,22 @@ pub(crate) struct Lent {
 struct Handed {
     closure: Arc<BTreeSet<StorePath>>,
     staged: HashMap<StorePath, PathBuf>,
+    /// the named inputs' entries, by entry name, each with where it was bound from.
+    named: BTreeMap<OsString, PathBuf>,
     runs: u64,
 }
 
 impl Handed {
-    /// the entries that make `closure`, bound from `sources`, of what the slot has. a run whose
-    /// closure is the last one's compares nothing. a path bound from another place than before,
-    /// as one the store has taken since, goes and comes again.
-    fn entries(&self, closure: &Arc<BTreeSet<StorePath>>, sources: &OnDisk) -> Entries {
+    /// the entries that make `closure` and the `named` entries, bound from `sources`, of what the
+    /// slot has. a run whose closure is the last one's compares nothing of it. a path bound from
+    /// another place than before, as one the store has taken since, goes and comes again, as does
+    /// a named entry whose input changed, which is the one bind an edit that rebuilt it costs.
+    fn entries(
+        &self,
+        closure: &Arc<BTreeSet<StorePath>>,
+        sources: &OnDisk,
+        named: &BTreeMap<OsString, PathBuf>,
+    ) -> Entries {
         let (mut removed, mut added): (Vec<&StorePath>, Vec<&StorePath>) = (Vec::new(), Vec::new());
         if !Arc::ptr_eq(&self.closure, closure) {
             removed.extend(self.closure.difference(closure));
@@ -210,20 +321,34 @@ impl Handed {
             removed.push(path);
             added.push(path);
         }
+        let mut removed: Vec<OsString> = removed
+            .into_iter()
+            .map(|path| OsString::from(path.base_name()))
+            .collect();
+        let mut added: Vec<Entry> = added
+            .into_iter()
+            .map(|path| Entry {
+                name: OsString::from(path.base_name()),
+                source: sources.of(path),
+            })
+            .collect();
+        for (name, had) in &self.named {
+            if named.get(name) != Some(had) {
+                removed.push(name.clone());
+            }
+        }
+        for (name, source) in named {
+            if self.named.get(name) != Some(source) {
+                added.push(Entry {
+                    name: name.clone(),
+                    source: source.clone(),
+                });
+            }
+        }
         Entries {
-            within: PathBuf::from(sources.dir.as_str()),
             after: self.runs,
-            removed: removed
-                .into_iter()
-                .map(|path| OsString::from(path.base_name()))
-                .collect(),
-            added: added
-                .into_iter()
-                .map(|path| Entry {
-                    name: OsString::from(path.base_name()),
-                    source: sources.of(path),
-                })
-                .collect(),
+            removed,
+            added,
         }
     }
 }
@@ -238,38 +363,54 @@ impl Lent {
 
 impl Drop for Lent {
     fn drop(&mut self) {
-        // the view goes only once the slot's processes have: a program still running writes it,
-        // which would keep its removal from finishing, or would write into it as it goes.
-        let (slot, view, claim) = (self.slot.take(), self.view.clone(), self.claim.clone());
+        // the claim goes only once the slot's processes have: a program still running may write
+        // what it was bound.
+        let (slot, claim) = (self.slot.take(), self.claim.clone());
         shikumi_sandbox::after_drop(move || {
             if let Some(slot) = slot {
                 slot.end();
             }
-            let _ = shikumi_tree::remove_tree(&view);
             drop(claim);
         });
     }
 }
 
 impl Slots {
-    /// a free slot, or a new one with a view of its own in `owned`'s work directory.
-    async fn take(&self, owned: &Owned, store: &str) -> Result<Lent, EngineError> {
-        if let Some(lent) = self.free.lock().expect("no panic holds the slots").pop() {
-            return Ok(lent);
+    /// the free slot whose last closure differs least from `closure`, since a run binds and
+    /// unmounts the difference, or a new one whose view is at the store's directory `store`. the
+    /// comparison grows with the closures, so it runs off the runtime's thread, on the closures
+    /// the free slots had when it began; one another unit took meanwhile is passed over.
+    async fn take(&self, owned: &Owned, store: &str, closure: &Arc<BTreeSet<StorePath>>) -> Lent {
+        let had: Vec<Arc<BTreeSet<StorePath>>> = self
+            .free
+            .lock()
+            .expect("no panic holds the slots")
+            .iter()
+            .map(|lent| Arc::clone(&lent.handed.closure))
+            .collect();
+        let ranked = match had.len() {
+            0 => Vec::new(),
+            1 => had,
+            _ => {
+                let closure = Arc::clone(closure);
+                blocking(move || nearest_first(had, &closure)).await
+            }
+        };
+        {
+            let mut free = self.free.lock().expect("no panic holds the slots");
+            let chosen = ranked.iter().find_map(|wanted| {
+                free.iter()
+                    .position(|lent| Arc::ptr_eq(&lent.handed.closure, wanted))
+            });
+            if let Some(at) = chosen.or_else(|| free.len().checked_sub(1)) {
+                return free.swap_remove(at);
+            }
         }
-        let view = owned.work.view(owned.next.fetch_add(1, Ordering::Relaxed));
-        tokio::fs::create_dir_all(&view)
-            .await
-            .map_err(|source| EngineError::Io {
-                path: view.clone(),
-                source,
-            })?;
-        Ok(Lent {
-            slot: Some(owned.sandbox.slot(vec![PathBuf::from(store)])),
-            view,
+        Lent {
+            slot: Some(owned.sandbox.slot(view(store))),
             claim: owned.work.claim(),
             handed: Handed::default(),
-        })
+        }
     }
 
     fn give_back(&self, lent: Lent) {
@@ -285,22 +426,29 @@ impl Slots {
     }
 }
 
-/// the run directories of one build's owned units, and the outputs in them that dependents bind.
-/// a directory goes once its output is in the store and no unit holding a slot leases it, or at
-/// once when its unit fails; whatever's left when the build is dropped goes with it. a unit leases
-/// the inputs still staged once it holds its slot, and binds the rest from the store, so a
-/// directory is never kept for a reader that hasn't got one.
+/// the run directories of one build's owned units, all in one directory of the build's own, and
+/// the outputs in them that dependents bind. no directory goes while the build runs, so no removal
+/// is beside a unit's compile: a build that returns sets its directory aside whole, for the
+/// worktree's ingest owner to remove, and one that fails or is dropped removes what's left as it
+/// goes. the plan's inputs kept on disk are shown from their trees, which the plan keeps, never
+/// removed here.
 #[derive(Debug, Default)]
 pub(crate) struct Staging {
     state: Mutex<StagingState>,
+    on_disk: Arc<HashMap<StorePath, PathBuf>>,
+    /// the build's directory, for a build on the owned sandbox, and the work directory it's set
+    /// aside in once the build returns.
+    dir: Option<(PathBuf, PathBuf)>,
     /// the claim on the work directory the run directories are in, held by their removal when
     /// the staging is dropped, so the engine's directory goes after them.
     claim: Option<Arc<Claim>>,
+    /// told each time outputs land in the store, for a unit that waits for its inputs to.
+    landed: tokio::sync::Notify,
 }
 
 #[derive(Debug, Default)]
 struct StagingState {
-    /// every run directory not yet removed, by the run's number.
+    /// every run directory, by the run's number.
     runs: HashMap<u64, Run>,
     /// the run each staged output was written by.
     outputs: HashMap<StorePath, u64>,
@@ -312,15 +460,21 @@ struct Run {
     /// the output staged from it and where it is inside `dir`, once the program wrote one and it
     /// was addressed; [`StagingState::outputs`] names this run for that path for as long.
     staged: Option<(StorePath, PathBuf)>,
-    /// units binding the output now.
-    leases: usize,
     added: bool,
+    /// running units binding the output now.
+    leases: usize,
+    /// whether the build made room by adding the output and wants its directory gone, which it
+    /// is once no running unit binds it.
+    evicted: bool,
+    /// a warm session lent to the run's output, and that output, until it's taken back: a run
+    /// directory that goes before then takes it home first, so a dropped build loses none.
+    loan: Option<(Loan, PathBuf)>,
 }
 
-impl Run {
-    fn needed(&self) -> bool {
-        !self.added || self.leases > 0
-    }
+/// the staged outputs one run binds, given back when it ends.
+#[derive(Debug, Default)]
+pub(crate) struct Lease {
+    runs: Vec<u64>,
 }
 
 /// what staging a run's output did.
@@ -328,18 +482,9 @@ impl Run {
 enum Stage {
     /// it's the build's copy of those bytes.
     New,
-    /// another run staged the same bytes first: `kept` is that run's output, and `retired` this
-    /// run's directory, to be removed.
-    Same {
-        kept: PathBuf,
-        retired: Option<PathBuf>,
-    },
-}
-
-/// the staged outputs one run binds, given back when it ends.
-#[derive(Debug, Default)]
-pub(crate) struct Lease {
-    runs: Vec<u64>,
+    /// another run staged the same bytes first: `kept` is that run's output, which dependents
+    /// bind, and this run's directory goes with the build's.
+    Same { kept: PathBuf },
 }
 
 /// where outputs' bytes are on disk: a staged output's in its run directory, every other's in the
@@ -360,12 +505,54 @@ impl OnDisk {
 }
 
 impl Staging {
-    /// the run directories of a build on `owned`, or of one that runs nothing in the owned sandbox.
-    pub(crate) fn new(owned: Option<&Owned>) -> Self {
+    /// the run directories of a build on `owned`, or of one that runs nothing in the owned
+    /// sandbox, beside the plan's inputs kept `on_disk`.
+    pub(crate) fn new(owned: Option<&Owned>, on_disk: Arc<HashMap<StorePath, PathBuf>>) -> Self {
         Self {
             state: Mutex::default(),
+            on_disk,
+            dir: owned.map(|owned| {
+                let number = owned.next.fetch_add(1, Ordering::Relaxed);
+                (owned.work.build_dir(number), owned.work.root().to_owned())
+            }),
             claim: owned.map(|owned| owned.work.claim()),
+            landed: tokio::sync::Notify::new(),
         }
+    }
+
+    /// the directory run `number` of the build writes in.
+    fn run_dir(&self, number: u64) -> PathBuf {
+        let (dir, _) = self
+            .dir
+            .as_ref()
+            .expect("only a build on the owned sandbox makes run directories");
+        dir.join(number.to_string())
+    }
+
+    /// sets the build's directory aside whole, every run directory in it, for a remover off every
+    /// unit's path: one rename, on the build's return, once nothing it ran reads the directory.
+    /// a session still lent to a run's output, which only a run whose program never ended leaves,
+    /// is taken home first.
+    pub(crate) fn set_aside(&self) -> std::io::Result<()> {
+        let Some((dir, root)) = &self.dir else {
+            return Ok(());
+        };
+        let mut state = self.lock();
+        for run in state.runs.values_mut() {
+            if let Some((loan, output)) = run.loan.take() {
+                loan.take_back(&output)?;
+            }
+        }
+        crate::aside::set_aside(root, dir)?;
+        // what failed to go aside stays recorded, for the staging's drop to remove.
+        state.runs.clear();
+        state.outputs.clear();
+        Ok(())
+    }
+
+    /// the plan's inputs shown from their trees on disk, by path.
+    pub(crate) fn on_disk(&self) -> Arc<HashMap<StorePath, PathBuf>> {
+        Arc::clone(&self.on_disk)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, StagingState> {
@@ -378,15 +565,32 @@ impl Staging {
             Run {
                 dir,
                 staged: None,
-                leases: 0,
                 added: false,
+                leases: 0,
+                evicted: false,
+                loan: None,
             },
         );
     }
 
-    /// where each of `paths` is on disk now, in the store `dir` unless it's staged. a unit's
-    /// inputs are held by its own lease while it runs, so their directories stay while it reads
-    /// them.
+    /// records that a run's warm session is lent to its output `output`, before it's moved
+    /// there, so whatever removes the run's directory takes it home.
+    fn lend(&self, number: u64, loan: &Loan, output: &Path) {
+        if let Some(run) = self.lock().runs.get_mut(&number) {
+            run.loan = Some((loan.clone(), output.to_owned()));
+        }
+    }
+
+    /// the session lent to a run's output, for whoever takes it home once its program has ended.
+    fn returned(&self, number: u64) -> Option<(Loan, PathBuf)> {
+        self.lock()
+            .runs
+            .get_mut(&number)
+            .and_then(|run| run.loan.take())
+    }
+
+    /// where each of `paths` is on disk, in the store `dir` unless it's staged: a staged output is
+    /// read from its run directory, which stays as long as the build does.
     pub(crate) fn located<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a StorePath>,
@@ -395,7 +599,13 @@ impl Staging {
         let state = self.lock();
         let staged = paths
             .into_iter()
-            .filter_map(|path| Some((path.clone(), state.staged_at(path)?.1.clone())))
+            .filter_map(|path| {
+                let at = state
+                    .staged_at(path)
+                    .map(|(_, output)| output)
+                    .or_else(|| self.on_disk.get(path))?;
+                Some((path.clone(), at.clone()))
+            })
             .collect();
         OnDisk {
             staged,
@@ -403,9 +613,9 @@ impl Staging {
         }
     }
 
-    /// leases whichever of `paths` are staged until the lease is given back, and says where each
-    /// of them is: a unit that holds its slot leases its inputs, and its run the closure it binds.
-    /// what isn't staged is read from the store.
+    /// where each of `paths` is on disk, as [`Staging::located`] says, and a lease on each staged
+    /// one for a running unit that binds them, given back once its run has ended: a directory the
+    /// build makes room by removing goes only once no running unit binds it.
     pub(crate) fn lease<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a StorePath>,
@@ -419,6 +629,9 @@ impl Staging {
                 .staged_at(path)
                 .map(|(number, output)| (number, output.clone()))
             else {
+                if let Some(tree) = self.on_disk.get(path) {
+                    staged.insert(path.clone(), tree.clone());
+                }
                 continue;
             };
             state
@@ -436,31 +649,48 @@ impl Staging {
         (on_disk, lease)
     }
 
-    /// gives a lease back, and returns the directories nothing needs any more.
+    /// gives a lease back, and returns the directories of evicted outputs no running unit binds
+    /// now.
     pub(crate) fn release(&self, lease: Lease) -> Vec<PathBuf> {
         let mut state = self.lock();
-        let mut retired = Vec::new();
+        let mut gone = Vec::new();
         for number in lease.runs {
             let run = state.runs.get_mut(&number).expect("a leased run is kept");
             run.leases -= 1;
-            if !run.needed() {
-                retired.extend(state.retire(number));
+            if run.evicted && run.leases == 0 {
+                gone.extend(state.retire(number));
             }
         }
-        retired
+        gone
     }
 
-    /// stages a run's output for the units that read it to bind until the store has it. an output
-    /// another run of the build already staged has the same bytes, so dependents bind that one,
-    /// and this run's directory is returned to be removed, with where the kept output is.
+    /// marks outputs the build added to make room as evicted, and returns the directories of
+    /// those no running unit binds now; a later reader binds them from the store.
+    pub(crate) fn evict<'a>(&self, paths: impl IntoIterator<Item = &'a StorePath>) -> Vec<PathBuf> {
+        let mut state = self.lock();
+        let mut gone = Vec::new();
+        for path in paths {
+            let Some(&number) = state.outputs.get(path) else {
+                continue;
+            };
+            let run = state
+                .runs
+                .get_mut(&number)
+                .expect("a staged output's run is kept");
+            run.evicted = true;
+            if run.leases == 0 {
+                gone.extend(state.retire(number));
+            }
+        }
+        gone
+    }
+
+    /// stages a run's output for the units that read it to bind. an output another run of the
+    /// build already staged has the same bytes, so dependents bind that one, and this is where.
     fn stage(&self, number: u64, path: StorePath, output: PathBuf) -> Stage {
         let mut state = self.lock();
         if let Some((_, kept)) = state.staged_at(&path) {
-            let kept = kept.clone();
-            return Stage::Same {
-                kept,
-                retired: state.retire(number),
-            };
+            return Stage::Same { kept: kept.clone() };
         }
         let run = state
             .runs
@@ -471,29 +701,93 @@ impl Staging {
         Stage::New
     }
 
-    /// marks outputs as in the store, and returns the directories nothing needs any more.
-    pub(crate) fn added<'a>(&self, paths: impl IntoIterator<Item = &'a StorePath>) -> Vec<PathBuf> {
+    /// waits until none of `paths` is staged and not yet in the store, for a unit that reads its
+    /// inputs from the store, as one built as a derivation does.
+    pub(crate) async fn stored(&self, paths: &[StorePath]) {
+        loop {
+            let landed = self.landed.notified();
+            tokio::pin!(landed);
+            landed.as_mut().enable();
+            let waiting = {
+                let state = self.lock();
+                paths.iter().any(|path| {
+                    state
+                        .outputs
+                        .get(path)
+                        .and_then(|number| state.runs.get(number))
+                        .is_some_and(|run| !run.added)
+                })
+            };
+            if !waiting {
+                return;
+            }
+            landed.await;
+        }
+    }
+
+    /// marks outputs as in the store.
+    pub(crate) fn added<'a>(&self, paths: impl IntoIterator<Item = &'a StorePath>) {
         let mut state = self.lock();
-        let mut retired = Vec::new();
         for path in paths {
             let Some(&number) = state.outputs.get(path) else {
                 continue;
             };
-            let run = state
+            state
                 .runs
                 .get_mut(&number)
-                .expect("a staged output's run is kept");
-            run.added = true;
-            if !run.needed() {
-                retired.extend(state.retire(number));
-            }
+                .expect("a staged output's run is kept")
+                .added = true;
         }
-        retired
+        drop(state);
+        // after the state says so, so a waiter that wakes finds the outputs landed.
+        self.landed.notify_waiters();
     }
 
-    /// a run that failed: nothing was staged from it, so its directory goes now.
-    fn abandon(&self, number: u64) -> Vec<PathBuf> {
-        self.lock().retire(number).into_iter().collect()
+    /// where each of `paths` that's staged and not marked added goes when it's handed to the
+    /// worktree's ingest owner: `to`, under its base name. a path the store took meanwhile, whose
+    /// add landed as the build stopped it, isn't handed over: it's in the store already. the
+    /// build records each pending before it calls
+    /// [`Staging::hand_over`], so a crash between leaves a record whose bytes aren't there, which
+    /// the owner discards, never bytes no record names.
+    pub(crate) fn handable(
+        &self,
+        paths: &[StorePath],
+        to: &std::path::Path,
+    ) -> Vec<(StorePath, PathBuf)> {
+        let state = self.lock();
+        paths
+            .iter()
+            .filter(|path| {
+                state.staged_at(path).is_some_and(|(number, _)| {
+                    !state.runs.get(&number).is_some_and(|run| run.added)
+                })
+            })
+            .map(|path| (path.clone(), to.join(path.base_name())))
+            .collect()
+    }
+
+    /// moves each of `handed`, a path [`Staging::handable`] gave and where it said, out of its
+    /// run directory.
+    pub(crate) fn hand_over(
+        &self,
+        handed: &[(StorePath, PathBuf)],
+    ) -> Result<(), (PathBuf, std::io::Error)> {
+        let mut state = self.lock();
+        for (path, at) in handed {
+            let Some((number, output)) = state
+                .staged_at(path)
+                .map(|(number, output)| (number, output.clone()))
+            else {
+                continue;
+            };
+            std::fs::rename(&output, at).map_err(|error| (output.clone(), error))?;
+            state
+                .runs
+                .get_mut(&number)
+                .expect("a staged output's run is kept")
+                .added = true;
+        }
+        Ok(())
     }
 }
 
@@ -517,11 +811,20 @@ impl StagingState {
 impl Drop for Staging {
     fn drop(&mut self) {
         let state = self.state.get_mut().expect("no panic holds the staging");
-        let dirs: Vec<PathBuf> = state.runs.drain().map(|(_, run)| run.dir).collect();
-        // only a build that failed or was dropped leaves directories behind.
+        let (mut dirs, mut loans) = (Vec::new(), Vec::new());
+        for (_, run) in state.runs.drain() {
+            dirs.push(run.dir);
+            loans.extend(run.loan);
+        }
+        // only a build that failed or was dropped leaves directories here: one that returned set
+        // its directory aside.
         if !dirs.is_empty() {
             let claim = self.claim.take();
             shikumi_sandbox::after_drop(move || {
+                // a session the build's warm leftovers find gone home is given back from there.
+                for (loan, output) in loans {
+                    let _ = loan.take_back(&output);
+                }
                 remove_dirs(&dirs);
                 drop(claim);
             });
@@ -537,9 +840,10 @@ fn remove_dirs(dirs: &[PathBuf]) {
     }
 }
 
-/// removes directories on the blocking pool, off the runtime's workers: every path that finishes
-/// normally awaits its removals this way, and only a drop leaves them to run on their own.
-pub(crate) async fn retire(dirs: Vec<PathBuf>) {
+/// removes the run directories of outputs the build added to make room, on the blocking pool:
+/// the one removal a build makes while its units run, past its room, since running out of disk
+/// is worse than a slower compile.
+pub(crate) async fn evicted(dirs: Vec<PathBuf>) {
     if !dirs.is_empty() {
         blocking(move || remove_dirs(&dirs)).await;
     }
@@ -565,77 +869,107 @@ impl Owned {
         Ok(pool)
     }
 
-    /// copies `files` out of a running unit's output, `output` in the slot's `view`, into a new
-    /// run directory, for its metadata unit. the process goes on while the copy runs; what keeps
-    /// the copy whole is the program's promise, a pair's, never to write the files again once it
-    /// has said its line, which the Rust builder keeps (its `copy_outputs`). the program can still
-    /// change the output under the copy, so it's copied without following a link on the way, and
-    /// a file that isn't a regular file is refused: the metadata unit gets nothing its inputs
-    /// don't give it.
+    /// copies `files` out of a running unit's output, `from`, into a new run directory, for its
+    /// metadata unit. the process goes on while the copy runs; what keeps the copy whole is the
+    /// program's promise, a pair's, never to write the files again once it has said its line,
+    /// which the Rust builder keeps (its `move_outputs`). the program can still change the output
+    /// under the copy, so it's copied without following a link on the way, and a file that isn't
+    /// a regular file is refused: the metadata unit gets nothing its inputs don't give it.
     async fn hand(
         &self,
         staging: &Staging,
-        (view, output): (&std::path::Path, &str),
+        from: Writing<'_>,
         files: &[String],
-    ) -> Handoff {
+    ) -> Result<(u64, PathBuf), String> {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
-        let dir = self.work.run_dir(number);
+        let dir = staging.run_dir(number);
         staging.begin(number, dir.clone());
-        for file in files {
-            let relative = std::path::Path::new(output).join(file);
-            let to = dir.join(RELEASED).join(file);
-            let from = view.to_owned();
-            let copied = blocking(move || {
+        let (released, files, written) = (dir.join(RELEASED), files.to_vec(), from.dir);
+        let copied = blocking(move || {
+            use std::os::fd::AsFd;
+            let output = std::fs::File::open(&written).map_err(|error| (None, error))?;
+            for file in files {
+                let to = released.join(&file);
                 let parent = to.parent().expect("a released file is under its directory");
-                std::fs::create_dir_all(parent)?;
-                shikumi_tree::copy_out(&from, &relative, &to)
-            })
-            .await;
-            if let Err(error) = copied {
-                retire(staging.abandon(number)).await;
-                return Handoff::Failed(format!(
-                    "copying {}: {error}",
-                    view.join(output).join(file).display()
-                ));
+                std::fs::create_dir_all(parent)
+                    .and_then(|()| {
+                        shikumi_tree::copy_out(output.as_fd(), std::path::Path::new(&file), &to)
+                    })
+                    .map_err(|error| (Some(file), error))?;
             }
+            Ok(())
+        })
+        .await;
+        if let Err((file, error)) = copied {
+            let name = from.name;
+            return Err(match file {
+                Some(file) => format!("copying {file} out of {name}: {error}"),
+                None => format!("opening {name} to copy out of it: {error}"),
+            });
         }
-        Handoff::Released { number, dir }
+        Ok((number, dir))
     }
+}
+
+/// a running unit's output as [`Owned::hand`] copies out of it: the directory on disk its program
+/// writes, and the output's name, for a failure to give.
+#[derive(Debug)]
+struct Writing<'a> {
+    dir: PathBuf,
+    name: &'a str,
 }
 
 impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     /// runs a unit's action in the owned sandbox and addresses its output, staging it for the
     /// units that read it directly. with a `release`, it also hands the released file over as
-    /// soon as the program says it's written.
+    /// soon as the program says it's written. its steps are `chain`'s sequence. what the program
+    /// printed comes back beside its output, for the build to show.
     pub(crate) async fn run_owned(
         &self,
         owned: &Owned,
         lent: Lending<'_>,
         running: Running<'_>,
         release: Option<Release>,
-        jobserver: &Jobserver,
         trace: &Trace,
-    ) -> Result<Staged, EngineError> {
+        chain: &mut Chain,
+    ) -> Result<(Staged, Vec<u8>), EngineError> {
         let Running {
             unit,
             action,
+            named,
             drv,
             warm,
             out,
             env,
+            tool,
         } = running;
-        let Lending { staging, slots } = lent;
+        let mut printed = Vec::new();
+        let Lending {
+            staging,
+            slots,
+            jobserver,
+            build_slot,
+        } = lent;
         let dir = &self.dir;
         let path = drv
             .output(OUTPUT)
             .expect("an action's derivation has its one output")
             .clone();
+        // working out the run, its closure, run directory, slot and binds, is the first of its
+        // sandbox's setup; a query the closure makes is a step inside it.
+        let setting_up = monotonic_ns();
         let closure = self
             .closures
-            .of(self.store.as_ref(), action.inputs(), trace, unit)
+            .of(
+                self.store.as_ref(),
+                action.inputs(),
+                trace,
+                unit,
+                &mut chain.clone(),
+            )
             .await?;
         let number = owned.next.fetch_add(1, Ordering::Relaxed);
-        let run_dir = owned.work.run_dir(number);
+        let run_dir = staging.run_dir(number);
         staging.begin(number, run_dir.clone());
         tokio::fs::create_dir_all(&run_dir)
             .await
@@ -643,36 +977,51 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 path: run_dir.clone(),
                 source,
             })?;
-        let mut lent = match slots.take(owned, dir.as_str()).await {
-            Ok(lent) => lent,
-            Err(error) => {
-                retire(staging.abandon(number)).await;
-                return Err(error);
+        let mut lent = slots.take(owned, dir.as_str(), &closure).await;
+        // the program writes its output into this directory on disk, bound at its output path in
+        // the slot's view for the run.
+        let written = run_dir.join(path.base_name());
+        if let Err(source) = tokio::fs::create_dir(&written).await {
+            return Err(EngineError::Io {
+                path: written,
+                source,
+            });
+        }
+        // the session goes inside the output for the run, so the program's work in it and its
+        // moves into the output are on the output's one mount, as they'd be in one directory.
+        if let Some(warm) = warm {
+            let (loan, output) = (warm.loan(), written.clone());
+            staging.lend(number, &loan, &output);
+            if let Err(source) = blocking(move || loan.lend(&output)).await {
+                return Err(EngineError::Io {
+                    path: warm.session(),
+                    source,
+                });
             }
-        };
+        }
         let (sources, lease) = staging.lease(closure.iter(), dir);
-        let entries = lent.handed.entries(&closure, &sources);
-        let mut binds = Vec::with_capacity(owned.devices.len() + 3);
-        binds.push(Bind {
-            source: lent.view.clone(),
-            target: PathBuf::from(dir.as_str()),
-            writable: true,
-        });
+        // the difference from the slot's last run grows with the closure and the named inputs,
+        // so it's worked out off the runtime's thread.
+        let (handed, sources, named, entries) = {
+            let (handed, closure) = (std::mem::take(&mut lent.handed), Arc::clone(&closure));
+            blocking(move || {
+                let named: BTreeMap<OsString, PathBuf> = named
+                    .into_iter()
+                    .map(|(entry, path)| (entry, sources.of(&path)))
+                    .collect();
+                let entries = handed.entries(&closure, &sources, &named);
+                (handed, sources, named, entries)
+            })
+            .await
+        };
+        lent.handed = handed;
+        let mut binds = Vec::with_capacity(owned.devices.len() + 1);
         binds.extend(owned.devices.iter().cloned());
         binds.push(Bind {
             source: jobserver.path().to_owned(),
             target: PathBuf::from(jobserver::IN_SANDBOX),
             writable: true,
         });
-        // the warm directory is the run's own, so the program may write it as it likes; it's
-        // under the working directory, which the sandbox makes before binding into it.
-        if let Some(warm) = warm {
-            binds.push(Bind {
-                source: warm.session(),
-                target: warm.warm.at.clone(),
-                writable: true,
-            });
-        }
         let spec = Spec {
             program: PathBuf::from(action.program().absolute(dir)),
             arg0: OsString::from(action.program().arg0()),
@@ -683,6 +1032,10 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 .collect(),
             binds,
             entries: Some(entries),
+            output: Some(Entry {
+                name: OsString::from(path.base_name()),
+                source: written.clone(),
+            }),
             files: owned.files.clone(),
             dirs: vec![PathBuf::from(builder::BUILD_DIR)],
             cwd: PathBuf::from(builder::BUILD_DIR),
@@ -690,34 +1043,93 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             uid: builder::UID,
             gid: builder::GID,
         };
-        // where it's kept once the program has exited.
-        let written = run_dir.join(path.base_name());
-        // the program holds a token for as long as it runs, as each of its extra threads does.
+        trace.step(
+            chain,
+            Step::SandboxSetup,
+            Some(unit),
+            setting_up,
+            monotonic_ns(),
+        );
+        // the build slot is the process's alone: everything before this and after its exit works
+        // outside it, so nothing that waits on a disk or the daemon holds a core meant for a
+        // compiler. the program holds a token for as long as it runs, as each of its extra
+        // threads does, taken after the slot, in the one order everything that takes both keeps.
+        let build_slot = build_slot.take(Resource::BuildSlot, chain).await;
+        let asked = monotonic_ns();
         let token = jobserver.take().await.map_err(|source| EngineError::Io {
             path: jobserver.path().to_owned(),
             source,
         })?;
-        let view = lent.view.clone();
+        chain.queued(Resource::Core, asked, monotonic_ns());
+        let mut handed_span = None;
+        // the line a pair's program says to release its metadata unit, and the one it says its
+        // tool ran in, are the engine's, not something it printed for the user: they leave the
+        // log as soon as the run ends, before anything shows it, and the tool's run goes to the
+        // trace.
+        let said_line = release.as_ref().map(|release| release.line.clone());
+        let engine_s = |mut ran: shikumi_sandbox::Ran| {
+            let log = String::from_utf8_lossy(&ran.log).into_owned();
+            let mut kept = String::with_capacity(log.len());
+            for line in log.split_inclusive('\n') {
+                let bare = line.trim_end_matches('\n');
+                if said_line.as_deref() == Some(bare) {
+                    continue;
+                }
+                if let Some((start, end)) = tool.tool_ran(bare) {
+                    trace.tool(unit, start, end);
+                    continue;
+                }
+                kept.push_str(line);
+            }
+            ran.log = kept.into_bytes();
+            ran
+        };
         let ran = match release {
-            None => lent.slot().run(spec, None).await,
+            None => lent.slot().run(spec, None).await.map(engine_s),
             Some(Release { line, files, to }) => {
                 let (seen, said) = oneshot::channel();
                 let watch = Watch {
                     line: line.into_bytes(),
                     seen,
                 };
-                let from = (view.as_path(), path.base_name());
+                let from = Writing {
+                    dir: written.clone(),
+                    name: path.base_name(),
+                };
+                let partway = (action.work().step(), unit.clone());
+                // the copy is the metadata unit's output, released part way through the program's
+                // run. the run's end is joined with it, so the output's permissions are given
+                // back only once it's done.
                 let handing = async move {
                     // a program that ends without its line drops the watch; the release is kept
                     // to say why, once the run's end says it.
-                    if said.await.is_ok() {
-                        let _ = to.send(owned.hand(staging, from, &files).await);
-                        None
+                    if let Ok(at) = said.await {
+                        let handed = owned.hand(staging, from, &files).await;
+                        let span = trace.record(
+                            Step::OutputAdd,
+                            Some(&partway.1),
+                            &[partway.1.partway(partway.0, at)],
+                            at,
+                            monotonic_ns(),
+                        );
+                        let handed = match handed {
+                            Ok((number, dir)) => Handoff::Released {
+                                number,
+                                dir,
+                                said: span,
+                            },
+                            Err(why) => Handoff::Failed(why),
+                        };
+                        let _ = to.send(handed);
+                        (None, Some(span))
                     } else {
-                        Some(to)
+                        (Some(to), None)
                     }
                 };
-                let (ran, unsent) = tokio::join!(lent.slot().run(spec, Some(watch)), handing);
+                let (ran, (unsent, handed)) =
+                    tokio::join!(lent.slot().run(spec, Some(watch)), handing);
+                let ran = ran.map(engine_s);
+                handed_span = handed;
                 if let Some(to) = unsent {
                     let why = match &ran {
                         Ok(ran) if ran.exit.success() => {
@@ -737,77 +1149,88 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             }
         };
         drop(token);
+        drop(build_slot);
+        evicted(staging.release(lease)).await;
+        // giving the owner back what the program took off its output is the first of addressing
+        // it.
+        let addressing_start = monotonic_ns();
         // a slot whose run couldn't set up, or ended any other way than its program's, has ended,
         // and goes; one whose program failed is lent again.
+        // the session comes back out of the output however the run ended, once the output is the
+        // owner's again and before anything reads it.
+        let (output, loan) = (written.clone(), staging.returned(number));
+        let reclaimed = blocking(move || {
+            shikumi_tree::reclaim(&output)?;
+            loan.map_or(Ok(()), |(loan, output)| loan.take_back(&output))
+        })
+        .await;
         let ran = match ran {
             Ok(ran) => {
                 if let Some(limit) = ran.unwatched {
                     let _ = slots.unwatched.set(limit);
                 }
-                let (from, to) = (view.clone(), written.clone());
-                let name = path.base_name().to_owned();
-                let taken = blocking(move || {
-                    shikumi_tree::take_out(&from, std::ffi::OsStr::new(&name), &to)
-                })
-                .await;
-                // a program that wrote no output fails when its output is read, as its own.
-                match taken {
-                    Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
-                        Err(EngineError::Io {
-                            path: view.join(path.base_name()),
-                            source,
-                        })
-                    }
-                    _ => {
+                // a program that failed for want of room in the view failed for its bound.
+                let full = ran.full.filter(|_| !ran.exit.success());
+                match reclaimed {
+                    Err(source) => Err(EngineError::Io {
+                        path: written.clone(),
+                        source,
+                    }),
+                    Ok(()) => {
                         lent.handed = Handed {
                             closure: Arc::clone(&closure),
                             staged: sources.staged,
+                            named,
                             runs: lent.handed.runs + 1,
                         };
                         slots.give_back(lent);
-                        Ok(ran)
+                        Ok((ran, full))
                     }
                 }
             }
             Err(error) => Err(error.into()),
         };
-        retire(staging.release(lease)).await;
-        let staged = match ran {
-            Ok(ran) => {
-                let t = ran.times;
-                // the slot's setup on this side, working out the binds and emptying its view,
-                // and then in its process, either side of the process taking the run.
-                trace.record(Step::SandboxSetup, Some(unit), t.prepare_ns, t.spawn_ns);
-                trace.record(Step::ProcessStart, Some(unit), t.spawn_ns, t.setup_start_ns);
-                trace.record(
-                    Step::SandboxSetup,
-                    Some(unit),
-                    t.setup_start_ns,
-                    t.setup_end_ns,
-                );
-                trace.record(action.work().step(), Some(unit), t.setup_end_ns, t.exit_ns);
-                if ran.exit.success() {
-                    self.address(unit, written.clone(), path, &closure, trace)
-                        .await
-                } else {
-                    Err(EngineError::Unit {
-                        unit: unit.to_string(),
-                        detail: format!(
+        let addressing = async {
+            match ran {
+                Ok((ran, full)) => {
+                    let t = ran.times;
+                    printed = ran.log.clone();
+                    // the slot's setup on this side, working out the binds and emptying its view,
+                    // and then in its process, either side of the process taking the run.
+                    let of = Some(unit);
+                    trace.step(chain, Step::SandboxSetup, of, t.prepare_ns, t.spawn_ns);
+                    trace.step(chain, Step::ProcessStart, of, t.spawn_ns, t.setup_start_ns);
+                    let setup = (t.setup_start_ns, t.setup_end_ns);
+                    trace.step(chain, Step::SandboxSetup, of, setup.0, setup.1);
+                    trace.step(chain, action.work().step(), of, t.setup_end_ns, t.exit_ns);
+                    if let Some(span) = handed_span {
+                        chain.wait_for(span);
+                    }
+                    if ran.exit.success() {
+                        let read = (written.clone(), path, addressing_start);
+                        self.address(unit, read, &closure, trace, chain).await
+                    } else {
+                        let mut detail = format!(
                             "its program ended with {} in the owned sandbox:\n{}",
                             ran.exit,
                             String::from_utf8_lossy(&ran.log)
-                        ),
-                    })
+                        );
+                        if let Some(full) = full {
+                            detail.push_str(&view_filled(&view(dir.as_str()), full));
+                        }
+                        Err(EngineError::Unit {
+                            unit: unit.to_string(),
+                            detail,
+                        })
+                    }
                 }
+                Err(error) => Err(error),
             }
-            Err(error) => Err(error),
         };
+        let staged = addressing.await;
         match staged {
-            Ok(staged) => Ok(stage(staging, number, staged).await),
-            Err(error) => {
-                retire(staging.abandon(number)).await;
-                Err(error)
-            }
+            Ok(staged) => Ok((stage(staging, number, staged), printed)),
+            Err(error) => Err(error),
         }
     }
 
@@ -833,6 +1256,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         number: u64,
         dir: PathBuf,
         trace: &Trace,
+        chain: &mut Chain,
     ) -> Result<Staged, EngineError> {
         let Running {
             unit, action, drv, ..
@@ -842,6 +1266,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             .expect("an action's derivation has its one output")
             .clone();
         let written = dir.join(path.base_name());
+        // naming the released files as the output and working out what its references can be
+        // are the first of addressing it; a query the closure makes is a step inside it.
+        let start = monotonic_ns();
         let adopted = async {
             tokio::fs::rename(dir.join(RELEASED), &written)
                 .await
@@ -851,31 +1278,68 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 })?;
             let closure = self
                 .closures
-                .of(self.store.as_ref(), action.inputs(), trace, unit)
+                .of(
+                    self.store.as_ref(),
+                    action.inputs(),
+                    trace,
+                    unit,
+                    &mut chain.clone(),
+                )
                 .await?;
-            self.address(unit, written.clone(), path, &closure, trace)
-                .await
+            let read = (written.clone(), path, start);
+            self.address(unit, read, &closure, trace, chain).await
         };
         match adopted.await {
-            Ok(staged) => Ok(stage(staging, number, staged).await),
-            Err(error) => {
-                retire(staging.abandon(number)).await;
-                Err(error)
-            }
+            Ok(staged) => Ok(stage(staging, number, staged)),
+            Err(error) => Err(error),
         }
+    }
+
+    /// writes a node into a run directory of its own and stages it, as a run's output is, for
+    /// the units that read it to bind until the store has it: it names what it refers to, so
+    /// nothing asks the store about its closure.
+    pub(crate) async fn write_node(
+        &self,
+        owned: &Owned,
+        staging: &Staging,
+        written: &crate::schedule::Written,
+    ) -> Result<Staged, EngineError> {
+        let number = owned.next.fetch_add(1, Ordering::Relaxed);
+        let run_dir = staging.run_dir(number);
+        staging.begin(number, run_dir.clone());
+        let file = run_dir.join("node");
+        let (node, at) = (Arc::clone(&written.node), file.clone());
+        let wrote = blocking(move || {
+            std::fs::create_dir_all(&run_dir)?;
+            std::fs::write(&at, &node.text)
+        })
+        .await;
+        if let Err(source) = wrote {
+            return Err(EngineError::Io { path: file, source });
+        }
+        let address = written.address.clone();
+        self.closures
+            .insert(address.path().clone(), address.references());
+        let staged = Staged {
+            nar_hash: written.nar.hash,
+            nar_size: written.nar.bytes.len() as u64,
+            address,
+            written: file,
+        };
+        Ok(stage(staging, number, staged))
     }
 
     /// addresses the output a program wrote at `written`, the derivation's output `path`, on the
     /// blocking pool, where its NAR is read through a buffer and hashed and scanned as it goes.
+    /// the step started at `start`, a monotonic-clock reading, with whatever made `written` ready.
     async fn address(
         &self,
         unit: &UnitName,
-        written: PathBuf,
-        path: StorePath,
+        (written, path, start): (PathBuf, StorePath, u64),
         closure: &Arc<BTreeSet<StorePath>>,
         trace: &Trace,
+        chain: &mut Chain,
     ) -> Result<Staged, EngineError> {
-        let start = monotonic_ns();
         let addressed = {
             // the closure is shared, not copied: a unit's reaches thousands of paths.
             let (dir, named, closure) = (self.dir.clone(), unit.clone(), Arc::clone(closure));
@@ -893,7 +1357,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             })
             .await
         };
-        trace.record(Step::OutputAdd, Some(unit), start, monotonic_ns());
+        trace.step(chain, Step::OutputAdd, Some(unit), start, monotonic_ns());
         let staged = addressed?;
         self.closures
             .insert(staged.address.path().clone(), staged.address.references());
@@ -1172,12 +1636,11 @@ fn address(
 }
 
 /// stages a run's addressed output. an output another run already staged has the same bytes, so
-/// this run's directory goes, and the adder reads the bytes from the one kept.
-async fn stage(staging: &Staging, number: u64, mut staged: Staged) -> Staged {
+/// the adder reads the bytes from the one kept.
+fn stage(staging: &Staging, number: u64, mut staged: Staged) -> Staged {
     let path = staged.address.path().clone();
-    if let Stage::Same { kept, retired } = staging.stage(number, path, staged.written.clone()) {
+    if let Stage::Same { kept } = staging.stage(number, path, staged.written.clone()) {
         staged.written = kept;
-        retire(retired.into_iter().collect()).await;
     }
     staged
 }
@@ -1193,6 +1656,24 @@ mod tests {
     // a run is handed what changed since its slot's last: the paths that came and went, and a
     // path bound from another place than before, which goes and comes again. a run with the last
     // one's closure and sources is handed nothing, and every run counts the ones before it.
+    #[test]
+    fn a_ready_unit_goes_to_the_slot_whose_last_closure_differs_least() {
+        let set =
+            |names: &[&str]| Arc::new(names.iter().map(|name| path(name)).collect::<BTreeSet<_>>());
+        let (near, far, empty) = (set(&["a", "b", "c"]), set(&["x", "y"]), set(&[]));
+        let wanted = set(&["a", "b", "d"]);
+        assert_eq!(differing(&near, &wanted, usize::MAX), 2);
+        assert_eq!(differing(&far, &wanted, usize::MAX), 5);
+        let ranked = nearest_first(vec![far.clone(), empty.clone(), near.clone()], &wanted);
+        assert!(
+            Arc::ptr_eq(&ranked[0], &near),
+            "the nearest slot wasn't first"
+        );
+        assert!(Arc::ptr_eq(&ranked[1], &empty));
+        // a comparison stops once it's past the best so far, and still ranks after it.
+        assert!(differing(&far, &wanted, 0) > 0);
+    }
+
     #[test]
     fn a_run_is_handed_what_changed_since_its_slot_s_last() {
         let dir = StoreDir::default();
@@ -1219,36 +1700,73 @@ mod tests {
         };
         let mut handed = Handed::default();
         let first = closure(&["a", "b", "c"]);
-        let all = handed.entries(&first, &on_disk(&[("b", "/run/0/b")]));
+        let none = BTreeMap::new();
+        let all = handed.entries(&first, &on_disk(&[("b", "/run/0/b")]), &none);
         assert_eq!((all.after, all.removed.len()), (0, 0));
         assert_eq!(added(&all), ["a", "b", "c"]);
         assert_eq!(all.added[1].source, PathBuf::from("/run/0/b"));
         handed = Handed {
             closure: Arc::clone(&first),
             staged: on_disk(&[("b", "/run/0/b")]).staged,
+            named: BTreeMap::new(),
             runs: 1,
         };
-        let same = handed.entries(&first, &on_disk(&[("b", "/run/0/b")]));
+        let same = handed.entries(&first, &on_disk(&[("b", "/run/0/b")]), &none);
         assert!(same.removed.is_empty() && same.added.is_empty() && same.after == 1);
         // `b` is in the store now, `a` went and `d` came.
         let next = closure(&["b", "c", "d"]);
-        let changed = handed.entries(&next, &on_disk(&[]));
+        let changed = handed.entries(&next, &on_disk(&[]), &none);
         assert_eq!(names(&changed.removed), ["a", "b"]);
         assert_eq!(added(&changed), ["d", "b"]);
         assert_eq!(
             changed.added[1].source,
             PathBuf::from(dir.display(&path("b")))
         );
-        assert_eq!(changed.within, PathBuf::from(dir.as_str()));
     }
 
-    // an output's directory is kept for the units running with it, never for a reader that hasn't
-    // started: one that starts after the store has the output binds it from there. a leased
-    // output added meanwhile stays until the last lease on it is given back.
+    // a named input's entry stays while its input does, and an edit that rebuilt the input is one
+    // entry gone and come again under the same name, whatever else the closure holds; one no
+    // longer named goes.
     #[test]
-    fn an_added_output_stays_only_while_a_running_unit_leases_it() {
+    fn a_named_entry_follows_its_input_by_its_name() {
+        let dir = StoreDir::default();
+        let closure: Arc<BTreeSet<StorePath>> = Arc::new(BTreeSet::from([path("a")]));
+        let on_disk = OnDisk {
+            staged: HashMap::new(),
+            dir: dir.clone(),
+        };
+        let named = |entries: &[(&str, &str)]| -> BTreeMap<OsString, PathBuf> {
+            entries
+                .iter()
+                .map(|(name, at)| (OsString::from(*name), PathBuf::from(at)))
+                .collect()
+        };
+        let before = named(&[(".shikumi-lib", "/nix/store/x-lib"), (".shikumi-old", "/o")]);
+        let handed = Handed {
+            closure: Arc::clone(&closure),
+            staged: HashMap::new(),
+            named: before.clone(),
+            runs: 3,
+        };
+        let same = handed.entries(&closure, &on_disk, &before);
+        assert!(same.removed.is_empty() && same.added.is_empty());
+        let rebuilt = named(&[(".shikumi-lib", "/nix/store/y-lib")]);
+        let changed = handed.entries(&closure, &on_disk, &rebuilt);
+        let mut removed: Vec<&OsString> = changed.removed.iter().collect();
+        removed.sort();
+        assert_eq!(removed, [".shikumi-lib", ".shikumi-old"]);
+        assert_eq!(changed.added.len(), 1);
+        assert_eq!(changed.added[0].name, ".shikumi-lib");
+        assert_eq!(changed.added[0].source, PathBuf::from("/nix/store/y-lib"));
+    }
+
+    // a staged output is read from its run directory by every reader, whether the store has it
+    // yet or not, since no run directory goes while the build runs; one staged twice is read from
+    // the first.
+    #[test]
+    fn a_staged_output_is_read_from_its_run_directory_until_the_build_returns() {
         let staging = Staging::default();
-        let (a, b) = (path("a"), path("b"));
+        let a = path("a");
         staging.begin(0, PathBuf::from("/run/0"));
         staging.begin(1, PathBuf::from("/run/1"));
         assert_eq!(
@@ -1256,39 +1774,71 @@ mod tests {
             Stage::New
         );
         assert_eq!(
-            staging.stage(1, b.clone(), PathBuf::from("/run/1/b")),
-            Stage::New
+            staging.stage(1, a.clone(), PathBuf::from("/run/1/a")),
+            Stage::Same {
+                kept: PathBuf::from("/run/0/a")
+            }
         );
         let dir = StoreDir::default();
-        let (_, reading) = staging.lease([&a], &dir);
-        let (sources, lease) = staging.lease([&a], &dir);
-        assert_eq!(sources.of(&a), PathBuf::from("/run/0/a"));
-        // b's readers haven't started, so it goes once it's added; a's reader is running.
-        assert_eq!(staging.added([&a, &b]), vec![PathBuf::from("/run/1")]);
-        assert!(staging.release(lease).is_empty());
-        assert_eq!(staging.release(reading), vec![PathBuf::from("/run/0")]);
-        // a reader that starts now finds nothing staged, and binds both from the store.
-        let (located, later) = staging.lease([&a, &b], &dir);
-        assert_eq!(located.of(&a), PathBuf::from(dir.display(&a)));
-        assert!(later.runs.is_empty());
-        assert!(staging.release(later).is_empty());
+        staging.added([&a]);
+        assert_eq!(
+            staging.located([&a], &dir).of(&a),
+            PathBuf::from("/run/0/a")
+        );
+    }
+
+    // a build that returns moves its directory, every run directory in it, into the work
+    // directory's set-aside in one rename, and a remover takes it from there.
+    #[test]
+    fn a_returning_build_sets_its_run_directories_aside_whole() {
+        let work = tempfile::tempdir().unwrap();
+        let build = work.path().join("engines/e/staging/0");
+        let mut staging = Staging::default();
+        staging.dir = Some((build.clone(), work.path().to_owned()));
+        let run = staging.run_dir(3);
+        std::fs::create_dir_all(run.join("out")).unwrap();
+        std::fs::write(run.join("out/file"), "x").unwrap();
+        staging.begin(3, run);
+        staging.set_aside().unwrap();
+        assert!(!build.exists(), "the build's directory stayed where it was");
+        assert!(crate::aside::has_set_aside(work.path()));
+        assert_eq!(crate::aside::remove_set_aside(work.path()).unwrap(), 1);
+        assert!(!crate::aside::has_set_aside(work.path()));
+    }
+
+    // a program that fills its view is told which of the view's bounds it reached, and that its
+    // output isn't counted.
+    #[test]
+    fn a_view_s_failure_names_its_bound() {
+        let view = view("/nix/store");
+        for (full, bound) in [
+            (Full::Bytes, "64 MiB".to_owned()),
+            (Full::Inodes, format!("{} files", view.inodes())),
+        ] {
+            let told = view_filled(&view, full);
+            assert!(
+                told.contains(&bound) && told.contains("isn't counted"),
+                "{told}"
+            );
+        }
     }
 
     /// what [`survivor_probe`] does, when the test below runs this test binary as a slot's program:
     /// where it is, so it can exec itself again.
     const PROBE: &str = "SHIKUMI_ENGINE_SURVIVOR";
 
-    // a slot's view goes when the slot does, and a program still writing it would leave it behind,
-    // or have it removed from under it: the view goes only once nothing of the slot's runs is left.
-    // the program here clears the death signal it was started with and writes its view until it's
-    // killed, so nothing ends it but its slot's end.
+    // a lent slot's claim on the engine's directory goes when the slot does, and a program still
+    // running could write what it was bound: the claim goes only once nothing of the slot's runs
+    // is left. the program here clears the death signal it was started with and writes its view
+    // until it's killed, so nothing ends it but its slot's end.
     #[test]
-    fn a_slot_s_view_goes_only_once_its_programs_have() {
+    fn a_lent_slot_s_claim_goes_only_once_its_programs_have() {
         let directory = tempfile::tempdir().unwrap();
-        let (root, view) = (directory.path().join("root"), directory.path().join("view"));
+        let root = directory.path().join("root");
         std::fs::create_dir(&root).unwrap();
-        std::fs::create_dir(&view).unwrap();
         let marker = format!("shikumi-engine-survivor-{}", std::process::id());
+        let output = directory.path().join("output");
+        std::fs::create_dir(&output).unwrap();
         let exe = std::env::current_exe().unwrap();
         let exe_dir = exe.parent().unwrap().to_owned();
         let bind = |source: &std::path::Path, target: &str, writable| Bind {
@@ -1317,10 +1867,13 @@ mod tests {
                     target: exe_dir,
                     writable: false,
                 },
-                bind(&view, "/view", true),
                 bind(std::path::Path::new("/dev/null"), "/dev/null", true),
             ],
             entries: None,
+            output: Some(Entry {
+                name: OsString::from("out"),
+                source: output.clone(),
+            }),
             files: Vec::new(),
             dirs: vec![PathBuf::from("/build")],
             cwd: PathBuf::from("/build"),
@@ -1328,15 +1881,24 @@ mod tests {
             uid: 1000,
             gid: 100,
         };
+        let engines = directory
+            .path()
+            .join("work")
+            .join(crate::workdir::layout::ENGINES);
         let work = WorkDir::claim_in(&directory.path().join("work")).unwrap();
+        let view = View {
+            target: PathBuf::from("/view"),
+            size: std::num::NonZeroU64::new(64 << 20).unwrap(),
+        };
         let lent = Lent {
-            slot: Some(Sandbox::new(root).slot(vec![PathBuf::from("/view")])),
-            view: view.clone(),
+            slot: Some(Sandbox::new(root).slot(view)),
             claim: work.claim(),
             handed: Handed::default(),
         };
-        let ready = view.join("ready");
+        drop(work);
+        let claimed = || std::fs::read_dir(&engines).unwrap().count() > 0;
         shikumi_testing::runtime().block_on(async {
+            let ready = || output.join("ready").exists();
             {
                 let run = async move {
                     let mut lent = lent;
@@ -1345,43 +1907,41 @@ mod tests {
                 tokio::pin!(run);
                 let started = tokio::time::timeout(
                     std::time::Duration::from_secs(30),
-                    shikumi_testing::while_running(run, || ready.exists()),
+                    shikumi_testing::while_running(run, ready),
                 )
                 .await;
                 assert!(started.is_ok(), "the probe never started writing its view");
             }
         });
-        // the run and its slot are dropped; the view goes on the blocking pool, which the
-        // runtime's end waited for.
+        // the run and its slot are dropped; the slot ends on the blocking pool, which the
+        // runtime's end waited for, and the claim goes after it.
         let ended = shikumi_testing::within(std::time::Duration::from_secs(10), || {
-            !view.exists() && shikumi_testing::running(&marker).is_empty()
+            !claimed() && shikumi_testing::running(&marker).is_empty()
         });
         let left = shikumi_testing::running(&marker);
         for pid in &left {
             // SAFETY: kill sends a signal; the pid is a process this test's slot started.
             unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
         }
-        let stayed = view.exists();
-        if stayed {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            let _ = shikumi_tree::remove_tree(&view);
-        }
         assert!(
             ended,
-            "the slot's view or its programs outlived it: view stayed {stayed}, processes {left:?}"
+            "the slot's claim or its programs outlived it: claimed {}, processes {left:?}",
+            claimed()
         );
     }
 
     /// a program that outlives its slot if it can: it execs itself so the thread it runs on, which
     /// has no death signal, is its process's own, then writes its view until it's killed.
     #[test]
-    #[ignore = "run by a_slot_s_view_goes_only_once_its_programs_have inside a slot"]
+    #[ignore = "run by a_lent_slot_s_claim_goes_only_once_its_programs_have inside a slot"]
     fn survivor_probe() {
-        let Some(exe) = std::env::var_os(PROBE) else {
-            return;
-        };
+        // run on its own, as `--run-ignored` would, it has nothing to do, and passing then
+        // would vouch for nothing.
+        let exe = std::env::var_os(PROBE).expect(
+            "a_lent_slot_s_claim_goes_only_once_its_programs_have runs this; it's no test alone",
+        );
         shikumi_testing::exec_again(&exe);
-        std::fs::write("/view/ready", "").unwrap();
+        std::fs::write("/view/out/ready", "").unwrap();
         let mut written = 0u64;
         loop {
             let _ = std::fs::create_dir_all(format!("/view/alive-{}/below", written % 64));

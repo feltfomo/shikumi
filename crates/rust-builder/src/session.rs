@@ -1,12 +1,15 @@
-//! a compile's incremental session as a warm directory the engine can keep and seed from: once
-//! rustc has finished, only each crate's newest finished session is left, with its lock file, and
-//! the environment variables the compile read are recorded beside it.
+//! a compile's incremental session as a warm directory the engine can keep and seed from: the
+//! sessions as rustc left them, and the environment variables the compile read recorded beside
+//! them.
 //!
 //! rustc 1.99.0 keeps a crate's sessions in `<dir>/<crate>-<id>/`, each `s-<time>-<random>-<hash>`
 //! once finished and `s-<time>-<random>-working` while running, with a lock file
-//! `s-<time>-<random>.lock` beside each (`rustc_incremental/src/persist/fs.rs`). a later run seeds
-//! from the newest finished one, and deletes any session whose lock file is missing, so a session
-//! is kept with its lock.
+//! `s-<time>-<random>.lock` beside each, and collects them itself: when it loads a session and
+//! again once it has finished its own, it deletes every finished session but its own and the most
+//! recent other (`rustc_incremental/src/persist/load.rs` 197-205, `persist/fs.rs` 296-350 and
+//! 590-866, `all_except_most_recent`). so a crate keeps two sessions at most, and nothing here
+//! removes one: rustc's deletion happens inside its own run, after the engine checked the session
+//! it lent and before it keeps the one rustc left.
 
 use std::fs;
 use std::io;
@@ -62,57 +65,49 @@ fn escape(value: &str) -> String {
     out
 }
 
-/// leaves only each crate's newest finished session in `dir`, with its lock file, and writes the
-/// compile's environment reads beside them.
-pub fn keep_newest(dir: &Path, dep_info: &str) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            prune_crate(&entry.path())?;
-        }
+/// moves the output `from`, in rustc's work directory, to `to` in the unit's output: renamed, or
+/// copied when it's linked anywhere else. rustc links a crate's metadata into its incremental
+/// session (rustc 1.99.0 saves it as a work product, `metadata.rmeta`), and an output sharing that
+/// inode would change the kept session's file when the output's directory goes after its add, so
+/// the session would read as changed since it was kept. a move across mounts copies too.
+pub fn place_output(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if fs::symlink_metadata(from)?.nlink() > 1 {
+        fs::copy(from, to)?;
+        return fs::remove_file(from);
     }
+    match fs::rename(from, to) {
+        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+            fs::copy(from, to)?;
+            fs::remove_file(from)
+        }
+        moved => moved,
+    }
+}
+
+/// the name, inside a compile's output, the owned sandbox lends the run its incremental session
+/// under, for the length of the run; the engine takes it back out before anything reads the
+/// output. no file rustc writes has this name.
+pub const SESSION_IN_OUTPUT: &str = ".shikumi-session";
+
+/// where a compile writing its output at `out` keeps its incremental session: the one lent in its
+/// output, if the action gives it a session and one was lent, so rustc's work, its links into the
+/// session and the moves into the output are on the output's one mount; otherwise `given`, the
+/// fixed path a derivation's build keeps one at, which goes with the build. rustc's incremental
+/// directory is untracked (rustc 1.99.0 `rustc_session/src/options.rs`, `incremental`), and a
+/// session is found by crate name and id inside it (`rustc_incremental/src/persist/fs.rs`,
+/// `crate_path`), so where the directory is costs no reuse.
+pub fn session_dir(out: &Path, given: Option<&str>) -> Option<String> {
+    let lent = out.join(SESSION_IN_OUTPUT);
+    match given {
+        Some(_) if lent.is_dir() => Some(lent.to_string_lossy().into_owned()),
+        given => given.map(str::to_owned),
+    }
+}
+
+/// writes the compile's environment reads, from its dep-info, beside its sessions in `dir`.
+pub fn record_env_reads(dir: &Path, dep_info: &str) -> io::Result<()> {
     fs::write(dir.join(READS), env_reads(dep_info))
-}
-
-/// a session's name split into its stem, `s-<time>-<random>`, its time, which rustc writes in
-/// base 36, and whether it finished.
-fn session(name: &str) -> Option<(&str, u128, bool)> {
-    let rest = name.strip_prefix("s-")?;
-    let mut parts = rest.splitn(3, '-');
-    let (time, random, tail) = (parts.next()?, parts.next()?, parts.next()?);
-    let stem = &name[..2 + time.len() + 1 + random.len()];
-    Some((
-        stem,
-        u128::from_str_radix(time, 36).ok()?,
-        tail != "working",
-    ))
-}
-
-fn prune_crate(dir: &Path) -> io::Result<()> {
-    let names: Vec<String> = fs::read_dir(dir)?
-        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
-        .collect::<io::Result<_>>()?;
-    let newest = names
-        .iter()
-        .filter_map(|name| session(name).filter(|(_, _, finished)| *finished))
-        .max_by_key(|(stem, time, _)| (*time, *stem))
-        .map(|(stem, _, _)| stem.to_owned());
-    for name in &names {
-        let stem = match name.strip_suffix(".lock") {
-            Some(stem) => Some(stem),
-            None => session(name).map(|(stem, _, _)| stem),
-        };
-        if stem.is_some() && stem == newest.as_deref() {
-            continue;
-        }
-        let path = dir.join(name);
-        if fs::symlink_metadata(&path)?.is_dir() {
-            fs::remove_dir_all(&path)?;
-        } else {
-            fs::remove_file(&path)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -122,6 +117,60 @@ mod tests {
     // what rustc 1.99.0 wrote for `env!("SHK_A")` set to `x\y`, newline, `z=w`, `env!("SHK_C")`
     // set empty, and `option_env!("SHK_UNSET")`.
     const DEP_INFO: &str = "lib.d: lib.rs\n\nlib.rs:\n\n# env-dep:SHK_A=x\\\\y\\nz=w\n# env-dep:SHK_C=\n# env-dep:SHK_UNSET\n";
+
+    // rustc links a finished crate's metadata into its session as one of its files: the output
+    // that metadata goes to shares no inode with the session, so removing the output once it's
+    // added leaves the kept session as keep recorded it.
+    #[test]
+    fn an_output_rustc_shares_with_the_session_is_placed_apart_from_it() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = tempfile::tempdir().unwrap();
+        let (work, session, out) = (
+            directory.path().join("libc.rmeta"),
+            directory.path().join("metadata.rmeta"),
+            directory.path().join("out.rmeta"),
+        );
+        fs::write(&work, "metadata").unwrap();
+        fs::hard_link(&work, &session).unwrap();
+        place_output(&work, &out).unwrap();
+        assert!(!work.exists());
+        // what keep records, once the builder's run is over.
+        let kept = fs::metadata(&session).unwrap();
+        assert_eq!(fs::read_to_string(&out).unwrap(), "metadata");
+        fs::remove_file(&out).unwrap();
+        let now = fs::metadata(&session).unwrap();
+        assert_eq!(
+            (now.ino(), now.nlink(), now.ctime(), now.ctime_nsec()),
+            (kept.ino(), kept.nlink(), kept.ctime(), kept.ctime_nsec()),
+            "removing the output changed the session's file"
+        );
+        // a file only the work directory holds moves whole, keeping its inode.
+        let alone = directory.path().join("libc.rlib");
+        fs::write(&alone, "rlib").unwrap();
+        let inode = fs::metadata(&alone).unwrap().ino();
+        place_output(&alone, &directory.path().join("out.rlib")).unwrap();
+        assert_eq!(
+            fs::metadata(directory.path().join("out.rlib"))
+                .unwrap()
+                .ino(),
+            inode
+        );
+    }
+
+    // a compile keeps its session where it was lent one, inside its output; a compile given no
+    // session keeps none, even with one lent; one lent nothing keeps the path its action gives.
+    #[test]
+    fn a_compile_keeps_its_session_where_it_was_lent_one_and_only_when_it_keeps_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let out = directory.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let given = Some("/build/incremental");
+        assert_eq!(session_dir(&out, given).as_deref(), given);
+        fs::create_dir(out.join(SESSION_IN_OUTPUT)).unwrap();
+        let lent = out.join(SESSION_IN_OUTPUT).to_string_lossy().into_owned();
+        assert_eq!(session_dir(&out, given), Some(lent));
+        assert_eq!(session_dir(&out, None), None);
+    }
 
     #[test]
     fn a_session_suits_only_the_environment_it_read() {
@@ -150,40 +199,35 @@ mod tests {
         );
     }
 
-    // a later run seeds from the newest finished session and deletes one without its lock file,
-    // so that one stays with its lock, and every other session, finished or not, goes.
+    // the sessions rustc left are the session that's kept, every one of them: it collects its own,
+    // so the builder writes what the compile read beside them and leaves them as they are.
     #[test]
-    fn only_the_newest_finished_session_stays_with_its_lock() {
+    fn recording_the_reads_leaves_every_session_rustc_left() {
         let dir = tempfile::tempdir().unwrap();
         let krate = dir.path().join("p-0abc");
-        for name in [
+        let names = [
             "s-ho1hx6r9o8-1qjomia-erfgnj6un8",
-            "s-ho1hxgozz9-1llcpyr-2lsvlqh9h2",
-            "s-ho1hxzzzzz-0kguwtp-working",
-        ] {
-            fs::create_dir_all(krate.join(name)).unwrap();
-            fs::write(krate.join(name).join("dep-graph.bin"), "x").unwrap();
-        }
-        for name in [
             "s-ho1hx6r9o8-1qjomia.lock",
+            "s-ho1hxgozz9-1llcpyr-2lsvlqh9h2",
             "s-ho1hxgozz9-1llcpyr.lock",
-            "s-ho1hxzzzzz-0kguwtp.lock",
-        ] {
-            fs::write(krate.join(name), "").unwrap();
+        ];
+        fs::create_dir_all(&krate).unwrap();
+        for name in names {
+            match name.ends_with(".lock") {
+                true => fs::write(krate.join(name), "").unwrap(),
+                false => fs::create_dir(krate.join(name)).unwrap(),
+            }
         }
-        keep_newest(dir.path(), DEP_INFO).unwrap();
+        record_env_reads(dir.path(), DEP_INFO).unwrap();
         let mut left: Vec<String> = fs::read_dir(&krate)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
+        assert_eq!(left, names);
         assert_eq!(
-            left,
-            [
-                "s-ho1hxgozz9-1llcpyr-2lsvlqh9h2",
-                "s-ho1hxgozz9-1llcpyr.lock"
-            ]
+            fs::read_to_string(dir.path().join(READS)).unwrap(),
+            env_reads(DEP_INFO)
         );
-        assert!(dir.path().join(READS).is_file());
     }
 }

@@ -72,6 +72,21 @@ impl StoreDir {
             })?;
         StorePath::from_base_name(base)
     }
+
+    /// the hash part of every path in this store that `text` names: each place the directory is
+    /// followed by `/` and a hash part, which is how Nix finds a reference in a file.
+    pub fn hash_parts_in<'a>(&self, text: &'a str) -> std::collections::BTreeSet<&'a str> {
+        let mut found = std::collections::BTreeSet::new();
+        for (at, _) in text.match_indices(self.0.as_str()) {
+            let Some(rest) = text[at + self.0.len()..].strip_prefix('/') else {
+                continue;
+            };
+            if is_hash_part(rest.get(..HASH_PART_LEN + 1).unwrap_or(rest)) {
+                found.insert(&rest[..HASH_PART_LEN]);
+            }
+        }
+        found
+    }
 }
 
 impl Default for StoreDir {
@@ -247,6 +262,23 @@ mod tests {
                 && (sample.len() == HASH_PART_LEN || sample.as_bytes()[HASH_PART_LEN] == b'-');
             assert_eq!(is_hash_part(&sample), matches, "{sample} against {pattern}");
         }
+    }
+
+    // a named path under the store directory, a path in another store and a short hash part
+    // aren't store paths the text names; a hash part at the text's very end is.
+    #[test]
+    fn a_text_names_the_hash_parts_after_the_store_directory() {
+        let dir = StoreDir::default();
+        let (a, b) = (
+            "0123456789abcdfghijklmnpqrsvwxyz",
+            "zyxwvsrqpnmlkjihgfdcba9876543210",
+        );
+        let text = format!(
+            "library /nix/store/.shikumi-a /nix/store/{a}-a\n/other/store/{b}-b \
+             /nix/store/0123 /nix/store//{b} /nix/store/{b}"
+        );
+        assert_eq!(dir.hash_parts_in(&text), [a, b].into_iter().collect());
+        assert!(dir.hash_parts_in("/nix/store").is_empty());
     }
 
     #[test]

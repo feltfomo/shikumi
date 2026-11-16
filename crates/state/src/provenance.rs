@@ -207,36 +207,40 @@ impl Write<'_> {
     /// asserted, and a forbidden mark stays. a second NAR hash for one path is refused, and with
     /// it the whole batch, since a store path's bytes never change once it's valid.
     pub fn record_outputs(&self, records: &[OutputRecord]) -> Result<(), StateError> {
-        self.merge_in(
-            records
-                .iter()
-                .map(|record| (&record.path, record.facts.clone())),
-        )
+        self.writing(crate::durability::Kind::Outputs, || {
+            self.merge_in(
+                records
+                    .iter()
+                    .map(|record| (&record.path, record.facts.clone())),
+            )
+        })
     }
 
     /// records each `to` with the provenance, NAR hash and mark of its `from`, as re-addressing
     /// does: a content-addressed path made from an asserted output's bytes is as asserted as they
     /// are. the batch is refused when a `from` has no record, naming every one that hasn't.
     pub fn carry(&self, pairs: &[(StorePath, StorePath)]) -> Result<(), StateError> {
-        let recorded = self.facts(pairs.iter().map(|(from, _)| from))?;
-        let missing: Vec<String> = pairs
-            .iter()
-            .filter(|(from, _)| !recorded.contains_key(from))
-            .map(|(from, to)| {
-                format!(
-                    "'{}' has no provenance to carry to '{}'",
-                    from.base_name(),
-                    to.base_name()
-                )
-            })
-            .collect();
-        if !missing.is_empty() {
-            return Err(StateError::Conflict {
-                path: self.path.to_owned(),
-                detail: missing.join(", "),
-            });
-        }
-        self.merge_in(pairs.iter().map(|(from, to)| (to, recorded[from].clone())))
+        self.writing(crate::durability::Kind::Carry, || {
+            let recorded = self.facts(pairs.iter().map(|(from, _)| from))?;
+            let missing: Vec<String> = pairs
+                .iter()
+                .filter(|(from, _)| !recorded.contains_key(from))
+                .map(|(from, to)| {
+                    format!(
+                        "'{}' has no provenance to carry to '{}'",
+                        from.base_name(),
+                        to.base_name()
+                    )
+                })
+                .collect();
+            if !missing.is_empty() {
+                return Err(StateError::Conflict {
+                    path: self.path.to_owned(),
+                    detail: missing.join(", "),
+                });
+            }
+            self.merge_in(pairs.iter().map(|(from, to)| (to, recorded[from].clone())))
+        })
     }
 
     /// confirms each asserted output against the NAR hash a sandboxed build of it in `family`
@@ -247,37 +251,41 @@ impl Write<'_> {
         family: &Family,
         built: &[(StorePath, Sha256)],
     ) -> Result<Vec<Confirmation>, StateError> {
-        let recorded = self.facts(built.iter().map(|(path, _)| path))?;
-        let mut answers = Vec::with_capacity(built.len());
-        for (path, nar_hash) in built {
-            answers.push(match recorded.get(path) {
-                None => Confirmation::Unrecorded,
-                Some(facts)
-                    if facts.provenance == Provenance::Asserted
-                        && !facts.confirmable_by(Some(family)) =>
-                {
-                    Confirmation::OtherFamily {
-                        recorded: facts.family.clone(),
+        self.writing(crate::durability::Kind::Confirm, || {
+            let recorded = self.facts(built.iter().map(|(path, _)| path))?;
+            let mut answers = Vec::with_capacity(built.len());
+            for (path, nar_hash) in built {
+                answers.push(match recorded.get(path) {
+                    None => Confirmation::Unrecorded,
+                    Some(facts)
+                        if facts.provenance == Provenance::Asserted
+                            && !facts.confirmable_by(Some(family)) =>
+                    {
+                        Confirmation::OtherFamily {
+                            recorded: facts.family.clone(),
+                        }
                     }
-                }
-                Some(facts) if facts.nar_hash != *nar_hash => Confirmation::Mismatch {
-                    recorded: facts.nar_hash,
-                },
-                Some(facts) if facts.provenance == Provenance::Built => Confirmation::AlreadyBuilt,
-                Some(facts) => {
-                    // the same bytes in the same family, so the merge would come to this too.
-                    self.upsert(
-                        path,
-                        &Facts {
-                            provenance: Provenance::Built,
-                            ..facts.clone()
-                        },
-                    )?;
-                    Confirmation::Confirmed
-                }
-            });
-        }
-        Ok(answers)
+                    Some(facts) if facts.nar_hash != *nar_hash => Confirmation::Mismatch {
+                        recorded: facts.nar_hash,
+                    },
+                    Some(facts) if facts.provenance == Provenance::Built => {
+                        Confirmation::AlreadyBuilt
+                    }
+                    Some(facts) => {
+                        // the same bytes in the same family, so the merge would come to this too.
+                        self.upsert(
+                            path,
+                            &Facts {
+                                provenance: Provenance::Built,
+                                ..facts.clone()
+                            },
+                        )?;
+                        Confirmation::Confirmed
+                    }
+                });
+            }
+            Ok(answers)
+        })
     }
 
     /// writes each record merged with what's recorded for its path, including earlier entries

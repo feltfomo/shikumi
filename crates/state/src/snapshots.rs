@@ -84,35 +84,39 @@ impl Read<'_> {
 impl Write<'_> {
     /// records `snapshot` as its key's, replacing whatever was recorded before.
     pub fn record_snapshot(&self, snapshot: &Snapshot) -> Result<(), StateError> {
-        self.connection
-            .prepare_cached(
-                "INSERT INTO snapshots (key, path, reads, shareable) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (key) DO UPDATE SET path = excluded.path, reads = excluded.reads,
-                     shareable = excluded.shareable",
-            )
-            .map_err(self.fail("prepare a snapshot record"))?
-            .execute(rusqlite::params![
-                snapshot.key.as_bytes().as_slice(),
-                snapshot.path.base_name(),
-                snapshot.reads,
-                snapshot.shareable,
-            ])
-            .map_err(self.fail("record a snapshot"))?;
-        Ok(())
+        self.writing(crate::durability::Kind::Snapshot, || {
+            self.connection
+                .prepare_cached(
+                    "INSERT INTO snapshots (key, path, reads, shareable) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (key) DO UPDATE SET path = excluded.path, reads = excluded.reads,
+                         shareable = excluded.shareable",
+                )
+                .map_err(self.fail("prepare a snapshot record"))?
+                .execute(rusqlite::params![
+                    snapshot.key.as_bytes().as_slice(),
+                    snapshot.path.base_name(),
+                    snapshot.reads,
+                    snapshot.shareable,
+                ])
+                .map_err(self.fail("record a snapshot"))?;
+            Ok(())
+        })
     }
 
     /// forgets `key`'s snapshot if it's still `path`, which a build found gone or broken. one
     /// recorded since is newer than what found this one wanting, and stays.
     pub fn forget_snapshot(&self, key: &Sha256, path: &StorePath) -> Result<(), StateError> {
-        self.connection
-            .prepare_cached("DELETE FROM snapshots WHERE key = ?1 AND path = ?2")
-            .map_err(self.fail("prepare a snapshot removal"))?
-            .execute(rusqlite::params![
-                key.as_bytes().as_slice(),
-                path.base_name()
-            ])
-            .map_err(self.fail("forget a snapshot"))?;
-        Ok(())
+        self.writing(crate::durability::Kind::ForgetSnapshot, || {
+            self.connection
+                .prepare_cached("DELETE FROM snapshots WHERE key = ?1 AND path = ?2")
+                .map_err(self.fail("prepare a snapshot removal"))?
+                .execute(rusqlite::params![
+                    key.as_bytes().as_slice(),
+                    path.base_name()
+                ])
+                .map_err(self.fail("forget a snapshot"))?;
+            Ok(())
+        })
     }
 }
 

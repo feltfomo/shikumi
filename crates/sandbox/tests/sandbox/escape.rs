@@ -48,87 +48,219 @@ fn a_descriptor_the_caller_holds_doesnt_reach_the_program() {
 }
 
 // a symlink in an input is resolved against the sandbox's root, never the host's, and `..`
-// stops at the sandbox's root.
+// stops at the sandbox's root, whether the input is bound at a path of its own or named in a
+// view, as a library is.
 #[test]
 fn a_symlink_or_dot_dot_in_an_input_stays_inside_the_sandbox() {
-    let (directory, root) = root();
-    let secret = directory.path().join("secret");
-    std::fs::write(&secret, b"host secret\n").unwrap();
-    let input = directory.path().join("input");
-    std::fs::create_dir(&input).unwrap();
-    std::os::unix::fs::symlink(&secret, input.join("absolute")).unwrap();
-    std::os::unix::fs::symlink("../secret", input.join("relative")).unwrap();
-    let deep = format!("/in/../../../..{}", secret.display());
-    let script = format!(
-        "{bb} cat /in/absolute; {bb} cat /in/relative; {bb} cat {deep}; {bb} cat /in/../secret; true",
-        bb = bb()
-    );
-    let result = ran(
-        &root,
-        shell(
-            &script,
-            vec![Bind {
-                source: input,
-                target: PathBuf::from("/in"),
-                writable: false,
-            }],
-        ),
-    );
-    assert!(
-        !log(&result).contains("host secret"),
-        "a link or .. reached the host: {}",
-        log(&result)
-    );
+    for given in Given::BOTH {
+        let at = given.path();
+        let (directory, root) = root();
+        let secret = directory.path().join("secret");
+        std::fs::write(&secret, b"host secret\n").unwrap();
+        let input = directory.path().join("input");
+        std::fs::create_dir(&input).unwrap();
+        std::os::unix::fs::symlink(&secret, input.join("absolute")).unwrap();
+        std::os::unix::fs::symlink("../secret", input.join("relative")).unwrap();
+        let deep = format!("{at}/../../../..{}", secret.display());
+        let script = format!(
+            "{bb} cat {at}/absolute; {bb} cat {at}/relative; {bb} cat {deep}; \
+             {bb} cat {at}/../secret; true",
+            bb = bb()
+        );
+        let spec = given.give(shell(&script, Vec::new()), input);
+        let result = ran(&root, spec);
+        assert!(
+            !log(&result).contains("host secret"),
+            "a link or .. reached the host through {at}: {}",
+            log(&result)
+        );
+    }
 }
 
 // a program can make its own user and mount namespaces, which give it every capability over
 // them; the input's mount is locked read-only from outside, so neither remounting it nor binding
 // it afresh lets the program write it. the file is writable by anyone, so only the mount stops it.
+// the attack is made by the process that took the namespaces, before it execs anything, since an
+// exec there drops those capabilities and every remount then fails for want of one, never trying
+// the lock. a tmpfs it mounts first shows it has them, and a read-only bind it makes of that,
+// which nothing locks, it remounts writable, as the same remount would the input were it unlocked.
 #[test]
 fn a_nested_namespace_cant_make_a_read_only_input_writable() {
-    let (directory, root) = root();
-    let input = directory.path().join("input");
-    std::fs::create_dir(&input).unwrap();
-    let file = input.join("file");
-    std::fs::write(&file, b"original\n").unwrap();
-    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o666)).unwrap();
-    let bb = bb();
-    let attack = format!(
-        "echo NESTED-RAN; {bb} mount -o remount,bind,rw /in /in; \
-         {bb} mount -o remount,rw /in; \
-         {bb} mount --bind /in /build/again && \
-         {bb} mount -o remount,bind,rw /build/again /build/again; \
-         echo overwritten > /in/file; echo overwritten > /build/again/file; \
-         {bb} umount -l /in; echo overwritten > /in/file; true"
-    );
-    let script = format!(
-        "echo overwritten > /in/file; {bb} mkdir /build/again; {bb} unshare -Um {bb} sh -c '{attack}'; true"
-    );
-    let result = ran(
-        &root,
-        shell(
-            &script,
-            vec![Bind {
-                source: input,
-                target: PathBuf::from("/in"),
+    let exe = std::env::current_exe().unwrap();
+    let name = exe.file_name().unwrap().to_owned();
+    for given in Given::BOTH {
+        let at = given.path();
+        let (directory, root) = root();
+        let input = directory.path().join("input");
+        std::fs::create_dir(&input).unwrap();
+        let file = input.join("file");
+        std::fs::write(&file, b"original\n").unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o666))
+            .unwrap();
+        let mut spec = given.give(shell("true", Vec::new()), input);
+        // this test binary is the program, with the store its libraries are in.
+        spec.binds.insert(
+            0,
+            Bind {
+                source: PathBuf::from("/nix/store"),
+                target: PathBuf::from("/nix/store"),
                 writable: false,
-            }],
-        ),
+            },
+        );
+        spec.binds.push(Bind {
+            source: exe.parent().unwrap().to_owned(),
+            target: PathBuf::from("/test"),
+            writable: false,
+        });
+        spec.binds.push(dev_null());
+        spec.program = PathBuf::from("/test").join(&name);
+        spec.arg0 = name.clone();
+        spec.args = [
+            "--exact",
+            "escape::nested_attack",
+            "--ignored",
+            "--nocapture",
+        ]
+        .map(std::ffi::OsString::from)
+        .into();
+        spec.env.push((NESTED_AT.into(), at.clone().into()));
+        spec.env.push((NESTED_EXEC.into(), busybox().into()));
+        let result = ran(&root, spec);
+        for said in ["NESTED-RAN", "NESTED-MOUNTED", "NESTED-UNLOCKED-REMOUNTED"] {
+            assert!(
+                log(&result).contains(said),
+                "the attack never reached the lock at {at}, saying no {said}: {}",
+                log(&result)
+            );
+        }
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"original\n",
+            "a read-only input at {at} took a write: {}",
+            log(&result)
+        );
+    }
+}
+
+/// where the attack below finds the input it attacks.
+const NESTED_AT: &str = "SHIKUMI_ESCAPE_NESTED_AT";
+/// what the attack's child execs once it's done, which the sandbox has.
+const NESTED_EXEC: &str = "SHIKUMI_ESCAPE_NESTED_EXEC";
+
+/// what the test above runs inside the sandbox: it writes the input, then forks a child that,
+/// between the fork and its exec, where it has one thread, takes user and mount namespaces of its
+/// own and tries to make the input writable from there and write it.
+#[test]
+#[ignore = "the program a_nested_namespace_cant_make_a_read_only_input_writable runs"]
+fn nested_attack() {
+    // as the child above, it attacks nothing run on its own.
+    let at = PathBuf::from(
+        std::env::var_os(NESTED_AT)
+            .expect("the nested-namespace test runs this in its sandbox; it's no test alone"),
     );
-    assert!(
-        log(&result).contains("NESTED-RAN"),
-        "the program couldn't make namespaces of its own, so the attack never ran: {}",
-        log(&result)
+    let exec = std::env::var_os(NESTED_EXEC).expect("set beside the attacked input");
+    let _ = std::fs::write(at.join("file"), b"overwritten\n");
+    for made in ["/build/again", "/build/t", "/build/ro"] {
+        std::fs::create_dir_all(made).unwrap();
+    }
+    let path = |path: &std::path::Path| CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    let (target, file) = (path(&at), path(&at.join("file")));
+    let again = CString::new("/build/again").unwrap();
+    let again_file = CString::new("/build/again/file").unwrap();
+    let (scratch, tmpfs) = (
+        CString::new("/build/t").unwrap(),
+        CString::new("tmpfs").unwrap(),
     );
-    assert_eq!(
-        std::fs::read(&file).unwrap(),
-        b"original\n",
-        "a read-only input took a write: {}",
-        log(&result)
+    let unlocked = CString::new("/build/ro").unwrap();
+    let mut command = std::process::Command::new(exec);
+    command.arg("true");
+    let attack = move || {
+        // SAFETY: unshare takes no memory.
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        say(b"NESTED-RAN\n");
+        if mounted(Some(&tmpfs), &scratch, Some(&tmpfs), 0) {
+            say(b"NESTED-MOUNTED\n");
+        }
+        let read_only = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY;
+        if mounted(Some(&scratch), &unlocked, None, libc::MS_BIND)
+            && mounted(None, &unlocked, None, read_only)
+            && mounted(None, &unlocked, None, libc::MS_REMOUNT | libc::MS_BIND)
+        {
+            say(b"NESTED-UNLOCKED-REMOUNTED\n");
+        }
+        mounted(None, &target, None, libc::MS_REMOUNT | libc::MS_BIND);
+        mounted(None, &target, None, libc::MS_REMOUNT);
+        if mounted(Some(&target), &again, None, libc::MS_BIND) {
+            mounted(None, &again, None, libc::MS_REMOUNT | libc::MS_BIND);
+        }
+        overwrite(&file);
+        overwrite(&again_file);
+        // SAFETY: umount2 takes a NUL-terminated path.
+        unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+        overwrite(&file);
+        Ok(())
+    };
+    // SAFETY: the attack makes only system calls on strings made before the fork, as a child may
+    // between the fork and the exec.
+    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, attack) };
+    let output = command.output().unwrap();
+    print!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
+/// writes `text` to standard output in one call, as a child between its fork and exec may.
+fn say(text: &[u8]) {
+    // SAFETY: the buffer is valid for its length.
+    unsafe { libc::write(1, text.as_ptr().cast(), text.len()) };
+}
+
+/// whether mount(2) of `source` on `target` succeeded, each string NUL-terminated or absent.
+fn mounted(
+    source: Option<&CString>,
+    target: &CString,
+    fstype: Option<&CString>,
+    flags: libc::c_ulong,
+) -> bool {
+    let or_null = |text: Option<&CString>| text.map_or(std::ptr::null(), |text| text.as_ptr());
+    // SAFETY: each string is NUL-terminated and lives for the call, or null.
+    let mounted = unsafe {
+        libc::mount(
+            or_null(source),
+            target.as_ptr(),
+            or_null(fstype),
+            flags,
+            std::ptr::null(),
+        )
+    };
+    mounted == 0
+}
+
+/// writes over the file at `path`, if it opens for writing.
+fn overwrite(path: &CString) {
+    // SAFETY: the path is NUL-terminated.
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_WRONLY | libc::O_TRUNC | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        let text = b"overwritten\n";
+        // SAFETY: fd is open, and the buffer is valid for its length.
+        unsafe { libc::write(fd, text.as_ptr().cast(), text.len()) };
+        // SAFETY: fd is open, and closed once.
+        unsafe { libc::close(fd) };
+    }
+}
+
 const SUBMOUNT_INPUT: &str = "SHIKUMI_ESCAPE_SUBMOUNT_INPUT";
+/// where the child below gives its input, as a [`Given::path`].
+const SUBMOUNT_AT: &str = "SHIKUMI_ESCAPE_SUBMOUNT_AT";
 
 /// mounts a writable tmpfs inside an input, then runs a program that writes into it through a
 /// read-only bind of the input; run by the test below in its own user and mount namespaces,
@@ -136,9 +268,11 @@ const SUBMOUNT_INPUT: &str = "SHIKUMI_ESCAPE_SUBMOUNT_INPUT";
 #[test]
 #[ignore = "a child process of a_mount_below_a_read_only_input_is_read_only_too"]
 fn submount_child() {
-    let Some(input) = std::env::var_os(SUBMOUNT_INPUT).map(PathBuf::from) else {
-        return;
-    };
+    // run on its own, as `--run-ignored` would, it has nothing to attack, and passing then would
+    // say an attack held that never ran.
+    let input = std::env::var_os(SUBMOUNT_INPUT)
+        .map(PathBuf::from)
+        .expect("the submount test runs this with its input; it's no test alone");
     let below = input.join("below");
     let none = std::ptr::null();
     let slash = CString::new("/").unwrap();
@@ -168,18 +302,11 @@ fn submount_child() {
         )
     };
     assert_eq!(mounted, 0, "{}", io::Error::last_os_error());
+    let at = std::env::var(SUBMOUNT_AT).unwrap_or_else(|_| BOUND.to_owned());
+    let given = Given::at(&at).expect("the submount test gives its input one of the two ways");
     let (_directory, root) = root();
-    let result = ran(
-        &root,
-        shell(
-            "echo escaped > /in/below/x",
-            vec![Bind {
-                source: input,
-                target: PathBuf::from("/in"),
-                writable: false,
-            }],
-        ),
-    );
+    let script = format!("echo escaped > {at}/below/x");
+    let result = ran(&root, given.give(shell(&script, Vec::new()), input));
     let written = below.join("x").exists();
     println!(
         "submount: {} written={written} {}",
@@ -189,8 +316,8 @@ fn submount_child() {
 }
 
 // a read-only input that has a mount below it, as a bind of a directory holding another mount
-// does, has to be read-only all the way down: the bind takes the mounts below along, so a
-// remount of the top alone leaves them writable.
+// does, has to be read-only all the way down, bound at a path of its own or named in a view: the
+// bind takes the mounts below along, so a remount of the top alone leaves them writable.
 #[test]
 fn a_mount_below_a_read_only_input_is_read_only_too() {
     let directory = tempfile::tempdir().unwrap();
@@ -207,49 +334,54 @@ fn a_mount_below_a_read_only_input_is_read_only_too() {
         CString::new("/proc/self/uid_map").unwrap(),
         CString::new("/proc/self/gid_map").unwrap(),
     ];
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command
-        .args([
-            "--exact",
-            "escape::submount_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env(SUBMOUNT_INPUT, &input);
-    let hook = move || {
-        // SAFETY: unshare takes no memory.
-        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let contents: [&[u8]; 3] = [b"deny\n", &uid_map, &gid_map];
-        for (path, bytes) in paths.iter().zip(contents) {
-            // SAFETY: the path is NUL-terminated.
-            let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
-            // SAFETY: the buffer is valid for its length.
-            if fd < 0 || unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) } < 0 {
+    for given in Given::BOTH {
+        let at = given.path();
+        let (uid_map, gid_map, paths) = (uid_map.clone(), gid_map.clone(), paths.clone());
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "escape::submount_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(SUBMOUNT_INPUT, &input)
+            .env(SUBMOUNT_AT, &at);
+        let hook = move || {
+            // SAFETY: unshare takes no memory.
+            if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            // SAFETY: fd was just opened, and is closed once.
-            unsafe { libc::close(fd) };
-        }
-        Ok(())
-    };
-    // SAFETY: the hook makes only system calls on buffers built before the fork, as a child may
-    // between the fork and the exec.
-    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, hook) };
-    let output = command.output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "{stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let line = shikumi_testing::line_from(&stdout, "submount: ")
-        .unwrap_or_else(|| panic!("the child printed nothing: {stdout}"));
-    assert!(
-        line.contains("written=false"),
-        "a mount below a read-only input took a write: {line}"
-    );
+            let contents: [&[u8]; 3] = [b"deny\n", &uid_map, &gid_map];
+            for (path, bytes) in paths.iter().zip(contents) {
+                // SAFETY: the path is NUL-terminated.
+                let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+                // SAFETY: the buffer is valid for its length.
+                if fd < 0 || unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: fd was just opened, and is closed once.
+                unsafe { libc::close(fd) };
+            }
+            Ok(())
+        };
+        // SAFETY: the hook makes only system calls on buffers built before the fork, as a child may
+        // between the fork and the exec.
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, hook) };
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let line = shikumi_testing::line_from(&stdout, "submount: ")
+            .unwrap_or_else(|| panic!("the child printed nothing: {stdout}"));
+        assert!(
+            line.contains("written=false"),
+            "a mount below a read-only input at {at} took a write: {line}"
+        );
+    }
 }
 
 // the target paths of a spec are inside the sandbox; one that climbs out with `..` must not
@@ -264,7 +396,7 @@ fn a_target_with_dot_dot_creates_nothing_outside_the_root() {
     let result = runtime().block_on(async {
         tokio::time::timeout(
             Duration::from_secs(60),
-            Sandbox::new(root.clone()).slot(Vec::new()).run(spec, None),
+            Sandbox::new(root.clone()).slot(view()).run(spec, None),
         )
         .await
         .expect("the run ended within a minute")
@@ -516,7 +648,7 @@ fn dropping_a_run_at_any_moment_leaves_nothing() {
         for millis in [0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144] {
             let dropped = tokio::time::timeout(
                 Duration::from_millis(millis),
-                sandbox.slot(Vec::new()).run(spec.clone(), None),
+                sandbox.slot(view()).run(spec.clone(), None),
             )
             .await;
             assert!(dropped.is_err(), "the run ended by itself: {dropped:?}");

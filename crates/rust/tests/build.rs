@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use shikumi_derivation::{Sha256, StoreDir, StorePath};
-use shikumi_engine::Plan;
+use shikumi_engine::{Choice, Plan};
 use shikumi_rust::{RustPlan, Selection, Toolchain};
 use shikumi_rust_builder::SOURCE_READS;
 use shikumi_testing::runtime;
@@ -116,6 +116,7 @@ impl World {
             &self.toolchain,
             &self.directory.path().join("ws/Cargo.toml"),
             selection,
+            Choice::Edit,
             &Trace::start(),
         )
         .await
@@ -209,6 +210,11 @@ fn built(plan: &RustPlan, unit: usize) -> Vec<StorePath> {
         .collect()
 }
 
+/// whether a unit runs an action, rather than being a node the engine writes.
+fn runs(plan: &RustPlan, unit: usize) -> bool {
+    plan.node(unit, &built(plan, unit)).unwrap().is_none()
+}
+
 /// a store path for each of a unit's inputs, built again with other bytes: each named as
 /// [`built`] names it, with another hash, which sorts the inputs differently. a build script's
 /// run records the same directives, so its output, which a key holds by path, stays.
@@ -234,7 +240,7 @@ fn a_session_key_holds_across_new_input_paths_and_is_shared_by_a_pair() {
     let world = World::new();
     let plan = runtime().block_on(world.plan());
     let mut keyed = 0;
-    for unit in 0..plan.units().len() {
+    for unit in (0..plan.units().len()).filter(|&unit| runs(&plan, unit)) {
         let warm = |inputs: Vec<StorePath>| {
             let action = plan.action(unit, &inputs).unwrap();
             plan.warm(unit, &inputs, &action, &Default::default(), &|path| {
@@ -294,6 +300,62 @@ fn a_library_s_two_units_run_one_command_and_differ_only_in_their_stage() {
     }
 }
 
+// a workspace's lints reach every unit of each member that takes them, as Cargo 1.99.0 passes
+// them: after the codegen options and before the cfgs, so a crate Cargo refuses for a denied lint
+// is refused here too. the plan cache keeps them with the plan, and a lint changed in the root
+// manifest plans again rather than building with the cached flags.
+#[test]
+fn a_members_units_carry_the_workspace_lints_and_a_changed_lint_plans_again() {
+    let world = World::new();
+    let root = world.directory.path().join("ws");
+    let lints = |level: &str| {
+        format!(
+            "[workspace]\nresolver = \"3\"\nmembers = [\"core\", \"derive\", \"app\"]\n\n\
+             [workspace.lints.rust]\ndead_code = \"{level}\"\n"
+        )
+    };
+    std::fs::write(root.join("Cargo.toml"), lints("deny")).unwrap();
+    for member in ["core", "app"] {
+        let manifest = root.join(member).join("Cargo.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, format!("{text}\n[lints]\nworkspace = true\n")).unwrap();
+    }
+    let flagged = |plan: &RustPlan, flag: &str| {
+        for (unit, made) in plan.units().iter().enumerate() {
+            if !runs(plan, unit) {
+                continue;
+            }
+            let args = plan.action(unit, &built(plan, unit)).unwrap().args("/out");
+            // a compile names its crate; a build script's run runs no rustc.
+            if !args.iter().any(|arg| arg == "--crate-name") {
+                continue;
+            }
+            let rustc = args.iter().position(|arg| arg == "--").unwrap();
+            let at = args.iter().position(|arg| arg == flag);
+            if made.name.starts_with("derive-") {
+                assert_eq!(at, None, "{} took lints it doesn't inherit", made.name);
+                continue;
+            }
+            let at = at.unwrap_or_else(|| panic!("{} has no {flag}: {args:?}", made.name));
+            let metadata = args
+                .iter()
+                .position(|arg| arg.starts_with("-Cmetadata="))
+                .unwrap();
+            let cfgs = args[rustc..]
+                .iter()
+                .position(|arg| arg == "--check-cfg")
+                .unwrap()
+                + rustc;
+            assert!(metadata < at && at < cfgs, "{}: {args:?}", made.name);
+        }
+    };
+    let plan = runtime().block_on(world.plan());
+    flagged(&plan, "--deny=dead_code");
+    std::fs::write(root.join("Cargo.toml"), lints("warn")).unwrap();
+    let plan = runtime().block_on(world.plan());
+    flagged(&plan, "--warn=dead_code");
+}
+
 // RUSTC_BOOTSTRAP may reach the cargo that plans a build, never a unit: no action the plan makes
 // sets it, in its environment or as an argument.
 #[test]
@@ -301,7 +363,7 @@ fn no_unit_is_given_rustc_bootstrap() {
     let world = World::new();
     let plan = runtime().block_on(world.plan());
     let dir = StoreDir::default();
-    for unit in 0..plan.units().len() {
+    for unit in (0..plan.units().len()).filter(|&unit| runs(&plan, unit)) {
         let action = plan.action(unit, &built(&plan, unit)).unwrap();
         let env = action.environment(&dir, "/out", 1);
         assert!(
@@ -673,5 +735,129 @@ fn the_manifest_dir_holds_the_package_and_a_session_that_read_it_suits_the_next_
     assert!(
         edited.suits(&after, &reads).is_ok(),
         "a session that read CARGO_MANIFEST_DIR wasn't seeded after an edit"
+    );
+}
+
+/// a workspace whose `top` reads `mid`, which reads `low`, two levels down, and an `apart` that
+/// reads none of them.
+fn chain(root: &Path) {
+    let package = |name: &str, deps: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [dependencies]\n{deps}"
+        )
+    };
+    write(
+        root,
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver = \"3\"\nmembers = [\"low\", \"mid\", \"top\", \"apart\"]\n",
+            ),
+            ("low/Cargo.toml", &package("low", "")),
+            ("low/src/lib.rs", "pub struct Low(pub u32);\n"),
+            (
+                "mid/Cargo.toml",
+                &package("mid", "low = { path = \"../low\" }\n"),
+            ),
+            (
+                "mid/src/lib.rs",
+                "pub fn mid() -> low::Low {\n    low::Low(1)\n}\n",
+            ),
+            (
+                "top/Cargo.toml",
+                &package("top", "mid = { path = \"../mid\" }\n"),
+            ),
+            (
+                "top/src/lib.rs",
+                "pub fn top() -> u32 {\n    mid::mid().0\n}\n",
+            ),
+            ("apart/Cargo.toml", &package("apart", "")),
+            ("apart/src/lib.rs", "pub fn apart() {}\n"),
+        ],
+    );
+    let locked = std::process::Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(root)
+        .status()
+        .unwrap();
+    assert!(
+        locked.success(),
+        "cargo couldn't write the workspace's lockfile"
+    );
+}
+
+/// each unit's output, as the units' actions and nodes give them in plan order, with an output
+/// standing for exactly what made it: a node's for its file and an action's for its derivation.
+fn outputs(plan: &RustPlan) -> Vec<(String, StorePath)> {
+    let dir = StoreDir::default();
+    let mut outputs: Vec<StorePath> = Vec::new();
+    let mut named = Vec::new();
+    for (unit, made) in plan.units().iter().enumerate() {
+        let inputs: Vec<StorePath> = made.inputs.iter().map(|&i| outputs[i].clone()).collect();
+        let made_of = match plan.node(unit, &inputs).unwrap() {
+            Some(node) => node.text,
+            None => {
+                let action = plan.action(unit, &inputs).unwrap();
+                dir.display(action.derivation(&dir).unwrap().path())
+            }
+        };
+        outputs.push(dir.text_path(&made.name, made_of.as_bytes(), &BTreeSet::new()));
+        named.push((made.name.clone(), outputs[unit].clone()));
+    }
+    named
+}
+
+// a unit names only its direct libraries and their nodes, and a node only its library's direct
+// ones: a change two levels down still reaches everything above it through the nodes' paths,
+// and nothing else, as Cargo rebuilds a changed crate and what depends on it.
+#[test]
+fn a_change_two_levels_down_remakes_everything_above_it_and_nothing_beside() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("ws");
+    chain(&root);
+    let toolchain = toolchain();
+    let plan = || {
+        runtime().block_on(shikumi_rust::plan(
+            &StoreDir::default(),
+            &toolchain,
+            &root.join("Cargo.toml"),
+            Selection::Tests,
+            Choice::Edit,
+            &Trace::start(),
+        ))
+    };
+    let before = outputs(&plan().unwrap());
+    std::fs::write(
+        root.join("low/src/lib.rs"),
+        "pub struct Low(pub u32);\npub fn more() {}\n",
+    )
+    .unwrap();
+    let after = outputs(&plan().unwrap());
+    assert_eq!(
+        before.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        after.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        "an edit to a source made other units"
+    );
+    let changed: BTreeSet<&str> = before
+        .iter()
+        .zip(&after)
+        .filter(|((_, was), (_, is))| was != is)
+        .map(|((name, _), _)| name.as_str())
+        .collect();
+    let above: BTreeSet<&str> = before
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| !name.starts_with("apart-"))
+        .collect();
+    assert_eq!(
+        changed, above,
+        "the edit to low remade other units than Cargo would"
+    );
+    assert!(
+        before
+            .iter()
+            .any(|(name, _)| name == "top-0.1.0-metadata-node"),
+        "top reaches low only through mid, so its compile reads mid's node: {before:?}"
     );
 }

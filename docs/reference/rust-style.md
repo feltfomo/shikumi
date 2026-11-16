@@ -110,7 +110,6 @@ are true is still held in review.
 A tree is removed through `shikumi_tree::remove_tree`, never std's or Tokio's `remove_dir_all`.
 [shikumi-tree's header](../../crates/tree/src/lib.rs) says what its walk holds that theirs
 doesn't, and the gate's `lint-removal` check fails a `remove_dir_all` anywhere else.
-[Its rule](../../tools/repo-check/src/removal.rs) names the one exception.
 
 ## Concurrency
 

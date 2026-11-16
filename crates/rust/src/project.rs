@@ -1,9 +1,10 @@
 //! rust-project.json, rust-analyzer's project model for a build it doesn't run itself (its format
 //! is rust-analyzer's, read at its 2026-11-09 tag in `crates/project-model/src/project_json.rs`).
-//! each library is a crate, and each workspace member's binaries too: a member's crate roots are its
-//! files on disk, so the editor and the analysis agree on them, and every other crate's root is its
-//! source in the store. what a build script gave, its `OUT_DIR`, cfgs and variables, and each proc
-//! macro's library come from a finished build's outputs.
+//! each library is a crate, and each workspace member's binaries too: a package read from disk has
+//! its crate roots in its files on disk, so the editor and the analysis agree on them, and a
+//! build that changed its source needn't have put the source in the store; a registry crate's
+//! root is its unpacked crate in the store. what a build script gave, its `OUT_DIR`, cfgs and
+//! variables, and each proc macro's library come from a finished build's outputs.
 
 use std::path::Path;
 
@@ -29,9 +30,7 @@ pub fn rust_project(
     for krate in &plan.crates {
         let pkg = &plan.packages[krate.pkg];
         let root = match &pkg.source {
-            _ if pkg.member => pkg.disk.to_string_lossy().into_owned(),
-            PkgSource::Store { path, rel, .. } if rel.is_empty() => dir.display(path),
-            PkgSource::Store { path, rel, .. } => format!("{}/{rel}", dir.display(path)),
+            PkgSource::Store { .. } => pkg.disk.to_string_lossy().into_owned(),
             PkgSource::Unit(unit) => dir.display(&outputs[*unit]),
         };
         let mut cfg: Vec<String> = krate

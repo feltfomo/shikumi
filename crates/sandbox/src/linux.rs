@@ -17,6 +17,7 @@
 //! for its whole life. so the two processes may only make system calls on memory prepared before
 //! they use it, through [`sys`] or, in [`Changes`], rustix, and write nothing but their own
 //! stacks and the slot's [`Life`].
+//!
 //! the slot's setup is built when it starts, each run's when the run is sent, and both stay alive
 //! until the slot's process has ended. they report back through a pipe with fixed-size messages
 //! written in one call each. no signal handler of Shikumi's runs in them: every signal stays
@@ -29,7 +30,7 @@ mod sys;
 
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Mutex;
@@ -66,6 +67,9 @@ enum Message {
     /// a bind a program could reach isn't the one the slot made any more, so the slot's state is
     /// unknown; sent before the run's [`Message::Exited`].
     Changed,
+    /// the run's output directory isn't the one the slot bound any more: the program removed or
+    /// moved it, so what it wrote there isn't on disk; sent before the run's [`Message::Exited`].
+    OutputMoved,
     /// the slot's process ran into an inotify limit, so it looked every bind up after the run;
     /// sent before the run's [`Message::Exited`].
     Unwatched(WatchLimit),
@@ -77,6 +81,7 @@ const EXITED: u8 = 3;
 const EXEC_FAILED: u8 = 4;
 const CHANGED: u8 = 5;
 const UNWATCHED: u8 = 6;
+const OUTPUT_MOVED: u8 = 7;
 
 /// the longest message, its tag and its body.
 const LONGEST: usize = 17;
@@ -88,7 +93,7 @@ impl Message {
             FAILED => Some(5),
             READY => Some(16),
             EXEC_FAILED | EXITED => Some(4),
-            CHANGED => Some(0),
+            CHANGED | OUTPUT_MOVED => Some(0),
             UNWATCHED => Some(1),
             _ => None,
         }
@@ -118,6 +123,7 @@ impl Message {
                 EXITED
             }
             Self::Changed => CHANGED,
+            Self::OutputMoved => OUTPUT_MOVED,
             Self::Unwatched(limit) => {
                 bytes[1] = match limit {
                     WatchLimit::Instances => 0,
@@ -142,6 +148,7 @@ impl Message {
             EXEC_FAILED => Some(Self::ExecFailed(word(0))),
             EXITED => Some(Self::Exited(word(0))),
             CHANGED => Some(Self::Changed),
+            OUTPUT_MOVED => Some(Self::OutputMoved),
             UNWATCHED => match body[0] {
                 0 => Some(Self::Unwatched(WatchLimit::Instances)),
                 1 => Some(Self::Unwatched(WatchLimit::Watches)),
@@ -193,10 +200,12 @@ struct Mount {
     read_only: bool,
 }
 
-/// a bind the slot takes down: its target, and whether its mountpoint is a directory.
+/// a bind the slot takes down: its target, whether its mountpoint is a directory, and the name
+/// an entry the run adds takes the mountpoint over at, if one does, rather than it being removed.
 struct Unmount {
     target: CString,
     directory: bool,
+    reuse: Option<CString>,
 }
 
 /// a bind a program could reach the mountpoint of, through a writable bind above it: its target
@@ -209,16 +218,21 @@ struct Check {
 }
 
 /// the binds of a run a program could reach the mountpoints of, and the directories whose
-/// entries decide where a lookup of one ends up. the slot's process looks up the binds the run
-/// made after it. the ones the slot kept, and its entries, it looks up only when [`Changes`] heard
-/// something, so a run's cost here follows what it bound differently, not its whole closure.
+/// entries decide where a lookup of one ends up. the slot's process looks up the entries the run
+/// made after it, and every entry only when [`Changes`] heard something, so a run's cost here
+/// follows what it bound differently, not its whole closure.
 #[derive(Default)]
 struct Reach {
     made: Vec<Check>,
-    kept: Vec<Check>,
     /// every entry the slot has bound, shared with the slot's record of them, which changes it
     /// only between runs.
     entries: std::sync::Arc<Vec<Check>>,
+    /// the entries' names, which tell a change in the view to one of them from one to what the
+    /// program writes there, shared as `entries` is.
+    names: std::sync::Arc<std::collections::HashSet<Box<[u8]>>>,
+    /// the names on the way to the view, from the root, which a change to is one on the way to
+    /// every entry.
+    way: Vec<Box<[u8]>>,
     /// every directory above one of the binds, as the control namespace has it under the root:
     /// first the `watched` ones, which the slot's process has watched since an earlier run and
     /// which no bind made since has changed, then the ones this run has it start watching.
@@ -261,6 +275,9 @@ const EMPTY: &CStr = c"";
 const SLASH: &CStr = c"/";
 const TMPFS: &CStr = c"tmpfs";
 const TMPFS_OPTIONS: &CStr = c"mode=0755";
+/// the view's mount flags. nothing reads a view's access times, so it keeps none, which also makes
+/// its mount the one a test can refuse by its flags alone.
+pub(crate) const VIEW_FLAGS: libc::c_ulong = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME;
 const PROC: &CStr = c"/proc";
 const MOUNT_NAMESPACE: &CStr = c"/proc/self/ns/mnt";
 const SETGROUPS: &CStr = c"/proc/self/setgroups";
@@ -323,6 +340,10 @@ pub(crate) struct Leaks {
     pub(crate) shared_keyrings: bool,
     /// the slot doesn't check, after a run, that the binds a program could reach are its own.
     pub(crate) unchecked_binds: bool,
+    /// the slot doesn't check, after a run, that the output's bind is still the one it made.
+    pub(crate) unchecked_output: bool,
+    /// taking the output's bind down after a run is refused, as a kernel refusing it would.
+    pub(crate) refused_output_unmount: bool,
     /// the slot doesn't hear a name change in a directory above a bind it kept.
     pub(crate) unheard_names: bool,
     /// the slot doesn't hear a mount leave its control namespace.
@@ -411,6 +432,11 @@ struct Prepared {
     /// each run's maps, from its own user namespace to the slot's, the same ids on both sides.
     run_uid_map: Vec<u8>,
     run_gid_map: Vec<u8>,
+    /// the directories the view is in, under the root, outermost first, the view's own path
+    /// there, and the options its tmpfs is mounted with, its bound among them.
+    view_dirs: Vec<CString>,
+    view: CString,
+    view_options: CString,
     leaks: Leaks,
 }
 
@@ -435,6 +461,10 @@ struct Run {
     /// decides.
     fresh_scratch: bool,
     scratch_mounts: Vec<Mount>,
+    /// where the view goes in the run's scratch, for a slot whose view lies in one of the run's
+    /// scratch directories.
+    view_in_scratch: Option<InScratch>,
+    output: Option<Output>,
     /// the links standing for inputs that are links, each after the directories it needs, its
     /// target and what it says, made once every mount is.
     links: Vec<(Vec<CString>, CString, CString)>,
@@ -445,6 +475,21 @@ struct Run {
     program: CString,
     argv: Strings,
     envp: Strings,
+}
+
+/// where a run's scratch shows the slot's view: its target, as the control namespace has it, and
+/// the directories it needs there first.
+struct InScratch {
+    ancestors: Vec<CString>,
+    target: CString,
+}
+
+/// a run's output directory: its source on the host, its target in the view as the control
+/// namespace has it, and the check that it's still the slot's bind there after the run.
+struct Output {
+    source: CString,
+    target: CString,
+    check: Check,
 }
 
 impl Run {
@@ -554,6 +599,8 @@ struct Held {
     run: RawFd,
     proc: RawFd,
     root: RawFd,
+    /// the view's mount, which a run whose scratch hides it takes a copy of into the scratch.
+    view: RawFd,
 }
 
 /// what tells the slot's process, after a run, that a lookup of a bind it kept may end somewhere
@@ -676,15 +723,31 @@ impl Changes {
         self.whole &= self.mounts.as_ref().and_then(exceptional).is_some();
     }
 
-    /// whether anything was heard since the run's directories were taken up, or could have
-    /// gone unheard. it reads one buffer of events and leaves the rest for the next run to
-    /// forget, since one is enough to have every bind looked up.
-    fn heard(&self, leaks: Leaks) -> bool {
+    /// whether a change to `reach`'s entries was heard since the run's directories were taken
+    /// up, or could have gone unheard. what the program does to its own files in the view, such
+    /// as writing its output there, is heard too, and isn't one: only an event naming an entry or
+    /// a name on the way to the view counts, or one that says a watch or events were lost. it
+    /// stops reading at the first that counts, and leaves the rest for the next run to forget.
+    fn heard(&self, reach: &Reach, leaks: Leaks) -> bool {
         let names = || {
-            let mut events = [0u8; EVENTS];
-            self.names.as_ref().is_none_or(|names| {
-                !matches!(rustix::io::read(names, &mut events), Err(Errno::AGAIN))
-            })
+            let Some(names) = &self.names else {
+                return true;
+            };
+            let mut events = [std::mem::MaybeUninit::uninit(); EVENTS];
+            let mut reader = inotify::Reader::new(names, &mut events);
+            loop {
+                match reader.next() {
+                    Err(Errno::AGAIN) => return false,
+                    Err(Errno::INTR) => {}
+                    Ok(event) => {
+                        let name = event.file_name().map_or(&[][..], CStr::to_bytes);
+                        if counts(event.events(), name, reach) {
+                            return true;
+                        }
+                    }
+                    Err(_) => return true,
+                }
+            }
         };
         let mounts = || self.mounts.as_ref().and_then(exceptional) != Some(false);
         !self.whole || (!leaks.unheard_names && names()) || (!leaks.unheard_mounts && mounts())
@@ -710,6 +773,23 @@ fn exceptional(fd: &OwnedFd) -> Option<bool> {
     rustix::event::poll(&mut asked, Some(&now))
         .ok()
         .map(|_| !asked[0].revents().is_empty())
+}
+
+/// whether an event with `flags`, about `name` in a watched directory or about the directory
+/// itself where `name` is empty, counts as a change to `reach`'s entries: one naming an entry, or a
+/// name on the way to the view, one on a watched directory itself, or one saying events or a watch
+/// were lost.
+fn counts(flags: inotify::ReadFlags, name: &[u8], reach: &Reach) -> bool {
+    use inotify::ReadFlags;
+    let lost = ReadFlags::QUEUE_OVERFLOW
+        | ReadFlags::IGNORED
+        | ReadFlags::UNMOUNT
+        | ReadFlags::MOVE_SELF
+        | ReadFlags::DELETE_SELF;
+    flags.intersects(lost)
+        || name.is_empty()
+        || reach.names.contains(name)
+        || reach.way.iter().any(|on| **on == *name)
 }
 
 /// room for one read of the watch's events: one event with the longest name is well under it
@@ -783,11 +863,13 @@ fn enter(p: &Prepared) -> ! {
     if !sys::setns(control, libc::CLONE_NEWNS) {
         fail(p, Setup::Switch);
     }
+    let view = view(p);
     let held = Held {
         control,
         run,
         proc,
         root,
+        view,
     };
     let mut changes = Changes::open(proc);
     loop {
@@ -797,6 +879,100 @@ fn enter(p: &Prepared) -> ! {
         let run = unsafe { &*(pointer as *const Run) };
         apply(p, run, &held, &mut changes, log);
     }
+}
+
+/// mounts the slot's view, in the control namespace, under the root both namespaces share, so it
+/// reaches the run namespace as every bind does, and hands Shikumi a descriptor of a detached copy
+/// of it on the command socket: the same tmpfs, without the binds the slot makes in it, so Shikumi
+/// sees its entries' mountpoints as the empty directories and files they are, as it saw them in a
+/// view on the host's disk. the copy keeps the tmpfs alive until Shikumi lets go of it.
+fn view(p: &Prepared) -> RawFd {
+    make_dirs(p, &p.view_dirs);
+    if !sys::mkdir(&p.view, 0o755) && sys::errno() != libc::EEXIST {
+        fail(p, Setup::View);
+    }
+    if !sys::mount(
+        Some(TMPFS),
+        &p.view,
+        Some(TMPFS),
+        VIEW_FLAGS,
+        Some(&p.view_options),
+    ) {
+        fail(p, Setup::View);
+    }
+    let copy = sys::open_tree(&p.view, OPEN_TREE_CLONE | libc::O_CLOEXEC as libc::c_uint);
+    if copy < 0 {
+        fail(p, Setup::View);
+    }
+    if let Err(error) = hand_over(p.commands, copy) {
+        sys::set_errno(error.raw_os_error());
+        fail(p, Setup::View);
+    }
+    sys::close(copy);
+    open_own(p, &p.view, libc::O_PATH | libc::O_DIRECTORY, Setup::View)
+}
+
+/// sends `fd` on the command socket, in one message whose one byte says nothing. rustix builds
+/// the message on this process's stack, as `receive_view` reads it on the other end.
+fn hand_over(commands: RawFd, fd: RawFd) -> Result<(), Errno> {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+    // SAFETY: the slot's process holds the command socket open for its whole life.
+    let commands = unsafe { BorrowedFd::borrow_raw(commands) };
+    // SAFETY: the caller holds `fd` open until this returns.
+    let descriptors = [unsafe { BorrowedFd::borrow_raw(fd) }];
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    if !control.push(SendAncillaryMessage::ScmRights(&descriptors)) {
+        return Err(Errno::NOBUFS);
+    }
+    loop {
+        let byte = [0u8];
+        match rustix::net::sendmsg(
+            commands,
+            &[io::IoSlice::new(&byte)],
+            &mut control,
+            SendFlags::NOSIGNAL,
+        ) {
+            Ok(1) => return Ok(()),
+            Ok(_) => return Err(Errno::MSGSIZE),
+            Err(Errno::INTR) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// the descriptor of the view a slot's process sent on its command socket, or `None` where the
+/// process ended first, as one whose setup failed does, which closes the socket. it blocks.
+fn receive_view(commands: &OwnedFd) -> io::Result<Option<OwnedFd>> {
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
+    let mut byte = [0u8; 1];
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let received = loop {
+        match rustix::net::recvmsg(
+            commands,
+            &mut [std::io::IoSliceMut::new(&mut byte)],
+            &mut control,
+            RecvFlags::CMSG_CLOEXEC,
+        ) {
+            Err(Errno::INTR) => {}
+            other => break other?,
+        }
+    };
+    if received.bytes == 0 {
+        return Ok(None);
+    }
+    let mut handed = None;
+    for message in control.drain() {
+        if let RecvAncillaryMessage::ScmRights(fds) = message {
+            for fd in fds {
+                handed.get_or_insert(fd);
+            }
+        }
+    }
+    handed
+        .map(Some)
+        .ok_or_else(|| io::Error::other("the slot's process sent its view without a descriptor"))
 }
 
 /// the next command: the address of the run it sends, and the descriptor the run's program writes
@@ -907,12 +1083,13 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
         if !sys::umount2(&unmount.target, libc::MNT_DETACH) {
             fail(p, Setup::Unmount);
         }
-        let removed = if unmount.directory {
-            sys::rmdir(&unmount.target)
-        } else {
-            sys::unlink(&unmount.target)
+        let removed = match &unmount.reuse {
+            Some(to) => sys::rename(&unmount.target, to),
+            None if unmount.directory => sys::rmdir(&unmount.target),
+            None => sys::unlink(&unmount.target),
         };
-        // a mountpoint another bind is stacked on stays until that one goes too.
+        // a mountpoint another bind is stacked on stays until that one goes too, and the entry
+        // that would have taken it over makes its own.
         if !removed && sys::errno() != libc::ENOENT && sys::errno() != libc::EBUSY {
             fail(p, Setup::Unmount);
         }
@@ -932,6 +1109,21 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
     for mount in &run.mounts {
         bind(p, mount);
     }
+    if let Some(output) = &run.output {
+        // the view's own mount, so it lands in the view, and in its copy in a scratch with it.
+        if !sys::mkdir(&output.target, 0o755) && sys::errno() != libc::EEXIST {
+            fail(p, Setup::Bind);
+        }
+        if !sys::mount(
+            Some(&output.source),
+            &output.target,
+            None,
+            libc::MS_BIND,
+            None,
+        ) {
+            fail(p, Setup::Bind);
+        }
+    }
     for (ancestors, dir) in run.scratch.iter().filter(|_| run.fresh_scratch) {
         make_dirs(p, ancestors);
         if !sys::mkdir(dir, 0o755) && sys::errno() != libc::EEXIST {
@@ -941,6 +1133,24 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
         if !sys::mount(Some(TMPFS), dir, Some(TMPFS), flags, Some(TMPFS_OPTIONS)) {
             fail(p, Setup::Scratch);
         }
+    }
+    // a view in a scratch directory is hidden by the scratch made fresh for the run, so the run
+    // gets a copy of it, entries and all, in the scratch, which goes with the scratch.
+    if let Some(InScratch { ancestors, target }) =
+        run.view_in_scratch.as_ref().filter(|_| run.fresh_scratch)
+    {
+        make_dirs(p, ancestors);
+        if !sys::mkdir(target, 0o755) && sys::errno() != libc::EEXIST {
+            fail(p, Setup::View);
+        }
+        let clone =
+            OPEN_TREE_CLONE | AT_RECURSIVE as libc::c_uint | libc::O_CLOEXEC as libc::c_uint;
+        let flags = clone | libc::AT_EMPTY_PATH as libc::c_uint;
+        let copy = sys::open_tree_at(held.view, EMPTY, flags);
+        if copy < 0 || !sys::move_mount(copy, EMPTY, target, MOVE_MOUNT_F_EMPTY_PATH) {
+            fail(p, Setup::View);
+        }
+        sys::close(copy);
     }
     for mount in &run.scratch_mounts {
         bind(p, mount);
@@ -997,21 +1207,19 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
         fail(p, Setup::FirstProcess);
     };
     // the first process was PID 1 of its namespace, so everything it started is gone, and nothing
-    // holds the scratch or changes a bind any more. the scratch comes down after the mounts are
-    // listened to, since its unmount is a change to them.
-    let heard = changes.heard(p.leaks);
+    // holds the scratch or changes a bind any more. the output and the scratch come down after the
+    // mounts are listened to, since their unmounts are changes to them.
+    let heard = changes.heard(&run.reach, p.leaks);
+    if let Some(output) = &run.output {
+        take_down(p, held, output);
+    }
     let taken_down = p.leaks.scratch_taken_down();
     for (_, dir) in run.scratch.iter().rev().filter(|_| taken_down) {
         if !sys::umount2(dir, libc::MNT_DETACH) {
             fail(p, Setup::Scratch);
         }
     }
-    let kept = run
-        .reach
-        .kept
-        .iter()
-        .chain(run.reach.entries.iter())
-        .filter(|_| heard);
+    let kept = run.reach.entries.iter().filter(|_| heard);
     if run
         .reach
         .made
@@ -1027,6 +1235,37 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
         say(p.report, Message::Unwatched(limit));
     }
     say(p.report, Message::Exited(status));
+}
+
+/// checks a run's output is still the slot's bind of its directory, whatever was heard, since its
+/// program can make the output's name anything it likes, and takes the bind down if it is. one
+/// that isn't is somewhere in the view, under a name the slot never made, so the slot says so, and
+/// Shikumi ends the slot's namespaces, the bind with them.
+///
+/// both come before a run's scratch goes. a view in a scratch is a copy `open_tree` made of the
+/// view, and the copy keeps the view's peer group (Linux 7.3 fs/namespace.c, `clone_mnt` given
+/// neither `CL_SLAVE` nor `CL_PRIVATE` by `__do_loopback`), so its bind of the output is a peer of
+/// the slot's own; taking the scratch down takes the slot's bind with the copy's (fs/pnode.c,
+/// `gather_candidates`), and the check would find the bind gone. the view's own `out` directory is
+/// left for the next run's emptying of the view.
+fn take_down(p: &Prepared, held: &Held, output: &Output) {
+    if p.leaks.unchecked_output {
+        sys::umount2(&output.target, libc::MNT_DETACH);
+        return;
+    }
+    if !intact(held.root, &output.check) {
+        say(p.report, Message::OutputMoved);
+        return;
+    }
+    let refused = if p.leaks.refused_output_unmount {
+        libc::MNT_EXPIRE
+    } else {
+        0
+    };
+    // a bind left up would show the run's directory, writable, to the next run.
+    if !sys::umount2(&output.target, libc::MNT_DETACH | refused) {
+        fail(p, Setup::Unmount);
+    }
 }
 
 /// whether the target of a bind is still the slot's bind of its source: looked up from the slot's
@@ -1446,7 +1685,7 @@ async fn tail(log: OwnedFd, mut watch: Option<Watch>) -> io::Result<Vec<u8>> {
         {
             matching = None;
             // a run nobody is waiting on any more has nobody to tell.
-            let _ = watching.seen.send(());
+            let _ = watching.seen.send(now_ns());
         }
         kept.extend_from_slice(&buffer[..read]);
         if kept.len() > 2 * LOG_TAIL {
@@ -1487,6 +1726,45 @@ mod tests {
         assert!(matcher.feed(b"\nreleased\n"));
     }
 
+    // what a program does to its own files in the view, as rustc writing its output there does,
+    // isn't a change to an entry, so it doesn't have every entry looked up after the run. an
+    // event naming an entry, or a name on the way to the view, does, as does one about a watched
+    // directory itself, or one saying events or a watch were lost.
+    #[test]
+    fn only_an_event_naming_an_entry_counts_as_a_change_to_one() {
+        use inotify::ReadFlags;
+        let reach = Reach {
+            names: std::sync::Arc::new([Box::from(&b"aaaa-a"[..])].into_iter().collect()),
+            way: vec![Box::from(&b"nix"[..]), Box::from(&b"store"[..])],
+            ..Reach::default()
+        };
+        for (flags, name) in [
+            (ReadFlags::MOVED_TO, &b"out"[..]),
+            (ReadFlags::DELETE, b".tmp-out"),
+            (ReadFlags::MOVED_FROM, b"aaaa-ab"),
+            (ReadFlags::DELETE | ReadFlags::ISDIR, b"out"),
+        ] {
+            assert!(
+                !counts(flags, name, &reach),
+                "the program's own {flags:?} of {name:?} counted"
+            );
+        }
+        for (flags, name) in [
+            (ReadFlags::DELETE, &b"aaaa-a"[..]),
+            (ReadFlags::MOVED_FROM | ReadFlags::ISDIR, b"store"),
+            (ReadFlags::QUEUE_OVERFLOW, b""),
+            (ReadFlags::DELETE_SELF, b""),
+            (ReadFlags::IGNORED, b""),
+            (ReadFlags::UNMOUNT, b""),
+            (ReadFlags::ATTRIB, b""),
+        ] {
+            assert!(
+                counts(flags, name, &reach),
+                "{flags:?} of {name:?} was missed"
+            );
+        }
+    }
+
     // what the slot's processes write is what Shikumi reads back, for every message and every
     // step a failure can name, with values at both ends of their range.
     #[test]
@@ -1499,6 +1777,7 @@ mod tests {
             Message::Exited(0),
             Message::Exited(i32::MAX),
             Message::Changed,
+            Message::OutputMoved,
             Message::Unwatched(WatchLimit::Instances),
             Message::Unwatched(WatchLimit::Watches),
         ];

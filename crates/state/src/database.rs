@@ -12,6 +12,7 @@
 //! transaction, so the busy handler only ever waits for another process. reads run on a few
 //! connections of their own beside it.
 
+use std::cell::Cell;
 use std::fmt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 
 use crate::StateError;
 use crate::commit::Committer;
+use crate::durability::{Durability, Kind};
 use crate::schema;
 
 /// how long a transaction waits for another command's write before it gives up. every write is
@@ -31,8 +33,10 @@ const WAIT: Duration = Duration::from_secs(60);
 /// connections kept open for reads between transactions, and how many reads async callers run at
 /// once. a build starts a lookup per unit as units become ready, and a wide graph readies a
 /// thousand at once: run together, each would open a connection of its own, three descriptors and
-/// a WAL handshake apiece, and run out of descriptors. more than this run at once only when
-/// blocking callers read together, and those extra connections close when they finish.
+/// a WAL handshake apiece, and run out of descriptors. they're all opened with the database, since
+/// a build reads while its compilers run, and opening one then is file work beside them. more than
+/// this run at once only when blocking callers read together, and those extra connections close
+/// when they finish.
 const IDLE: usize = 8;
 
 /// called when a transaction finds another command holding the write lock and starts to wait,
@@ -53,6 +57,9 @@ struct Inner {
     on_contention: Option<Contention>,
     /// writes asked for through any handle on this database, failed ones included.
     writes: AtomicU64,
+    /// connections a read opened after the database was, for a test.
+    #[cfg(test)]
+    opened_late: AtomicU64,
     committer: Committer,
 }
 
@@ -74,14 +81,65 @@ pub struct Read<'a> {
 /// a write transaction. it holds the write lock from its start, and everything it does commits
 /// together or not at all. it reads what it's about to change through [`Read`], and sees what
 /// writes grouped before it in the same transaction did.
+///
+/// a commit may skip waiting for the disk only when every row it changed was changed by a write
+/// that declared a lossy kind, so a write that forgets to declare its kind costs a sync, never a
+/// record.
 #[derive(Debug)]
 pub struct Write<'a> {
     read: Read<'a>,
+    /// SQLite's count of changed rows when the transaction began.
+    began: u64,
+    /// the rows changed by outermost writes of a lossy kind.
+    lossy: Cell<u64>,
+    /// a write of a kind whose loss isn't a miss was made.
+    synchronous: Cell<bool>,
+    /// how many declared writes are running, so a write inside another is counted once.
+    depth: Cell<u32>,
 }
 
 impl<'a> Write<'a> {
     pub(crate) fn new(read: Read<'a>) -> Self {
-        Self { read }
+        let began = read.connection.total_changes();
+        Self {
+            read,
+            began,
+            lossy: Cell::new(0),
+            synchronous: Cell::new(false),
+            depth: Cell::new(0),
+        }
+    }
+
+    /// runs `write`, a write of `kind`, counting what it changed toward its transaction's
+    /// durability.
+    pub(crate) fn writing<T>(
+        &self,
+        kind: Kind,
+        write: impl FnOnce() -> Result<T, StateError>,
+    ) -> Result<T, StateError> {
+        if kind.durability() == Durability::Synchronous {
+            self.synchronous.set(true);
+        }
+        let before = self.connection.total_changes();
+        self.depth.set(self.depth.get() + 1);
+        let written = write();
+        self.depth.set(self.depth.get() - 1);
+        if self.depth.get() == 0 && kind.durability() == Durability::Lossy {
+            let changed = self.connection.total_changes() - before;
+            self.lossy.set(self.lossy.get() + changed);
+        }
+        written
+    }
+
+    /// what its commit has to do: wait for the disk unless every row it changed was a lossy
+    /// write's.
+    pub(crate) fn durability(&self) -> Durability {
+        let changed = self.connection.total_changes() - self.began;
+        if self.synchronous.get() || changed > self.lossy.get() {
+            Durability::Synchronous
+        } else {
+            Durability::Lossy
+        }
     }
 }
 
@@ -121,13 +179,20 @@ impl Database {
         }
         let mut connection = connect(path, on_contention.clone())?;
         schema::migrate(&mut connection, path)?;
+        let mut idle = Vec::with_capacity(IDLE);
+        idle.push(connection);
+        for _ in 1..IDLE {
+            idle.push(connect(path, on_contention.clone())?);
+        }
         let inner = Inner {
             path: path.to_owned(),
-            idle: Mutex::new(vec![connection]),
+            idle: Mutex::new(idle),
             running: Arc::new(tokio::sync::Semaphore::new(IDLE)),
             committer: Committer::start(connect(path, on_contention.clone())?, path)?,
             on_contention,
             writes: AtomicU64::new(0),
+            #[cfg(test)]
+            opened_late: AtomicU64::new(0),
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -136,6 +201,12 @@ impl Database {
 
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+
+    /// what the committer counted, for a test.
+    #[cfg(test)]
+    pub(crate) fn probe(&self) -> &crate::commit::Probe {
+        &self.inner.committer.probe
     }
 
     /// how many writes callers have asked for through any handle on this database, so a test can
@@ -237,10 +308,12 @@ fn connect(path: &Path, on_contention: Option<Contention>) -> Result<Connection,
             detail: format!("its journal mode stays '{mode}' when set to WAL"),
         });
     }
-    // in WAL mode NORMAL can lose the last commits on power loss. a provenance record lost
-    // that way would leave an asserted output unrecorded, so every commit reaches the disk.
+    // in WAL mode NORMAL can lose the last commits on power loss, and keeps the database whole.
+    // a commit whose loss isn't only a miss is made durable by the committer, which syncs the
+    // WAL before its writers hear it committed, as FULL would at the commit: SQLite refuses to
+    // change the level inside a transaction, so it can't follow what the transaction wrote.
     connection
-        .pragma_update(None, "synchronous", "FULL")
+        .pragma_update(None, "synchronous", "NORMAL")
         .map_err(failure(path, "set synchronous"))?;
     let mut started = Instant::now();
     connection
@@ -291,7 +364,11 @@ impl Inner {
             .pop();
         let mut connection = match idle {
             Some(connection) => connection,
-            None => connect(&self.path, self.on_contention.clone())?,
+            None => {
+                #[cfg(test)]
+                self.opened_late.fetch_add(1, Ordering::Relaxed);
+                connect(&self.path, self.on_contention.clone())?
+            }
         };
         let result = run(&mut connection);
         let mut idle = self
@@ -346,9 +423,10 @@ mod tests {
     #[test]
     #[ignore = "a child process of two_processes_never_lose_a_write"]
     fn contender() {
-        let Some(path) = std::env::var_os(DATABASE) else {
-            return;
-        };
+        // run on its own, as `--run-ignored` would, it has nothing to do, and passing then
+        // would vouch for nothing.
+        let path = std::env::var_os(DATABASE)
+            .expect("two_processes_never_lose_a_write runs this; it's no test alone");
         let say = |line: String| {
             let mut out = std::io::stdout().lock();
             writeln!(out, "{SAYS}{line}").unwrap();
@@ -540,6 +618,42 @@ mod tests {
         assert_eq!(
             writes, 1,
             "{writes} writes ran at once beside the committer"
+        );
+    }
+
+    // a build reads the database while its compilers run, and opening a connection then is file
+    // work beside them: every connection reads use is opened with the database, so as many reads
+    // as run at once open none. each read here waits inside its transaction until all of them are
+    // in theirs, so they hold every connection at once.
+    #[test]
+    fn reads_as_many_as_run_at_once_open_no_connection_of_their_own() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let together = Arc::new(std::sync::Barrier::new(IDLE));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut reads = tokio::task::JoinSet::new();
+            for _ in 0..IDLE {
+                let (database, together) = (database.clone(), together.clone());
+                reads.spawn(async move {
+                    database
+                        .read_blocking(move |_| {
+                            together.wait();
+                            Ok(())
+                        })
+                        .await
+                });
+            }
+            while let Some(joined) = reads.join_next().await {
+                joined.unwrap().unwrap();
+            }
+        });
+        let late = database.inner.opened_late.load(Ordering::Relaxed);
+        assert_eq!(
+            late, 0,
+            "{late} of {IDLE} reads at once opened a connection"
         );
     }
 

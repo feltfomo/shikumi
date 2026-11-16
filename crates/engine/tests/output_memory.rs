@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use shikumi_action::{Action, Family, Program, Template, Work};
+use shikumi_action::{Action, Family, Piece, Program, Template, Work, Writes};
 use shikumi_derivation::{StoreDir, StoreName, StorePath};
 use shikumi_engine::{Choice, Config, Engine, Plan, Unit};
 use shikumi_state::Database;
@@ -70,6 +70,7 @@ impl Plan for Large {
             StoreName::new("large".to_owned()).map_err(|e| e.to_string())?,
             Family::new("test").map_err(|e| e.to_string())?,
             Work::Compile,
+            Writes::Directory,
             "x86_64-linux",
             Program {
                 package: self.package.clone(),
@@ -79,7 +80,10 @@ impl Plan for Large {
         .arg("truncate")
         .arg("-s")
         .arg(Template::text(self.bytes.to_string()))
-        .arg(Template::output()))
+        .arg(Template::new(vec![
+            Piece::Output,
+            Piece::Text("/large".to_owned()),
+        ])))
     }
 }
 
@@ -118,7 +122,6 @@ fn an_output_is_addressed_and_added_without_being_held_whole() {
                 slots: NonZeroUsize::MIN,
                 choice: Choice::Edit,
                 queued: shikumi_engine::QUEUED,
-                options: MemoryStore::OPTIONS,
                 sessions: None,
             },
         )
@@ -127,7 +130,14 @@ fn an_output_is_addressed_and_added_without_being_held_whole() {
         assert_eq!(fallback, None, "the owned sandbox can't start here");
         let before = LIVE.load(Ordering::Relaxed);
         PEAK.store(before, Ordering::Relaxed);
-        let built = engine.build(plan, &Arc::new(Trace::start())).await.unwrap();
+        let built = engine
+            .build(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .unwrap();
         let after = LIVE.load(Ordering::Relaxed);
         drop(built);
         (PEAK.load(Ordering::Relaxed) - after, after - before)

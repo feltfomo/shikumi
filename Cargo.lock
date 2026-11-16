@@ -663,6 +663,7 @@ dependencies = [
  "shikumi-lock",
  "shikumi-registry",
  "shikumi-rust",
+ "shikumi-testing",
  "tempfile",
 ]
 
@@ -691,6 +692,7 @@ dependencies = [
  "shikumi-engine",
  "shikumi-outputs",
  "shikumi-rust",
+ "shikumi-sandbox",
  "shikumi-state",
  "shikumi-testing",
  "shikumi-trace",
@@ -715,6 +717,7 @@ dependencies = [
  "shikumi-outputs",
  "shikumi-push",
  "shikumi-rust",
+ "shikumi-rust-builder",
  "shikumi-state",
  "shikumi-trace",
  "shikumi-transport",
@@ -747,11 +750,13 @@ name = "shikumi-engine"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "serde_json",
  "shikumi-action",
  "shikumi-derivation",
  "shikumi-outputs",
  "shikumi-parallel",
  "shikumi-sandbox",
+ "shikumi-stat",
  "shikumi-state",
  "shikumi-testing",
  "shikumi-trace",
@@ -783,6 +788,7 @@ dependencies = [
  "shikumi-contract",
  "shikumi-derivation",
  "shikumi-parallel",
+ "shikumi-sandbox",
  "shikumi-state",
  "shikumi-transport",
  "tempfile",
@@ -847,6 +853,7 @@ dependencies = [
  "shikumi-outputs",
  "shikumi-parallel",
  "shikumi-rust-builder",
+ "shikumi-sandbox",
  "shikumi-stat",
  "shikumi-state",
  "shikumi-testing",
@@ -873,6 +880,9 @@ dependencies = [
  "indexmap",
  "libc",
  "rustix",
+ "schemars",
+ "serde",
+ "shikumi-contract",
  "shikumi-testing",
  "shikumi-tree",
  "tempfile",
@@ -891,6 +901,7 @@ dependencies = [
  "serde_json",
  "shikumi-contract",
  "shikumi-derivation",
+ "shikumi-parallel",
  "shikumi-testing",
  "tempfile",
 ]
@@ -923,6 +934,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shikumi-contract",
+ "shikumi-parallel",
 ]
 
 [[package]]

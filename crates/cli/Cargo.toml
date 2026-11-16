@@ -19,6 +19,7 @@ shikumi-registry.workspace = true
 shikumi-rust.workspace = true
 
 [dev-dependencies]
+shikumi-testing.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -305,8 +305,9 @@ impl StoreDir {
     pub fn synthesize(&self, mut drv: Derivation) -> Result<StoreDerivation, DerivationError> {
         drv.check()?;
         let name = drv.name.as_str().to_owned();
-        // the writes below share one buffer; the last one's text is the `.drv` itself.
         let mut buf = String::with_capacity(1024);
+        // the `.drv` itself, when a form written on the way to it is already that text.
+        let mut written = None;
         let (outputs, modulo) = match &drv.outputs {
             Outputs::Fixed(hash) => {
                 let path = self.fixed_output_path(&name, hash);
@@ -322,40 +323,49 @@ impl StoreDir {
                     drv.env.insert(output.0.clone(), String::new());
                 }
                 let inputs = modulo_inputs(&drv.input_drvs);
-                write_aterm(&mut buf, self, &drv, None, Inputs::Modulo(&inputs));
+                let mut slots = Vec::new();
+                write_aterm(
+                    &mut buf,
+                    self,
+                    &drv,
+                    Masked::Slots(&mut slots),
+                    Inputs::Modulo(&inputs),
+                );
                 let masked = Sha256::digest(buf.as_bytes());
                 let outputs: BTreeMap<OutputName, StorePath> = names
                     .iter()
                     .map(|output| (output.clone(), self.output_path(&output.0, &masked, &name)))
                     .collect();
-                for (output, path) in &outputs {
-                    let value = drv
-                        .env
+                let paths: Vec<String> = outputs.values().map(|path| self.display(path)).collect();
+                for (output, path) in outputs.keys().zip(&paths) {
+                    drv.env
                         .get_mut(output.as_str())
-                        .expect("every output variable was inserted above");
-                    self.write_path(value, path);
+                        .expect("every output variable was inserted above")
+                        .push_str(path);
                 }
-                // dependents see this derivation through its unmasked hash, with its real output
-                // paths, while its own inputs still stand in as their hashes. with no input
-                // derivation that text is the `.drv` itself, so its hash is taken from there:
-                // a unit's derivation lists every path it declares, and each form written costs
-                // a pass over them.
-                let modulo = (!drv.input_drvs.is_empty()).then(|| {
-                    buf.clear();
-                    write_aterm(
-                        &mut buf,
-                        self,
-                        &drv,
-                        Some(&outputs),
-                        Inputs::Modulo(&inputs),
-                    );
-                    Sha256::digest(buf.as_bytes())
-                });
-                (outputs, modulo)
+                // dependents see this derivation through its unmasked hash: the masked text with
+                // its output paths filled in, its own inputs still standing in as their hashes.
+                // a store path needs no escaping, so filling the slots gives exactly the text a
+                // write would, at the cost of a copy. with no input derivation that's the `.drv`
+                // itself, so a unit's derivation, which lists every path it declares, is written
+                // once.
+                let filled = fill(&buf, &slots, &paths);
+                if drv.input_drvs.is_empty() {
+                    written = Some(filled);
+                    (outputs, None)
+                } else {
+                    (outputs, Some(Sha256::digest(filled.as_bytes())))
+                }
             }
         };
-        buf.clear();
-        write_aterm(&mut buf, self, &drv, Some(&outputs), Inputs::Paths);
+        let buf = match written {
+            Some(written) => written,
+            None => {
+                buf.clear();
+                write_aterm(&mut buf, self, &drv, Masked::No(&outputs), Inputs::Paths);
+                buf
+            }
+        };
         let aterm_hash = Sha256::digest(buf.as_bytes());
         let modulo = modulo.unwrap_or(aterm_hash);
         let path = self.drv_path(&name, &aterm_hash, &drv.input_srcs, drv.input_drvs.keys());
@@ -392,13 +402,41 @@ enum Inputs<'a> {
     Modulo(&'a BTreeMap<Sha256, BTreeSet<&'a str>>),
 }
 
-/// appends the `.drv` text to `s`. with `outputs` absent, output paths are written empty; together
-/// with the blank output variables `synthesize` sets, that's the masked form.
+/// whether [`write_aterm`] writes the masked form, and where it says the output paths go.
+enum Masked<'a> {
+    /// output paths are written empty; together with the blank output variables `synthesize`
+    /// sets, that's the masked form. each place an output's path would go is pushed as its byte
+    /// offset into the text, with the output's place among the derivation's outputs, in text
+    /// order.
+    Slots(&'a mut Vec<(usize, usize)>),
+    No(&'a BTreeMap<OutputName, StorePath>),
+}
+
+/// `masked` with each output's path from `paths`, in output order, written where `slots` says.
+fn fill(masked: &str, slots: &[(usize, usize)], paths: &[String]) -> String {
+    let mut filled = String::with_capacity(
+        masked.len()
+            + slots
+                .iter()
+                .map(|&(_, output)| paths[output].len())
+                .sum::<usize>(),
+    );
+    let mut from = 0;
+    for &(at, output) in slots {
+        filled.push_str(&masked[from..at]);
+        filled.push_str(&paths[output]);
+        from = at;
+    }
+    filled.push_str(&masked[from..]);
+    filled
+}
+
+/// appends the `.drv` text to `s`, or its masked form.
 fn write_aterm(
     s: &mut String,
     dir: &StoreDir,
     drv: &Derivation,
-    outputs: Option<&BTreeMap<OutputName, StorePath>>,
+    mut masked: Masked<'_>,
     inputs: Inputs<'_>,
 ) {
     let mut hex = [0u8; 64];
@@ -414,8 +452,13 @@ fn write_aterm(
         s.push('(');
         unquoted(s, name);
         s.push_str(",\"");
-        if let Some(path) = outputs.and_then(|outputs| outputs.get(name)) {
-            dir.write_path(s, path);
+        match &mut masked {
+            Masked::Slots(slots) => slots.push((s.len(), i)),
+            Masked::No(outputs) => {
+                if let Some(path) = outputs.get(name) {
+                    dir.write_path(s, path);
+                }
+            }
         }
         s.push_str("\",");
         match fixed {
@@ -496,6 +539,11 @@ fn write_aterm(
         s.push('(');
         quoted(s, key);
         s.push(',');
+        if let Masked::Slots(slots) = &mut masked
+            && let Some(output) = drv.output_names().position(|name| name == key)
+        {
+            slots.push((s.len() + 1, output));
+        }
         quoted(s, value);
         s.push(')');
     }
@@ -713,6 +761,53 @@ mod tests {
         top.input_derivation(&hello, ["out"]).unwrap();
         let top = dir.synthesize(top).unwrap();
         assert_ne!(top.modulo, Sha256::digest(top.aterm().as_bytes()));
+    }
+
+    // the `.drv` and the text dependents hash are the masked text with output paths filled in,
+    // not written again: each has to be what writing it whole gives, with several outputs, every
+    // escape and an environment that sorts outputs between other variables.
+    #[test]
+    fn filling_the_masked_text_gives_what_writing_it_whole_does() {
+        let dir = StoreDir::default();
+        let hello = dir.synthesize(hello()).unwrap();
+        let made = |name: &str| {
+            let mut drv = Derivation::new(
+                StoreName::new(name).unwrap(),
+                outputs(&["out", "dev", "lib"]),
+                "x86_64-linux",
+                "/bin/sh",
+            );
+            drv.arg("-c")
+                .arg("echo \"$out\" > $dev")
+                .env("a", "first")
+                .env("e", "a \"b\" \\ c\nd\te\r")
+                .env("m", "between")
+                .env("z", "last")
+                .input_source(hello.output("out").unwrap().clone());
+            drv
+        };
+        let alone = dir.synthesize(made("alone")).unwrap();
+        let mut whole = String::new();
+        write_aterm(
+            &mut whole,
+            &dir,
+            &alone.derivation,
+            Masked::No(&alone.outputs),
+            Inputs::Paths,
+        );
+        assert_eq!(alone.aterm(), whole);
+        let mut above = made("above");
+        above.input_derivation(&hello, ["out"]).unwrap();
+        let above = dir.synthesize(above).unwrap();
+        let mut modulo = String::new();
+        write_aterm(
+            &mut modulo,
+            &dir,
+            &above.derivation,
+            Masked::No(&above.outputs),
+            Inputs::Modulo(&modulo_inputs(&above.derivation.input_drvs)),
+        );
+        assert_eq!(above.modulo, Sha256::digest(modulo.as_bytes()));
     }
 
     #[test]

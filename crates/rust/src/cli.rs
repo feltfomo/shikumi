@@ -1,6 +1,7 @@
 //! `shikumi build`, which builds a Cargo workspace's units and roots them in the workspace. by
 //! default it builds what `cargo build` builds; `--tests` and `--all-targets` select as Cargo's
-//! flags of those names do.
+//! flags of those names do. `shikumi ingest`, hidden, is the worktree's ingest owner a build
+//! starts to add what it returned before the store had it, and with `--wait` what waits for that.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -67,6 +68,194 @@ pub struct BuildArgs {
         help = "Write rust-project.json for the finished build to this file"
     )]
     rust_project: Option<PathBuf>,
+}
+
+/// the hidden subcommand a build starts the worktree's ingest owner with.
+pub const INGEST: &str = "ingest";
+
+/// the line an owner says once it holds what the paths a build handed it need, after which the
+/// build lets its own hold go.
+pub const HELD: &str = "held";
+
+/// `shikumi ingest`'s arguments, which a build that starts an owner and the benchmark harness,
+/// which waits for one, write as a command line with [`IngestArgs::args`].
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct IngestArgs {
+    #[arg(long, help = "The worktree whose pending paths to add, by its root")]
+    pub worktree: PathBuf,
+    #[arg(long, default_value = shikumi_transport::LOCAL_SOCKET, help = "The local daemon's socket")]
+    pub socket: PathBuf,
+    #[arg(
+        long,
+        help = "Write what the owner did, as a trace's JSON lines, to this file"
+    )]
+    pub trace: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Wait until nothing is pending for the worktree, doing an owner's work if none is at it"
+    )]
+    pub wait: bool,
+    #[arg(
+        long,
+        help = "Only remove what keeping the worktree's sessions set aside, adding nothing"
+    )]
+    pub set_aside_only: bool,
+}
+
+/// the arguments `ingest` takes, as clap holds them.
+#[derive(Debug, clap::Parser)]
+struct ParsedIngest {
+    #[command(flatten)]
+    ingest: IngestArgs,
+}
+
+/// one argument as a command line gives it.
+enum Given {
+    Flag,
+    Value(OsString),
+}
+
+impl IngestArgs {
+    /// the arguments after the `ingest` subcommand, each under the name clap parses it by.
+    pub fn args(&self) -> Vec<OsString> {
+        let command = ParsedIngest::command();
+        let mut args = Vec::new();
+        for (id, given) in self.given() {
+            let Some(given) = given else {
+                continue;
+            };
+            let long = command
+                .get_arguments()
+                .find(|arg| arg.get_id() == id)
+                .and_then(|arg| arg.get_long())
+                .expect("every argument given is one `ingest` parses, which a test holds");
+            args.push(OsString::from(format!("--{long}")));
+            if let Given::Value(value) = given {
+                args.push(value);
+            }
+        }
+        args
+    }
+
+    /// each argument by clap's id for it, and what the command line gives for it, if anything.
+    fn given(&self) -> [(&'static str, Option<Given>); 5] {
+        let IngestArgs {
+            worktree,
+            socket,
+            trace,
+            wait,
+            set_aside_only,
+        } = self;
+        [
+            ("worktree", Some(Given::Value(worktree.into()))),
+            ("socket", Some(Given::Value(socket.into()))),
+            (
+                "trace",
+                trace.as_ref().map(|trace| Given::Value(trace.into())),
+            ),
+            ("wait", wait.then_some(Given::Flag)),
+            ("set_aside_only", set_aside_only.then_some(Given::Flag)),
+        ]
+    }
+}
+
+/// the worktree's ingest owner: it takes what the worktree has pending into its keeping, says
+/// [`HELD`] on `out` unless it's only waiting, then adds every pending path, writes the
+/// generation the last build named, and says on `err` what it couldn't add. last, with the
+/// worktree's ingest lock let go, it removes what the worktree's builds set aside, which is all
+/// an owner started with `--set-aside-only` does.
+pub fn ingest(
+    args: IngestArgs,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<(), RustError> {
+    use shikumi_outputs::Generations;
+    use shikumi_trace::{BuildLine, Chain, Trace};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| RustError::Start(format!("the async runtime: {error}")))?;
+    // the owner writes generations with the keep count the build that named one gave.
+    let generations = Generations::for_worktree(&args.worktree, NonZeroUsize::MIN);
+    let set_aside = crate::build::set_aside_in(&args.worktree);
+    if args.set_aside_only {
+        let running = runtime
+            .block_on(shikumi_engine::running(&generations))
+            .map_err(RustError::Engine)?;
+        remove_set_aside(&set_aside, err)?;
+        drop(running);
+        return Ok(());
+    }
+    if args.wait {
+        // an owner at work, or one writing down what it did, has the lock until it's done.
+        runtime
+            .block_on(shikumi_engine::wait_for_owner(&generations))
+            .map_err(RustError::Engine)?;
+        if !generations.has_pending() {
+            return Ok(());
+        }
+    }
+    let dir = StoreDir::default();
+    // one connection holds while another adds.
+    let connections = NonZeroUsize::new(2).expect("two isn't zero");
+    let store = std::sync::Arc::new(shikumi_transport::WorkerStore::new(
+        shikumi_transport::Endpoint::Socket(args.socket),
+        dir.clone(),
+        connections,
+    ));
+    let state = shikumi_state::StateDir::for_user().map_err(RustError::State)?;
+    let database = shikumi_state::Database::open(&state.database()).map_err(RustError::State)?;
+    let trace = std::sync::Arc::new(Trace::start());
+    let ingested = runtime.block_on(async {
+        let owner =
+            shikumi_engine::Owner::hold(store, database, dir, generations.dir(), state.pending())
+                .await
+                .map_err(RustError::Engine)?;
+        if !args.wait {
+            writeln!(out, "{HELD}").map_err(RustError::Print)?;
+            out.flush().map_err(RustError::Print)?;
+        }
+        let mut chain = Chain::start();
+        owner
+            .run(&trace, &mut chain)
+            .await
+            .map_err(RustError::Engine)
+    })?;
+    for discarded in &ingested.added.discarded {
+        writeln!(err, "{discarded}").map_err(RustError::Print)?;
+    }
+    // written while the owner still has the worktree's lock, which `ingested` keeps.
+    if let Some(path) = &args.trace {
+        trace.build(BuildLine {
+            source_bytes_sent: ingested.added.source_bytes,
+            output_bytes_sent: ingested.added.output_bytes,
+            reused: None,
+            // the trace fills it from what the owner recorded adding.
+            added: Vec::new(),
+            pending: None,
+        });
+        runtime.block_on(crate::build::write_trace(&trace, path))?;
+    }
+    let running = ingested.into_running();
+    remove_set_aside(&set_aside, err)?;
+    drop(running);
+    Ok(())
+}
+
+/// removes what builds set aside in each of `parents`, saying on `err` what went wrong: a tree
+/// left there costs disk until the next remover, never a build.
+fn remove_set_aside(parents: &[std::path::PathBuf], err: &mut impl Write) -> Result<(), RustError> {
+    for parent in parents {
+        if let Err(error) = shikumi_engine::remove_set_aside(parent) {
+            writeln!(
+                err,
+                "removing what was set aside in {}: {error}",
+                parent.display()
+            )
+            .map_err(RustError::Print)?;
+        }
+    }
+    Ok(())
 }
 
 /// the executor a build asks for, by the name a user gives it.
@@ -167,18 +356,42 @@ pub fn run(args: BuildArgs, out: &mut impl Write, err: &mut impl Write) -> Resul
         keep: args.keep,
         trace: args.trace,
         rust_project: args.rust_project,
+        // the command starts the worktree's owner as itself; one that can't find itself waits
+        // for its adds.
+        owner: std::env::current_exe().ok(),
+        interrupt: None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| RustError::Start(format!("the async runtime: {error}")))?;
     let report = runtime
-        .block_on(shikumi_engine::interruptible(crate::build(request)))
-        .map_err(|_| RustError::Interrupted)??;
-    say(&report, out, err).map_err(RustError::Print)
+        .block_on(shikumi_engine::interruptible(|interrupt| {
+            crate::build(Request {
+                interrupt: Some(interrupt),
+                ..request
+            })
+        }))
+        .map_err(|_| RustError::Interrupted)?
+        .map_err(|error| match error {
+            RustError::Engine(shikumi_engine::EngineError::Interrupted) => RustError::Interrupted,
+            error => error,
+        })?;
+    let said = say(&report, out, err).map_err(RustError::Print);
+    // the command ends once this returns, and the system takes back what the build spent whole:
+    // freeing it first would cost about as long as making it did.
+    std::mem::forget(report.spent);
+    said
 }
 
 fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Result<()> {
+    // what the compilers said comes first, as Cargo prints it before it finishes.
+    for (_, printed) in &report.printed {
+        err.write_all(printed.as_bytes())?;
+        if !printed.ends_with('\n') {
+            writeln!(err)?;
+        }
+    }
     if let Some(fallback) = &report.fallback {
         writeln!(err, "{fallback}")?;
     }
@@ -222,16 +435,22 @@ fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Resul
         Executor::OwnedSandbox => "the owned sandbox",
         Executor::Derivation => "a derivation per unit",
     };
+    let rooted = match &report.generation {
+        Some(generation) => format!("rooted as {}", generation.link.display()),
+        None => format!(
+            "{} paths on their way to the store, which the worktree's ingest owner adds and roots",
+            report.pending
+        ),
+    };
     writeln!(
         err,
         "{} units: {} ran with {executor}, {} reused; sent {} source bytes and {} output bytes; \
-         rooted as {}",
+         {rooted}",
         report.units,
         report.ran,
         report.units - report.ran,
         report.source_bytes,
         report.output_bytes,
-        report.generation.link.display()
     )?;
     for built in &report.executables {
         writeln!(
@@ -249,6 +468,8 @@ fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Resul
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use clap::FromArgMatches;
 
     use super::*;
@@ -294,11 +515,48 @@ mod tests {
         }
     }
 
-    // a build whose slots ran into an inotify limit says so once, naming the setting that lifts
-    // it, and a build whose slots didn't says nothing of it.
+    // a build starts its worktree's owner, and the benchmark harness waits for one, through this
+    // command line, so each comes back from the parser as it was written.
+    // an owner's command line parses back to the arguments it was written from, whichever
+    // optional ones it gives, and names every argument `ingest` parses, so one added there
+    // without a way to give it fails here.
     #[test]
-    fn a_build_at_a_watch_limit_names_the_setting_once() {
-        let report = |unwatched| Report {
+    fn an_owner_s_invocation_parses_back_as_it_was_written() {
+        for (trace, wait, set_aside_only) in [
+            (Some(PathBuf::from("/t.ingest")), false, false),
+            (None, true, false),
+            (None, false, true),
+        ] {
+            let written = IngestArgs {
+                worktree: PathBuf::from("/w"),
+                socket: PathBuf::from("/s"),
+                trace,
+                wait,
+                set_aside_only,
+            };
+            let matches = ParsedIngest::command()
+                .try_get_matches_from(std::iter::once(OsString::from(INGEST)).chain(written.args()))
+                .unwrap();
+            let parsed = ParsedIngest::from_arg_matches(&matches).unwrap().ingest;
+            assert_eq!(parsed, written);
+            let given: BTreeSet<&str> = written.given().iter().map(|(id, _)| *id).collect();
+            let parses: BTreeSet<String> = ParsedIngest::command()
+                .get_arguments()
+                .map(|arg| arg.get_id().to_string())
+                .filter(|id| id != "help")
+                .collect();
+            assert_eq!(
+                parses,
+                given
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<BTreeSet<_>>()
+            );
+        }
+    }
+
+    fn report(unwatched: Option<shikumi_engine::WatchLimit>) -> Report {
+        Report {
             fallback: None,
             executor: Executor::OwnedSandbox,
             planning: crate::Planned::Cached,
@@ -306,10 +564,11 @@ mod tests {
             ran: 1,
             source_bytes: 0,
             output_bytes: 0,
-            generation: shikumi_outputs::Generation {
+            generation: Some(shikumi_outputs::Generation {
                 number: 1,
                 link: PathBuf::from("/w/.shikumi/roots/generation-1"),
-            },
+            }),
+            pending: 0,
             seeding: crate::Seeding::Supported,
             warnings: Vec::new(),
             unwatched,
@@ -317,7 +576,15 @@ mod tests {
             seeds: shikumi_engine::Seeds::default(),
             reused: 0,
             executables: Vec::new(),
-        };
+            printed: Vec::new(),
+            spent: shikumi_engine::Spent::default(),
+        }
+    }
+
+    // a build whose slots ran into an inotify limit says so once, naming the setting that lifts
+    // it, and a build whose slots didn't says nothing of it.
+    #[test]
+    fn a_build_at_a_watch_limit_names_the_setting_once() {
         for (unwatched, times) in [(Some(shikumi_engine::WatchLimit::Instances), 1), (None, 0)] {
             let mut err = Vec::new();
             say(&report(unwatched), &mut Vec::new(), &mut err).unwrap();
@@ -328,5 +595,23 @@ mod tests {
                 .count();
             assert_eq!(naming, times, "{said}");
         }
+    }
+
+    // a lint a workspace warns about shows when its crate builds, as Cargo shows it: what the
+    // compiler printed for a unit that succeeded reaches the build's output whole.
+    #[test]
+    fn what_a_units_compiler_printed_is_shown() {
+        let mut printed = report(None);
+        printed.printed = vec![(
+            "a-0.1.0-codegen".to_owned(),
+            "warning: function `f` is never used\n".to_owned(),
+        )];
+        let mut err = Vec::new();
+        say(&printed, &mut Vec::new(), &mut err).unwrap();
+        let said = String::from_utf8(err).unwrap();
+        assert!(
+            said.starts_with("warning: function `f` is never used\n"),
+            "{said}"
+        );
     }
 }

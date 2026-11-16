@@ -15,6 +15,7 @@ shikumi-derivation.workspace = true
 shikumi-outputs.workspace = true
 shikumi-parallel.workspace = true
 shikumi-sandbox.workspace = true
+shikumi-stat.workspace = true
 shikumi-state.workspace = true
 shikumi-trace.workspace = true
 shikumi-transport.workspace = true
@@ -23,6 +24,7 @@ shikumi-tree.workspace = true
 tokio = { workspace = true, features = ["net", "signal"] }
 
 [dev-dependencies]
+serde_json.workspace = true
 shikumi-testing.workspace = true
 shikumi-transport = { workspace = true, features = ["memory"] }
 tempfile.workspace = true

@@ -1,0 +1,1221 @@
+//! the bar's verdict: for each set of records, fixture, selection and judged scenario, the cold
+//! build included, Shikumi's wall time against Cargo's from the same rounds, the count of rounds
+//! Shikumi won, each side's median CPU as the machine's, the same row from the last campaign, and
+//! where Shikumi's time went: the compiler's and the linker's own time along its critical path,
+//! which is the floor its wall time is held to, and the rest of the gap by what it was spent on.
+//!
+//! a round is one pair: the two candidates built the same workspace in it, one after the other,
+//! under whatever load the machine had then. a row fails when the median of its paired
+//! differences, Shikumi's wall minus Cargo's in each round, is above zero, when Shikumi's median is
+//! above the last campaign's for the same row, or when a build of Shikumi's waited for something
+//! its trace didn't say. none of these has a margin: a spread of paired differences is answered with
+//! more rounds, which the campaign states, never by the verdict.
+
+use std::collections::BTreeMap;
+
+use crate::record::{Cpu, Fixture, LateStep, Outcome, Record, Scenario, Stretch};
+
+/// whether the bar judges `scenario`: the cold build, the edit loop after it and the edits built
+/// back to back.
+fn judged(scenario: Scenario) -> bool {
+    crate::baseline::SEQUENCE
+        .iter()
+        .chain(&crate::baseline::BACK_TO_BACK)
+        .any(|judged| *judged == scenario)
+}
+
+/// one candidate's rounds of a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Side {
+    pub median_ns: u64,
+    pub min_ns: u64,
+    pub max_ns: u64,
+    /// the machine's CPU over the build, user and system, as a median: the one scope that sees
+    /// a daemon's work, so both candidates are counted in it.
+    pub cpu_median_ns: u64,
+    pub rounds: usize,
+}
+
+/// a row's paired differences: in each round both candidates built, one after the other under the
+/// same load, Shikumi's wall minus Cargo's. load moves both halves of a pair together, so the pairs'
+/// median is what a row is judged on, never the two sides' own medians.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Paired {
+    pub median_ns: i64,
+    pub min_ns: i64,
+    pub max_ns: i64,
+}
+
+impl Paired {
+    /// the differences of the rounds `pairs`, each Shikumi's wall then Cargo's; none without a
+    /// pair. the median of an even count is the lower middle one, as a side's is.
+    pub fn of(pairs: &[(u64, u64)]) -> Option<Self> {
+        let mut differences: Vec<i64> = pairs
+            .iter()
+            .map(|&(ours, theirs)| {
+                i64::try_from(ours).unwrap_or(i64::MAX) - i64::try_from(theirs).unwrap_or(i64::MAX)
+            })
+            .collect();
+        differences.sort_unstable();
+        Some(Self {
+            median_ns: *differences.get(differences.len().checked_sub(1)? / 2)?,
+            min_ns: *differences.first()?,
+            max_ns: *differences.last()?,
+        })
+    }
+}
+
+/// why a row failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// the median of the row's paired differences is above zero: Shikumi was slower than Cargo
+    /// in its typical pair.
+    SlowerThanCargo,
+    /// no round has both candidates' builds, so the row has nothing to be judged on.
+    Unpaired,
+    /// Shikumi's median is above the last campaign's for the same row.
+    SlowerThanLast,
+    /// a build of Shikumi's waited for something its trace didn't say.
+    Late,
+    /// a record of Shikumi's says nothing of its waits or its critical path, which every record
+    /// a current bench writes does: only the last campaign's records, read as the baseline, may.
+    /// or its path crosses a compile or link that didn't say when its tool ran, so the floor
+    /// can't be told from the program's own work.
+    Unmeasured,
+}
+
+/// how a row is judged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// the median of the row's paired differences is below zero, and nothing failed it.
+    Met,
+    /// the median of the row's paired differences is zero, and nothing failed it.
+    Tie,
+    /// the first reason the row failed, and any others.
+    Failed(Failure, Vec<Failure>),
+    /// the row's run placed Shikumi's own directories, which no campaign does, so it's shown for
+    /// what it measured and judges nothing: what's placed, and the verdict its numbers give.
+    Diagnostic {
+        placed: String,
+        measured: Box<Verdict>,
+    },
+}
+
+/// one row of the verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    /// the label the records were given, such as the environment they were taken in.
+    pub records: String,
+    /// the Shikumi build the row measured, as [`crate::identity::Built::name`] names it; none
+    /// for records that don't say.
+    pub candidate: Option<String>,
+    pub fixture: String,
+    pub selection: String,
+    pub scenario: Scenario,
+    pub shikumi: Side,
+    pub cargo: Side,
+    /// Shikumi's side of the same row in the last campaign, if it had one.
+    pub last: Option<Side>,
+    /// rounds Shikumi's wall time was lower in, of the rounds both candidates built.
+    pub wins: usize,
+    pub pairs: usize,
+    /// the paired differences the row is judged on; none for a row with no pair.
+    pub paired: Option<Paired>,
+    pub verdict: Verdict,
+    /// the critical path of Shikumi's median round, by what it was spent on: what's
+    /// [`shikumi_trace::Critical::floor`] is its floor, and the rest its gap.
+    pub path: Vec<Stretch>,
+    /// each late step of Shikumi's builds, with the round it was in.
+    pub late: Vec<(u32, LateStep)>,
+}
+
+impl Row {
+    /// the compiler's and the linker's own time along the median round's critical path.
+    pub fn floor_ns(&self) -> u64 {
+        self.path
+            .iter()
+            .filter(|stretch| stretch.on.floor())
+            .map(|stretch| stretch.ns)
+            .sum()
+    }
+
+    /// the compile and link programs' own work around their tools along the median round's
+    /// critical path: the builder's share of each compile span the path crosses.
+    pub fn around_tools_ns(&self) -> u64 {
+        self.path
+            .iter()
+            .filter(|stretch| {
+                matches!(
+                    stretch.on,
+                    shikumi_trace::Critical::Step {
+                        step: shikumi_trace::Step::Compile | shikumi_trace::Step::Link
+                    }
+                )
+            })
+            .map(|stretch| stretch.ns)
+            .sum()
+    }
+
+    /// what along the median round's critical path is neither the compiler, the linker, nor a
+    /// full resource: each one a finding.
+    pub fn findings(&self) -> impl Iterator<Item = &Stretch> {
+        self.path.iter().filter(|stretch| stretch.on.finding())
+    }
+}
+
+/// what a row's records are grouped by: their label, fixture, selection and scenario, and what
+/// their run placed, so a placed run's records never join a row of the layout Shikumi makes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    records: String,
+    fixture: String,
+    selection: String,
+    scenario: Scenario,
+    placed: Option<String>,
+}
+
+/// one record as the verdict reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Measured {
+    key: Key,
+    cargo: bool,
+    /// the Shikumi build a Shikumi record measured. a run can time two builds beside one Cargo,
+    /// so each is a row of its own, every one paired with that Cargo's builds; none for Cargo's.
+    candidate: Option<String>,
+    /// the file the record was read from. a round pairs two builds of one job, so rounds of two
+    /// jobs of the same row, such as a cell split across two runs, are never paired with each
+    /// other, whatever their numbers.
+    job: u32,
+    round: u32,
+    wall_ns: u64,
+    cpu_ns: u64,
+    /// none from a record that says nothing of them, as Cargo's and the last campaign's don't.
+    late: Option<Vec<LateStep>>,
+    path: Option<Vec<Stretch>>,
+}
+
+impl Measured {
+    /// `record` as the verdict reads it, from the set labelled `label` and the job's file
+    /// numbered `job`; none for a scenario the bar doesn't judge.
+    pub fn of(label: &str, job: u32, record: &Record) -> Option<Self> {
+        let scenario = record.scenario();
+        if !judged(scenario) {
+            return None;
+        }
+        let selection = record
+            .selection()
+            .map(|selection| selection.as_str().to_owned())
+            .unwrap_or_else(|| "none".to_owned());
+        let (late, path) = match record.outcome() {
+            Outcome::Build {
+                late,
+                critical_path,
+                ..
+            } => (late.clone(), critical_path.clone()),
+            _ => (None, None),
+        };
+        let cargo = record.candidate().mechanism == crate::record::Mechanism::Cargo;
+        Some(Self {
+            key: Key {
+                records: label.to_owned(),
+                fixture: fixture_name(record.fixture()),
+                selection,
+                scenario,
+                placed: record
+                    .placement()
+                    .map(crate::placement::Placement::describe),
+            },
+            cargo,
+            candidate: match cargo {
+                true => None,
+                false => record.built().map(crate::identity::Built::name),
+            },
+            job,
+            round: record.iteration(),
+            wall_ns: record.wall_time_ns(),
+            cpu_ns: counted(record.cpu()),
+            late,
+            path,
+        })
+    }
+}
+
+/// a record's CPU as the verdict counts it, the machine's, whichever scopes the record carries.
+fn counted(cpu: &Cpu) -> u64 {
+    let machine = cpu.machine();
+    machine.user_ns + machine.system_ns
+}
+
+/// a round: its job and its number in the job.
+type Round = (u32, u32);
+
+/// per row and Shikumi candidate, per round: the candidate's record and Cargo's. a round's Cargo
+/// build pairs with each candidate's build of the same round, and a candidate's only ever with
+/// Cargo's, never with another candidate's.
+type Rounds<'a> =
+    BTreeMap<(Key, Option<String>), BTreeMap<Round, (Option<&'a Measured>, Option<&'a Measured>)>>;
+
+fn grouped(measured: &[Measured]) -> Rounds<'_> {
+    let mut grouped: Rounds<'_> = BTreeMap::new();
+    for one in measured.iter().filter(|one| !one.cargo) {
+        grouped
+            .entry((one.key.clone(), one.candidate.clone()))
+            .or_default()
+            .entry((one.job, one.round))
+            .or_default()
+            .0 = Some(one);
+    }
+    // each of a row's candidates is paired with every Cargo build of the row, those of rounds the
+    // candidate missed included, which leave the row's Cargo side whole and its pairs short.
+    for one in measured.iter().filter(|one| one.cargo) {
+        for ((key, _), rounds) in grouped.iter_mut() {
+            if *key == one.key {
+                rounds.entry((one.job, one.round)).or_default().1 = Some(one);
+            }
+        }
+    }
+    grouped
+}
+
+/// the rows of `measured`, in label, fixture, selection, scenario and candidate order, each
+/// beside its row in `last`, the last campaign's records. the last campaign is one candidate's,
+/// so its row is found by everything but the candidate.
+pub fn rows(measured: &[Measured], last: &[Measured]) -> Vec<Row> {
+    let mut last_rounds: BTreeMap<&Key, Vec<&Measured>> = BTreeMap::new();
+    for one in last.iter().filter(|one| !one.cargo) {
+        last_rounds.entry(&one.key).or_default().push(one);
+    }
+    let last: BTreeMap<Key, Side> = last_rounds
+        .into_iter()
+        .filter_map(|(key, rounds)| Some((key.clone(), side(&rounds)?)))
+        .collect();
+    let mut rows = Vec::new();
+    for ((key, candidate), rounds) in grouped(measured) {
+        let ours: Vec<&Measured> = rounds.values().filter_map(|round| round.0).collect();
+        let theirs: Vec<&Measured> = rounds.values().filter_map(|round| round.1).collect();
+        let (Some(shikumi), Some(cargo)) = (side(&ours), side(&theirs)) else {
+            continue;
+        };
+        let paired: Vec<(u64, u64)> = rounds
+            .values()
+            .filter_map(|round| Some((round.0?.wall_ns, round.1?.wall_ns)))
+            .collect();
+        let late: Vec<(u32, LateStep)> = ours
+            .iter()
+            .flat_map(|one| {
+                one.late
+                    .iter()
+                    .flatten()
+                    .map(|step| (one.round, step.clone()))
+            })
+            .collect();
+        let previous = last.get(&key).cloned();
+        let differences = Paired::of(&paired);
+        let mut failures = Vec::new();
+        match differences {
+            Some(differences) if differences.median_ns > 0 => {
+                failures.push(Failure::SlowerThanCargo);
+            }
+            Some(_) => {}
+            None => failures.push(Failure::Unpaired),
+        }
+        if previous
+            .as_ref()
+            .is_some_and(|previous| shikumi.median_ns > previous.median_ns)
+        {
+            failures.push(Failure::SlowerThanLast);
+        }
+        if !late.is_empty() {
+            failures.push(Failure::Late);
+        }
+        // a compile or link on the path that didn't say when its tool ran can't be held to the
+        // floor, so its row isn't measured either.
+        let untimed = |one: &&Measured| {
+            one.path
+                .iter()
+                .flatten()
+                .any(|stretch| matches!(stretch.on, shikumi_trace::Critical::Untimed { .. }))
+        };
+        if ours
+            .iter()
+            .any(|one| one.late.is_none() || one.path.is_none() || untimed(one))
+        {
+            failures.push(Failure::Unmeasured);
+        }
+        let mut failures = failures.into_iter();
+        let tied = differences.is_some_and(|differences| differences.median_ns == 0);
+        let measured = match (failures.next(), tied) {
+            (Some(first), _) => Verdict::Failed(first, failures.collect()),
+            (None, true) => Verdict::Tie,
+            (None, false) => Verdict::Met,
+        };
+        let Key {
+            records,
+            fixture,
+            selection,
+            scenario,
+            placed,
+        } = key;
+        let verdict = match placed {
+            Some(placed) => Verdict::Diagnostic {
+                placed,
+                measured: Box::new(measured),
+            },
+            None => measured,
+        };
+        rows.push(Row {
+            records,
+            candidate,
+            fixture,
+            selection,
+            scenario,
+            path: median_round(&ours).path.clone().unwrap_or_default(),
+            shikumi,
+            cargo,
+            last: previous,
+            wins: paired.iter().filter(|(ours, theirs)| ours < theirs).count(),
+            pairs: paired.len(),
+            paired: differences,
+            verdict,
+            late,
+        });
+    }
+    rows
+}
+
+/// two Shikumi candidates of one row, compared within the rounds both built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Between {
+    pub records: String,
+    pub fixture: String,
+    pub selection: String,
+    pub scenario: Scenario,
+    /// the candidate whose wall each difference starts from, and the one subtracted.
+    pub first: String,
+    pub second: String,
+    /// `first`'s wall minus `second`'s, in each round both built.
+    pub paired: Paired,
+    pub pairs: usize,
+}
+
+/// each pair of Shikumi candidates that share a row, in name order, paired within each round
+/// both built: a diagnostic of how they differ under the same load, which judges neither. a row's
+/// verdict is each candidate's against Cargo.
+pub fn between(measured: &[Measured]) -> Vec<Between> {
+    let mut rows: BTreeMap<&Key, BTreeMap<&String, BTreeMap<Round, u64>>> = BTreeMap::new();
+    for one in measured.iter().filter(|one| !one.cargo) {
+        if let Some(candidate) = &one.candidate {
+            rows.entry(&one.key)
+                .or_default()
+                .entry(candidate)
+                .or_default()
+                .insert((one.job, one.round), one.wall_ns);
+        }
+    }
+    let mut between = Vec::new();
+    for (key, candidates) in rows {
+        let candidates: Vec<(&&String, &BTreeMap<Round, u64>)> = candidates.iter().collect();
+        for (at, (first, ours)) in candidates.iter().enumerate() {
+            for (second, theirs) in &candidates[at + 1..] {
+                let pairs: Vec<(u64, u64)> = ours
+                    .iter()
+                    .filter_map(|(round, wall)| Some((*wall, *theirs.get(round)?)))
+                    .collect();
+                let Some(paired) = Paired::of(&pairs) else {
+                    continue;
+                };
+                between.push(Between {
+                    records: key.records.clone(),
+                    fixture: key.fixture.clone(),
+                    selection: key.selection.clone(),
+                    scenario: key.scenario,
+                    first: (**first).clone(),
+                    second: (**second).clone(),
+                    paired,
+                    pairs: pairs.len(),
+                });
+            }
+        }
+    }
+    between
+}
+
+/// [`between`]'s comparisons as a table.
+pub fn render_between(between: &[Between]) -> String {
+    let signed = |ns: i64| format!("{:+.3}", ns as f64 / 1e9);
+    let mut out = String::from(
+        "| records | fixture | selection | scenario | first | second | first minus second, \
+         paired median (min-max) s | rounds |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n",
+    );
+    for one in between {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {} ({} to {}) | {} |\n",
+            one.records,
+            one.fixture,
+            one.selection,
+            one.scenario.name(),
+            one.first,
+            one.second,
+            signed(one.paired.median_ns),
+            signed(one.paired.min_ns),
+            signed(one.paired.max_ns),
+            one.pairs,
+        ));
+    }
+    out
+}
+
+/// the round whose wall time is the side's median, as [`median`] takes it.
+fn median_round<'a>(rounds: &[&'a Measured]) -> &'a Measured {
+    let mut sorted = rounds.to_vec();
+    sorted.sort_by_key(|one| one.wall_ns);
+    sorted[(sorted.len() - 1) / 2]
+}
+
+/// a side's figures from its rounds' walls and machine CPUs, if it has any.
+fn side(rounds: &[&Measured]) -> Option<Side> {
+    let mut walls: Vec<u64> = rounds.iter().map(|one| one.wall_ns).collect();
+    let mut cpus: Vec<u64> = rounds.iter().map(|one| one.cpu_ns).collect();
+    walls.sort_unstable();
+    cpus.sort_unstable();
+    Some(Side {
+        median_ns: median(&walls)?,
+        min_ns: *walls.first()?,
+        max_ns: *walls.last()?,
+        cpu_median_ns: median(&cpus)?,
+        rounds: walls.len(),
+    })
+}
+
+/// the median of sorted values, the lower middle one of an even count.
+fn median(sorted: &[u64]) -> Option<u64> {
+    sorted.get(sorted.len().checked_sub(1)? / 2).copied()
+}
+
+/// a fixture's name in a row: what it's made from, not the seed or salt a campaign gives it, so
+/// the same fixture names the same row in every campaign.
+fn fixture_name(fixture: &Fixture) -> String {
+    match fixture {
+        Fixture::RustWorkspace { parameters, .. } => {
+            let p = parameters;
+            let mut name = format!(
+                "workspace {}/{}/{}/{}/{}/{}",
+                p.crates,
+                p.depth,
+                p.dependencies_per_crate,
+                p.modules_per_crate,
+                p.functions_per_module,
+                p.generic_percent.get()
+            );
+            if let Some(large) = &p.large_crate {
+                name.push_str(&format!(
+                    " large {}/{}/{}",
+                    large.modules, large.functions_per_module, large.dependencies
+                ));
+            }
+            name
+        }
+        Fixture::Overhead { units, .. } => format!("overhead of {units}"),
+        Fixture::Checkout { label, .. } => label.as_str().to_owned(),
+    }
+}
+
+/// what a stretch of a critical path was spent on, as the verdict names it.
+fn named(stretch: &Stretch) -> String {
+    match stretch.on {
+        shikumi_trace::Critical::Startup => "the command starting up".to_owned(),
+        shikumi_trace::Critical::Step { step } => step.name().to_owned(),
+        shikumi_trace::Critical::Tool { step } => format!("the tool of {}", step.name()),
+        shikumi_trace::Critical::Untimed { step } => {
+            format!("{} whose tool's run wasn't said", step.name())
+        }
+        shikumi_trace::Critical::Queued { resource } => format!("waiting for {}", resource.name()),
+        shikumi_trace::Critical::Unrecorded => "waiting for what no trace says".to_owned(),
+        shikumi_trace::Critical::Ended => "after the last step".to_owned(),
+    }
+}
+
+/// a verdict as its row's cell shows it.
+fn shown(verdict: &Verdict) -> String {
+    match verdict {
+        Verdict::Failed(first, rest) => {
+            let all: Vec<&Failure> = std::iter::once(first).chain(rest).collect();
+            format!("Failed {all:?}")
+        }
+        Verdict::Diagnostic { placed, measured } => {
+            format!(
+                "Diagnostic, {placed} placed; as measured: {}",
+                shown(measured)
+            )
+        }
+        Verdict::Met => "Met".to_owned(),
+        Verdict::Tie => "Tie".to_owned(),
+    }
+}
+
+/// the rows as a markdown table, then each failed row's failures and late steps, and each row's
+/// gap above its floor by what it was spent on, its findings named.
+pub fn render(rows: &[Row]) -> String {
+    let seconds = |ns: u64| format!("{:.3}", ns as f64 / 1e9);
+    let mut out = String::from(
+        "| records | candidate | fixture | selection | scenario | shikumi median (min-max) s | \
+         cpu s | floor s | around the tools s | cargo median (min-max) s | cpu s | last median s | \
+         last cpu s | paired difference median (min-max) s | rounds won | verdict |\n\
+         | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | \
+         --- | --- |\n",
+    );
+    let mut failed = String::new();
+    let mut gaps = String::new();
+    for row in rows {
+        let scenario = row.scenario.name();
+        let candidate = row.candidate.as_deref().unwrap_or("unnamed");
+        let named_row = format!(
+            "{} {candidate} {} {} {scenario}",
+            row.records, row.fixture, row.selection
+        );
+        let (last, last_cpu) = match &row.last {
+            Some(last) => (seconds(last.median_ns), seconds(last.cpu_median_ns)),
+            None => ("not measured".to_owned(), "not measured".to_owned()),
+        };
+        let verdict = shown(&row.verdict);
+        let signed = |ns: i64| format!("{:+.3}", ns as f64 / 1e9);
+        let paired = match &row.paired {
+            Some(paired) => format!(
+                "{} ({} to {})",
+                signed(paired.median_ns),
+                signed(paired.min_ns),
+                signed(paired.max_ns)
+            ),
+            None => "none".to_owned(),
+        };
+        out.push_str(&format!(
+            "| {} | {candidate} | {} | {} | {scenario} | {} ({}-{}) | {} | {} | {} | {} ({}-{}) | {} \
+             | {last} | {last_cpu} | {paired} | {} of {} | {verdict} |\n",
+            row.records,
+            row.fixture,
+            row.selection,
+            seconds(row.shikumi.median_ns),
+            seconds(row.shikumi.min_ns),
+            seconds(row.shikumi.max_ns),
+            seconds(row.shikumi.cpu_median_ns),
+            seconds(row.floor_ns()),
+            seconds(row.around_tools_ns()),
+            seconds(row.cargo.median_ns),
+            seconds(row.cargo.min_ns),
+            seconds(row.cargo.max_ns),
+            seconds(row.cargo.cpu_median_ns),
+            row.wins,
+            row.pairs,
+        ));
+        for (round, late) in &row.late {
+            failed.push_str(&format!(
+                "- {named_row}, round {round}: {} of {} {:?} {:.3} ms late\n",
+                late.step.name(),
+                late.unit.as_ref().map_or("the build", |unit| unit.as_str()),
+                late.what,
+                late.by_ns as f64 / 1e6,
+            ));
+        }
+        let gap: Vec<String> = row
+            .path
+            .iter()
+            .filter(|stretch| !stretch.on.floor())
+            .map(|stretch| {
+                let finding = match stretch.on.finding() {
+                    true => ", a finding",
+                    false => "",
+                };
+                format!(
+                    "{} {:.3} ms{finding}",
+                    named(stretch),
+                    stretch.ns as f64 / 1e6
+                )
+            })
+            .collect();
+        if !gap.is_empty() {
+            gaps.push_str(&format!(
+                "- {named_row}: {} s above its {} s floor: {}\n",
+                seconds(row.shikumi.median_ns.saturating_sub(row.floor_ns())),
+                seconds(row.floor_ns()),
+                gap.join("; ")
+            ));
+        }
+    }
+    if !failed.is_empty() {
+        out.push_str("\nsteps that waited for what their trace didn't say:\n\n");
+        out.push_str(&failed);
+    }
+    if !gaps.is_empty() {
+        out.push_str("\nthe gap above the floor on each median round's critical path:\n\n");
+        out.push_str(&gaps);
+    }
+    out
+}
+
+/// one counted build as the verdict reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountedBuild {
+    key: Key,
+    cargo: bool,
+    /// the Shikumi build counted, as a row names it; none for Cargo's.
+    candidate: Option<String>,
+    built: u32,
+    operations: crate::counts::Operations,
+}
+
+impl CountedBuild {
+    /// `counted` as the verdict reads it, from the set labelled `label`; none for a scenario the
+    /// bar doesn't judge.
+    pub fn of(label: &str, counted: &crate::counts::Counted) -> Option<Self> {
+        if !judged(counted.scenario) {
+            return None;
+        }
+        let cargo = counted.candidate.mechanism == crate::record::Mechanism::Cargo;
+        Some(Self {
+            key: Key {
+                records: label.to_owned(),
+                fixture: fixture_name(&counted.fixture),
+                selection: counted.selection.as_str().to_owned(),
+                scenario: counted.scenario,
+                placed: counted
+                    .placement
+                    .as_ref()
+                    .map(crate::placement::Placement::describe),
+            },
+            cargo,
+            candidate: match cargo {
+                true => None,
+                false => counted.checkout.as_ref().map(crate::identity::Built::name),
+            },
+            built: counted.built,
+            operations: counted.operations.clone(),
+        })
+    }
+}
+
+/// each row's operations, Cargo's beside each Shikumi candidate's, as each counted round's median
+/// and per crate the scenario builds, a line per operation either side made.
+pub fn render_counts(counted: &[CountedBuild]) -> String {
+    use shikumi_sandbox::count::Operation;
+    type Sides<'a> = (
+        Vec<&'a CountedBuild>,
+        BTreeMap<Option<&'a String>, Vec<&'a CountedBuild>>,
+    );
+    let mut rows: BTreeMap<&Key, Sides<'_>> = BTreeMap::new();
+    for build in counted {
+        let row = rows.entry(&build.key).or_default();
+        match build.cargo {
+            true => row.0.push(build),
+            false => row
+                .1
+                .entry(build.candidate.as_ref())
+                .or_default()
+                .push(build),
+        }
+    }
+    let mut out = String::from(
+        "| records | candidate | fixture | selection | scenario | operation | cargo | per crate | \
+         shikumi | per crate |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+    );
+    let side = |builds: &[&CountedBuild], operation: Operation| -> Option<(u64, String)> {
+        let mut counts: Vec<u64> = builds
+            .iter()
+            .map(|build| build.operations.get(operation))
+            .collect();
+        counts.sort_unstable();
+        let count = median(&counts)?;
+        let built = builds[0].built;
+        let per = match built {
+            0 => "none built".to_owned(),
+            built => format!("{:.1}", count as f64 / f64::from(built)),
+        };
+        Some((count, per))
+    };
+    for (key, (cargo, mut candidates)) in rows {
+        if candidates.is_empty() {
+            candidates.insert(None, Vec::new());
+        }
+        for (candidate, shikumi) in &candidates {
+            for &operation in Operation::ALL {
+                let (cargo, shikumi) = (side(&cargo, operation), side(shikumi, operation));
+                if cargo.as_ref().is_none_or(|(count, _)| *count == 0)
+                    && shikumi.as_ref().is_none_or(|(count, _)| *count == 0)
+                {
+                    continue;
+                }
+                let shown = |side: Option<(u64, String)>| {
+                    side.map_or(("none".to_owned(), "none".to_owned()), |(count, per)| {
+                        (count.to_string(), per)
+                    })
+                };
+                let ((cargo, cargo_per), (ours, ours_per)) = (shown(cargo), shown(shikumi));
+                out.push_str(&format!(
+                    "| {} | {} | {} | {} | {} | {operation} | {cargo} | {cargo_per} | {ours} | \
+                 {ours_per} |\n",
+                    match &key.placed {
+                        Some(placed) => format!("{} (diagnostic, {placed} placed)", key.records),
+                        None => key.records.clone(),
+                    },
+                    candidate.map_or("unnamed", String::as_str),
+                    key.fixture,
+                    key.selection,
+                    key.scenario.name(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use shikumi_trace::{Critical, Resource, Step};
+
+    use super::*;
+
+    fn stretch(on: Critical, ms: u64) -> Stretch {
+        Stretch {
+            on,
+            ns: ms * 1_000_000,
+        }
+    }
+
+    /// rustc's own run inside a compile, the floor.
+    fn compile(ms: u64) -> Stretch {
+        stretch(
+            Critical::Tool {
+                step: Step::Compile,
+            },
+            ms,
+        )
+    }
+
+    fn measured(cargo: bool, round: u32, wall_ns: u64, late: Vec<LateStep>) -> Measured {
+        Measured {
+            key: Key {
+                records: "host".to_owned(),
+                fixture: "workspace 3/2/1/2/4/25".to_owned(),
+                selection: "default".to_owned(),
+                scenario: Scenario::OneFunctionEdit,
+                placed: None,
+            },
+            cargo,
+            candidate: None,
+            job: 0,
+            round,
+            wall_ns,
+            cpu_ns: wall_ns,
+            late: (!cargo).then_some(late),
+            path: (!cargo).then(Vec::new),
+        }
+    }
+
+    // a placed run's rows judge nothing: each is a diagnostic naming what was placed, with the
+    // verdict its numbers would give, a winning row included, and it never joins a row of the
+    // layout Shikumi makes from the same label, nor takes the last campaign's row as its own.
+    #[test]
+    fn a_placed_run_s_rows_are_only_ever_diagnostics() {
+        let placed = |mut measured: Measured| {
+            measured.key.placed = Some("run-directories".to_owned());
+            measured
+        };
+        let mut all: Vec<Measured> = paired(&[10, 10, 10], &[20, 20, 20])
+            .into_iter()
+            .map(placed)
+            .collect();
+        all.extend(paired(&[30, 30, 30], &[20, 20, 20]));
+        let rows = rows(&all, &paired(&[5, 5, 5], &[5, 5, 5]));
+        assert_eq!(rows.len(), 2, "a placed run's records joined another row");
+        let diagnostic = rows
+            .iter()
+            .find(|row| row.shikumi.median_ns == 10)
+            .expect("the placed row is shown");
+        assert_eq!(
+            diagnostic.verdict,
+            Verdict::Diagnostic {
+                placed: "run-directories".to_owned(),
+                measured: Box::new(Verdict::Met),
+            }
+        );
+        assert_eq!(diagnostic.last, None);
+        let rendered = render(&rows);
+        assert!(rendered.contains("Diagnostic, run-directories placed; as measured: Met"));
+        assert!(
+            rows.iter()
+                .filter(|row| row.shikumi.median_ns == 30)
+                .all(|row| matches!(row.verdict, Verdict::Failed(..))),
+            "the layout Shikumi makes lost its own verdict"
+        );
+    }
+
+    // what a placed run's record says reaches the verdict: a record carrying a placement is read
+    // into a placed row's key, and one without stays in the layout Shikumi makes.
+    #[test]
+    fn a_record_s_placement_reaches_its_row() {
+        let record = |placement: Option<crate::placement::Placement>| {
+            let mut value = crate::record::tests::valid();
+            if let Some(placement) = placement {
+                value["placement"] = serde_json::to_value(placement).unwrap();
+            }
+            Record::from_json_line(&value.to_string()).unwrap()
+        };
+        let placement = crate::placement::Placement::new(vec![(
+            crate::placement::Placeable::Sessions,
+            std::path::PathBuf::from("/dev/shm/x"),
+        )])
+        .unwrap();
+        let placed = Measured::of("host", 0, &record(Some(placement))).unwrap();
+        assert_eq!(placed.key.placed.as_deref(), Some("sessions"));
+        let plain = Measured::of("host", 0, &record(None)).unwrap();
+        assert_eq!(plain.key.placed, None);
+    }
+
+    /// rounds of both candidates, Shikumi's walls then Cargo's, one pair a round.
+    fn paired(ours: &[u64], theirs: &[u64]) -> Vec<Measured> {
+        let mut all = Vec::new();
+        for (round, (ours, theirs)) in (0..).zip(ours.iter().zip(theirs)) {
+            all.push(measured(false, round, *ours, Vec::new()));
+            all.push(measured(true, round, *theirs, Vec::new()));
+        }
+        all
+    }
+
+    // a row's counts set Shikumi's beside Cargo's, per crate the scenario builds, each the median
+    // of its counted rounds; an operation neither made is left out, and a scenario that builds
+    // nothing says so rather than dividing by it.
+    #[test]
+    fn counts_are_shown_per_crate_beside_cargo_s() {
+        use shikumi_sandbox::count::Operation;
+        let build = |cargo: bool, built: u32, fsyncs: u64| CountedBuild {
+            key: measured(cargo, 0, 0, Vec::new()).key,
+            cargo,
+            candidate: None,
+            built,
+            operations: crate::counts::Operations::try_from(
+                Operation::ALL
+                    .iter()
+                    .map(|&op| (op, if op == Operation::Fsync { fsyncs } else { 0 }))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+            .unwrap(),
+        };
+        let shown = render_counts(&[
+            build(true, 4, 0),
+            build(false, 4, 10),
+            build(false, 4, 30),
+            build(false, 4, 20),
+        ]);
+        let lines: Vec<&str> = shown.lines().skip(2).collect();
+        assert_eq!(lines.len(), 1, "{shown}");
+        assert!(
+            lines[0].ends_with("| fsyncs | 0 | 0.0 | 20 | 5.0 |"),
+            "{shown}"
+        );
+        let none = render_counts(&[build(true, 0, 1), build(false, 0, 2)]);
+        assert!(
+            none.contains("| 1 | none built | 2 | none built |"),
+            "{none}"
+        );
+    }
+
+    // a paired median above zero fails, however close and whatever the ranges; a paired median of
+    // zero ties, and one below meets.
+    #[test]
+    fn a_paired_median_above_zero_fails_and_only_zero_ties() {
+        let verdict = |ours, theirs| rows(&paired(ours, theirs), &[])[0].verdict.clone();
+        assert_eq!(
+            verdict(&[21, 22, 40], &[10, 21, 30]),
+            Verdict::Failed(Failure::SlowerThanCargo, Vec::new())
+        );
+        assert_eq!(verdict(&[19, 21, 22], &[5, 21, 40]), Verdict::Tie);
+        assert_eq!(verdict(&[10, 20, 31], &[19, 21, 30]), Verdict::Met);
+    }
+
+    // a row is judged on its pairs, never on the two sides' own medians: load that slows a round
+    // slows both of its builds, so rounds where Shikumi's median is above Cargo's can still be
+    // rounds Shikumi won pair by pair, and the other way round. a round only one side built isn't
+    // a pair, and a row with no pair fails for it.
+    #[test]
+    fn a_row_s_verdict_comes_from_its_pairs_not_its_medians() {
+        let verdict = |ours, theirs| rows(&paired(ours, theirs), &[])[0].verdict.clone();
+        // medians 30 against 25 would fail; the pairs differ by -1, -1 and +7.
+        assert_eq!(verdict(&[10, 30, 32], &[11, 31, 25]), Verdict::Met);
+        // medians 20 against 25 would meet; the pairs differ by +1, +1 and -15.
+        assert_eq!(
+            verdict(&[12, 20, 30], &[11, 19, 45]),
+            Verdict::Failed(Failure::SlowerThanCargo, Vec::new())
+        );
+        let row = &rows(&paired(&[12, 20, 30], &[11, 19, 45]), &[])[0];
+        assert_eq!(
+            row.paired,
+            Some(Paired {
+                median_ns: 1,
+                min_ns: -15,
+                max_ns: 1
+            })
+        );
+        assert!(render(std::slice::from_ref(row)).contains("+0.000 (-0.000 to +0.000)"));
+        let mut unpaired = vec![measured(false, 0, 10, Vec::new())];
+        unpaired.push(measured(true, 1, 20, Vec::new()));
+        assert_eq!(
+            rows(&unpaired, &[])[0].verdict,
+            Verdict::Failed(Failure::Unpaired, Vec::new())
+        );
+    }
+
+    // the cold build is a judged row, as every edit is.
+    #[test]
+    fn the_cold_build_is_judged() {
+        assert!(judged(Scenario::Cold) && judged(Scenario::BackToBackHubEdit));
+        let mut all = paired(&[30], &[10]);
+        for one in &mut all {
+            one.key.scenario = Scenario::Cold;
+        }
+        let rows = rows(&all, &[]);
+        assert_eq!(rows[0].scenario, Scenario::Cold);
+        assert_eq!(
+            rows[0].verdict,
+            Verdict::Failed(Failure::SlowerThanCargo, Vec::new())
+        );
+    }
+
+    // a row slower than the same row in the last campaign fails, by any amount; one no slower
+    // than it is judged on the rest, and a row the last campaign didn't have has nothing to be
+    // slower than.
+    #[test]
+    fn a_row_slower_than_the_last_campaign_s_fails_without_a_margin() {
+        let now = paired(&[20, 21, 22], &[30, 30, 30]);
+        let last = |median| paired(&[median - 1, median, median + 1], &[30, 30, 30]);
+        let slower = rows(&now, &last(20));
+        assert_eq!(
+            slower[0].verdict,
+            Verdict::Failed(Failure::SlowerThanLast, Vec::new())
+        );
+        assert_eq!(slower[0].last.as_ref().unwrap().median_ns, 20);
+        assert_eq!(rows(&now, &last(21))[0].verdict, Verdict::Met);
+        assert_eq!(rows(&now, &[])[0].last, None);
+        assert!(render(&rows(&now, &[])).contains("| not measured | not measured |"));
+    }
+
+    // two Shikumi builds timed in the same rounds beside one Cargo are two rows, each paired with
+    // Cargo's walls alone: neither row takes the other candidate's wall for its own, and their
+    // difference is only a diagnostic, first minus second within each round.
+    #[test]
+    fn a_round_never_pairs_one_candidate_s_wall_with_the_other_s() {
+        let candidate = |name: &str, wall: u64, round: u32| Measured {
+            candidate: Some(name.to_owned()),
+            ..measured(false, round, wall, Vec::new())
+        };
+        let mut all = Vec::new();
+        for round in 0..3 {
+            all.push(measured(true, round, 20, Vec::new()));
+            all.push(candidate("a", 10 + u64::from(round), round));
+            all.push(candidate("b", 30, round));
+        }
+        let rows = rows(&all, &[]);
+        assert_eq!(rows.len(), 2, "two candidates made {} rows", rows.len());
+        let row = |name: &str| {
+            rows.iter()
+                .find(|row| row.candidate.as_deref() == Some(name))
+                .unwrap()
+        };
+        assert_eq!(row("a").paired.unwrap().median_ns, -9);
+        assert_eq!(row("a").cargo.median_ns, 20);
+        assert_eq!(row("b").paired.unwrap().median_ns, 10);
+        assert_eq!((row("a").pairs, row("b").pairs), (3, 3));
+        let between = between(&all);
+        assert_eq!(between.len(), 1);
+        assert_eq!(
+            (between[0].first.as_str(), between[0].second.as_str()),
+            ("a", "b")
+        );
+        assert_eq!(between[0].paired.median_ns, -19);
+    }
+
+    // a row's rounds split across two jobs number from zero in each, as a cell run again for its
+    // remaining rounds does. every round of both counts, each paired within its own job.
+    #[test]
+    fn rounds_of_one_row_from_two_jobs_are_all_paired() {
+        let mut all = paired(&[20, 20, 20, 20], &[30, 30, 30, 30]);
+        all.extend(
+            paired(&[40, 40, 40], &[10, 10, 10])
+                .into_iter()
+                .map(|mut one| {
+                    one.job = 1;
+                    one
+                }),
+        );
+        let rows = rows(&all, &[]);
+        assert_eq!(rows[0].pairs, 7);
+        assert_eq!(rows[0].shikumi.rounds, 7);
+        assert_eq!(rows[0].paired.unwrap().median_ns, -10);
+    }
+
+    // the floor is the compiler's and the linker's own time along the median round's critical
+    // path. a planted step that isn't either, and isn't a full resource, is named a finding with
+    // its time; a path of only the tools' runs and a queue for a slot names none.
+    #[test]
+    fn a_step_on_the_critical_path_that_isn_t_the_compiler_is_named() {
+        let mut all = paired(&[100], &[200]);
+        let link = stretch(Critical::Tool { step: Step::Link }, 20);
+        let slot = stretch(
+            Critical::Queued {
+                resource: Resource::BuildSlot,
+            },
+            5,
+        );
+        all[0].path = Some(vec![compile(60), link, slot]);
+        let clean = rows(&all, &[]);
+        assert_eq!(clean[0].floor_ns(), 80_000_000);
+        assert_eq!(clean[0].findings().count(), 0);
+        assert!(!render(&clean).contains("a finding"), "{}", render(&clean));
+        let planning = stretch(
+            Critical::Step {
+                step: Step::Planning,
+            },
+            15,
+        );
+        all[0].path.as_mut().unwrap().push(planning);
+        let planted = rows(&all, &[]);
+        assert_eq!(planted[0].findings().collect::<Vec<_>>(), [&planning]);
+        let table = render(&planted);
+        assert!(
+            table.contains("planning 15.000 ms, a finding"),
+            "the planted planning step wasn't named: {table}"
+        );
+    }
+
+    // a compile span on the path is split into rustc's own run, the floor, and the builder's work
+    // around it, which the table gives beside the floor and names a finding; a compile whose
+    // program didn't say when rustc ran can't be split, so its row isn't measured, however fast.
+    #[test]
+    fn a_compile_span_is_reported_only_with_rustc_s_own_run() {
+        let mut all = paired(&[100], &[200]);
+        let around = stretch(
+            Critical::Step {
+                step: Step::Compile,
+            },
+            7,
+        );
+        all[0].path = Some(vec![compile(60), around]);
+        let split = rows(&all, &[]);
+        assert_eq!(split[0].verdict, Verdict::Met);
+        assert_eq!(split[0].floor_ns(), 60_000_000);
+        assert_eq!(split[0].around_tools_ns(), 7_000_000);
+        assert_eq!(split[0].findings().collect::<Vec<_>>(), [&around]);
+        assert!(
+            render(&split).contains("| 0.060 | 0.007 |"),
+            "{}",
+            render(&split)
+        );
+        all[0].path = Some(vec![stretch(
+            Critical::Untimed {
+                step: Step::Compile,
+            },
+            67,
+        )]);
+        let untimed = rows(&all, &[]);
+        assert_eq!(untimed[0].floor_ns(), 0);
+        assert_eq!(
+            untimed[0].verdict,
+            Verdict::Failed(Failure::Unmeasured, Vec::new())
+        );
+    }
+
+    // every current record of Shikumi's says what its build waited for and its critical path;
+    // one that doesn't, as a record that lost them would, fails its row instead of passing with
+    // no floor and no findings. Cargo's say neither, and that's no failure.
+    #[test]
+    fn a_shikumi_record_without_its_waits_or_path_fails_its_row() {
+        let mut all = paired(&[10], &[20]);
+        assert_eq!(rows(&all, &[])[0].verdict, Verdict::Met);
+        all[0].path = None;
+        assert_eq!(
+            rows(&all, &[])[0].verdict,
+            Verdict::Failed(Failure::Unmeasured, Vec::new())
+        );
+    }
+
+    // both sides' CPU is the machine's: Cargo's record carries its process tree beside the
+    // machine, Shikumi's the machine alone, and the verdict counts the machine for both.
+    #[test]
+    fn both_sides_cpu_is_the_machine_s() {
+        use crate::record::CpuTime;
+        let time = |ns| CpuTime {
+            user_ns: ns,
+            system_ns: 1,
+        };
+        let cargo = Cpu::ProcessTree {
+            process_tree: time(5),
+            machine: time(9),
+        };
+        let shikumi = Cpu::Machine { machine: time(9) };
+        assert_eq!(counted(&cargo), 10);
+        assert_eq!(counted(&cargo), counted(&shikumi));
+    }
+
+    // the rounds are pairs: the win count is over the rounds both candidates built.
+    #[test]
+    fn a_row_counts_the_rounds_shikumi_won() {
+        let mut all = paired(&[10, 30, 9], &[12, 11, 13]);
+        // a round only one candidate built isn't a pair.
+        all.push(measured(false, 3, 1, Vec::new()));
+        let rows = rows(&all, &[]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].wins, rows[0].pairs), (2, 3));
+        assert!(render(&rows).contains("| 2 of 3 |"), "{}", render(&rows));
+    }
+
+    // a build that waited for what its trace didn't say fails its row, however fast it was, and
+    // the table names the step; the same row with only real waits is judged by its times.
+    #[test]
+    fn a_late_step_fails_its_row_and_is_named() {
+        let late = LateStep {
+            step: Step::Connect,
+            unit: None,
+            what: shikumi_trace::Lateness::Started,
+            by_ns: 40_000_000,
+        };
+        let fast = |late: Vec<LateStep>| {
+            vec![
+                measured(false, 0, 1, late),
+                measured(true, 0, 100, Vec::new()),
+            ]
+        };
+        assert_eq!(rows(&fast(Vec::new()), &[])[0].verdict, Verdict::Met);
+        let failed = rows(&fast(vec![late]), &[]);
+        assert_eq!(
+            failed[0].verdict,
+            Verdict::Failed(Failure::Late, Vec::new())
+        );
+        let table = render(&failed);
+        assert!(
+            table.contains("connect of the build Started 40.000 ms late"),
+            "{table}"
+        );
+    }
+
+    // a fixture names its row by what it's made from, so a campaign that salts it afresh still
+    // lines up with the last one, and two shapes don't share a row.
+    #[test]
+    fn a_fixture_names_its_row_by_its_shape_not_its_seed() {
+        use crate::fixture::rust_workspace::{Percent, RustWorkspaceParams};
+        let nz = |n| std::num::NonZeroU32::new(n).unwrap();
+        let params = |crates| RustWorkspaceParams {
+            crates: nz(crates),
+            depth: nz(2),
+            dependencies_per_crate: nz(1),
+            modules_per_crate: nz(2),
+            functions_per_module: nz(4),
+            generic_percent: Percent::new(25).unwrap(),
+            large_crate: None,
+        };
+        let fixture = |seed, crates| Fixture::RustWorkspace {
+            seed,
+            parameters: params(crates),
+            digest: shikumi_contract::Sha256::of(b""),
+        };
+        assert_eq!(fixture_name(&fixture(1, 3)), fixture_name(&fixture(2, 3)));
+        assert_ne!(fixture_name(&fixture(1, 3)), fixture_name(&fixture(1, 4)));
+    }
+}

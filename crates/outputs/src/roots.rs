@@ -61,15 +61,16 @@ pub async fn add_manifest<T: StoreTransport>(
     hold: &T::Hold,
 ) -> Result<SourceAddress, TransportError> {
     let tree = Tree::of(dir, live).await;
-    add_tree(store, dir, tree, hold).await
+    add_tree(store, dir, tree, hold, &mut Vec::new()).await
 }
 
-/// [`add_manifest`] for a tree already addressed.
+/// [`add_manifest`] for a tree already addressed, saying in `added` each manifest it sent.
 async fn add_tree<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
     tree: Tree,
     hold: &T::Hold,
+    added: &mut Vec<StorePath>,
 ) -> Result<SourceAddress, TransportError> {
     let paths: Vec<StorePath> = tree.nodes.iter().map(|node| node.path.clone()).collect();
     let valid = store.hold(hold, &paths).await?;
@@ -87,6 +88,7 @@ async fn add_tree<T: StoreTransport>(
         })
         .await
     };
+    added.extend(rendered.iter().map(|(address, _)| address.path().clone()));
     let sources = rendered
         .into_iter()
         .map(|(address, nar)| SourceNar {
@@ -270,6 +272,14 @@ impl Rooted {
     }
 }
 
+/// a generation written: it, and the manifests the write added to the store, none where the newest
+/// generation already rooted the same set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    pub generation: Generation,
+    pub added: Vec<StorePath>,
+}
+
 /// one generation in a [`Generations`] directory: its number, and the link naming its manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generation {
@@ -335,6 +345,11 @@ impl Generations {
         &self.dir
     }
 
+    /// how many generations the directory keeps.
+    pub fn keep(&self) -> NonZeroUsize {
+        self.keep
+    }
+
     /// the generations in the directory, oldest first.
     pub fn list(&self) -> Result<Vec<Generation>, TransportError> {
         Ok(self.scan()?.generations)
@@ -357,6 +372,7 @@ impl Generations {
         };
         self.write_known(store, dir, rooted, hold, &BTreeSet::new())
             .await
+            .map(|written| written.generation)
     }
 
     /// [`Generations::write`] of what a build roots, for a caller that already held some of
@@ -369,7 +385,7 @@ impl Generations {
         rooted: Rooted,
         hold: &T::Hold,
         valid: &BTreeSet<StorePath>,
-    ) -> Result<Generation, TransportError> {
+    ) -> Result<Written, TransportError> {
         self.write_observed(store, dir, rooted, hold, valid, || {})
             .await
     }
@@ -390,10 +406,7 @@ impl Generations {
         else {
             return BTreeSet::new();
         };
-        text.lines()
-            .map(StorePath::from_base_name)
-            .collect::<Result<_, _>>()
-            .unwrap_or_default()
+        listed(text.lines()).unwrap_or_default()
     }
 
     /// the manifests the directory's links name now: each generation's top and what `root`
@@ -422,7 +435,7 @@ impl Generations {
         hold: &T::Hold,
         valid: &BTreeSet<StorePath>,
         on_wait: impl FnOnce() + Send + 'static,
-    ) -> Result<Generation, TransportError> {
+    ) -> Result<Written, TransportError> {
         // a build that roots what the newest generation roots adds nothing, which only the
         // directory, read under its lock, can say. so a changed build adds its tree with the lock
         // held, and another writer of the same directory waits through that hold and those adds.
@@ -432,10 +445,14 @@ impl Generations {
             .unchanged(store, dir, &held, tree.top(), hold, valid)
             .await?
         {
-            return Ok(newest);
+            return Ok(Written {
+                generation: newest,
+                added: Vec::new(),
+            });
         }
+        let mut added = Vec::new();
         // the hold keeps the tree until it's rooted here.
-        let top = add_tree(store, dir, tree, hold).await?;
+        let top = add_tree(store, dir, tree, hold, &mut added).await?;
         let number = held
             .generations
             .last()
@@ -450,22 +467,12 @@ impl Generations {
         let asked: Vec<StorePath> = tops.iter().cloned().collect();
         let valid = held_valid(store, hold, asked, valid).await?;
         tops.retain(|named| valid.contains(named));
-        let root = add_manifest(store, dir, tops, hold).await?;
+        let root = add_tree(store, dir, Tree::of(dir, tops).await, hold, &mut added).await?;
         let listed = self.dir.join(format!("{SNAPSHOTS}{number}"));
-        let listing = self
-            .dir
-            .join(format!("{SNAPSHOTS}{number}.tmp-{}-0", std::process::id()));
-        let text: String = rooted
-            .snapshots
-            .iter()
-            .map(|snapshot| format!("{}\n", snapshot.base_name()))
-            .collect();
-        tokio::task::spawn_blocking(move || {
-            std::fs::write(&listing, text).map_err(TransportError::io(&listing))?;
-            std::fs::rename(&listing, &listed).map_err(TransportError::io(&listed))
-        })
-        .await
-        .expect("writing a list doesn't panic")?;
+        let text = list(&rooted.snapshots);
+        tokio::task::spawn_blocking(move || replace(&listed, text.as_bytes()))
+            .await
+            .expect("writing a list doesn't panic")?;
         make_links(vec![(link.clone(), dir.display(top.path()))]).await?;
         // the new root replaces the old one before any older generation's link goes, so the
         // directory roots a whole set of generations at every moment.
@@ -494,7 +501,10 @@ impl Generations {
         })
         .await
         .expect("removing links doesn't panic")?;
-        Ok(Generation { number, link })
+        Ok(Written {
+            generation: Generation { number, link },
+            added,
+        })
     }
 
     /// `generations`, oldest first, as a root written beside a newer one splits them: the older
@@ -590,22 +600,7 @@ impl Generations {
             let root = &generations.dir;
             std::fs::create_dir_all(root).map_err(TransportError::io(root))?;
             let path = root.join(LOCK);
-            let lock = File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&path)
-                .map_err(TransportError::io(&path))?;
-            match lock.try_lock() {
-                Ok(()) => {}
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    on_wait();
-                    lock.lock().map_err(TransportError::io(&path))?;
-                }
-                Err(std::fs::TryLockError::Error(source)) => {
-                    return Err(TransportError::io(&path)(source));
-                }
-            }
+            let lock = crate::lock::take(&path, on_wait).map_err(TransportError::io(&path))?;
             let Scan {
                 generations: found,
                 stale,
@@ -709,6 +704,43 @@ fn remove(path: &Path) -> Result<(), TransportError> {
         }
         _ => Ok(()),
     }
+}
+
+/// a set of store paths as a listing beside the generations holds it: a base name a line.
+pub(crate) fn list(paths: &BTreeSet<StorePath>) -> String {
+    paths
+        .iter()
+        .map(|path| format!("{}\n", path.base_name()))
+        .collect()
+}
+
+/// the store paths a listing's `lines` name, or the first line that names none.
+pub(crate) fn listed<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeSet<StorePath>, String> {
+    lines
+        .into_iter()
+        .map(|line| StorePath::from_base_name(line).map_err(|error| format!("{line:?}: {error}")))
+        .collect()
+}
+
+/// writes `bytes` at `path` whole: to a temporary beside it, named for this process, renamed over
+/// it, so a writer that dies leaves the old file or the new one, and a temporary it left is found
+/// by its name. nothing is synced: what's written here is rebuilt, or read as nothing, when an
+/// unclean end of the system leaves it torn, as each reader says.
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<(), TransportError> {
+    let dir = path.parent().expect("a listing is in its directory");
+    let name = path.file_name().expect("a listing has a name");
+    let mut temporary_name = name.to_owned();
+    temporary_name.push(format!(".tmp-{}-0", std::process::id()));
+    let temporary = dir.join(temporary_name);
+    let written = (|| {
+        let mut file = File::create(&temporary)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    })();
+    written.map_err(TransportError::io(path))
 }
 
 #[cfg(test)]
@@ -1059,7 +1091,7 @@ mod tests {
             "the second writer didn't wait for the first's lock"
         );
         let (first, second) = (first.unwrap(), second.unwrap());
-        assert_eq!((first.number, second.number), (1, 2));
+        assert_eq!((first.number, second.generation.number), (1, 2));
 
         let list = generations.list().unwrap();
         assert_eq!(list.len(), 2, "a generation was lost: {list:?}");

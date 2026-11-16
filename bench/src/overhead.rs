@@ -21,13 +21,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
-use shikumi_action::{Action, Family, Program, Template, Work};
+use shikumi_action::{Action, Family, Program, Template, Work, Writes};
 use shikumi_contract::{Identifier, Sha256, Text};
 use shikumi_derivation::{StoreDir, StoreName, StorePath};
 use shikumi_engine::{Choice, Config, Engine, Executor, Plan, Produced, Unit};
 use shikumi_outputs::Generations;
 use shikumi_state::Database;
-use shikumi_trace::{Outcome as UnitOutcome, Step, Trace, monotonic_ns, unix_ms};
+use shikumi_trace::{BuildLine, Chain, Outcome as UnitOutcome, Step, Trace, monotonic_ns, unix_ms};
 use shikumi_transport::{CliStore, Endpoint, PathInfo, StoreTransport, Trust, WorkerStore};
 
 use crate::fixture::overhead::{self, Shape, UnitGraph};
@@ -118,6 +118,7 @@ impl Busybox {
             StoreName::new(name.to_owned()).map_err(|e| e.to_string())?,
             Family::new("overhead").map_err(|e| e.to_string())?,
             Work::Compile,
+            Writes::Directory,
             system,
             Program {
                 package: self.package.clone(),
@@ -243,19 +244,28 @@ fn reach(direct: &[Vec<usize>]) -> Vec<Vec<usize>> {
     reach
 }
 
-/// `action` running the busybox applets that do what `does` says. a sized output is the copies of
-/// the binary written end to end, then cut to its size: `truncate` shortens it in place, so no
-/// pipe's reader stops before its writer. a unit has no PATH, so the shell names each applet
-/// through the binary, which its first copy, `$1`, is.
+/// `action` running the busybox applets that do what `does` says, into a file `out` in the output,
+/// a directory, as the owned sandbox makes it: made here too if it isn't there, as under a daemon.
+/// a sized output is the copies of the binary written end to end, then cut to its size:
+/// `truncate` shortens it in place, so no pipe's reader stops before its writer. a unit has no
+/// PATH, so the shell names each applet through the binary, which its first copy, `$1`, is.
 fn doing(action: Action, does: overhead::Action, busybox: &Busybox) -> Action {
     match does {
-        overhead::Action::EmptyOutput => action.arg("touch").arg(Template::output()),
+        overhead::Action::EmptyOutput => action
+            .arg("sh")
+            .arg("-c")
+            .arg(Template::text(
+                "\"$1\" mkdir -p \"$0\" && \"$1\" touch \"$0/out\"".to_owned(),
+            ))
+            .arg(Template::output())
+            .arg(Template::text(busybox.binary.to_string_lossy())),
         overhead::Action::RepeatedProgram { bytes } => {
             let mut action = action
                 .arg("sh")
                 .arg("-c")
                 .arg(Template::text(format!(
-                    "\"$1\" cat \"$@\" > \"$0\" && \"$1\" truncate -s {bytes} \"$0\""
+                    "\"$1\" mkdir -p \"$0\" && \"$1\" cat \"$@\" > \"$0/out\" \
+                     && \"$1\" truncate -s {bytes} \"$0/out\""
                 )))
                 .arg(Template::output());
             for _ in 0..busybox.copies(bytes) {
@@ -285,7 +295,7 @@ fn write_as_a_unit(does: overhead::Action, busybox: &Busybox, path: &Path) -> Re
     Ok(())
 }
 
-/// the NAR hash of the regular file every unit of a graph whose action is `action` writes, made in
+/// the NAR hash of the output every unit of a graph whose action is `action` writes, made in
 /// `work_dir` by [`write_as_a_unit`] and streamed through the hash a buffer at a time.
 fn output_hash(
     action: overhead::Action,
@@ -396,8 +406,10 @@ async fn command(
     let machine = machine_cpu().map_err(|e| e.to_string())?;
     let start_ns = monotonic_ns();
     let trace = Arc::new(Trace::starting_at(start_ns));
+    let mut chain = Chain::start();
     let store = trace
-        .time_async(
+        .time_step(
+            &mut chain,
             Step::Connect,
             None,
             WorkerStore::connect(
@@ -418,9 +430,6 @@ async fn command(
             slots: overhead.slots,
             choice: setup.choice,
             queued: shikumi_engine::QUEUED,
-            options: shikumi_transport::ClientOptions::read()
-                .await
-                .map_err(|e| format!("reading the client's Nix configuration: {e}"))?,
             sessions: None,
         },
     )
@@ -432,12 +441,14 @@ async fn command(
         ));
     }
     let built = engine
-        .build(plan, &trace)
+        .build(plan, &trace, chain)
         .await
         .map_err(|e| e.to_string())?;
     let outputs = built.outputs();
+    let mut chain = built.chain.clone();
     trace
-        .time_async(
+        .time_step(
+            &mut chain,
             Step::Rooting,
             None,
             generations.write(store.as_ref(), dir, outputs, &built.hold),
@@ -447,6 +458,21 @@ async fn command(
     drop(built.hold);
     let wall_time_ns = monotonic_ns() - start_ns;
     let machine = machine_cpu().map_err(|e| e.to_string())?.since(machine);
+    // the bench writes the build's roots itself, in a directory of this command's own, so every
+    // path they link to is one it added; the engine recorded the rest.
+    let (roots, store_dir) = (work.join("roots"), dir.clone());
+    let roots = tokio::task::spawn_blocking(move || shikumi_engine::linked(&roots, &store_dir))
+        .await
+        .expect("reading links doesn't panic")
+        .map_err(|e| format!("reading the build's roots: {e}"))?;
+    trace.added(roots);
+    trace.build(BuildLine {
+        source_bytes_sent: built.source_bytes,
+        output_bytes_sent: built.units.iter().map(|unit| unit.sent).sum(),
+        reused: None,
+        added: Vec::new(),
+        pending: None,
+    });
     let trust = store.trust().await.map_err(|e| e.to_string())?;
     drop(engine);
     let produced: Vec<StorePath> = built.units.iter().map(|unit| unit.output.clone()).collect();
@@ -468,6 +494,15 @@ async fn command(
         infos,
         trust,
     })
+}
+
+/// the store paths a finished command's trace says it added.
+fn added(finished: &shikumi_trace::Finished) -> Vec<String> {
+    finished
+        .end
+        .as_ref()
+        .map(|end| end.added().to_vec())
+        .unwrap_or_default()
 }
 
 /// a fresh salt for one iteration's outputs, so no iteration finds another's.
@@ -564,11 +599,31 @@ pub async fn measure(
                     reference: identity(&plan.names, &reference),
                 },
                 warm: None,
+                late: Some(
+                    shikumi_trace::late(&finished.spans)
+                        .iter()
+                        .map(crate::record::LateStep::of)
+                        .collect(),
+                ),
+                // its trace starts with the timer.
+                critical_path: Some(crate::record::Stretch::path(
+                    &finished.spans,
+                    &finished
+                        .units
+                        .iter()
+                        .filter_map(|unit| Some((unit.unit.as_str(), unit.tool?)))
+                        .collect(),
+                    0,
+                    ran.wall_time_ns,
+                )),
+                // the overhead fixture's engine roots nothing, so it hands nothing over.
+                owner_wait_ns: None,
             },
             store_valid_paths: None,
         })
         .map_err(|e| e.to_string())?;
         write(&record)?;
+        crate::store::clean(&overhead.work_dir.join(&salt), added(&finished)).await?;
     }
     Ok(())
 }
@@ -598,16 +653,12 @@ pub async fn again(
                 (edited, expected)
             }
         };
-        command(overhead, &setup, Arc::new(first), &work).await?;
+        let untimed = command(overhead, &setup, Arc::new(first), &work).await?;
+        let mut made = added(&untimed.trace.finish().map_err(|e| e.to_string())?);
         // the timed command's first commit syncs the database's directory, and on btrfs that
         // commits whatever metadata the untimed build left uncommitted beneath it, and waits for
         // writeback already in flight: the edit would pay for the build before it.
-        tokio::task::spawn_blocking(|| {
-            // SAFETY: sync takes no arguments and can't fail.
-            unsafe { libc::sync() }
-        })
-        .await
-        .map_err(|e| format!("syncing before the timed command: {e}"))?;
+        crate::measure::flush().await?;
         let timed = command(overhead, &setup, Arc::new(second), &work).await?;
         let ran = timed.ran();
         if ran != expected {
@@ -628,6 +679,8 @@ pub async fn again(
             path.display(),
         )
         .map_err(|e| format!("writing the summary: {e}"))?;
+        made.extend(added(&finished));
+        crate::store::clean(&work, made).await?;
     }
     Ok(())
 }
@@ -723,7 +776,7 @@ mod tests {
             };
             let path = dir.path().join(format!("out-{bytes}"));
             write_as_a_unit(does, &busybox, &path).unwrap();
-            let written = std::fs::read(&path).unwrap();
+            let written = std::fs::read(path.join("out")).unwrap();
             let expected: Vec<u8> = program
                 .iter()
                 .copied()

@@ -4,10 +4,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// declares [`Step`] and its order once: the enum, [`Step::ALL`] and [`Step::index`] all come from
-/// the one list below, so nothing restates it.
+/// declares [`Step`], its order and its names once: the enum, [`Step::ALL`], [`Step::index`] and
+/// [`Step::name`] all come from the one list below, so nothing restates it.
 macro_rules! steps {
-    ($($(#[doc = $doc:literal])* $step:ident,)*) => {
+    ($($(#[doc = $doc:literal])* $step:ident = $name:literal,)*) => {
         /// a kind of step a build pays for. each is its own span in a trace and its own bucket in
         /// a record, so a cost the product pays can't hide inside another step or outside the
         /// timer.
@@ -15,9 +15,8 @@ macro_rules! steps {
             Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
             JsonSchema,
         )]
-        #[serde(rename_all = "kebab-case")]
         pub enum Step {
-            $($(#[doc = $doc])* $step,)*
+            $($(#[doc = $doc])* #[serde(rename = $name)] $step,)*
         }
 
         impl Step {
@@ -28,6 +27,13 @@ macro_rules! steps {
             pub const fn index(self) -> usize {
                 self as usize
             }
+
+            /// the step's name, as traces and records write it.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$step => $name,)*
+                }
+            }
         }
     };
 }
@@ -35,53 +41,55 @@ macro_rules! steps {
 steps! {
     /// reading and writing the executor's own record of each unit's source and output, which a
     /// no-op and an edit start from.
-    State,
+    State = "state",
     /// opening the executor's connections to the store, which every command pays again.
-    Connect,
+    Connect = "connect",
     /// reading the client's Nix configuration, which every derivation build tells the daemon
     /// beside its cores.
-    ClientConfiguration,
+    ClientConfiguration = "client-configuration",
     /// evaluating Nix expressions, where a build has any to evaluate.
-    Evaluation,
+    Evaluation = "evaluation",
     /// asking a language backend's own tools what to build, or checking the plan they gave last
     /// time still holds: for Rust, Cargo's metadata and unit graph and rustc's host and cfg, each
     /// a process of its own, or the plan cache's key.
-    Planning,
+    Planning = "planning",
     /// finding which unit sources changed: stats, reads and NAR hashing of the working tree.
-    SourceScan,
+    SourceScan = "source-scan",
     /// adding changed unit sources to the store as content-addressed paths.
-    SourceAdd,
+    SourceAdd = "source-add",
     /// asking the store which paths are already valid.
-    ValidityQuery,
+    ValidityQuery = "validity-query",
     /// holding paths from garbage collection and asking which are valid, where the answer decides
     /// what's reused, named or rooted.
-    Hold,
-    /// computing `.drv` contents and paths in memory.
-    DrvSynthesis,
+    Hold = "hold",
+    /// computing `.drv` contents and paths in memory, or a node's file and path.
+    DrvSynthesis = "drv-synthesis",
+    /// computing a unit's source-reads key, once the action index has missed its derivation.
+    ReadsKey = "reads-key",
     /// sending `.drv` files to the store.
-    DrvWrite,
+    DrvWrite = "drv-write",
     /// a build request to the daemon, from send to reply: its sandbox setup and the builder
     /// itself are inside, because the daemon reports neither apart.
-    Build,
+    Build = "build",
     /// re-adding built outputs at the content-addressed path their bytes give.
-    Readdress,
+    Readdress = "readdress",
     /// adding outputs an executor produced itself to the store by content.
-    OutputAdd,
+    OutputAdd = "output-add",
     /// writing the root manifest and registering its root.
-    Rooting,
+    Rooting = "rooting",
     /// creating the process a unit runs in, up to the point its sandbox setup starts.
-    ProcessStart,
+    ProcessStart = "process-start",
     /// setting up a sandbox the executor owns: namespaces, mounts and identity maps.
-    SandboxSetup,
+    SandboxSetup = "sandbox-setup",
     /// running a compiler or a unit's builder, from exec to exit.
-    Compile,
+    Compile = "compile",
     /// running a linker, from exec to exit.
-    Link,
+    Link = "link",
     /// a unit's warm incremental state outside the compile: seeding the session it starts from
     /// and checking it, then keeping or publishing the one it leaves.
-    IncrementalState,
+    IncrementalState = "incremental-state",
     /// fetching paths from a binary cache into the store.
-    Substitution,
+    Substitution = "substitution",
     /// the daemon's garbage collection.
-    GarbageCollection,
+    GarbageCollection = "garbage-collection",
 }

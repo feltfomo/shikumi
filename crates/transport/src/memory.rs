@@ -87,7 +87,21 @@ struct Hook {
     calls: usize,
     delay: Option<Duration>,
     pause: Option<Pause>,
+    unheard: Option<Unheard>,
 }
+
+/// the next add, as a daemon takes one whose client hangs up once every byte is sent: the call
+/// never answers, and its paths become valid only when [`MemoryStore::land`] is given it, as a
+/// daemon registers them after the connection has gone.
+#[derive(Debug, Clone, Default)]
+pub struct Unheard {
+    /// notified once the add has read every NAR it carries.
+    pub entered: Arc<Notify>,
+    read: Arc<Mutex<Vec<Read>>>,
+}
+
+/// a path an [`Unheard`] add read: its references and its NAR.
+type Read = (StorePath, BTreeSet<StorePath>, Vec<u8>);
 
 /// the next call of an operation, stopped before it does anything: `entered` is notified when it
 /// gets there, and it goes on once `release` is.
@@ -101,6 +115,18 @@ pub struct Pause {
 #[derive(Debug, Default)]
 pub struct MemoryHold {
     held: OnceCell<Held>,
+    /// set when a call on the hold stopped part way through, as a worker hold's connection is
+    /// then unreadable: every later call on it fails, so a caller that cuts one short shows.
+    broken: std::sync::atomic::AtomicBool,
+}
+
+/// marks a hold broken unless the call it guards finishes.
+struct Calling<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Calling<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug)]
@@ -328,6 +354,33 @@ impl MemoryStore {
         pause
     }
 
+    /// makes the next add one its caller never hears from, as [`Unheard`] says.
+    pub fn unheard_add(&self) -> Unheard {
+        let unheard = Unheard::default();
+        self.hooks()
+            .entry(Operation::AddSources)
+            .or_default()
+            .unheard = Some(unheard.clone());
+        unheard
+    }
+
+    /// registers what `unheard`'s add read, each path once what it refers to is valid, as a
+    /// daemon would have registered it.
+    pub fn land(&self, unheard: &Unheard) {
+        let read = std::mem::take(
+            &mut *unheard
+                .read
+                .lock()
+                .expect("the store's lock is never poisoned"),
+        );
+        for (path, references, nar) in read {
+            if let Some(missing) = references.iter().find(|reference| !self.holds(reference)) {
+                panic!("{path} landed before {missing}, which it refers to");
+            }
+            self.insert(path, references, nar);
+        }
+    }
+
     fn hooks(&self) -> std::sync::MutexGuard<'_, HashMap<Operation, Hook>> {
         self.hooks
             .lock()
@@ -484,6 +537,10 @@ impl StoreTransport for MemoryStore {
         Ok(())
     }
 
+    async fn options(&self) -> Result<ClientOptions, TransportError> {
+        Ok(Self::OPTIONS)
+    }
+
     fn local(&self) -> bool {
         !self.elsewhere.load(Ordering::Relaxed)
     }
@@ -516,6 +573,36 @@ impl StoreTransport for MemoryStore {
 
     async fn add_sources(&self, sources: Vec<SourceNar>) -> Result<(), TransportError> {
         self.called(Operation::AddSources).await;
+        let unheard = self
+            .hooks()
+            .entry(Operation::AddSources)
+            .or_default()
+            .unheard
+            .take();
+        if let Some(unheard) = unheard {
+            for mut source in sources {
+                let mut nar = Vec::new();
+                source
+                    .nar
+                    .read_to_end(&mut nar)
+                    .await
+                    .map_err(|error| TransportError::Nar {
+                        path: self.dir.display(source.address.path()),
+                        source: error,
+                    })?;
+                unheard
+                    .read
+                    .lock()
+                    .expect("the store's lock is never poisoned")
+                    .push((
+                        source.address.path().clone(),
+                        source.address.references().clone(),
+                        nar,
+                    ));
+            }
+            unheard.entered.notify_one();
+            return std::future::pending().await;
+        }
         for mut source in sources {
             let mut nar = Vec::new();
             source
@@ -618,7 +705,14 @@ impl StoreTransport for MemoryStore {
         hold: &MemoryHold,
         paths: &[StorePath],
     ) -> Result<BTreeSet<StorePath>, TransportError> {
+        if hold.broken.load(Ordering::Relaxed) {
+            return Err(TransportError::Unsupported(
+                "a hold stopped part way through an earlier call can't be used again".to_owned(),
+            ));
+        }
+        let calling = Calling(&hold.broken);
         self.called(Operation::Hold).await;
+        std::mem::forget(calling);
         let held = hold
             .held
             .get_or_init(|| async {

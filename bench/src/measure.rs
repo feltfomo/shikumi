@@ -5,6 +5,7 @@ use std::io;
 use std::process::{Command, Output};
 
 use shikumi_contract::Text;
+use shikumi_sandbox::count::Counts;
 use shikumi_trace::{monotonic_ns, unix_ms};
 
 use crate::record::{CpuTime, Machine};
@@ -51,16 +52,27 @@ fn cpu_times(stat: &str, per_second: u64) -> io::Result<CpuTime> {
     })
 }
 
-/// runs `command` to completion and measures it. CPU time comes from the difference in
-/// `RUSAGE_CHILDREN` across the run, which counts the child and every descendant it waited for, so
-/// rustc processes under Cargo are included. the difference is only this child's while no other
-/// thread in the process reaps a child during the run, so callers measure from one thread.
-pub fn run_measured(command: &mut Command) -> io::Result<(Measurement, Output)> {
+/// runs `command` to completion and measures it, and counts its calls when `counted`, which
+/// slows each call it counts, so a counted run's times are never a measurement. CPU time comes
+/// from the difference in `RUSAGE_CHILDREN` across the run, which counts the child and every
+/// descendant it waited for, so rustc processes under Cargo are included. the difference is only
+/// this child's while no other thread in the process reaps a child during the run, so callers
+/// measure from one thread.
+pub fn run_measured(
+    command: &mut Command,
+    counted: bool,
+) -> io::Result<(Measurement, Output, Option<Counts>)> {
     let tree = children_rusage()?;
     let machine = machine_cpu()?;
     let started_at_unix_ms = unix_ms();
     let start_ns = monotonic_ns();
-    let output = command.output()?;
+    let (output, counts) = match counted {
+        true => {
+            let (output, counts) = shikumi_sandbox::count::count(|| command.output())?;
+            (output?, Some(counts))
+        }
+        false => (command.output()?, None),
+    };
     let wall_time_ns = monotonic_ns() - start_ns;
     let measurement = Measurement {
         started_at_unix_ms,
@@ -69,7 +81,7 @@ pub fn run_measured(command: &mut Command) -> io::Result<(Measurement, Output)> 
         process_tree: children_rusage()?.since(tree),
         machine: machine_cpu()?.since(machine),
     };
-    Ok((measurement, output))
+    Ok((measurement, output, counts))
 }
 
 /// the CPU time of every child this process has waited for, and their descendants it waited for.
@@ -135,6 +147,17 @@ fn cpu_model() -> Option<Text> {
         .and_then(|(_, model)| Text::new(model.trim()).ok())
 }
 
+/// has the kernel write every dirty page to the disk and waits for it, off the runtime's workers,
+/// so a timed job doesn't pay for the writeback of whatever ran before it.
+pub async fn flush() -> Result<(), String> {
+    tokio::task::spawn_blocking(|| {
+        // SAFETY: sync takes no arguments and can't fail.
+        unsafe { libc::sync() }
+    })
+    .await
+    .map_err(|e| format!("flushing the disk before a timed job: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,7 +167,7 @@ mod tests {
         // a busy loop in a child shell; its CPU time must show up even though this process idles.
         let mut command = Command::new("sh");
         command.args(["-c", "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"]);
-        let (measurement, output) = run_measured(&mut command).unwrap();
+        let (measurement, output, _) = run_measured(&mut command, false).unwrap();
         assert!(output.status.success());
         let tree = measurement.process_tree;
         assert!(tree.user_ns + tree.system_ns > 0);

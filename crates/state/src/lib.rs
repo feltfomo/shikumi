@@ -1,9 +1,9 @@
 //! the per-user state database: the one file where every Shikumi command on a machine keeps the
 //! state they share, and the only code that opens it. provenance records, the action index and the
-//! source-reads index, the warm manifest's last-used times and the store snapshots of warm state
-//! live here, and the memo table and the format cache will. it isn't a contract, since no other
-//! program reads it, but its schema is versioned with migrations so a newer Shikumi opens an older
-//! database.
+//! source-reads index, the warm manifest's last-used times, the store snapshots of warm state and
+//! the outputs pending their adds live here, and the memo table and the format cache will. it
+//! isn't a contract, since no other program reads it, but its schema is versioned with migrations
+//! so a newer Shikumi opens an older database.
 //!
 //! every access is a transaction, writes under the write lock from their start, so concurrent
 //! commands in different worktrees never lose each other's writes. a process's writes go through
@@ -13,7 +13,9 @@
 mod actions;
 mod commit;
 mod database;
+mod durability;
 mod error;
+mod pending;
 mod provenance;
 mod reads;
 mod schema;
@@ -24,8 +26,9 @@ use std::path::{Path, PathBuf};
 
 pub use database::{Contention, Database, Read, Write};
 pub use error::StateError;
+pub use pending::{Pending, Staged};
 pub use provenance::{Confirmation, Facts, OutputRecord, Redistribution};
-pub use reads::SourceReads;
+pub use reads::{Recorded, SourceReads};
 pub use shikumi_contract::{Family, Provenance};
 pub use snapshots::{Shareable, Snapshot};
 
@@ -41,9 +44,23 @@ impl StateDir {
 
     /// the directory for this user, from the environment.
     pub fn for_user() -> Result<Self, StateError> {
-        let base = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-            Some(base) => PathBuf::from(base),
-            None => std::env::var_os("HOME")
+        Self::from_environment(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
+    }
+
+    /// the directory `XDG_STATE_HOME` and `HOME` give. a relative `XDG_STATE_HOME` is ignored,
+    /// as the XDG base directory specification 0.8 says of every relative path it names: the
+    /// engine's sandbox resolves its root from another working directory, where a relative one
+    /// names nothing.
+    fn from_environment(
+        state_home: Option<std::ffi::OsString>,
+        home: Option<std::ffi::OsString>,
+    ) -> Result<Self, StateError> {
+        let base = match state_home
+            .map(PathBuf::from)
+            .filter(|base| base.is_absolute())
+        {
+            Some(base) => base,
+            None => home
                 .filter(|v| !v.is_empty())
                 .map(|home| PathBuf::from(home).join(".local").join("state"))
                 .ok_or(StateError::NoStateDirectory)?,
@@ -73,5 +90,35 @@ impl StateDir {
     /// where the warm manifest's root generations live.
     pub fn warm_roots(&self) -> PathBuf {
         self.0.join("roots").join("warm")
+    }
+
+    /// where a build moves what it hands its worktree's ingest owner to add: beside the engine's
+    /// run directories, on their filesystem, so an output moves here by a rename.
+    pub fn pending(&self) -> PathBuf {
+        self.0.join("pending")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // a relative state home names nothing once the sandbox works from its own directory, so it's
+    // ignored as an unset one is, and the directory comes from `HOME`.
+    #[test]
+    fn a_relative_state_home_is_ignored() {
+        let dir = |state: Option<&str>| {
+            StateDir::from_environment(state.map(Into::into), Some("/home/u".into()))
+                .unwrap()
+                .root()
+                .to_owned()
+        };
+        assert_eq!(dir(Some("/s")), Path::new("/s/shikumi"));
+        assert_eq!(
+            dir(Some("work/state")),
+            Path::new("/home/u/.local/state/shikumi")
+        );
+        assert_eq!(dir(Some("")), Path::new("/home/u/.local/state/shikumi"));
+        assert_eq!(dir(None), Path::new("/home/u/.local/state/shikumi"));
     }
 }

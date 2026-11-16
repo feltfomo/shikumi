@@ -1,19 +1,25 @@
 //! `shikumi-rust-builder`, the program every Rust unit's action runs, under the owned sandbox or a
 //! daemon's alike, with the unit's output at `$out` and `/build` as its working directory.
 //!
-//! - `compile` runs rustc into a directory of its own and copies what it wrote into the output.
-//!   with `--stage metadata` it stops rustc once the `.rmeta` is written, which is how a
-//!   derivation gives a crate's metadata on stable rustc: the same command as the full compile, so
-//!   the same crate hash, cut short. with `--stage full` it lets rustc finish, and says
-//!   [`shikumi_rust_builder::RELEASED`] once the `.rmeta` is in the output, which is when the owned
-//!   sandbox hands a fused pair's metadata unit its output. every rlib it copies is canonical
+//! - `compile` runs rustc into a directory of its own inside the output, moves what it wrote into
+//!   place, and removes the rest. with `--stage metadata` it stops rustc once the `.rmeta` is
+//!   written, keeping only that, which is how a derivation gives a crate's metadata on stable
+//!   rustc: the same command as the full compile, so the same crate hash, cut short. with `--stage
+//!   full` it lets rustc finish, and says [`shikumi_rust_builder::RELEASED`] once the `.rmeta` is
+//!   in the output, which is when the owned sandbox hands a fused pair's metadata unit its output.
+//!   every rlib it moves is canonical
 //!   ([`shikumi_rust_builder::canonicalize`]). with `--source` it reads the package's source
 //!   through a link at a fixed path and records, beside the `.rmeta`, what rustc read of it
 //!   ([`shikumi_rust_builder::SOURCE_READS`]), and with `--incremental` it leaves rustc's session
-//!   where the engine can keep it ([`shikumi_rust_builder::keep_newest`]).
+//!   where the engine can keep it ([`shikumi_rust_builder::record_env_reads`]). its action names only
+//!   the crate's direct libraries, with their nodes ([`shikumi_rust_builder::Node`]), and it gives
+//!   rustc every library those reach.
 //! - `run-build-script` runs a compiled build script with `OUT_DIR` inside the output and records
 //!   the directives it printed.
+//! - `wait` runs a program that isn't Shikumi's, such as GNU tar unpacking a registry crate, and
+//!   exits as it did; [`shikumi_rust_builder::Command::Wait`] says why.
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -24,13 +30,27 @@ use std::process::{Command, ExitCode, Stdio};
 use shikumi_rust_builder::Command as Builder;
 
 use shikumi_rust_builder::{
-    AS_RUSTC, Compile, DIRECTIVES, Directive, Kind, LinkTarget, OUT_DIR, OUT_TOKEN, RELEASED,
-    RunBuildScript, SEPARATOR, SOURCE, SOURCE_READS, Stage, canonicalize_file, compile_env, envify,
-    keep_newest, last_string, parse, recorded, relative_within, render, source_reads,
+    AS_RUSTC, Compile, DIRECTIVES, Directive, Kind, LinkTarget, Node, OUT_DIR, OUT_TOKEN, RELEASED,
+    RunBuildScript, SEPARATOR, SOURCE, SOURCE_READS, Stage, TOOL_RAN, canonicalize_file,
+    compile_env, envify, last_string, monotonic_ns, parse, place_output, record_env_reads,
+    recorded, relative_within, render, session_dir, source_reads,
 };
 
-/// where rustc writes, under the working directory, before the builder copies its output.
-const RUSTC_OUT: &str = "rustc-out";
+/// where rustc writes, named the same for every build of a unit: rustc 1.99.0 hashes its
+/// `--out-dir` as given into the dependency graph, so a changed one leaves none of a session's
+/// codegen reusable (`OutputFilenames`, rustc_session/src/config.rs, read by every codegen unit's
+/// target machine in rustc_codegen_llvm/src/back/write.rs). the name is a link in the store
+/// directory, which is the slot's memory under the owned sandbox, so nothing rustc writes lands
+/// there. no store path or named input has this name.
+const RUSTC_OUT: &str = ".rustc-out";
+
+/// where a compile that stops at its metadata has rustc work, in the run's working directory,
+/// which goes with the run under either executor: rustc stopped part way leaves whatever
+/// temporaries it had open, its metadata's and its link's among them (rustc 1.99.0
+/// `encode_and_write_metadata` in compiler/rustc_metadata/src/fs.rs and `link_binary` in
+/// compiler/rustc_codegen_ssa/src/back/link.rs), so nothing of it may be in the output or the
+/// view, and the builder removes no tree.
+const RUSTC_WORK: &str = ".rustc-work";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -69,8 +89,29 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
     let path = PathBuf::from(program.next().ok_or("no program after the separator")?);
     let program_args: Vec<OsString> = program.collect();
     match Builder::parse(&own)? {
-        Builder::Compile(compile) => self::compile(&compile, &path, &program_args),
+        Builder::Compile(compile) => {
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            self::compile(&compile, &output_dir()?, &cwd, &path, &program_args)
+        }
         Builder::RunBuildScript(script) => run_build_script(&script, &path, &program_args),
+        Builder::Wait => wait(&path, &program_args),
+    }
+}
+
+/// runs `program` with the builder's own streams and gives its exit code, or a failure naming
+/// the signal that killed it.
+fn wait(program: &Path, args: &[OsString]) -> Result<ExitCode, String> {
+    let status = Command::new(program)
+        .args(args)
+        .status()
+        .map_err(|e| format!("running {}: {e}", program.display()))?;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => Ok(ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX))),
+        (None, Some(signal)) => Err(format!(
+            "{} was killed by signal {signal}",
+            program.display()
+        )),
+        (None, None) => Err(format!("{} ended without a status", program.display())),
     }
 }
 
@@ -91,19 +132,45 @@ fn applies(compile: &Compile, target: &LinkTarget) -> bool {
     }
 }
 
-fn compile(compile: &Compile, program: &Path, args: &[OsString]) -> Result<ExitCode, String> {
-    let out = output_dir()?;
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let work = cwd.join(RUSTC_OUT);
-    fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+/// compiles into the output `out`, from the run's working directory `cwd`.
+fn compile(
+    compile: &Compile,
+    out: &Path,
+    cwd: &Path,
+    program: &Path,
+    args: &[OsString],
+) -> Result<ExitCode, String> {
+    let incremental = session_dir(out, compile.incremental.as_deref());
+    let incremental = incremental.as_deref();
+    let (named, work) = work_dirs(out, cwd, compile.stage, incremental)?;
     if let Some(source) = &compile.source {
         let link = cwd.join(SOURCE);
         std::os::unix::fs::symlink(source, &link)
             .map_err(|e| format!("linking {}: {e}", link.display()))?;
     }
+    let reached = reach(compile)?;
+    // a daemon's builder gets each library only at its store path, in a store directory of its
+    // own build that its group may write, so the builder links each where rustc reads it; the
+    // owned sandbox has bound it there already, and rustc hashes nothing of where it read one
+    // under a derivation, whose runs start empty.
+    for (path, input) in &reached.libraries {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                std::os::unix::fs::symlink(input, path)
+                    .map_err(|e| format!("linking {path}: {e}"))?;
+            }
+            Err(error) => return Err(format!("{path}: {error}")),
+        }
+    }
     let mut command = Command::new(program);
     command.args(args);
-    if let Some(dir) = &compile.incremental {
+    // by the path each is named at, which is its unit's name, so an edit leaves the order rustc
+    // is given them in as it was.
+    for path in reached.libraries.keys() {
+        command.arg("-L").arg(format!("dependency={path}"));
+    }
+    if let Some(dir) = incremental {
         // a seed's reads are what the run it came from read; this run's are written only once it
         // finishes, so one stopped part way leaves none and nothing keeps its session.
         match fs::remove_file(Path::new(dir).join(shikumi_rust_builder::READS)) {
@@ -145,7 +212,7 @@ fn compile(compile: &Compile, program: &Path, args: &[OsString]) -> Result<ExitC
             }
         }
     }
-    for run in &compile.link_search {
+    for run in &reached.searched {
         for directive in recorded(Path::new(run))? {
             if let Directive::LinkSearch(value) = directive {
                 command.arg("-L").arg(value);
@@ -154,10 +221,11 @@ fn compile(compile: &Compile, program: &Path, args: &[OsString]) -> Result<ExitC
     }
     command
         .arg("--out-dir")
-        .arg(&work)
+        .arg(&named)
         .stdin(Stdio::null())
         .stderr(Stdio::piped());
     jobserver(&mut command)?;
+    let started = monotonic_ns();
     let mut child = command
         .spawn()
         .map_err(|e| format!("running {}: {e}", program.display()))?;
@@ -179,11 +247,14 @@ fn compile(compile: &Compile, program: &Path, args: &[OsString]) -> Result<ExitC
             let name = artifact
                 .file_name()
                 .ok_or("an artifact notice naming no file")?;
-            fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+            fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+            // a copy, never a link: rustc links the finished metadata into its session, which
+            // the output may share no inode with (see `place_output`).
             fs::copy(&artifact, out.join(name))
-                .map_err(|e| format!("copying {}: {e}", artifact.display()))?;
+                .map(drop)
+                .map_err(|e| format!("releasing {}: {e}", artifact.display()))?;
             // rustc wrote its dep-info, whole, before it began the metadata.
-            write_reads(compile, &cwd, &work, &out)?;
+            write_reads(compile, cwd, &work, out)?;
             released = true;
             match compile.stage {
                 // the rest of the run would only be codegen, which this stage doesn't give.
@@ -202,7 +273,10 @@ fn compile(compile: &Compile, program: &Path, args: &[OsString]) -> Result<ExitC
     let status = child
         .wait()
         .map_err(|e| format!("waiting for rustc: {e}"))?;
+    // one write, so nothing else the builder prints lands inside the line.
+    let _ = io::stderr().write_all(format!("{TOOL_RAN} {started} {}\n", monotonic_ns()).as_bytes());
     if compile.stage == Stage::Metadata {
+        fs::remove_file(&named).map_err(|e| format!("removing {}: {e}", named.display()))?;
         return if released {
             Ok(ExitCode::SUCCESS)
         } else {
@@ -213,15 +287,136 @@ fn compile(compile: &Compile, program: &Path, args: &[OsString]) -> Result<ExitC
     if !status.success() {
         return Ok(exit_code(status));
     }
-    copy_outputs(&work, &out, released)?;
+    move_outputs(&work, out, released)?;
     if !released {
-        write_reads(compile, &cwd, &work, &out)?;
+        write_reads(compile, cwd, &work, out)?;
     }
-    if let Some(dir) = &compile.incremental {
-        keep_newest(Path::new(dir), &dep_info(&work)?)
-            .map_err(|e| format!("keeping the session in {dir}: {e}"))?;
+    // the work is inside the session, which is kept as rustc left it once the work is gone.
+    let read = match incremental {
+        Some(_) => Some(dep_info(&work)?),
+        None => None,
+    };
+    remove_work(&work)?;
+    if let (Some(dir), Some(read)) = (incremental, &read) {
+        record_env_reads(Path::new(dir), read)
+            .map_err(|e| format!("recording what the session read in {dir}: {e}"))?;
     }
+    fs::remove_file(&named).map_err(|e| format!("removing {}: {e}", named.display()))?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// rustc's work directory for the output `out`: the name rustc is given, in the store directory,
+/// and the directory it names, made if it isn't there yet. a compile at `stage` `Full` with an
+/// incremental session works in [`RUSTC_WORK`] inside the session, on the session's mount: rustc
+/// hard-links each work product between its work and the session, and across two mounts every
+/// link fails and becomes a copy. one without a session works inside `out`, on the output's own
+/// mount, which the owned sandbox binds from disk, so its files rename into place. one that stops
+/// at its metadata copies its one file and leaves the rest, so its work is [`RUSTC_WORK`] in
+/// `cwd`, the run's working directory. a link left at the name by an earlier run is replaced.
+fn work_dirs(
+    out: &Path,
+    cwd: &Path,
+    stage: Stage,
+    incremental: Option<&str>,
+) -> Result<(PathBuf, PathBuf), String> {
+    let store = out.parent().ok_or("an output that isn't in a store")?;
+    let named = store.join(RUSTC_OUT);
+    let work = match (stage, incremental) {
+        (Stage::Full, Some(session)) => Path::new(session).join(RUSTC_WORK),
+        (Stage::Full, None) => out.join(RUSTC_OUT),
+        (Stage::Metadata, _) => cwd.join(RUSTC_WORK),
+    };
+    fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    match fs::remove_file(&named) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(format!("{}: {error}", named.display()));
+        }
+        _ => {}
+    }
+    std::os::unix::fs::symlink(&work, &named)
+        .map_err(|e| format!("linking {}: {e}", named.display()))?;
+    Ok((named, work))
+}
+
+/// what a compile reaches: its direct libraries and every library their nodes name, by the path
+/// rustc is given each at with the input it shows, and every build script run whose search paths
+/// it links with, in the order of their units' names.
+#[derive(Debug, Default)]
+struct Reached {
+    libraries: BTreeMap<String, String>,
+    searched: Vec<String>,
+}
+
+/// reads the nodes `compile` names and the nodes they name in turn, each once: a library below
+/// several of the compile's is named by each of their nodes. a named path given two libraries,
+/// by the compile itself or by its nodes, is refused, since rustc would read whichever came last.
+fn reach(compile: &Compile) -> Result<Reached, String> {
+    let mut libraries: BTreeMap<String, String> = BTreeMap::new();
+    let mut searched: BTreeSet<&str> = BTreeSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut nodes = Vec::new();
+    let mut waiting: Vec<String> = compile.nodes.clone();
+    while let Some(path) = waiting.pop() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let text =
+            fs::read_to_string(&path).map_err(|e| format!("reading the node {path}: {e}"))?;
+        let node = Node::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+        waiting.extend(node.nodes.iter().cloned());
+        nodes.push(node);
+    }
+    let named = compile
+        .libraries
+        .iter()
+        .chain(nodes.iter().flat_map(|node| &node.libraries));
+    for (named, path) in named {
+        match libraries.get(named) {
+            None => {
+                libraries.insert(named.clone(), path.clone());
+            }
+            Some(had) if had != path => {
+                return Err(format!(
+                    "two libraries are named {named}, {had} and {path}, by what this compile reads"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    searched.extend(compile.link_search.iter().map(String::as_str));
+    searched.extend(
+        nodes
+            .iter()
+            .flat_map(|node| node.searched.iter().map(String::as_str)),
+    );
+    let mut searched: Vec<String> = searched.into_iter().map(str::to_owned).collect();
+    // a run's store path starts with its hash: ordered by the unit's name after it, so a run done
+    // again keeps its place.
+    searched.sort_by(|a, b| unit_name(a).cmp(unit_name(b)).then(a.cmp(b)));
+    Ok(Reached {
+        libraries,
+        searched,
+    })
+}
+
+/// the part of a store path's base name after its hash.
+fn unit_name(path: &str) -> &str {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    base.split_once('-').map_or(base, |(_, name)| name)
+}
+
+/// removes what's left of a finished compile's work directory once its outputs are in place: its
+/// dep-info, which names the build's own paths, and a released `.rmeta` already copied out. rustc
+/// that finished has removed its temporaries, so a directory there would be named rather than
+/// removed: the builder links nothing that removes a tree. a run that fails part way leaves its
+/// work in an output nothing keeps.
+fn remove_work(work: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(work).map_err(|e| format!("{}: {e}", work.display()))?;
+    for entry in entries {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        fs::remove_file(&path).map_err(|e| format!("removing {}: {e}", path.display()))?;
+    }
+    fs::remove_dir(work).map_err(|e| format!("removing {}: {e}", work.display()))
 }
 
 /// the dep-info rustc wrote in `work`, which says which environment variables the compile read.
@@ -254,10 +449,10 @@ fn write_reads(compile: &Compile, cwd: &Path, work: &Path, out: &Path) -> Result
     fs::write(&file, reads).map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// copies what rustc wrote in `work` into the output `out`, once it has finished, each rlib made
-/// canonical. `released` says the `.rmeta` is in the output already: once released, it's read
-/// while this process may still be running, so it's never written again.
-fn copy_outputs(work: &Path, out: &Path, released: bool) -> Result<(), String> {
+/// moves what rustc wrote in `work`, inside the output `out`, into place, once it has finished,
+/// each rlib made canonical. `released` says the `.rmeta` is in the output already: once
+/// released, it's read while this process may still be running, so it's never written again.
+fn move_outputs(work: &Path, out: &Path, released: bool) -> Result<(), String> {
     fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let entries = fs::read_dir(work).map_err(|e| format!("{}: {e}", work.display()))?;
     for entry in entries {
@@ -271,7 +466,7 @@ fn copy_outputs(work: &Path, out: &Path, released: bool) -> Result<(), String> {
         }
         let name = path.file_name().expect("a directory entry has a name");
         let target = out.join(name);
-        fs::copy(&path, &target).map_err(|e| format!("copying {}: {e}", path.display()))?;
+        place_output(&path, &target).map_err(|e| format!("moving {}: {e}", path.display()))?;
         if extension.is_some_and(|e| e == "rlib") {
             canonicalize_file(&target).map_err(|e| format!("{}: {e}", path.display()))?;
         }
@@ -423,21 +618,142 @@ fn jobserver(command: &mut Command) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    // a released `.rmeta` is copied out of the output while rustc's process goes on, so the
-    // output's copy stays as it was when the release was said. a final copy that wrote over it
-    // truncates it first, and a metadata unit copying it then takes a truncated file, as a
-    // private workspace's build did with a small crate whose codegen finished during the copy.
+    /// what [`moves_on_another_mount`] does when the test below runs it as a process of its own.
+    const OTHER_MOUNT: &str = "SHIKUMI_BUILDER_OTHER_MOUNT";
+
+    // the output can be a bind of a directory on another mount than the store directory's, as the
+    // owned sandbox makes it, and a rename never crosses mounts. rustc's work without a session
+    // goes inside the output, behind its fixed name, so the moves into place are renames; work on
+    // another mount, as inside a session, is copied into place and removed. the mount is a tmpfs,
+    // in a user and mount namespace this test's child gets before it execs this binary again.
     #[test]
-    fn the_final_copy_never_writes_over_a_released_rmeta() {
+    fn rustc_s_work_moves_into_an_output_on_another_mount() {
         let directory = tempfile::tempdir().unwrap();
-        let (work, out) = (directory.path().join("work"), directory.path().join("out"));
+        let (uid, gid) = ids();
+        let maps = [
+            (c"/proc/self/setgroups", b"deny".to_vec()),
+            (c"/proc/self/uid_map", format!("0 {uid} 1").into_bytes()),
+            (c"/proc/self/gid_map", format!("0 {gid} 1").into_bytes()),
+        ];
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "tests::moves_on_another_mount",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(OTHER_MOUNT, directory.path());
+        // SAFETY: the hook runs in the child between fork and exec, and makes only system calls
+        // on memory prepared before the fork.
+        unsafe { command.pre_exec(move || own_namespaces(&maps)) };
+        let output = command.output().unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            printed.contains("moved inside the output") && printed.contains("beside it: copied"),
+            "{printed}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// moves the calling process, a forked child about to exec, into a user and mount namespace
+    /// of its own, as root there, writing `maps`: system calls only, on prepared memory.
+    fn own_namespaces(maps: &[(&std::ffi::CStr, Vec<u8>)]) -> io::Result<()> {
+        // SAFETY: unshare takes plain values.
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for (path, bytes) in maps {
+            // SAFETY: the path is NUL-terminated and lives across the call.
+            let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the buffer is valid for its length.
+            let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+            // SAFETY: the descriptor was just opened, and is closed once.
+            unsafe { libc::close(fd) };
+            if written < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    fn ids() -> (libc::uid_t, libc::gid_t) {
+        // SAFETY: getuid and getgid take nothing and can't fail.
+        let uid = unsafe { libc::getuid() };
+        // SAFETY: as above.
+        let gid = unsafe { libc::getgid() };
+        (uid, gid)
+    }
+
+    /// mounts a tmpfs at an output's place, then moves a file into it from a work directory
+    /// inside it and from one beside it, printing how each went.
+    #[test]
+    #[ignore = "run by rustc_s_work_moves_into_an_output_on_another_mount alone"]
+    fn moves_on_another_mount() {
+        let Some(directory) = std::env::var_os(OTHER_MOUNT) else {
+            return;
+        };
+        let store = Path::new(&directory).join("store");
+        let out = store.join("0000-out");
+        fs::create_dir_all(&out).unwrap();
+        let mounted = unsafe {
+            // SAFETY: every string is NUL-terminated and lives across the call.
+            libc::mount(
+                c"tmpfs".as_ptr(),
+                std::ffi::CString::new(out.as_os_str().as_encoded_bytes())
+                    .unwrap()
+                    .as_ptr(),
+                c"tmpfs".as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(mounted, 0, "{}", io::Error::last_os_error());
+        let (named, work) = work_dirs(
+            &out,
+            &Path::new(&directory).join("build"),
+            Stage::Full,
+            None,
+        )
+        .unwrap();
+        fs::write(work.join("libx.rlib"), "!<arch>\n").unwrap();
+        move_outputs(&named, &out, false).unwrap();
+        remove_work(&work).unwrap();
+        assert!(out.join("libx.rlib").exists());
+        println!("moved inside the output");
+        let beside = store.join(".rustc-out-beside");
+        fs::create_dir_all(&beside).unwrap();
+        fs::write(beside.join("liby.rlib"), "!<arch>\n").unwrap();
+        match move_outputs(&beside, &out, false) {
+            Ok(()) if out.join("liby.rlib").exists() && !beside.join("liby.rlib").exists() => {
+                println!("beside it: copied");
+            }
+            other => println!("beside it: {other:?}"),
+        }
+    }
+
+    // a released `.rmeta` is copied out of the output while rustc's process goes on, so the
+    // output's copy stays as it was when the release was said. a final move that replaced it
+    // would change it under a metadata unit copying it, as a final copy that truncated it first
+    // did to a private workspace's build with a small crate whose codegen finished meanwhile. what
+    // the moves leave of the work directory goes, and the output holds only rustc's outputs.
+    #[test]
+    fn the_final_move_never_replaces_a_released_rmeta_and_leaves_no_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let out = directory.path().join("out");
+        let work = directory.path().join(RUSTC_OUT);
         fs::create_dir_all(&work).unwrap();
+        // the release made the output, with its `.rmeta` in it.
         fs::create_dir_all(&out).unwrap();
         fs::write(work.join("libx.rmeta"), "written again").unwrap();
         fs::write(work.join("libx.rlib"), "!<arch>\n").unwrap();
         fs::write(work.join("x.d"), "deps").unwrap();
         fs::write(out.join("libx.rmeta"), "released").unwrap();
-        copy_outputs(&work, &out, true).unwrap();
+        move_outputs(&work, &out, true).unwrap();
+        remove_work(&work).unwrap();
         assert_eq!(
             fs::read_to_string(out.join("libx.rmeta")).unwrap(),
             "released"
@@ -447,5 +763,195 @@ mod tests {
             "!<arch>\n"
         );
         assert!(!out.join("x.d").exists());
+        let mut left: Vec<String> = fs::read_dir(&out)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["libx.rlib", "libx.rmeta"]);
+    }
+
+    /// a stand-in for rustc that writes what a compile has written by the time its metadata is
+    /// done, its metadata's temporary directory and some of its codegen among it, into its
+    /// `--out-dir`, says the metadata is written, and works on until it's stopped.
+    const CUT_SHORT_RUSTC: &str = r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --out-dir ]; then dir=$2; fi
+  shift
+done
+echo deps > "$dir/x.d"
+echo metadata > "$dir/libx.rmeta"
+mkdir "$dir/rmetaAb12Cd" "$dir/rustcEf34Gh" "$dir/rustcEf34Gh/raw-dylibs"
+echo stub > "$dir/rmetaAb12Cd/stub.rmeta"
+echo stub > "$dir/rustcEf34Gh/raw-dylibs/x.so"
+echo partial > "$dir/x.x.0-cgu.0.rcgu.o"
+printf '{"$message_type":"artifact","artifact":"%s/libx.rmeta","emit":"metadata"}\n' "$dir" >&2
+while :; do :; done
+"#;
+
+    // a compile that stops at its metadata stops rustc part way, with whatever it was writing
+    // left in its work directory, temporaries rustc makes directories of among them. that
+    // directory is in the run's working directory, which goes with the run, never in the output
+    // or the store directory beside it, which is the slot's memory, so the output holds only the
+    // metadata and nothing beside it is left.
+    #[test]
+    fn a_compile_stopped_at_its_metadata_leaves_only_the_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let rustc = directory.path().join("rustc");
+        fs::write(&rustc, CUT_SHORT_RUSTC).unwrap();
+        fs::set_permissions(&rustc, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let store = directory.path().join("store");
+        let out = store.join("0000-out");
+        fs::create_dir_all(&store).unwrap();
+        let compile = Compile {
+            stage: Stage::Metadata,
+            ..reading(&[], &[], &[])
+        };
+        let build = directory.path().join("build");
+        fs::create_dir_all(&build).unwrap();
+        let code = super::compile(&compile, &out, &build, &rustc, &[]).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let listed = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            listed(&store),
+            ["0000-out"],
+            "rustc's work was left beside the output"
+        );
+        assert_eq!(
+            listed(&out),
+            ["libx.rmeta"],
+            "rustc's work was left in the output"
+        );
+    }
+
+    /// a compile of a binary reading `libraries` directly, with `nodes`, as `reach` takes it.
+    fn reading(libraries: &[(&str, &str)], nodes: &[&Path], link_search: &[&str]) -> Compile {
+        Compile {
+            stage: Stage::Full,
+            kind: Kind::Bin,
+            target: "x".to_owned(),
+            build_script: None,
+            link_search: link_search.iter().map(|&path| path.to_owned()).collect(),
+            source: None,
+            incremental: None,
+            libraries: libraries
+                .iter()
+                .map(|&(named, path)| (named.to_owned(), path.to_owned()))
+                .collect(),
+            nodes: nodes
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
+        }
+    }
+
+    /// writes `node` at `name` in `dir`, as the engine writes one.
+    fn node_file(dir: &Path, name: &str, node: &Node) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, node.render().unwrap()).unwrap();
+        path
+    }
+
+    fn library(named: &str, path: &str) -> (String, String) {
+        (named.to_owned(), path.to_owned())
+    }
+
+    // a library two nodes name, as in a diamond, is reached once; a node a node names is read in
+    // turn, so a library three levels down is reached; and the runs a link searches come in the
+    // order of their units' names, whatever their hashes and wherever they were named.
+    #[test]
+    fn a_compile_reaches_every_library_below_it_through_the_nodes() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let bottom = node_file(
+            dir,
+            "bottom-node",
+            &Node {
+                libraries: vec![library("/s/.shikumi-deep", "/s/d-deep")],
+                searched: vec!["/s/a-zeta-run".to_owned()],
+                nodes: Vec::new(),
+            },
+        );
+        let side = Node {
+            libraries: vec![library("/s/.shikumi-shared", "/s/c-shared")],
+            searched: Vec::new(),
+            nodes: vec![bottom.to_string_lossy().into_owned()],
+        };
+        let left = node_file(dir, "left-node", &side);
+        let right = node_file(dir, "right-node", &side);
+        let compile = reading(
+            &[
+                ("/s/.shikumi-left", "/s/l-left"),
+                ("/s/.shikumi-right", "/s/r-right"),
+            ],
+            &[&left, &right],
+            &["/s/z-alpha-run"],
+        );
+        let reached = reach(&compile).unwrap();
+        assert_eq!(
+            reached.libraries,
+            BTreeMap::from([
+                library("/s/.shikumi-deep", "/s/d-deep"),
+                library("/s/.shikumi-left", "/s/l-left"),
+                library("/s/.shikumi-right", "/s/r-right"),
+                library("/s/.shikumi-shared", "/s/c-shared"),
+            ])
+        );
+        assert_eq!(reached.searched, ["/s/z-alpha-run", "/s/a-zeta-run"]);
+    }
+
+    // two nodes that give one named path different libraries are a plan that disagrees with
+    // itself: refused, naming both, rather than rustc given whichever was read last.
+    #[test]
+    fn two_libraries_at_one_named_path_are_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let other = node_file(
+            directory.path(),
+            "other-node",
+            &Node {
+                libraries: vec![library("/s/.shikumi-lib", "/s/b-lib")],
+                ..Node::default()
+            },
+        );
+        let compile = reading(&[("/s/.shikumi-lib", "/s/a-lib")], &[&other], &[]);
+        let refused = reach(&compile).expect_err("two libraries at one path were taken");
+        assert!(
+            refused.contains("/s/a-lib") && refused.contains("/s/b-lib"),
+            "{refused}"
+        );
+    }
+
+    // the compile's own libraries at one named path are refused as surely as two its nodes give.
+    #[test]
+    fn two_of_the_compile_s_own_libraries_at_one_named_path_are_refused() {
+        let compile = reading(
+            &[
+                ("/s/.shikumi-lib", "/s/a-lib"),
+                ("/s/.shikumi-lib", "/s/b-lib"),
+            ],
+            &[],
+            &[],
+        );
+        let refused = reach(&compile).expect_err("two libraries at one path were taken");
+        assert!(
+            refused.contains("/s/a-lib") && refused.contains("/s/b-lib"),
+            "{refused}"
+        );
+    }
+
+    // a node the compile names that isn't there is a failure naming it.
+    #[test]
+    fn a_missing_node_is_named() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("gone-node");
+        let refused = reach(&reading(&[], &[&missing], &[])).expect_err("read a missing node");
+        assert!(refused.contains("gone-node"), "{refused}");
     }
 }

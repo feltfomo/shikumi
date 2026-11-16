@@ -1,19 +1,26 @@
 //! the Rust backend's units under both executors: a small generated workspace, planned as `shikumi
 //! build --tests` plans one, built as one derivation per unit and in the owned sandbox, has to give
-//! the same bytes for every unit from an empty start, canonical rlibs, wild's links and incremental
-//! sessions included, and each test harness, linked against those rlibs, has to run. a second owned
-//! build after an edit seeds each crate from the session the first one kept, and its test harnesses
-//! have to run too; one crate's integration test reads a file of its package at run time through
-//! `CARGO_MANIFEST_DIR`, which the seeding has to survive, and the edit adds a module. a third
-//! build after an edit to a file no compile reads, and a fourth after one to a source a build
-//! script declares it doesn't read, run nothing the edit didn't reach. like the engine's other
-//! cases, the owned sandbox needs this machine's store, so this runs on the socket and the CLI.
+//! the same bytes for every unit from an empty start, canonical rlibs, lld's links and incremental
+//! sessions included, and each test harness, linked against those rlibs, has to run. a compile
+//! two levels above a library reaches it only through its direct libraries' nodes: what the owned
+//! sandbox shows the program and what the builder reads from the nodes' files agree, and a build
+//! whose nodes withhold their libraries is refused, naming the crate it couldn't find. a second
+//! owned build after an edit seeds each crate from the session the first one kept, and its test
+//! harnesses have to run too; one crate's integration test reads a file of its package at run time
+//! through `CARGO_MANIFEST_DIR`, which the seeding has to survive, and the edit adds a module. a
+//! third build after an edit to a file no compile reads, and a fourth after one to a source a
+//! build script declares it doesn't read, run nothing the edit didn't reach. a workspace whose
+//! lints deny a lint its member breaks is refused, naming the lint, and once the lint only warns,
+//! its warning reaches the build's output. like the engine's other cases, the owned sandbox needs
+//! this machine's store, so this runs on the socket and the CLI.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
 
 use shikumi_bench::fixture::rust_workspace::{Percent, RustWorkspace, RustWorkspaceParams};
+use shikumi_derivation::StorePath;
 use shikumi_engine::{Choice, Config, Engine, Plan};
 use shikumi_rust::{RustPlan, Selection, Toolchain};
 use shikumi_state::Database;
@@ -30,13 +37,17 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> HarnessError + '_ {
 
 /// writes the workspace, with the run's salt in each crate so every run builds afresh, and its
 /// lock, which Cargo writes offline since nothing in it comes from a registry.
-async fn workspace(root: &Path, salt: &str, toolchain: &Toolchain) -> Result<(), HarnessError> {
+pub(crate) async fn workspace(
+    root: &Path,
+    salt: &str,
+    toolchain: &Toolchain,
+) -> Result<(), HarnessError> {
     let nz = |n| NonZeroU32::new(n).expect("every count given below is above zero");
     let workspace = RustWorkspace::generate(
         1,
         RustWorkspaceParams {
-            crates: nz(3),
-            depth: nz(2),
+            crates: nz(4),
+            depth: nz(3),
             dependencies_per_crate: nz(1),
             modules_per_crate: nz(2),
             functions_per_module: nz(4),
@@ -105,6 +116,7 @@ async fn plan(
         toolchain,
         &root.join("Cargo.toml"),
         Selection::Tests,
+        Choice::Edit,
         &Trace::start(),
     )
     .await
@@ -128,13 +140,171 @@ async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
             slots: std::num::NonZeroUsize::new(4).expect("four isn't zero"),
             choice,
             queued: shikumi_engine::QUEUED,
-            options: shikumi_transport::ClientOptions::read().await?,
             sessions,
         },
     )
     .await
     .map_err(engine_error)?;
     Ok(engine)
+}
+
+/// what each unit that reads nodes is given beside its direct libraries, both ways it's worked
+/// out: the named inputs the owned sandbox shows its program, from the nodes the plan made, and
+/// the libraries the builder gives rustc, from the nodes' files in the store. the two agree, and
+/// some compile reaches a library only through a node, two levels down.
+fn given(
+    plan: &RustPlan,
+    outputs: &[StorePath],
+    context: &Context<'_>,
+    report: &mut Report,
+) -> Result<(), HarnessError> {
+    let mut nodes: HashMap<StorePath, shikumi_engine::Node> = HashMap::new();
+    for (unit, made) in plan.units().iter().enumerate() {
+        let inputs: Vec<StorePath> = made.inputs.iter().map(|&i| outputs[i].clone()).collect();
+        if let Some(node) = plan.node(unit, &inputs).map_err(engine_error)? {
+            nodes.insert(outputs[unit].clone(), node);
+        }
+    }
+    let (mut reading, mut differing) = (0, Vec::new());
+    for made in plan.units() {
+        let read: Vec<&StorePath> = made
+            .inputs
+            .iter()
+            .map(|&input| &outputs[input])
+            .filter(|path| nodes.contains_key(*path))
+            .collect();
+        if read.is_empty() {
+            continue;
+        }
+        reading += 1;
+        let (mut shown, mut linked) = (BTreeSet::new(), BTreeSet::new());
+        let (mut waiting, mut seen) = (read.clone(), HashSet::new());
+        while let Some(path) = waiting.pop() {
+            if !seen.insert(path) {
+                continue;
+            }
+            let node = &nodes[path];
+            shown.extend(
+                node.named
+                    .iter()
+                    .map(|(name, _)| shikumi_action::named_path(context.dir, name)),
+            );
+            waiting.extend(&node.nodes);
+            let file = context.dir.display(path);
+            let text = std::fs::read_to_string(&file).map_err(io(Path::new(&file)))?;
+            let written = shikumi_rust_builder::Node::parse(&text).map_err(HarnessError::Usage)?;
+            linked.extend(written.libraries.into_iter().map(|(named, _)| named));
+        }
+        if shown != linked {
+            differing.push(made.name.clone());
+        }
+    }
+    report.push(
+        "rust-nodes",
+        "units whose nodes' named inputs differ from the libraries the builder reads from them",
+        "none",
+        if differing.is_empty() {
+            "none".to_owned()
+        } else {
+            differing.join(", ")
+        },
+    );
+    report.push(
+        "rust-nodes",
+        "units that read a library two levels down through a node",
+        "more than none",
+        if reading > 0 {
+            "more than none"
+        } else {
+            "none"
+        }
+        .to_owned(),
+    );
+    Ok(())
+}
+
+/// the plan with every node naming none of its libraries: a compile that needs a library below
+/// its direct ones then can't find it, so a derivation build of it fails, naming the crate.
+struct Withheld(Arc<RustPlan>);
+
+impl Plan for Withheld {
+    fn units(&self) -> &[shikumi_engine::Unit] {
+        self.0.units()
+    }
+
+    fn inputs(&self) -> &[shikumi_engine::Input] {
+        self.0.inputs()
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<shikumi_action::Action, String> {
+        self.0.action(unit, inputs)
+    }
+
+    fn node(
+        &self,
+        unit: usize,
+        inputs: &[StorePath],
+    ) -> Result<Option<shikumi_engine::Node>, String> {
+        let Some(mut node) = self.0.node(unit, inputs)? else {
+            return Ok(None);
+        };
+        let mut written = shikumi_rust_builder::Node::parse(&node.text)?;
+        written.libraries.clear();
+        node.text = written.render()?;
+        node.named.clear();
+        Ok(Some(node))
+    }
+}
+
+/// the withheld control: a derivation build of the plan with its nodes naming no library fails,
+/// and says which crate it couldn't find.
+async fn withheld<T: StoreTransport + Send + Sync + 'static>(
+    store: &Arc<T>,
+    work: &Path,
+    plan: &Arc<RustPlan>,
+    report: &mut Report,
+) -> Result<(), HarnessError> {
+    let engine = rust_engine(store, &work.join("withheld"), Choice::Derivations, None).await?;
+    let crates: Vec<String> = plan
+        .units()
+        .iter()
+        .filter_map(|unit| unit.name.strip_suffix("-metadata"))
+        .filter_map(|name| {
+            name.rsplit_once('-')
+                .map(|(name, _)| name.replace('-', "_"))
+        })
+        .collect();
+    let built = engine
+        .build(
+            Arc::new(Withheld(plan.clone())),
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
+        .await;
+    let seen = match built {
+        Ok(_) => "built".to_owned(),
+        Err(error) => {
+            let error = error.to_string();
+            match crates
+                .iter()
+                .find(|name| error.contains(&format!("can't find crate for `{name}`")))
+            {
+                Some(name) => format!("refused, naming {name}"),
+                None => format!("refused without naming a withheld crate: {error}"),
+            }
+        }
+    };
+    report.push(
+        "rust-nodes",
+        "a derivation build whose nodes withhold every library below a compile's direct ones",
+        "refused, naming a crate",
+        if seen.starts_with("refused, naming ") {
+            "refused, naming a crate".to_owned()
+        } else {
+            seen
+        },
+    );
+    Ok(())
 }
 
 /// runs every test harness the plan linked, from its package's directory as Cargo runs it, and
@@ -180,13 +350,21 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     let derivations =
         rust_engine(&store, &work.join("derivations"), Choice::Derivations, None).await?;
     let built = derivations
-        .build(plan.clone(), &Arc::new(Trace::start()))
+        .build(
+            plan.clone(),
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
         .await
         .map_err(engine_error)?;
     let sessions = root.join(".shikumi/roots/sessions");
     let owned = rust_engine(&store, &work.join("owned"), Choice::Edit, Some(sessions)).await?;
     let sandboxed = owned
-        .build(plan.clone(), &Arc::new(Trace::start()))
+        .build(
+            plan.clone(),
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
         .await
         .map_err(engine_error)?;
     for (unit, (from_derivation, from_owned)) in plan
@@ -206,6 +384,8 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     }
     let outputs: Vec<_> = built.units.iter().map(|unit| unit.output.clone()).collect();
     run_tests(&plan, &outputs, context, "rust-linked-runs", report).await?;
+    given(&plan, &outputs, context, report)?;
+    withheld(&store, &work, &plan, report).await?;
     report.push(
         "rust-seeding",
         "snapshots the owned build published from its empty start",
@@ -237,7 +417,11 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     drop(plan);
     let edited = self::plan(context, toolchain, &root).await?;
     let seeded = owned
-        .build(edited.clone(), &Arc::new(Trace::start()))
+        .build(
+            edited.clone(),
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
         .await
         .map_err(engine_error)?;
     // every unit the edit made run its own process and that keeps a session, a codegen unit, a
@@ -311,7 +495,11 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     std::fs::write(&notes, "unread\n").map_err(io(&notes))?;
     let unread = self::plan(context, toolchain, &root).await?;
     let again = owned
-        .build(unread.clone(), &Arc::new(Trace::start()))
+        .build(
+            unread.clone(),
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
         .await
         .map_err(engine_error)?;
     report.push(
@@ -333,7 +521,11 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     .map_err(io(&lib))?;
     let declared = self::plan(context, toolchain, &root).await?;
     let rerun = owned
-        .build(declared.clone(), &Arc::new(Trace::start()))
+        .build(
+            declared.clone(),
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
         .await
         .map_err(engine_error)?;
     report.push(
@@ -352,7 +544,114 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
             "more than none".to_owned()
         },
     );
+    lints(context, toolchain, &store, &work, report).await
+}
+
+/// a workspace whose `[workspace.lints]` denies a lint its member breaks, which Cargo refuses: the
+/// owned build refuses it too, naming the lint, and once the lint only warns, the build succeeds
+/// and what the compiler warned is in what the build hands back to show.
+async fn lints<T: StoreTransport + Send + Sync + 'static>(
+    context: &Context<'_>,
+    toolchain: &Toolchain,
+    store: &Arc<T>,
+    work: &Path,
+    report: &mut Report,
+) -> Result<(), HarnessError> {
+    let root = work.join("lints");
+    let member = root.join("a");
+    tokio::fs::create_dir_all(member.join("src"))
+        .await
+        .map_err(io(&member))?;
+    let manifest = |level: &str| {
+        format!(
+            "[workspace]\nresolver = \"3\"\nmembers = [\"a\"]\n\n\
+             [workspace.lints.rust]\ndead_code = \"{level}\"\n"
+        )
+    };
+    let files = [
+        (
+            member.join("Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [lints]\nworkspace = true\n"
+                .to_owned(),
+        ),
+        // salted, so every run compiles it afresh.
+        (
+            member.join("src/lib.rs"),
+            format!(
+                "pub const SALT: &str = \"{}\";\n\nfn never_called() {{}}\n",
+                context.salt.as_str()
+            ),
+        ),
+        (root.join("Cargo.toml"), manifest("deny")),
+    ];
+    for (path, text) in files {
+        tokio::fs::write(&path, text).await.map_err(io(&path))?;
+    }
+    let status = tokio::process::Command::new(&toolchain.cargo)
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(&root)
+        .status()
+        .await
+        .map_err(io(&toolchain.cargo))?;
+    if !status.success() {
+        return Err(HarnessError::Usage(format!(
+            "cargo generate-lockfile in {} ended with {status}",
+            root.display()
+        )));
+    }
+    let owned = rust_engine(store, &work.join("lints-owned"), Choice::Edit, None).await?;
+    let denied = owned
+        .build(
+            plan(context, toolchain, &root).await?,
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
+        .await;
+    report.push(
+        "rust-lints",
+        "a build of a crate that breaks a lint its workspace denies",
+        "refused, naming dead_code",
+        match denied {
+            Ok(_) => "built".to_owned(),
+            Err(error) if names_the_lint(&error.to_string()) => {
+                "refused, naming dead_code".to_owned()
+            }
+            Err(error) => format!("refused without naming the lint: {error}"),
+        },
+    );
+    let path = root.join("Cargo.toml");
+    tokio::fs::write(&path, manifest("warn"))
+        .await
+        .map_err(io(&path))?;
+    let warned = owned
+        .build(
+            plan(context, toolchain, &root).await?,
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
+        .await
+        .map_err(engine_error)?;
+    report.push(
+        "rust-lints",
+        "what the build hands back to show once the lint only warns",
+        "the compiler's warning naming dead_code",
+        if warned
+            .printed
+            .iter()
+            .any(|(_, printed)| names_the_lint(printed))
+        {
+            "the compiler's warning naming dead_code".to_owned()
+        } else {
+            "no warning naming dead_code".to_owned()
+        },
+    );
     Ok(())
+}
+
+/// whether rustc's words name `dead_code`, which it spells as the flag that set it.
+fn names_the_lint(text: &str) -> bool {
+    text.contains("dead_code") || text.contains("dead-code")
 }
 
 /// the units `built` ran whose names `wanted` takes, by name, or `none`.
@@ -403,7 +702,7 @@ fn reads_its_package_at_run_time() {
 "#;
 
 /// the name of the workspace's first crate, in name order.
-fn first_crate(root: &Path) -> Result<String, HarnessError> {
+pub(crate) fn first_crate(root: &Path) -> Result<String, HarnessError> {
     let crates = root.join("crates");
     let mut names: Vec<String> = std::fs::read_dir(&crates)
         .map_err(io(&crates))?
@@ -418,7 +717,7 @@ fn first_crate(root: &Path) -> Result<String, HarnessError> {
 }
 
 /// each generated crate's `src/lib.rs`.
-fn plan_sources(root: &Path) -> Result<Vec<std::path::PathBuf>, HarnessError> {
+pub(crate) fn plan_sources(root: &Path) -> Result<Vec<std::path::PathBuf>, HarnessError> {
     let crates = root.join("crates");
     let mut found = Vec::new();
     for entry in std::fs::read_dir(&crates).map_err(io(&crates))? {

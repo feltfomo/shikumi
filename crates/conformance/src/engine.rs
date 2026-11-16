@@ -1,5 +1,6 @@
 //! the engine against a live daemon: both executors run the same actions and have to give the
-//! same bytes, a derivation's builder sees the cores the engine told it, confirmation turns an
+//! same bytes, an input named in an action is read at its named path under both, a derivation's
+//! builder sees the cores the engine told it, confirmation turns an
 //! asserted output built only in its own family and only for the same bytes, a process the kernel
 //! won't let sandbox falls back to derivations that give the same bytes, and Ctrl-C leaves no
 //! process and no temporary root behind.
@@ -16,7 +17,7 @@ use std::time::Duration;
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use shikumi_action::{Action, Family, OUTPUT, Piece, Program, Template, Work, output};
+use shikumi_action::{Action, Family, OUTPUT, Piece, Program, Template, Work, Writes, output};
 use shikumi_bench::fixture::rust_workspace::{Percent, RustWorkspace, RustWorkspaceParams};
 use shikumi_derivation::{NarNode, References, StoreDir, StoreName, StorePath};
 use shikumi_engine::{Built, Choice, Config, Confirmation, Engine, Executor, Plan, Unit};
@@ -39,7 +40,8 @@ pub(crate) struct Tools {
 /// one unit of a plan the cases build.
 #[derive(Debug, Clone)]
 enum Kind {
-    /// busybox `sh -c` with this script, where `{input}` is the first input's output.
+    /// busybox `sh -c` with this script, where `{input}` is the first input's output and
+    /// `{named}` the path the action names it at, which makes it a named input.
     Shell(String),
     /// rustc compiling the crate whose source is this store path, at opt-level 0.
     Rustc { krate: String, source: StorePath },
@@ -76,25 +78,57 @@ impl Cases {
         let name = StoreName::new(self.units[unit].name.clone())?;
         let action = match &self.kinds[unit] {
             Kind::Shell(script) => {
-                let mut script = script.replace("{bb}", &busybox(&dir, &self.tools));
+                // the owned sandbox makes a program's output as a directory, so a shell unit
+                // writes its file as `out` inside, and its dependents read it there, under
+                // either executor alike.
+                let mut script = script.clone();
+                let mut named = None;
                 if let Some(input) = inputs.first() {
-                    script = script.replace("{input}", &dir.display(input));
+                    let shell_input = self.units[unit]
+                        .inputs
+                        .first()
+                        .is_some_and(|&first| matches!(self.kinds[first], Kind::Shell(_)));
+                    let within = if shell_input { "/out" } else { "" };
+                    if script.contains("{named}") {
+                        let at = shikumi_action::named_path(&dir, NAMED);
+                        // the link a derivation makes names the input's directory; what's read is
+                        // the file in it.
+                        script = script
+                            .replace("{bb} cat {named}", &format!("{{bb}} cat {at}{within}"))
+                            .replace("{named}", &at);
+                        named = Some(input.clone());
+                    }
+                    let shown = dir.display(input);
+                    script = script
+                        .replace("{bb} cat {input}", &format!("{{bb}} cat {shown}{within}"))
+                        .replace("{input}", &shown);
                 }
-                Action::new(
+                let bb = busybox(&dir, &self.tools);
+                let script = format!(
+                    "{bb} mkdir -p $out; out=$out/out; {}",
+                    script.replace("{bb}", &bb)
+                );
+                let action = Action::new(
                     name,
                     family,
                     Work::Compile,
+                    Writes::Directory,
                     &self.system,
                     program(&self.tools.busybox, "bin/busybox"),
                 )
                 .arg("sh")
                 .arg("-c")
-                .arg(Template::text(script))
+                .arg(Template::text(script));
+                match named {
+                    Some(input) => action.named(NAMED, input).map_err(engine_error)?,
+                    None => action,
+                }
             }
             Kind::Rustc { krate, source } => Action::new(
                 name,
                 family,
                 Work::Compile,
+                Writes::Directory,
                 &self.system,
                 program(&self.tools.rustc, "bin/rustc"),
             )
@@ -234,7 +268,14 @@ fn identity(salt: &Salt, system: &str, tools: &Tools, krate: (String, StorePath)
         ],
         kinds: vec![
             Kind::Shell("{bb} touch $out".to_owned()),
-            Kind::Shell("{bb} cat {input} > $out; echo chain >> $out".to_owned()),
+            // the input at its named path: bound there by the owned sandbox, and linked there by
+            // the program under a derivation, in the store directory a daemon's sandbox makes
+            // writable to its builder's group, as the Rust builder links a library.
+            Kind::Shell(
+                "[ -e {named} ] || {bb} ln -s {input} {named}; {bb} cat {named} > $out; \
+                 echo chain >> $out"
+                    .to_owned(),
+            ),
             Kind::Shell(ENVIRONMENT.to_owned()),
             Kind::Rustc { krate, source },
         ],
@@ -243,6 +284,34 @@ fn identity(salt: &Salt, system: &str, tools: &Tools, krate: (String, StorePath)
         tools: tools.clone(),
     }
 }
+
+/// a unit and one reading it, named for `salt` and `tag`, so no earlier build in the store made
+/// either: everything a build of them adds, the store lacked.
+pub(crate) fn fresh(salt: &Salt, system: &str, tools: &Tools, tag: &str) -> impl Plan + use<> {
+    let named = |name: &str| format!("{name}-{tag}-{}", salt.as_str());
+    Cases {
+        units: vec![
+            Unit {
+                name: named("first"),
+                inputs: vec![],
+            },
+            Unit {
+                name: named("second"),
+                inputs: vec![0],
+            },
+        ],
+        kinds: vec![
+            Kind::Shell("echo first > $out".to_owned()),
+            Kind::Shell("{bb} cat {input} > $out; echo second >> $out".to_owned()),
+        ],
+        family: opt0(),
+        system: system.to_owned(),
+        tools: tools.clone(),
+    }
+}
+
+/// the name the chain case reads its input by.
+const NAMED: &str = "first";
 
 /// the family every case builds in, unless it's checking another.
 pub(crate) fn opt0() -> Family {
@@ -266,7 +335,6 @@ pub(crate) async fn engine<T: StoreTransport + Send + Sync + 'static>(
             queued: shikumi_engine::QUEUED,
             // the VM's own Nix configuration, read as `shikumi build` reads it, so every
             // implementation's command and its output are exercised here.
-            options: shikumi_transport::ClientOptions::read().await?,
             sessions: None,
         },
     )
@@ -305,7 +373,11 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     let plan = Arc::new(identity(salt, system, tools, krate));
     let (derivations, _) = engine(&store, &work.join("derivations"), Choice::Derivations).await?;
     let built = derivations
-        .build(plan.clone(), &Arc::new(Trace::start()))
+        .build(
+            plan.clone(),
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
         .await
         .map_err(engine_error)?;
     for (unit, produced) in plan.units.iter().zip(&built.units) {
@@ -332,7 +404,11 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         return Ok(());
     }
     let sandboxed = owned
-        .build(plan.clone(), &Arc::new(Trace::start()))
+        .build(
+            plan.clone(),
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
         .await
         .map_err(engine_error)?;
     for ((unit, from_owned), from_derivation) in
@@ -344,7 +420,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
                 ("owned sandbox", &from_owned.output),
                 ("derivation", &from_derivation.output),
             ] {
-                let shown = std::fs::read(dir.display(output))
+                let shown = std::fs::read(format!("{}/out", dir.display(output)))
                     .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     .unwrap_or_else(|error| format!("unreadable: {error}"));
                 eprintln!(
@@ -402,7 +478,11 @@ async fn build_cores<T: StoreTransport + Send + Sync + 'static>(
     };
     let (engine, _) = engine(store, &work.join("cores"), Choice::Derivations).await?;
     let built = engine
-        .build(Arc::new(cases("cores-told")), &Arc::new(Trace::start()))
+        .build(
+            Arc::new(cases("cores-told")),
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
         .await
         .map_err(engine_error)?;
     let (check, expected) = if store.local() {
@@ -448,7 +528,8 @@ async fn cores_seen<T: StoreTransport>(
         .await
         .map_err(engine_error)?;
     shikumi_derivation::restore(&mut std::io::Cursor::new(nar), at).map_err(engine_error)?;
-    let read = std::fs::read_to_string(at).map_err(engine_error)?;
+    // a shell unit writes its file as `out` in its output, a directory.
+    let read = std::fs::read_to_string(at.join("out")).map_err(engine_error)?;
     Ok(read.trim().to_owned())
 }
 
@@ -478,6 +559,7 @@ async fn confirmation<T: StoreTransport + Send + Sync + 'static>(
             &sandboxed.units[0].output,
             &plan.action_in(0, &[], "opt0-other")?,
             &trace,
+            shikumi_trace::Chain::start(),
         )
         .await
         .map_err(engine_error)?;
@@ -494,7 +576,12 @@ async fn confirmation<T: StoreTransport + Send + Sync + 'static>(
     );
     let empty = plan.action_in(0, &[], "opt0")?;
     let (answer, _hold) = owned
-        .confirm(&sandboxed.units[0].output, &empty, &trace)
+        .confirm(
+            &sandboxed.units[0].output,
+            &empty,
+            &trace,
+            shikumi_trace::Chain::start(),
+        )
         .await
         .map_err(engine_error)?;
     report.push(
@@ -518,7 +605,7 @@ async fn confirmation<T: StoreTransport + Send + Sync + 'static>(
     };
     let random = Arc::new(random);
     let asserted = owned
-        .build(random.clone(), &trace)
+        .build(random.clone(), &trace, shikumi_trace::Chain::start())
         .await
         .map_err(engine_error)?;
     let (answer, _hold) = owned
@@ -526,6 +613,7 @@ async fn confirmation<T: StoreTransport + Send + Sync + 'static>(
             &asserted.units[0].output,
             &random.action_in(0, &[], "opt0")?,
             &trace,
+            shikumi_trace::Chain::start(),
         )
         .await
         .map_err(engine_error)?;
@@ -743,7 +831,11 @@ pub(crate) async fn child<T: StoreTransport + Send + Sync + 'static>(
             let krate = fixture_crate(store.as_ref(), dir, salt).await?;
             let plan = Arc::new(identity(salt, system, tools, krate));
             let built = engine
-                .build(plan.clone(), &Arc::new(Trace::start()))
+                .build(
+                    plan.clone(),
+                    &Arc::new(Trace::start()),
+                    shikumi_trace::Chain::start(),
+                )
                 .await
                 .map_err(engine_error)?;
             for (unit, produced) in plan.units.iter().zip(&built.units) {
@@ -778,6 +870,7 @@ pub(crate) async fn child<T: StoreTransport + Send + Sync + 'static>(
                 vec![Kind::Shell("echo quick > $out".to_owned())],
             )),
             &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
         )
         .await
         .map_err(engine_error)?;
@@ -799,7 +892,13 @@ pub(crate) async fn child<T: StoreTransport + Send + Sync + 'static>(
             Kind::Shell(format!("{{bb}} sleep 1000; : {marker}")),
         ],
     ));
-    match shikumi_engine::interruptible(engine.build(plan, &Arc::new(Trace::start()))).await {
+    // the build roots nothing, so it has nothing to save: one Ctrl-C ends it.
+    let trace = Arc::new(Trace::start());
+    match shikumi_engine::interruptible(|_| {
+        engine.build(plan, &trace, shikumi_trace::Chain::start())
+    })
+    .await
+    {
         Err(shikumi_engine::Interrupted) => Said::Interrupted.say(),
         Ok(result) => Said::Finished {
             detail: format!("{:?}", result.map(|built| built.units)),

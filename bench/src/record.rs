@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use shikumi_contract::{ContractError, Identifier, Sha256, Text, Trust, contract_version};
 pub use shikumi_rust::Selection;
 
+use crate::fixture::checkout::Checkouts;
 use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 use crate::steps::{Bucket, Step};
@@ -118,6 +119,19 @@ struct RawRecord {
     /// how many valid paths the store held when the build started; null when it wasn't read.
     #[serde(deserialize_with = "Option::deserialize")]
     store_valid_paths: Option<u64>,
+    /// the shikumi package, toolchain and builder the measured checkout builds, and its tree's
+    /// diff, which the bench refused any other binary or toolchain against. the package builds
+    /// with the flake's release profile. absent from a record of a run that measured no
+    /// checkout's shikumi, and from every record written before it was recorded, which is why
+    /// it's additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    built: Option<crate::identity::Built>,
+    /// where a diagnostic run placed Shikumi's own directories, by the directory each was given;
+    /// absent for the layout Shikumi makes, which every campaign measures, and from every record
+    /// written before it was recorded, which is why it's additive. the verdict shows a row of a
+    /// placed run only as a diagnostic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<crate::placement::Placement>,
 }
 
 impl TryFrom<RawRecord> for Record {
@@ -295,12 +309,28 @@ pub struct Candidate {
     pub mechanism: Mechanism,
 }
 
+impl Candidate {
+    /// Cargo, as every Cargo row names it, at the version its `cargo --version` reports.
+    pub fn cargo(version: Text) -> Self {
+        Self {
+            name: Identifier::new("cargo").expect("a literal identifier"),
+            version,
+            mechanism: Mechanism::Cargo,
+        }
+    }
+}
+
 /// which code took a measurement, and which run of its campaign it is: what every record of a run
 /// shares, which its writer is given once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunIdentity {
     pub commit: Commit,
     pub repetition: u32,
+    /// what the measured checkout builds, for a run of the shikumi it builds; none for a run
+    /// that measures no shikumi of a checkout's.
+    pub built: Option<crate::identity::Built>,
+    /// where a diagnostic run placed Shikumi's own directories; none for the layout Shikumi makes.
+    pub placement: Option<crate::placement::Placement>,
 }
 
 /// a Git commit's full hash, 40 lowercase hex digits: the code a record measured with, so records
@@ -375,36 +405,45 @@ pub enum Mechanism {
 }
 
 /// the steps every Rust build under either executor pays, a no-op's included: its action index
-/// read, connecting, asking Cargo and rustc what to build, the workspace's sources scanned, the
-/// build's hold, each unit's derivation, and the root generation. every unit is found in the
-/// index under the hold, so nothing else runs or is queried.
-const BACKEND_NO_OP: [Step; 7] = [
+/// read, its plan, from the plan cache or from Cargo and rustc, the workspace's sources scanned
+/// and each unit's derivation. a build that finds every unit by its reads, after no edit or an
+/// edit to a file no unit read, needs no source sent, no hold and no new root, so it may stop
+/// there; one whose guards don't all hold also connects, holds or roots, and those buckets are
+/// then extra rather than missing.
+const BACKEND_NO_OP: [Step; 4] = [
     Step::State,
-    Step::Connect,
     Step::Planning,
     Step::SourceScan,
-    Step::Hold,
     Step::DrvSynthesis,
-    Step::Rooting,
 ];
 
-/// after an edit to a file no unit read: the changed source is added, and every unit is found by
-/// what it read.
-const BACKEND_UNREAD: [Step; 8] = and(BACKEND_NO_OP, [Step::SourceAdd]);
+/// after an edit to a file a unit read: the build connects, holds what it reads and roots what
+/// it made.
+const BACKEND_EDITED: [Step; 7] = and(BACKEND_NO_OP, [Step::Connect, Step::Hold, Step::Rooting]);
 
+/// a derivation reads its sources from the store, so a build of derivations adds the changed
+/// source before its units run.
 const BACKEND_DERIVATIONS: [Step; 11] = and(
-    BACKEND_UNREAD,
-    [Step::DrvWrite, Step::Build, Step::Readdress],
+    BACKEND_EDITED,
+    [
+        Step::SourceAdd,
+        Step::DrvWrite,
+        Step::Build,
+        Step::Readdress,
+    ],
 );
 
 /// the owned sandbox also queries its inputs' closures, which a derivation leaves to the daemon.
-const BACKEND_OWNED: [Step; 13] = and(
-    BACKEND_UNREAD,
+/// it shows a unit a changed source from its tree and adds it only once an output names it, so
+/// a source add isn't required. a unit's run is a compile or, for a binary, a link, so neither
+/// is required on its own: the record's count of compiles and links together holds that every
+/// crate built ran.
+const BACKEND_OWNED: [Step; 11] = and(
+    BACKEND_EDITED,
     [
         Step::ValidityQuery,
         Step::ProcessStart,
         Step::SandboxSetup,
-        Step::Compile,
         Step::OutputAdd,
     ],
 );
@@ -461,29 +500,35 @@ impl Mechanism {
             Rooting,
         ];
         match (self, scenario.kind()) {
-            (Self::Cargo, K::RustBuild(_) | K::RustNoOp) => Some(&[Compile]),
+            (Self::Cargo, K::RustBuild(_) | K::RustNoOp | K::BackToBack(_)) => Some(&[Compile]),
             (Self::Cargo, K::DoNothing(_) | K::Substitution | K::Collection | K::Registration) => {
                 None
             }
-            (Self::DerivationPerUnit | Self::OwnedSandbox, K::RustNoOp) => Some(&BACKEND_NO_OP),
             (
                 Self::DerivationPerUnit | Self::OwnedSandbox,
-                K::RustBuild(Some(Edit::IdenticalOutput)),
-            ) => Some(&BACKEND_UNREAD),
-            (Self::DerivationPerUnit, K::RustBuild(_)) => Some(&BACKEND_DERIVATIONS),
+                K::RustNoOp | K::RustBuild(Some(Edit::IdenticalOutput)),
+            ) => Some(&BACKEND_NO_OP),
+            (Self::DerivationPerUnit, K::RustBuild(_) | K::BackToBack(_)) => {
+                Some(&BACKEND_DERIVATIONS)
+            }
             (Self::DerivationPerUnit, K::DoNothing(_)) => Some(DAEMON_DO_NOTHING),
             (Self::DerivationPerUnit, K::Substitution) => {
                 Some(&[ValidityQuery, Step::Substitution])
             }
             (Self::DerivationPerUnit, K::Collection | K::Registration) => None,
-            (Self::OwnedSandbox, K::RustBuild(_)) => Some(&BACKEND_OWNED),
+            (Self::OwnedSandbox, K::RustBuild(_) | K::BackToBack(_)) => Some(&BACKEND_OWNED),
             (Self::OwnedSandbox, K::DoNothing(_)) => Some(OWNED_DO_NOTHING),
             (Self::OwnedSandbox, K::Substitution | K::Collection | K::Registration) => None,
             (Self::Store, K::Collection) => Some(&[GarbageCollection]),
             (Self::Store, K::Registration) => Some(&[SourceAdd]),
-            (Self::Store, K::RustBuild(_) | K::RustNoOp | K::DoNothing(_) | K::Substitution) => {
-                None
-            }
+            (
+                Self::Store,
+                K::RustBuild(_)
+                | K::RustNoOp
+                | K::BackToBack(_)
+                | K::DoNothing(_)
+                | K::Substitution,
+            ) => None,
         }
     }
 }
@@ -560,6 +605,42 @@ pub enum Fixture {
         /// the digest of the unit graph's canonical JSON.
         digest: Sha256,
     },
+    /// a commit of a real repository, which can't be regenerated: the record carries what a
+    /// generated workspace's model would give, and `validate` checks its digests against the
+    /// repository. docs/reference/capabilities.md says how a round salts it.
+    Checkout {
+        /// a name for the repository, given by whoever measured it, since its own needn't be
+        /// public.
+        label: Identifier,
+        commit: Commit,
+        /// the workspace's manifest, from the repository's root.
+        manifest: Text,
+        /// what the round's crate roots end with, so its sources and outputs are new to the store.
+        salt: u64,
+        /// the digest of the commit's tree with the salt applied, before any scenario edit.
+        digest: Sha256,
+        /// the packages the record's selection compiles, the registry's included.
+        units: NonZeroU32,
+        /// the longest chain of normal and build dependencies among them, in edges.
+        depth: u32,
+        /// the edits measured on it, in the order the scenarios name them, each at most once; a
+        /// bar names every edit.
+        edits: Vec<CheckoutEdit>,
+    },
+}
+
+/// one edit of a checkout fixture, which a record can't regenerate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckoutEdit {
+    pub edit: Edit,
+    /// the file the edit rewrites, from the repository's root.
+    pub path: Text,
+    /// the digest of the file's contents after the edit, and after the edits ahead of it, before
+    /// any salt.
+    pub contents: Sha256,
+    /// the packages a build after the edit compiles.
+    pub rebuilt: u32,
 }
 
 /// the size of a fixture's unit graph.
@@ -576,26 +657,53 @@ pub struct GraphFacts {
 #[derive(Debug)]
 pub struct FixtureModel {
     pub graph: GraphFacts,
-    workspace: Option<RustWorkspace>,
+    edits: EditModel,
     /// the digest of the fixture's rendered bytes, rendered only when a record's is checked.
     digest: OnceLock<Sha256>,
     key: FixtureKey,
 }
 
+/// what the model knows of each edit.
+#[derive(Debug)]
+enum EditModel {
+    /// a generated workspace, which knows what each of its edits rebuilds.
+    Workspace(RustWorkspace),
+    /// a checkout's count for each edit it names.
+    Counted(Vec<(Edit, u32)>),
+    /// a fixture no edit applies to.
+    None,
+}
+
 impl FixtureModel {
-    /// the digest the fixture's seed and parameters regenerate.
-    fn regenerated_digest(&self) -> Sha256 {
-        *self
-            .digest
-            .get_or_init(|| match (&self.workspace, &self.key) {
-                (Some(workspace), _) => workspace.render().digest(),
-                (None, FixtureKey::Overhead(shape, units, action)) => {
-                    UnitGraph::generate(*shape, *units, *action).digest()
-                }
-                (None, FixtureKey::RustWorkspace(..)) => {
-                    unreachable!("a workspace's model holds its workspace")
-                }
-            })
+    /// how many units a build after `edit` compiles, by the fixture.
+    fn rebuilt_by(&self, edit: Edit) -> Option<u32> {
+        match &self.edits {
+            EditModel::Workspace(workspace) => Some(workspace.units_rebuilt_by(edit)),
+            EditModel::Counted(counts) => counts
+                .iter()
+                .find(|(of, _)| *of == edit)
+                .map(|(_, count)| *count),
+            EditModel::None => None,
+        }
+    }
+
+    /// the digest the fixture's seed and parameters regenerate. a checkout's only its repository
+    /// regenerates.
+    fn regenerated_digest(&self) -> Result<Sha256, ContractError> {
+        let digest = match (&self.edits, &self.key) {
+            (EditModel::Workspace(workspace), _) => {
+                self.digest.get_or_init(|| workspace.render().digest())
+            }
+            (_, FixtureKey::Overhead(shape, units, action)) => self
+                .digest
+                .get_or_init(|| UnitGraph::generate(*shape, *units, *action).digest()),
+            (EditModel::Counted(_) | EditModel::None, _) => {
+                return Err(ContractError::new(
+                    "a checkout's digest is regenerated from its repository, not its model",
+                ));
+            }
+        };
+        Ok(*digest)
     }
 }
 
@@ -608,6 +716,8 @@ static MODELS: LazyLock<Mutex<HashMap<FixtureKey, Arc<FixtureModel>>>> =
 enum FixtureKey {
     RustWorkspace(u64, RustWorkspaceParams),
     Overhead(Shape, NonZeroU32, overhead::Action),
+    /// a checkout's model is read from the record and generates nothing, so it isn't kept.
+    Checkout,
 }
 
 impl Fixture {
@@ -615,47 +725,47 @@ impl Fixture {
     /// crate, so its model is generated, without rendering a file; generating it also checks the
     /// parameters' rules.
     pub fn model(&self) -> Result<Arc<FixtureModel>, ContractError> {
-        let key = self.key();
-        if let Some(model) = MODELS
-            .lock()
-            .expect("no panic holds the fixture models")
-            .get(&key)
-        {
-            return Ok(model.clone());
-        }
-        // generated outside the lock, so a slow workspace doesn't hold up another fixture's
-        // record; two threads generating the same one at once keep the first.
-        let model = Arc::new(match self {
+        match self {
+            Self::Checkout {
+                units,
+                depth,
+                edits,
+                ..
+            } => Ok(Arc::new(FixtureModel {
+                graph: GraphFacts {
+                    units: units.get(),
+                    depth: *depth,
+                },
+                edits: EditModel::Counted(checkout_counts(*units, edits)?),
+                digest: OnceLock::new(),
+                key: FixtureKey::Checkout,
+            })),
             Self::RustWorkspace {
                 seed, parameters, ..
-            } => {
+            } => cached(self.key(), |key| {
                 let workspace = RustWorkspace::generate(*seed, parameters.clone())?;
-                FixtureModel {
+                Ok(FixtureModel {
                     graph: GraphFacts {
                         units: parameters.unit_count(),
                         depth: workspace.graph_depth(),
                     },
-                    workspace: Some(workspace),
+                    edits: EditModel::Workspace(workspace),
                     digest: OnceLock::new(),
-                    key: key.clone(),
-                }
-            }
-            Self::Overhead { shape, units, .. } => FixtureModel {
-                graph: GraphFacts {
-                    units: units.get(),
-                    depth: shape.depth(*units),
-                },
-                workspace: None,
-                digest: OnceLock::new(),
-                key: key.clone(),
-            },
-        });
-        Ok(MODELS
-            .lock()
-            .expect("no panic holds the fixture models")
-            .entry(key)
-            .or_insert(model)
-            .clone())
+                    key,
+                })
+            }),
+            Self::Overhead { shape, units, .. } => cached(self.key(), |key| {
+                Ok(FixtureModel {
+                    graph: GraphFacts {
+                        units: units.get(),
+                        depth: shape.depth(*units),
+                    },
+                    edits: EditModel::None,
+                    digest: OnceLock::new(),
+                    key,
+                })
+            }),
+        }
     }
 
     /// the unit count and depth, from the fixture's model.
@@ -674,17 +784,91 @@ impl Fixture {
                 action,
                 ..
             } => FixtureKey::Overhead(*shape, *units, *action),
+            Self::Checkout { .. } => FixtureKey::Checkout,
         }
     }
 
     pub fn digest(&self) -> Sha256 {
         match self {
-            Self::RustWorkspace { digest, .. } | Self::Overhead { digest, .. } => *digest,
+            Self::RustWorkspace { digest, .. }
+            | Self::Overhead { digest, .. }
+            | Self::Checkout { digest, .. } => *digest,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// a generated fixture's model, made by `make` once per key and shared after. it's made outside
+/// the lock, so a slow workspace doesn't hold up another fixture's record; two threads making the
+/// same one at once keep the first.
+fn cached(
+    key: FixtureKey,
+    make: impl FnOnce(FixtureKey) -> Result<FixtureModel, ContractError>,
+) -> Result<Arc<FixtureModel>, ContractError> {
+    if let Some(model) = MODELS
+        .lock()
+        .expect("no panic holds the fixture models")
+        .get(&key)
+    {
+        return Ok(model.clone());
+    }
+    let model = Arc::new(make(key.clone())?);
+    Ok(MODELS
+        .lock()
+        .expect("no panic holds the fixture models")
+        .entry(key)
+        .or_insert(model)
+        .clone())
+}
+
+/// a checkout's count for each edit it names, the identical-output edit rebuilding nothing and the
+/// others at least the package they edit. the edits come in [`Edit::ALL`]'s order, each at most
+/// once: a bar names every one, and a record of a bar that measured fewer stays readable, since
+/// its rows are compared on the edits both sides have.
+fn checkout_counts(
+    units: NonZeroU32,
+    edits: &[CheckoutEdit],
+) -> Result<Vec<(Edit, u32)>, ContractError> {
+    let names = || {
+        Edit::ALL
+            .iter()
+            .map(|edit| edit.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let place = |edit: Edit| Edit::ALL.iter().position(|of| *of == edit);
+    if edits
+        .windows(2)
+        .any(|pair| place(pair[0].edit) >= place(pair[1].edit))
+    {
+        let given: Vec<&str> = edits.iter().map(|e| e.edit.as_str()).collect();
+        return Err(ContractError::new(format!(
+            "a checkout fixture names each edit at most once, in the order {}; this one names {}",
+            names(),
+            given.join(", ")
+        )));
+    }
+    let mut counts = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let fits = match edit.edit {
+            Edit::IdenticalOutput => edit.rebuilt == 0,
+            Edit::OneFunction | Edit::PublicSignature | Edit::PublicItem => {
+                (1..=units.get()).contains(&edit.rebuilt)
+            }
+        };
+        if !fits {
+            return Err(ContractError::new(format!(
+                "the {} edit rebuilds {} of {units} packages, which it can't",
+                edit.edit, edit.rebuilt
+            )));
+        }
+        counts.push((edit.edit, edit.rebuilt));
+    }
+    Ok(counts)
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum Scenario {
     /// a build from an empty target directory, or of units none of which are in the store.
@@ -695,10 +879,19 @@ pub enum Scenario {
     OneFunctionEdit,
     /// a build after a public signature changed in a crate many others depend on.
     PublicSignatureEdit,
-    /// a build after an edit to a file in the hub's crate directory that rustc never reads, so
-    /// nothing has to compile again: whatever an executor rebuilds of the hub gives byte-identical
-    /// output, and everything downstream has to be skipped.
+    /// a build after a public function was added to a crate many others depend on, which
+    /// changes its interface and nothing it already instantiates.
+    PublicItemEdit,
+    /// a build after an edit to a file in a crate's directory that rustc never reads, the hub's
+    /// in a generated workspace, so nothing has to compile again: whatever an executor rebuilds
+    /// of that crate gives byte-identical output, and everything downstream has to be skipped.
     IdenticalOutputEdit,
+    /// after the edits above, a build after a private function is added to the leaf's edited
+    /// file, straight after a build after another was, with no pause between: whatever the
+    /// second waits for of the first's late adds is in its wall.
+    BackToBackLeafEdit,
+    /// the same for a public function added to the hub's edited file, twice, back to back.
+    BackToBackHubEdit,
     /// a wide graph of do-nothing units, every one built: the fixed cost an executor adds per unit.
     UnitOverhead,
     /// a chain of do-nothing units, every one built in turn: the latency an executor adds per
@@ -729,6 +922,9 @@ enum Kind {
     RustBuild(Option<Edit>),
     /// a build of the Rust fixture with nothing changed.
     RustNoOp,
+    /// a build of the Rust fixture after an item is added where `edit` edits, straight after a
+    /// build after another was.
+    BackToBack(Edit),
     /// every unit of a do-nothing graph of this shape, built.
     DoNothing(Shape),
     Substitution,
@@ -745,6 +941,14 @@ const DO_NOTHING: [(Shape, Scenario); 3] = [
 ];
 
 impl Scenario {
+    /// the scenario's name, as a record writes it, which is also how the bar names its files.
+    pub fn name(self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .expect("a scenario serializes as its name")
+    }
+
     /// the scenario a build of every unit of a do-nothing graph of `shape` measures.
     pub fn do_nothing(shape: Shape) -> Self {
         DO_NOTHING
@@ -760,7 +964,10 @@ impl Scenario {
             Self::NoOp => Kind::RustNoOp,
             Self::OneFunctionEdit => Kind::RustBuild(Some(Edit::OneFunction)),
             Self::PublicSignatureEdit => Kind::RustBuild(Some(Edit::PublicSignature)),
+            Self::PublicItemEdit => Kind::RustBuild(Some(Edit::PublicItem)),
             Self::IdenticalOutputEdit => Kind::RustBuild(Some(Edit::IdenticalOutput)),
+            Self::BackToBackLeafEdit => Kind::BackToBack(Edit::OneFunction),
+            Self::BackToBackHubEdit => Kind::BackToBack(Edit::PublicItem),
             Self::UnitOverhead | Self::LatencyFloor | Self::ReachOverhead => Kind::DoNothing(
                 DO_NOTHING
                     .iter()
@@ -782,9 +989,21 @@ impl Scenario {
         }
     }
 
+    /// the edit whose file the scenario adds an item to twice, timing the second build straight
+    /// after the first, if it's one of those.
+    pub fn back_to_back(self) -> Option<Edit> {
+        match self.kind() {
+            Kind::BackToBack(edit) => Some(edit),
+            _ => None,
+        }
+    }
+
     /// whether the scenario runs rustc, and so has to say whether its units were incremental.
     pub(crate) fn compiles(self) -> bool {
-        matches!(self.kind(), Kind::RustBuild(_) | Kind::RustNoOp)
+        matches!(
+            self.kind(),
+            Kind::RustBuild(_) | Kind::RustNoOp | Kind::BackToBack(_)
+        )
     }
 
     /// whether every output an executor builds in this scenario is new, so the build has to send
@@ -792,7 +1011,7 @@ impl Scenario {
     fn new_outputs(self) -> Option<bool> {
         match self.kind() {
             Kind::RustBuild(Some(Edit::IdenticalOutput)) | Kind::RustNoOp => Some(false),
-            Kind::RustBuild(_) | Kind::DoNothing(_) => Some(true),
+            Kind::RustBuild(_) | Kind::BackToBack(_) | Kind::DoNothing(_) => Some(true),
             Kind::Substitution | Kind::Collection | Kind::Registration => None,
         }
     }
@@ -801,9 +1020,14 @@ impl Scenario {
     fn fits(self, fixture: &Fixture) -> Result<(), ContractError> {
         let fits = match (self.kind(), fixture) {
             (
-                Kind::RustBuild(_) | Kind::RustNoOp | Kind::Substitution,
+                Kind::RustBuild(_) | Kind::RustNoOp | Kind::BackToBack(_) | Kind::Substitution,
                 Fixture::RustWorkspace { .. },
             ) => true,
+            (Kind::RustBuild(None) | Kind::RustNoOp, Fixture::Checkout { .. }) => true,
+            (
+                Kind::RustBuild(Some(wanted)) | Kind::BackToBack(wanted),
+                Fixture::Checkout { edits, .. },
+            ) => edits.iter().any(|edit| edit.edit == wanted),
             (Kind::DoNothing(wanted), Fixture::Overhead { shape, .. }) => *shape == wanted,
             (Kind::Collection | Kind::Registration, Fixture::Overhead { shape, .. }) => {
                 *shape == Shape::Wide
@@ -823,8 +1047,57 @@ impl Scenario {
         match self.kind() {
             Kind::RustBuild(None) | Kind::DoNothing(_) => Some(model.graph.units),
             Kind::RustNoOp => Some(0),
-            Kind::RustBuild(Some(edit)) => Some(model.workspace.as_ref()?.units_rebuilt_by(edit)),
+            Kind::RustBuild(Some(edit)) | Kind::BackToBack(edit) => model.rebuilt_by(edit),
             Kind::Substitution | Kind::Collection | Kind::Registration => None,
+        }
+    }
+}
+
+/// a step of a build's trace that started later than its recorded reasons allow, by how much.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LateStep {
+    pub step: Step,
+    /// the unit the step was for; null for a step of the whole build.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub unit: Option<Text>,
+    pub what: shikumi_trace::Lateness,
+    /// how long after its reasons allowed it started, or asked, in nanoseconds.
+    pub by_ns: u64,
+}
+
+/// one kind of time on a build's critical path, as [`shikumi_trace::critical`] sums it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Stretch {
+    pub on: shikumi_trace::Critical,
+    /// the time spent on it along the path, in nanoseconds.
+    pub ns: u64,
+}
+
+impl Stretch {
+    /// the critical path of a build whose trace has `spans`, and `tools`, each unit's tool's run,
+    /// which started `before_ns` into the build's `wall_ns`.
+    pub fn path(
+        spans: &[shikumi_trace::Span],
+        tools: &std::collections::HashMap<&str, shikumi_trace::Interval>,
+        before_ns: u64,
+        wall_ns: u64,
+    ) -> Vec<Self> {
+        shikumi_trace::critical(spans, tools, before_ns, wall_ns)
+            .into_iter()
+            .map(|(on, ns)| Self { on, ns })
+            .collect()
+    }
+}
+
+impl LateStep {
+    pub fn of(late: &shikumi_trace::Late) -> Self {
+        Self {
+            step: late.step,
+            unit: late.unit.clone(),
+            what: late.what,
+            by_ns: late.at_ns - late.allowed_ns,
         }
     }
 }
@@ -851,6 +1124,25 @@ pub enum Outcome {
         /// without incremental state, and for Cargo, whose session is its own target directory.
         #[serde(deserialize_with = "Option::deserialize")]
         warm: Option<Warm>,
+        /// every step of the build's trace that started, or asked for a resource, later than its
+        /// recorded reasons allow: a wait the build didn't say why it took, which fails the
+        /// build's row whatever its wall time. null for a build that keeps no trace, as Cargo's,
+        /// and absent from a record taken before traces were checked, which a later campaign
+        /// still reads as its baseline.
+        #[serde(default)]
+        late: Option<Vec<LateStep>>,
+        /// the build's critical path, summed by what it was spent on, in the order of what it
+        /// was spent on: the compiler's and the linker's own time on it is the floor its wall
+        /// time is held to. null for a build that keeps no trace, as Cargo's, and absent as
+        /// `late` can be.
+        #[serde(default)]
+        critical_path: Option<Vec<Stretch>>,
+        /// how long the harness waited, once the build's command had returned and outside its
+        /// wall time, for the worktree's ingest owner to add what the build handed it, so no add
+        /// overlaps the next measurement; reported beside the wall time, never in it. null for a
+        /// build no owner follows, as Cargo's and a derivation's, and absent as `late` can be.
+        #[serde(default)]
+        owner_wait_ns: Option<u64>,
     },
     Substitution {
         /// paths the store held after the substitution, out of those it was asked for.
@@ -924,6 +1216,11 @@ impl Outcome {
                 output_bytes_sent,
                 identity,
                 warm,
+                // a late step fails its row, not the record: the build did what it claims, and its
+                // critical path is what its trace says.
+                late: _,
+                critical_path: _,
+                owner_wait_ns: _,
             } => {
                 let Some(expected) = scenario.expected_built(model) else {
                     return fail("its outcome is of another kind".to_owned());
@@ -1015,7 +1312,8 @@ impl Outcome {
                         );
                     }
                 }
-                // a mechanism that adds sources changed one in every Rust build, cold or edited.
+                // a build that has to add sources sends some: a cold one, or one after an edit to a
+                // file a unit read, never one whose every unit its reads found.
                 let adds_sources = mechanism
                     .required_steps(scenario)
                     .is_some_and(|steps| steps.contains(&Step::SourceAdd));
@@ -1179,7 +1477,13 @@ impl Record {
             machine,
             nix,
             candidate,
-            run: RunIdentity { commit, repetition },
+            run:
+                RunIdentity {
+                    commit,
+                    repetition,
+                    built,
+                    placement,
+                },
             transport,
             fixture,
             scenario,
@@ -1218,6 +1522,8 @@ impl Record {
             covered_ns,
             outcome,
             store_valid_paths,
+            built,
+            placement,
         };
         check(&raw, &model)?;
         Ok(Self { raw })
@@ -1225,6 +1531,32 @@ impl Record {
 
     pub fn fixture(&self) -> &Fixture {
         &self.raw.fixture
+    }
+
+    /// where the run placed Shikumi's own directories, if it placed any.
+    pub fn placement(&self) -> Option<&crate::placement::Placement> {
+        self.raw.placement.as_ref()
+    }
+
+    pub fn built(&self) -> Option<&crate::identity::Built> {
+        self.raw.built.as_ref()
+    }
+
+    pub fn candidate(&self) -> &Candidate {
+        &self.raw.candidate
+    }
+
+    /// which round of its run the record is.
+    pub fn iteration(&self) -> u32 {
+        self.raw.iteration
+    }
+
+    pub fn wall_time_ns(&self) -> u64 {
+        self.raw.wall_time_ns
+    }
+
+    pub fn cpu(&self) -> &Cpu {
+        &self.raw.cpu
     }
 
     pub fn scenario(&self) -> Scenario {
@@ -1284,11 +1616,30 @@ impl Record {
 
 impl Record {
     /// checks what a record can't check as it's read: that its fixture regenerates to the digest
-    /// it names. rendering a large workspace costs milliseconds, so each fixture's model renders
-    /// it once, for every record naming it.
-    pub fn check_fixture(&self) -> Result<(), ContractError> {
+    /// it names, from its seed and parameters or, for a checkout, from the repository `checkouts`
+    /// holds for its label. rendering a large workspace costs milliseconds, so each fixture's
+    /// model renders it once, for every record naming it.
+    pub fn check_fixture(&self, checkouts: &Checkouts) -> Result<(), ContractError> {
         let fixture = self.fixture();
-        let regenerated = fixture.model()?.regenerated_digest();
+        if let Fixture::Checkout {
+            label,
+            commit,
+            manifest,
+            salt,
+            digest,
+            edits,
+            ..
+        } = fixture
+        {
+            let edits: Vec<(Edit, &str, Sha256)> = edits
+                .iter()
+                .map(|e| (e.edit, e.path.as_str(), e.contents))
+                .collect();
+            return checkouts
+                .check(label, commit, manifest.as_str(), *salt, *digest, &edits)
+                .map_err(|e| ContractError::new(e.to_string()));
+        }
+        let regenerated = fixture.model()?.regenerated_digest()?;
         if regenerated == fixture.digest() {
             Ok(())
         } else {
@@ -1305,7 +1656,7 @@ pub fn record_schema() -> Schema {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::num::NonZeroU64;
 
     use serde_json::{Value, json};
@@ -1328,7 +1679,8 @@ mod tests {
         RustWorkspace::generate(7, serde_json::from_value(params()).unwrap()).unwrap()
     }
 
-    fn valid() -> Value {
+    /// a whole record, Cargo's, which any reader of records can start from.
+    pub(crate) fn valid() -> Value {
         let digest = workspace().render().digest().to_string();
         json!({
             "schema_version": { "major": 7, "minor": 0 },
@@ -1376,7 +1728,10 @@ mod tests {
                 "source_bytes_sent": 0,
                 "output_bytes_sent": 0,
                 "identity": { "kind": "unreferenced" },
-                "warm": null
+                "warm": null,
+                "late": null,
+                "critical_path": null,
+                "owner_wait_ns": null
             },
             "store_valid_paths": null
         })
@@ -1448,7 +1803,10 @@ mod tests {
             "source_bytes_sent": 0,
             "output_bytes_sent": 1_200,
             "identity": { "kind": "compared", "outputs": "1".repeat(64), "reference": "1".repeat(64) },
-            "warm": null
+            "warm": null,
+            "late": null,
+            "critical_path": null,
+            "owner_wait_ns": null
         });
         value
     }
@@ -1928,7 +2286,10 @@ mod tests {
             "source_bytes_sent": 100,
             "output_bytes_sent": 1_200,
             "identity": { "kind": "compared", "outputs": "1".repeat(64), "reference": "1".repeat(64) },
-            "warm": null
+            "warm": null,
+            "late": null,
+            "critical_path": null,
+            "owner_wait_ns": null
         });
         value
     }
@@ -1936,7 +2297,7 @@ mod tests {
     fn owned_row() -> Value {
         backend_row(
             "owned-sandbox",
-            &[&BACKEND_OWNED[..], &[Step::Link]].concat(),
+            &[&BACKEND_OWNED[..], &[Step::Compile, Step::Link]].concat(),
         )
     }
 
@@ -1960,19 +2321,45 @@ mod tests {
             "ran Compile and Link 3 times for 4 crates built",
         );
         let mut compiles_only = owned.clone();
-        compiles_only["buckets"] = Value::Array(BACKEND_OWNED.into_iter().map(bucket).collect());
+        compiles_only["buckets"] = Value::Array(
+            BACKEND_OWNED
+                .into_iter()
+                .chain([Step::Compile])
+                .map(bucket)
+                .collect(),
+        );
         parse(&compiles_only).unwrap();
+        let derivations = derivations_row();
+        parse(&derivations).unwrap();
         rejects_from(
-            owned.clone(),
+            derivations.clone(),
             |v| v["outcome"]["source_bytes_sent"] = json!(0),
             "no source bytes sent",
         );
-        let derivations = derivations_row();
-        parse(&derivations).unwrap();
         rejects_from(
             derivations,
             |v| bucket_of(v, Step::Build)["count"] = json!(3),
             "ran Build 3 times for 4 crates built",
+        );
+    }
+
+    // a crate that's only a binary builds as one unit whose run is a link, so an edit to it is a
+    // row with links and no compile; what proves a crate ran is the compiles and links together.
+    #[test]
+    fn an_edit_to_a_binary_crate_is_measured_by_its_link() {
+        let mut edit = owned_row();
+        edit["scenario"] = json!("one-function-edit");
+        edit["incremental"] = json!(false);
+        edit["outcome"]["built"] = json!(1);
+        edit["outcome"]["skipped"] = json!(3);
+        edit["outcome"]["expected_built"] = json!(1);
+        without(Step::Compile)(&mut edit);
+        bucket_of(&mut edit, Step::Link)["count"] = json!(1);
+        parse(&edit).unwrap();
+        rejects_from(
+            edit,
+            without(Step::Link),
+            "ran Compile and Link 0 times for 1 crates",
         );
     }
 
@@ -2065,30 +2452,84 @@ mod tests {
         );
     }
 
-    // a no-op finds every unit in the action index under the build's one hold: nothing is
-    // queried for validity, compiled or rooted anew beyond the generation.
+    fn without(step: Step) -> impl FnOnce(&mut Value) {
+        move |v: &mut Value| {
+            let step = json!(step);
+            v["buckets"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|bucket| bucket["step"] != step);
+        }
+    }
+
+    // a no-op whose local guards all hold decides from the action index, the plan cache and a
+    // scan of the sources, opening no daemon connection, so it has no connection, hold or root to
+    // measure; a row of one is what the build did, and a row missing its scan isn't.
     #[test]
-    fn an_executor_s_rust_no_op_pays_only_the_index_the_hold_and_the_root() {
+    fn an_executor_s_rust_no_op_pays_only_the_index_the_plan_and_the_scan() {
         let mut no_op = owned_row();
         no_op["scenario"] = json!("no-op");
-        no_op["buckets"] = Value::Array(BACKEND_NO_OP.into_iter().map(bucket).collect());
+        no_op["buckets"] = Value::Array(
+            [
+                Step::State,
+                Step::Planning,
+                Step::SourceScan,
+                Step::DrvSynthesis,
+            ]
+            .into_iter()
+            .map(bucket)
+            .collect(),
+        );
         no_op["outcome"]["built"] = json!(0);
         no_op["outcome"]["skipped"] = json!(4);
         no_op["outcome"]["expected_built"] = json!(0);
         no_op["outcome"]["source_bytes_sent"] = json!(0);
         no_op["outcome"]["output_bytes_sent"] = json!(0);
         parse(&no_op).unwrap();
-        rejects_from(
-            no_op,
-            |v| {
-                let rooting = json!(Step::Rooting);
-                v["buckets"]
-                    .as_array_mut()
-                    .unwrap()
-                    .retain(|bucket| bucket["step"] != rooting);
-            },
-            "Rooting",
+        rejects_from(no_op, without(Step::SourceScan), "SourceScan");
+    }
+
+    // an edit to a file no unit read leaves every unit found by its reads, so, like a no-op, the
+    // build needs no source sent and no hold or root: a row that sent nothing is what it did,
+    // and one missing its scan isn't.
+    #[test]
+    fn an_executor_s_unread_edit_pays_what_a_no_op_pays() {
+        let mut unread = owned_row();
+        unread["scenario"] = json!("identical-output-edit");
+        unread["buckets"] = Value::Array(
+            [
+                Step::State,
+                Step::Planning,
+                Step::SourceScan,
+                Step::DrvSynthesis,
+            ]
+            .into_iter()
+            .map(bucket)
+            .collect(),
         );
+        unread["outcome"]["built"] = json!(0);
+        unread["outcome"]["skipped"] = json!(4);
+        unread["outcome"]["expected_built"] = json!(0);
+        unread["outcome"]["source_bytes_sent"] = json!(0);
+        unread["outcome"]["output_bytes_sent"] = json!(0);
+        parse(&unread).unwrap();
+        rejects_from(unread, without(Step::SourceScan), "SourceScan");
+    }
+
+    // an edit to a file a unit read holds the build and roots what it made, under either
+    // executor; a build of derivations sends the source first, and the owned sandbox only once an
+    // output names it, so its row may add none.
+    #[test]
+    fn an_executor_s_edit_pays_the_connection_the_hold_and_the_root() {
+        for step in [Step::Connect, Step::Hold, Step::Rooting] {
+            rejects_from(owned_row(), without(step), &format!("{step:?}"));
+            rejects_from(derivations_row(), without(step), &format!("{step:?}"));
+        }
+        rejects_from(derivations_row(), without(Step::SourceAdd), "SourceAdd");
+        let mut unadded = owned_row();
+        without(Step::SourceAdd)(&mut unadded);
+        unadded["outcome"]["source_bytes_sent"] = json!(0);
+        parse(&unadded).expect("an owned build that added no source was refused");
     }
 
     // a Rust build is compared only with another of the same selection, so a row names the one it
@@ -2130,12 +2571,12 @@ mod tests {
     #[test]
     fn a_fixture_whose_digest_does_not_regenerate_is_refused() {
         let good = parse(&valid()).unwrap();
-        good.check_fixture().unwrap();
+        good.check_fixture(&Checkouts::default()).unwrap();
         let mut stale = valid();
         stale["fixture"]["digest"] = json!("0".repeat(64));
         let error = parse(&stale)
             .unwrap()
-            .check_fixture()
+            .check_fixture(&Checkouts::default())
             .unwrap_err()
             .to_string();
         assert!(error.contains("isn't what its seed"), "{error}");
@@ -2149,14 +2590,27 @@ mod tests {
             .digest()
             .to_string()
         );
-        parse(&overhead).unwrap().check_fixture().unwrap();
-        assert!(parse(&with_nix()).unwrap().check_fixture().is_err());
+        parse(&overhead)
+            .unwrap()
+            .check_fixture(&Checkouts::default())
+            .unwrap();
+        assert!(
+            parse(&with_nix())
+                .unwrap()
+                .check_fixture(&Checkouts::default())
+                .is_err()
+        );
         // a graph's action is part of its bytes, so a record naming one regenerates with it, and
         // a digest of the graph without it doesn't stand for the sized one.
         let bytes = NonZeroU64::new(1 << 20).unwrap();
         let mut sized = overhead.clone();
         sized["fixture"]["action"] = json!({ "repeated-program": { "bytes": bytes.get() } });
-        assert!(parse(&sized).unwrap().check_fixture().is_err());
+        assert!(
+            parse(&sized)
+                .unwrap()
+                .check_fixture(&Checkouts::default())
+                .is_err()
+        );
         sized["fixture"]["digest"] = json!(
             crate::fixture::overhead::UnitGraph::generate(
                 Shape::Chain,
@@ -2166,7 +2620,152 @@ mod tests {
             .digest()
             .to_string()
         );
-        parse(&sized).unwrap().check_fixture().unwrap();
+        parse(&sized)
+            .unwrap()
+            .check_fixture(&Checkouts::default())
+            .unwrap();
+    }
+
+    /// a Cargo row of a checkout's one-function edit, which rebuilt the one package its fixture
+    /// counts for that edit.
+    fn checkout_row() -> Value {
+        let mut value = valid();
+        value["fixture"] = json!({
+            "kind": "checkout",
+            "label": "upstream",
+            "commit": "3a0bd5a0b432f2d07237e04e4c460cdd7939ce6d",
+            "manifest": "Cargo.toml",
+            "salt": 50000,
+            "digest": "2".repeat(64),
+            "units": 40,
+            "depth": 6,
+            "edits": [
+                {
+                    "edit": "one-function",
+                    "path": "crates/leaf/src/lib.rs",
+                    "contents": "3".repeat(64),
+                    "rebuilt": 1
+                },
+                {
+                    "edit": "public-signature",
+                    "path": "crates/hub/src/lib.rs",
+                    "contents": "4".repeat(64),
+                    "rebuilt": 12
+                },
+                {
+                    "edit": "public-item",
+                    "path": "crates/hub/src/lib.rs",
+                    "contents": "6".repeat(64),
+                    "rebuilt": 12
+                },
+                {
+                    "edit": "identical-output",
+                    "path": "crates/hub/README.md",
+                    "contents": "5".repeat(64),
+                    "rebuilt": 0
+                }
+            ]
+        });
+        value["unit_count"] = json!(40);
+        value["graph_depth"] = json!(6);
+        value["outcome"]["skipped"] = json!(39);
+        value
+    }
+
+    #[test]
+    fn a_checkout_row_is_held_to_the_counts_its_fixture_carries() {
+        let record = parse(&checkout_row()).unwrap();
+        assert_eq!(
+            Record::from_json_line(&record.to_json_line()).unwrap(),
+            record
+        );
+        let mut signature = checkout_row();
+        signature["scenario"] = json!("public-signature-edit");
+        for (field, count) in [("built", 12), ("expected_built", 12), ("skipped", 28)] {
+            signature["outcome"][field] = json!(count);
+        }
+        parse(&signature).unwrap();
+        rejects_from(
+            checkout_row(),
+            |v| v["fixture"]["edits"][0]["rebuilt"] = json!(2),
+            "the fixture's model gives 2",
+        );
+        rejects_from(
+            checkout_row(),
+            |v| v["unit_count"] = json!(41),
+            "doesn't match the fixture's 40 units",
+        );
+        rejects_from(
+            checkout_row(),
+            |v| v["scenario"] = json!("substitution"),
+            "can't run on this fixture",
+        );
+    }
+
+    fn checkout_edits(v: &mut Value) -> &mut Vec<Value> {
+        v["fixture"]["edits"].as_array_mut().unwrap()
+    }
+
+    // a checkout's model is what its record carries, so a record that names an edit twice or out
+    // of order, or counts what an edit can't rebuild, is refused.
+    #[test]
+    fn a_checkout_fixture_names_each_edit_once_with_a_count_it_can_have() {
+        rejects_from(
+            checkout_row(),
+            |v| checkout_edits(v).swap(0, 1),
+            "names each edit at most once",
+        );
+        rejects_from(
+            checkout_row(),
+            |v| v["fixture"]["edits"][3]["edit"] = json!("one-function"),
+            "names each edit at most once",
+        );
+        rejects_from(
+            checkout_row(),
+            |v| v["fixture"]["edits"][3]["rebuilt"] = json!(1),
+            "rebuilds 1 of 40 packages",
+        );
+        rejects_from(
+            checkout_row(),
+            |v| v["fixture"]["edits"][1]["rebuilt"] = json!(41),
+            "rebuilds 41 of 40 packages",
+        );
+    }
+
+    // the last campaign measured checkouts before the public-item edit existed, so its records
+    // name three edits. they stay readable for the verdict's comparison, and a scenario for the
+    // edit they lack can't be one of their rows.
+    #[test]
+    fn a_checkout_record_without_the_public_item_edit_reads_and_runs_only_its_edits() {
+        let three = || {
+            let mut v = checkout_row();
+            checkout_edits(&mut v).remove(2);
+            v
+        };
+        let record = parse(&three()).expect("a three-edit checkout record reads");
+        assert_eq!(
+            Record::from_json_line(&record.to_json_line()).unwrap(),
+            record
+        );
+        for scenario in ["public-item-edit", "back-to-back-hub-edit"] {
+            rejects_from(
+                three(),
+                |v| v["scenario"] = json!(scenario),
+                "can't run on this fixture",
+            );
+        }
+    }
+
+    // a checkout regenerates only from its repository, so validating one without it is an error
+    // that says what to pass, never a pass.
+    #[test]
+    fn a_checkout_is_never_valid_without_its_repository() {
+        let error = parse(&checkout_row())
+            .unwrap()
+            .check_fixture(&Checkouts::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--checkout upstream=<dir>"), "{error}");
     }
 
     #[test]

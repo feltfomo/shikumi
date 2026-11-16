@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use shikumi_derivation::StorePath;
-use shikumi_trace::{Step, Trace, UnitName};
+use shikumi_trace::{Chain, SpanId, Step, Trace, UnitName};
 use shikumi_transport::StoreTransport;
 use tokio::sync::watch;
 
@@ -28,13 +28,13 @@ enum Known {
     References(Arc<[StorePath]>),
     /// a unit is asking the store for it. the sender sends once the answer is in, and is dropped
     /// unsent if the asking failed or was cancelled, which hands the path to whoever comes next.
-    Asking(watch::Receiver<bool>),
+    Asking(watch::Receiver<Option<SpanId>>),
 }
 
 /// where a path stands for a unit learning its inputs.
 enum Found {
     Known(Arc<[StorePath]>),
-    Waiting(watch::Receiver<bool>),
+    Waiting(watch::Receiver<Option<SpanId>>),
     Unclaimed,
 }
 
@@ -43,7 +43,7 @@ enum Found {
 #[derive(Default)]
 struct Sorted {
     next: Vec<StorePath>,
-    waiting: Vec<(StorePath, watch::Receiver<bool>)>,
+    waiting: Vec<(StorePath, watch::Receiver<Option<SpanId>>)>,
     unclaimed: Vec<StorePath>,
 }
 
@@ -100,11 +100,12 @@ impl Closures {
         inputs: &BTreeSet<StorePath>,
         trace: &Trace,
         unit: &UnitName,
+        chain: &mut Chain,
     ) -> Result<Arc<BTreeSet<StorePath>>, EngineError> {
         if let Some(closure) = self.walk(inputs) {
             return Ok(Arc::new(closure));
         }
-        self.learn(store, inputs, trace, unit).await?;
+        self.learn(store, inputs, trace, unit, chain).await?;
         let closure = self
             .walk(inputs)
             .expect("every path under a unit's inputs is known before its closure is made");
@@ -130,24 +131,34 @@ impl Closures {
         Some(seen.into_iter().cloned().collect())
     }
 
-    /// makes sure the references of every path under `inputs` are known.
+    /// makes sure the references of every path under `inputs` are known. a path another unit
+    /// is asking about is waited for, and its query's span joins `chain`, beside this unit's own.
     async fn learn<T: StoreTransport>(
         &self,
         store: &T,
         inputs: &BTreeSet<StorePath>,
         trace: &Trace,
         unit: &UnitName,
+        chain: &mut Chain,
     ) -> Result<(), EngineError> {
         let mut seen: HashSet<StorePath> = HashSet::new();
         let mut frontier: Vec<StorePath> = inputs.iter().cloned().collect();
         while !frontier.is_empty() {
-            let asking = watch::channel(false);
+            let asking = watch::channel(None);
             let mut sorted = Sorted::default();
+            // a round follows every reference it already knows before it asks about the rest, so
+            // a chain of known paths, such as nodes naming nodes, costs no query of its own.
             {
                 let paths = self.read();
-                for path in frontier.drain(..) {
-                    let at = Known::found(paths.get(&path));
-                    sorted.take(path, at, &mut seen);
+                while let Some(path) = frontier.pop() {
+                    match Known::found(paths.get(&path)) {
+                        Found::Known(references) => {
+                            if seen.insert(path) {
+                                frontier.extend(references.iter().cloned());
+                            }
+                        }
+                        at => sorted.take(path, at, &mut seen),
+                    }
                 }
             }
             // claiming takes the table to write, so each path is looked at again there: another
@@ -166,14 +177,20 @@ impl Closures {
                 }
             }
             let Sorted { next, waiting, .. } = sorted;
+            // the queries this round makes, and the ones it waits for, release the next round
+            // together, so each is released by what this round started from.
+            let from = chain.clone();
             if !mine.is_empty() {
-                let infos = trace
+                let (infos, span) = trace
                     .time_async(
                         Step::ValidityQuery,
                         Some(unit),
+                        from.released(),
                         store.query_path_info(&mine),
                     )
-                    .await?;
+                    .await;
+                let infos = infos?;
+                chain.wait_for(span);
                 let mut paths = self.write();
                 for info in infos {
                     let references = info
@@ -185,12 +202,16 @@ impl Closures {
                 }
                 drop(paths);
                 // every waiter on these paths finds them known now.
-                let _ = asking.0.send(true);
+                let _ = asking.0.send(Some(span));
                 frontier.extend(mine);
             }
             for (path, mut answered) in waiting {
                 // an error means the asker gave up; the path is looked at again either way.
-                let _ = answered.wait_for(|done| *done).await;
+                if let Ok(answer) = answered.wait_for(Option::is_some).await
+                    && let Some(span) = *answer
+                {
+                    chain.wait_for(span);
+                }
                 frontier.push(path);
             }
             frontier.extend(next.into_iter().filter(|path| !seen.contains(path)));
@@ -242,13 +263,14 @@ mod tests {
         let (a, b) = (UnitName::new("a").unwrap(), UnitName::new("b").unwrap());
         let paused = store.pause(Operation::QueryPathInfo);
         let (only_x, only_y) = (BTreeSet::from([x.clone()]), BTreeSet::from([y.clone()]));
+        let (mut chain_a, mut chain_b) = (Chain::start(), Chain::start());
         shikumi_testing::runtime().block_on(async {
-            let first = closures.of(&store, &only_x, &trace, &a);
+            let first = closures.of(&store, &only_x, &trace, &a, &mut chain_a);
             let second = async {
                 paused.entered.notified().await;
                 let answered = tokio::time::timeout(
                     Duration::from_secs(10),
-                    closures.of(&store, &only_y, &trace, &b),
+                    closures.of(&store, &only_y, &trace, &b, &mut chain_b),
                 )
                 .await;
                 paused.release.notify_one();
@@ -279,10 +301,12 @@ mod tests {
             .map(|i| UnitName::new(format!("u{i}")).unwrap())
             .collect();
         let inputs = BTreeSet::from([top.clone()]);
+        let mut chains: Vec<Chain> = names.iter().map(|_| Chain::start()).collect();
         shikumi_testing::runtime().block_on(async {
             let asking = names
                 .iter()
-                .map(|name| closures.of(&store, &inputs, &trace, name));
+                .zip(chains.iter_mut())
+                .map(|(name, chain)| closures.of(&store, &inputs, &trace, name, chain));
             for closure in futures_join(asking).await {
                 assert_eq!(
                     *closure.unwrap(),
@@ -292,6 +316,40 @@ mod tests {
         });
         // one question for `top`, and one for what it refers to.
         assert_eq!(store.calls(Operation::QueryPathInfo), 2);
+    }
+
+    // what the engine made names what it refers to, as a node names the libraries below its
+    // own: a closure that runs through a chain of such known paths to ones the store has to be
+    // asked about asks once, not once for each known path along the way.
+    #[test]
+    fn a_chain_of_known_paths_costs_one_question_for_what_it_reaches() {
+        const DEPTH: usize = 20;
+        let store = MemoryStore::default();
+        let closures = Closures::default();
+        let mut expected = BTreeSet::new();
+        let mut below: Option<StorePath> = None;
+        for i in 0..DEPTH {
+            let leaf = path(&format!("leaf{i}"));
+            store.insert(leaf.clone(), BTreeSet::new(), b"leaf".to_vec());
+            let node = path(&format!("node{i}"));
+            let references: BTreeSet<StorePath> = [Some(leaf.clone()), below.take()]
+                .into_iter()
+                .flatten()
+                .collect();
+            closures.insert(node.clone(), &references);
+            expected.extend([leaf, node.clone()]);
+            below = Some(node);
+        }
+        let inputs = BTreeSet::from([below.unwrap()]);
+        let closure = shikumi_testing::runtime().block_on(closures.of(
+            &store,
+            &inputs,
+            &Trace::start(),
+            &UnitName::new("u").unwrap(),
+            &mut Chain::start(),
+        ));
+        assert_eq!(*closure.unwrap(), expected);
+        assert_eq!(store.calls(Operation::QueryPathInfo), 1);
     }
 
     // a store's reference chains run thousands deep. what the table keeps has to grow with the
@@ -311,7 +369,7 @@ mod tests {
         let unit = UnitName::new("top").unwrap();
         let top = BTreeSet::from([chain[DEPTH - 1].clone()]);
         let closure = shikumi_testing::runtime()
-            .block_on(closures.of(&store, &top, &trace, &unit))
+            .block_on(closures.of(&store, &top, &trace, &unit, &mut Chain::start()))
             .unwrap();
         assert_eq!(closure.len(), DEPTH);
         let held = closures.held();
@@ -334,7 +392,7 @@ mod tests {
         let inputs = BTreeSet::from([y.clone()]);
         let unit = UnitName::new("a").unwrap();
         shikumi_testing::runtime()
-            .block_on(closures.of(&store, &inputs, &trace, &unit))
+            .block_on(closures.of(&store, &inputs, &trace, &unit, &mut Chain::start()))
             .unwrap();
         let store = Arc::new(store);
         let reading = closures.reading();
@@ -344,7 +402,13 @@ mod tests {
             std::thread::spawn(move || {
                 let unit = UnitName::new("b").unwrap();
                 let made = shikumi_testing::runtime()
-                    .block_on(closures.of(store.as_ref(), &inputs, &trace, &unit))
+                    .block_on(closures.of(
+                        store.as_ref(),
+                        &inputs,
+                        &trace,
+                        &unit,
+                        &mut Chain::start(),
+                    ))
                     .unwrap();
                 done.send(made.len()).unwrap();
             })

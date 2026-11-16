@@ -56,7 +56,8 @@ pub struct Compile {
     pub target: String,
     /// the package's own build script run, whose directives this compile takes.
     pub build_script: Option<String>,
-    /// dependencies' build script runs, whose search paths this compile links with.
+    /// its direct libraries' build script runs, whose search paths this compile links with
+    /// beside those its libraries' nodes name.
     pub link_search: Vec<String>,
     /// the package's source, which the builder links at [`SOURCE`] in its working directory so
     /// rustc reads it at the same path whatever store path it has: an incremental session is
@@ -64,6 +65,13 @@ pub struct Compile {
     pub source: Option<String>,
     /// where rustc keeps its incremental session, if it keeps one.
     pub incremental: Option<String>,
+    /// each library the compile reads directly, by the path rustc is given it at, named for its
+    /// unit, with the input that path shows: the owned sandbox binds it there before the builder
+    /// starts, and under a derivation the builder makes it a link to the input.
+    pub libraries: Vec<(String, String)>,
+    /// the [`crate::Node`] of each direct library that has one, by store path: the builder
+    /// gives rustc every library they reach as it gives the direct ones.
+    pub nodes: Vec<String>,
 }
 
 /// where in its working directory the builder links a compile's source.
@@ -80,10 +88,16 @@ pub struct RunBuildScript {
 pub enum Command {
     Compile(Compile),
     RunBuildScript(RunBuildScript),
+    /// runs the program with the builder's own stdout and stderr and exits as it did, holding
+    /// them open until the program has exited. a daemon takes EOF on a builder's log for its end
+    /// and kills it, and GNU tar closes its stdout and stderr just before it exits, so tar run as
+    /// the builder itself is killed whenever that kill lands in the gap.
+    Wait,
 }
 
 const COMPILE: &str = "compile";
 const RUN_BUILD_SCRIPT: &str = "run-build-script";
+const WAIT: &str = "wait";
 const STAGE: &str = "--stage";
 const KIND: &str = "--kind";
 const TARGET: &str = "--target";
@@ -92,6 +106,8 @@ const LINK_SEARCH: &str = "--link-search";
 const DEP: &str = "--dep";
 const SOURCE_FLAG: &str = "--source";
 const INCREMENTAL: &str = "--incremental";
+const LIBRARY: &str = "--library";
+const NODE: &str = "--node";
 
 impl Command {
     /// the builder's arguments, up to the separator.
@@ -118,6 +134,12 @@ impl Command {
                 if let Some(dir) = &compile.incremental {
                     push(INCREMENTAL, dir);
                 }
+                for (path, input) in &compile.libraries {
+                    args.extend([LIBRARY.to_owned(), path.clone(), input.clone()]);
+                }
+                for node in &compile.nodes {
+                    args.extend([NODE.to_owned(), node.clone()]);
+                }
                 args.insert(0, COMPILE.to_owned());
             }
             Self::RunBuildScript(script) => {
@@ -126,6 +148,7 @@ impl Command {
                     args.extend([DEP.to_owned(), links.clone(), run.clone()]);
                 }
             }
+            Self::Wait => args.push(WAIT.to_owned()),
         }
         args
     }
@@ -144,6 +167,7 @@ impl Command {
                 let (mut stage, mut kind, mut target) = (None, None, None);
                 let (mut build_script, mut link_search) = (None, Vec::new());
                 let (mut source, mut incremental) = (None, None);
+                let (mut libraries, mut nodes) = (Vec::new(), Vec::new());
                 while let Ok(flag) = next("a flag") {
                     match flag.as_str() {
                         STAGE => stage = Some(value(&STAGES, &next(STAGE)?, "stage")?),
@@ -153,6 +177,8 @@ impl Command {
                         LINK_SEARCH => link_search.push(next(LINK_SEARCH)?),
                         SOURCE_FLAG => source = Some(next(SOURCE_FLAG)?),
                         INCREMENTAL => incremental = Some(next(INCREMENTAL)?),
+                        LIBRARY => libraries.push((next(LIBRARY)?, next(LIBRARY)?)),
+                        NODE => nodes.push(next(NODE)?),
                         other => return Err(format!("unknown flag {other}")),
                     }
                 }
@@ -164,6 +190,8 @@ impl Command {
                     link_search,
                     source,
                     incremental,
+                    libraries,
+                    nodes,
                 }))
             }
             RUN_BUILD_SCRIPT => {
@@ -176,6 +204,10 @@ impl Command {
                 }
                 Ok(Self::RunBuildScript(RunBuildScript { deps }))
             }
+            WAIT => match next("a flag") {
+                Ok(flag) => Err(format!("unknown flag {flag}")),
+                Err(_) => Ok(Self::Wait),
+            },
             other => Err(format!("unknown mode {other}")),
         }
     }
@@ -189,9 +221,12 @@ mod tests {
     // reads back as it was written.
     #[test]
     fn every_command_reads_back_as_written() {
-        let mut commands = vec![Command::RunBuildScript(RunBuildScript {
-            deps: vec![("z".to_owned(), "/run/z".to_owned())],
-        })];
+        let mut commands = vec![
+            Command::RunBuildScript(RunBuildScript {
+                deps: vec![("z".to_owned(), "/run/z".to_owned())],
+            }),
+            Command::Wait,
+        ];
         for (stage, _) in STAGES {
             for (kind, _) in KINDS {
                 commands.push(Command::Compile(Compile {
@@ -202,6 +237,11 @@ mod tests {
                     link_search: vec!["/run/a".to_owned(), "/run/b".to_owned()],
                     source: Some("/run/src".to_owned()),
                     incremental: Some("/build/incremental".to_owned()),
+                    libraries: vec![
+                        ("/s/.shikumi-a".to_owned(), "/s/x-a".to_owned()),
+                        ("/s/.shikumi-b".to_owned(), "/s/y-b".to_owned()),
+                    ],
+                    nodes: vec!["/s/n-a-node".to_owned(), "/s/m-b-node".to_owned()],
                 }));
             }
         }
@@ -213,11 +253,14 @@ mod tests {
             link_search: Vec::new(),
             source: None,
             incremental: None,
+            libraries: Vec::new(),
+            nodes: Vec::new(),
         }));
         for command in commands {
             assert_eq!(Command::parse(&command.args()), Ok(command.clone()));
         }
         assert!(Command::parse(&["compile".to_owned(), "--stage".to_owned()]).is_err());
         assert!(Command::parse(&["link".to_owned()]).is_err());
+        assert!(Command::parse(&["wait".to_owned(), "--stage".to_owned()]).is_err());
     }
 }

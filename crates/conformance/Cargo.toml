@@ -20,6 +20,7 @@ shikumi-engine.workspace = true
 shikumi-outputs.workspace = true
 shikumi-push.workspace = true
 shikumi-rust.workspace = true
+shikumi-rust-builder.workspace = true
 shikumi-state.workspace = true
 shikumi-trace.workspace = true
 shikumi-transport = { workspace = true, features = ["trust-probes"] }

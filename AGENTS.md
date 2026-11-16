@@ -49,7 +49,8 @@ output for the current system:
 - `nix-lint`: statix and deadnix over every `.nix` file.
 - `clippy`: Clippy on every workspace target, warnings denied.
 - `nextest`: the workspace's tests under cargo-nextest, including a real Cargo baseline run over a tiny
-  generated workspace.
+  generated workspace. Every test has a deadline, set in `.config/nextest.toml`: one still running
+  past it is ended and fails by name.
 - `links`: every relative link in a tracked Markdown file reaches a tracked path, and a fragment into a
   Markdown file names one of its headings or HTML anchors.
 - `private-names`: no tracked file or path contains a protected name. The names are held only as salted
@@ -67,8 +68,7 @@ output for the current system:
   `set -e`, also runs `shopt -s inherit_errexit`, since bash drops `set -e` inside every command
   substitution without it.
 - `lint-removal`: no tracked Rust file outside `crates/tree` names `remove_dir_all`, std's or
-  Tokio's, so every tree is removed through shikumi-tree's descriptor walk. The rule names its one
-  exception.
+  Tokio's, so every tree is removed through shikumi-tree's descriptor walk.
 - `lint-manifests`: every crate manifest carries `[lints] workspace = true`, since one without it
   drops the workspace's Clippy denials silently.
 - `conformance-cppnix-2-35`, `conformance-determinate-3-24`, `conformance-lix-2-95` and
@@ -77,10 +77,13 @@ output for the current system:
   socket and `ssh-ng`, comparing every store path Shikumi computes, and what early cutoff and roots do
   with them, with what that VM's daemon registers and reports. The runs also build the same actions
   through both of the engine's executors and compare their outputs, and check confirmation, the
-  sandbox's fallback and Ctrl-C. Each run ends by collecting garbage in the VM's store. These checks
-  exist only on Linux, and they need KVM: without `/dev/kvm` and the `kvm` system feature the builder
-  refuses them. Each boots a VM and builds its Nix if the cache lacks it; Determinate Nix is built
-  from source.
+  sandbox's fallback, Ctrl-C, and that a build's trace names exactly the store paths it added, so
+  deleting them leaves the store as it was. They also check that the daemon refuses a late add's
+  staged copy changed after it was recorded, and that a build whose executables can't be placed
+  still hands its late adds over, so a collection after it loses none of them. Each run ends by collecting garbage in the VM's store.
+  These checks exist only on Linux, and they need KVM: without `/dev/kvm` and the `kvm` system
+  feature the builder refuses them. Each boots a VM and builds its Nix if the cache lacks it;
+  Determinate Nix is built from source.
 - `declarations`: the declaration layer's nix-unit tests, in `nix/declarations/tests/`: the factory,
   serialization and its source positions, the vocabulary, `compose` on the fixture repositories
   beside them, the catalog's reading of the pinned nixpkgs, its overlay and its packages'
@@ -124,6 +127,8 @@ output for the current system:
   reference` generates from the vocabulary.
 - `docs-history`: no page under `docs/` outside `docs/records/` carries a history marker: a phase or
   band number, a date, an effort, or changelog phrasing such as "as of" or "no longer".
+- `rust-toolchain`: the flake's `rust-toolchain` package builds, the Rust builder in it compiled by
+  rustc from its own files and the crates its `Cargo.toml` names, as the benchmark harness builds it.
 
 The checks see only what Git tracks, so a new file needs `git add --intent-to-add` before the gate sees
 it. For quick passes while working, run the same tools inside `nix develop`: `cargo nextest run`,

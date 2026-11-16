@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use shikumi_contract::{Identifier, Text};
 use shikumi_derivation::{NarNode, References, SourceAddress, StoreDir, StorePath};
 use shikumi_outputs::{Generations, add_manifest, root_manifest};
-use shikumi_trace::{Trace, monotonic_ns, unix_ms};
+use shikumi_trace::{Release, Trace, monotonic_ns, unix_ms};
 use shikumi_transport::{CliStore, Endpoint, SourceNar, StoreTransport, Trust, WorkerStore};
 
 use crate::fixture::overhead::{self, Shape, UnitGraph};
@@ -116,9 +116,45 @@ fn sources(paths: Vec<(SourceAddress, Vec<u8>)>) -> Vec<SourceNar> {
         .collect()
 }
 
-/// one `nix store delete --skip-live` naming `paths` on its standard input. a named path that's
-/// still live is skipped, not an error, so a failure is the call's own.
 fn nix_store_delete(dir: &StoreDir, paths: &[StorePath]) -> Result<(), String> {
+    let names: Vec<String> = paths.iter().map(|path| dir.display(path)).collect();
+    delete_named(&names)
+}
+
+/// removes a job's tree, whose roots keep what its builds added live, then deletes everything
+/// they added, once the job's records are written.
+pub(crate) async fn clean(tree: &Path, added: Vec<String>) -> Result<(), String> {
+    let removed = tree.to_owned();
+    tokio::task::spawn_blocking(move || shikumi_tree::remove_tree(&removed))
+        .await
+        .expect("removing a tree doesn't panic")
+        .map_err(|e| format!("removing {}: {e}", tree.display()))?;
+    delete_added(added).await
+}
+
+/// deletes the store paths a job added once its record is written, in one call, off the async
+/// workers: every deleting call sweeps the store's whole `.links` directory (CppNix 2.35.3,
+/// `LocalStore::collectGarbage` in `src/libstore/gc.cc`, for `gcDeleteSpecific`), so it's one
+/// per job, never one per path. a path something still roots, such as a kept result, stays, and
+/// one already gone isn't named.
+pub async fn delete_added(added: Vec<String>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let there: Vec<String> = added
+            .into_iter()
+            .filter(|name| Path::new(name).exists())
+            .collect();
+        match there.is_empty() {
+            true => Ok(()),
+            false => delete_named(&there),
+        }
+    })
+    .await
+    .expect("deleting store paths doesn't panic")
+}
+
+/// one `nix store delete --skip-live` naming `names`, absolute store paths, on its standard input.
+/// a named path that's still live is skipped, not an error, so a failure is the call's own.
+fn delete_named(names: &[String]) -> Result<(), String> {
     use std::io::Write as _;
     let mut child = Command::new("nix")
         .args([
@@ -135,10 +171,7 @@ fn nix_store_delete(dir: &StoreDir, paths: &[StorePath]) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("running nix store delete: {e}"))?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
-    let names: String = paths
-        .iter()
-        .map(|path| format!("{}\n", dir.display(path)))
-        .collect();
+    let names: String = names.iter().map(|name| format!("{name}\n")).collect();
     let written = stdin.write_all(names.as_bytes());
     drop(stdin);
     let output = child
@@ -190,7 +223,7 @@ const SETTLE: Duration = Duration::from_secs(30);
 /// deleted. the files are the daemon's and unreadable to this user, but their names are pids,
 /// which `/proc` says are alive or not. what it waited for is logged, so a cell that still keeps
 /// too much has its evidence.
-fn settle() -> Result<(), String> {
+pub fn settle() -> Result<(), String> {
     let started = Instant::now();
     loop {
         let entries = match std::fs::read_dir(TEMPROOTS) {
@@ -318,10 +351,16 @@ pub async fn collect(
         let machine = machine_cpu().map_err(|e| e.to_string())?;
         let start_ns = monotonic_ns();
         let trace = Trace::starting_at(start_ns);
-        trace.time(Step::GarbageCollection, || match collection.freeing {
-            Freeing::Collect => nix_store_gc(),
-            Freeing::Delete { .. } | Freeing::DeleteOne => nix_store_delete(&dir, &named),
-        })?;
+        trace
+            .time(
+                Step::GarbageCollection,
+                &[Release::Start],
+                || match collection.freeing {
+                    Freeing::Collect => nix_store_gc(),
+                    Freeing::Delete { .. } | Freeing::DeleteOne => nix_store_delete(&dir, &named),
+                },
+            )
+            .0?;
         let wall_time_ns = monotonic_ns() - start_ns;
         let machine = machine_cpu().map_err(|e| e.to_string())?.since(machine);
         let steps = steps::of(trace).map_err(|e| e.to_string())?;
@@ -654,6 +693,8 @@ mod tests {
                 commit: crate::record::Commit::new("3a0bd5a0b432f2d07237e04e4c460cdd7939ce6d")
                     .unwrap(),
                 repetition: 0,
+                built: None,
+                placement: None,
             },
         }
     }

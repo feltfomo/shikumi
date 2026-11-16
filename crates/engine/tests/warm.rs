@@ -8,14 +8,14 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use shikumi_action::{Action, Family, Program, Template, Work};
+use shikumi_action::{Action, Family, Program, Template, Work, Writes};
 use shikumi_derivation::{NarNode, References, Sha256, StoreName, StorePath};
 use shikumi_engine::{
     Asked, Built, Choice, Config, Engine, Guard, Pair, Plan, Rooting, Unit, Warm,
 };
 use shikumi_outputs::Generations;
 use shikumi_state::Database;
-use shikumi_testing::runtime;
+use shikumi_testing::{running, runtime};
 use shikumi_trace::Trace;
 use shikumi_transport::{MemoryHold, MemoryStore, Operation, StoreTransport};
 use tokio::io::AsyncReadExt;
@@ -23,10 +23,17 @@ use tokio::io::AsyncReadExt;
 mod common;
 
 /// where the unit finds its warm directory.
-const AT: &str = "/build/warm";
+/// the name the engine lends a run its directory under, inside its output.
+const IN_OUTPUT: &str = ".session";
+/// where a test's program finds its directory: `w`, set before anything moves `$out`.
+const AT: &str = "$w";
+/// inside the warm directory, the session before the one a finished run leaves, which the next
+/// run removes, as rustc 1.99.0 deletes every finished session but its own and the most recent
+/// other.
+const PREVIOUS: &str = "previous";
 
 /// one unit that writes what its warm directory held when it started, then leaves `tag` there,
-/// replacing the file by a rename as rustc replaces a session's files rather than writing them,
+/// replacing the file by a rename rather than writing it in place, as rustc finishes a session,
 /// with a reads file saying it finished, as the Rust builder's sessions do. its output is
 /// `{name}` alone unless `seen` says to write the seed into it.
 struct Warmed {
@@ -44,9 +51,12 @@ struct Warmed {
     /// whether the program leaves a directory where its reads file goes, so reading it fails with
     /// an error other than its absence, whoever the test runs as.
     unreadable: bool,
-    /// whether the program makes a work product only when its session lacks one, and otherwise
-    /// leaves it as it was, as rustc does with a codegen unit it reuses.
+    /// whether the program keeps a work product in a session of its own, linked from the newest
+    /// earlier session where there is one, as rustc does with a codegen unit it reuses.
     product: bool,
+    /// whether it removes and leaves an older session holding a hard link to a work product it
+    /// keeps.
+    linked: bool,
 }
 
 impl Warmed {
@@ -64,8 +74,14 @@ impl Warmed {
             fails: false,
             unreadable: false,
             product: false,
+            linked: false,
         }
     }
+}
+
+/// `script` in its output's directory, with `w` naming the directory its run was lent.
+fn lent(store: &common::Store, script: &str) -> String {
+    format!("w=$out/{IN_OUTPUT}; {}", store.in_directory(script))
 }
 
 impl Plan for Warmed {
@@ -81,9 +97,10 @@ impl Plan for Warmed {
             "echo constant > $out".to_owned()
         };
         let end = if self.fails {
-            // a failed compile writes into its session and finishes none of it.
+            // a failed compile works in a session of its own beside the one it was given, as
+            // rustc 1.99.0 does (`rustc_incremental/src/persist/fs.rs`), and finishes none of it.
             format!(
-                "echo {tag} > {AT}/state.new; {bb} mv {AT}/state.new {AT}/state; exit 1",
+                "{bb} mkdir {AT}/s-working; echo {tag} > {AT}/s-working/state; exit 1",
                 tag = self.tag
             )
         } else if self.unreadable {
@@ -93,15 +110,32 @@ impl Plan for Warmed {
                 tag = self.tag
             )
         } else {
+            // with `linked`, the run removes the older session it was lent, as rustc deletes all
+            // but the most recent other, and leaves one in its place: each holds a hard link to a
+            // work product every run keeps, as a replaced rustc session's work products are links
+            // to the ones the newer session reused, so the removal changes a kept file's ctime
+            // inside the run.
+            let previous = if self.linked {
+                format!(
+                    "{bb} rm -rf {AT}/{PREVIOUS}; {{ {bb} test -e {AT}/work || echo w > {AT}/work; }}; \
+                     {bb} mkdir {AT}/{PREVIOUS}; {bb} ln {AT}/work {AT}/{PREVIOUS}/link; "
+                )
+            } else {
+                String::new()
+            };
             format!(
                 "echo {tag} > {AT}/state.new; {bb} mv {AT}/state.new {AT}/state; \
-                 echo finished > {AT}/reads",
+                 {previous}echo finished > {AT}/reads",
                 tag = self.tag
             )
         };
+        // as rustc does, each run works in a session of its own and links the work product from
+        // the newest earlier one into it, under the new session's name, leaving that one beside.
         let product = if self.product {
             format!(
-                "{{ {bb} test -e {AT}/product.o || echo {tag} > {AT}/product.o; }}; ",
+                "last=none; for s in {AT}/s-*; do last=$s; done; {bb} mkdir {AT}/s-{tag}; \
+                 if [ -e $last/product.o ]; then {bb} ln $last/product.o {AT}/s-{tag}/product.o; \
+                 else echo {tag} > {AT}/s-{tag}/product.o; fi; ",
                 tag = self.tag
             )
         } else {
@@ -112,6 +146,7 @@ impl Plan for Warmed {
             StoreName::new("warmed".to_owned()).map_err(|e| e.to_string())?,
             Family::new("test").map_err(|e| e.to_string())?,
             Work::Compile,
+            Writes::Directory,
             "x86_64-linux",
             Program {
                 package: self.store.busybox.clone(),
@@ -120,7 +155,7 @@ impl Plan for Warmed {
         )
         .arg("sh")
         .arg("-c")
-        .arg(Template::text(script)))
+        .arg(Template::text(lent(&self.store, &script))))
     }
 
     fn warm(
@@ -133,7 +168,7 @@ impl Plan for Warmed {
     ) -> Option<Warm> {
         Some(Warm {
             key: self.key,
-            at: PathBuf::from(AT),
+            in_output: PathBuf::from(IN_OUTPUT),
             reads: PathBuf::from("reads"),
             env: env.clone(),
         })
@@ -184,7 +219,6 @@ impl World {
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice: Choice::Edit,
                 queued: shikumi_engine::QUEUED,
-                options: shikumi_transport::MemoryStore::OPTIONS,
                 sessions,
             },
         )
@@ -211,7 +245,11 @@ impl World {
         plan: impl Plan,
     ) -> (String, Built<MemoryHold>) {
         let built = engine
-            .build(Arc::new(plan), &Arc::new(Trace::start()))
+            .build(
+                Arc::new(plan),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await
             .unwrap();
         let text = String::from_utf8_lossy(&self.nar(&built.units[0].output).await).into_owned();
@@ -285,6 +323,138 @@ fn a_build_seeds_from_its_worktrees_session_and_another_from_the_snapshot() {
     });
 }
 
+// a unit's warm work is traced as its seed, then its publish if it publishes, then its keep, each
+// a span of its own, so a build's end can be told apart into publishing and keeping.
+#[test]
+fn a_unit_s_publish_and_keep_are_each_a_span_of_their_own() {
+    let world = World::new();
+    runtime().block_on(async {
+        let engine = world.engine(Some(world.sessions("a"))).await;
+        let warm_spans = |trace: &Trace| -> usize {
+            trace
+                .finish()
+                .unwrap()
+                .spans
+                .iter()
+                .filter(|span| {
+                    span.step() == shikumi_trace::Step::IncrementalState && span.unit().is_some()
+                })
+                .count()
+        };
+        let mut counts = Vec::new();
+        for tag in ["first", "second"] {
+            let trace = Arc::new(Trace::start());
+            engine
+                .build(
+                    Arc::new(Warmed::new(&world.store, tag, 1, true)),
+                    &trace,
+                    shikumi_trace::Chain::start(),
+                )
+                .await
+                .unwrap();
+            counts.push(warm_spans(&trace));
+        }
+        assert_eq!(
+            counts,
+            [3, 2],
+            "the first build seeds, publishes and keeps; the second, from its own session, \
+             seeds and keeps"
+        );
+    });
+}
+
+// a run finds its session inside its output, where it writes its state, and the output the store
+// gets holds what the program wrote there and nothing of the session; the next run finds that
+// state in its own output.
+#[test]
+fn a_session_lent_to_an_output_is_taken_out_before_the_output_is_added() {
+    let world = World::new();
+    runtime().block_on(async {
+        let engine = world.engine(Some(world.sessions("a"))).await;
+        let (text, _) = world
+            .built(&engine, Warmed::new(&world.store, "first", 1, true))
+            .await;
+        assert!(
+            text.contains("none"),
+            "the first run's output is what it wrote"
+        );
+        assert!(
+            !text.contains(IN_OUTPUT) && !text.contains("first"),
+            "the output the store got holds the session lent to it"
+        );
+        let (text, _) = world
+            .built(&engine, Warmed::new(&world.store, "second", 1, true))
+            .await;
+        assert!(
+            text.contains("first"),
+            "the next run wasn't lent the kept session"
+        );
+        assert!(!text.contains(IN_OUTPUT));
+    });
+}
+
+// a finished run leaves nothing for a remover: the sessions directory's set-aside holds only what
+// a keep replaced, and the next build seeds from the session kept. what a crash leaves there, such
+// as a tree a remover stopped part way through, a remover takes, and then the directory.
+#[test]
+fn a_finished_run_leaves_nothing_to_remove_and_a_remover_takes_a_torn_tree() {
+    let world = World::new();
+    let sessions = world.sessions("a");
+    runtime().block_on(async {
+        let engine = world.engine(Some(sessions.clone())).await;
+        world
+            .build(&engine, Warmed::new(&world.store, "first", 1, true))
+            .await;
+        assert!(
+            !shikumi_engine::has_set_aside(&sessions),
+            "a finished run left something for a remover"
+        );
+        let (second, _) = world
+            .build(&engine, Warmed::new(&world.store, "second", 1, true))
+            .await;
+        assert_eq!(
+            seeded_with(&second),
+            "first",
+            "the kept session didn't check out"
+        );
+    });
+    let aside = sessions.join(".set-aside");
+    let torn = aside.join("12-0");
+    std::fs::create_dir_all(torn.join("old")).unwrap();
+    std::fs::write(torn.join("old/kept"), "left").unwrap();
+    assert!(shikumi_engine::has_set_aside(&sessions));
+    shikumi_engine::remove_set_aside(&sessions).unwrap();
+    assert!(!aside.exists() && !shikumi_engine::has_set_aside(&sessions));
+    assert_eq!(shikumi_engine::remove_set_aside(&sessions).unwrap(), 0);
+}
+
+// rustc removes the older of the sessions it was lent inside its own run, after the engine checked
+// what it lent and before the keep records what it left, so the change that removal makes to a
+// kept work product, linked from the removed session, never reads as a change since the keep: each
+// next build seeds from its worktree's own session, never from the snapshot.
+#[test]
+fn a_session_rustc_collects_inside_its_run_stays_seedable() {
+    let world = World::new();
+    let sessions = world.sessions("a");
+    runtime().block_on(async {
+        let engine = world.engine(Some(sessions.clone())).await;
+        let linked = |tag: &str| Warmed {
+            linked: true,
+            ..Warmed::new(&world.store, tag, 1, true)
+        };
+        world.build(&engine, linked("first")).await;
+        for (tag, seed) in [("second", "first"), ("third", "second")] {
+            let (run, built) = world.built(&engine, linked(tag)).await;
+            assert_eq!(seeded_with(&run), seed);
+            assert_eq!(
+                built.seeds.own, 1,
+                "the kept session read as changed once rustc removed its older session, so the \
+                 build seeded from the snapshot"
+            );
+        }
+    });
+}
+
 // a seeded run's session counts as reused exactly the work products it kept from its seed, as
 // rustc keeps a codegen unit it didn't need to build again: none from an empty start, and in a
 // seeded run neither the files it wrote again nor the ones it removed.
@@ -293,8 +463,11 @@ fn a_seeded_build_counts_the_work_products_it_kept_from_its_seed() {
     let world = World::new();
     runtime().block_on(async {
         let engine = world.engine(Some(world.sessions("a"))).await;
+        // linked, the run also keeps an older session beside, sharing an inode with the seed under
+        // the seed's own name, which kept nothing new.
         let plan = |tag: &str| Warmed {
             product: true,
+            linked: true,
             ..Warmed::new(&world.store, tag, 1, true)
         };
         let (_, first) = world.built(&engine, plan("first")).await;
@@ -418,9 +591,10 @@ fn a_snapshot_changed_in_the_store_is_never_seeded() {
 fn concurrent_builds_each_publish_a_whole_snapshot_or_none() {
     let world = World::new();
     runtime().block_on(async {
-        // the unit's output is in the store already, so the only add is the snapshot's.
+        // the unit's output, the directory an owned run writes, is in the store already, so the
+        // only add is the snapshot's.
         let dir = world.store.dir();
-        let nar = NarNode::regular(false, b"constant\n".to_vec())
+        let nar = NarNode::directory_of([("out", b"constant\n".to_vec())])
             .to_nar()
             .unwrap();
         let output = dir
@@ -435,7 +609,19 @@ fn concurrent_builds_each_publish_a_whole_snapshot_or_none() {
             .insert(output.path().clone(), BTreeSet::new(), nar.bytes);
         let (a, b) = (world.engine(None).await, world.engine(None).await);
         let paused = world.store.pause(Operation::AddSources);
-        let first = world.build(&a, Warmed::new(&world.store, "first", 1, false));
+        let first = async {
+            let (text, built) = world
+                .built(&a, Warmed::new(&world.store, "first", 1, false))
+                .await;
+            // the add paused is the snapshot's only while the store already has the output.
+            assert_eq!(
+                &built.units[0].output,
+                output.path(),
+                "the unit's output isn't the one the store was given, so the paused add was \
+                 its output's"
+            );
+            (text, built.snapshots)
+        };
         let second = async {
             paused.entered.notified().await;
             // the first build is inside its add: nothing is recorded for it yet.
@@ -504,7 +690,11 @@ fn a_failed_compile_leaves_the_worktrees_session_to_the_next_build() {
         };
         assert!(
             engine
-                .build(Arc::new(broken), &Arc::new(Trace::start()))
+                .build(
+                    Arc::new(broken),
+                    &Arc::new(Trace::start()),
+                    shikumi_trace::Chain::start()
+                )
                 .await
                 .is_err()
         );
@@ -619,6 +809,7 @@ impl Plan for Paired {
             StoreName::new(self.units[unit].name.clone()).map_err(|e| e.to_string())?,
             Family::new("test").map_err(|e| e.to_string())?,
             Work::Compile,
+            Writes::Directory,
             "x86_64-linux",
             Program {
                 package: self.store.busybox.clone(),
@@ -627,7 +818,7 @@ impl Plan for Paired {
         )
         .arg("sh")
         .arg("-c")
-        .arg(Template::text(script)))
+        .arg(Template::text(lent(&self.store, &script))))
     }
 
     fn warm(
@@ -640,7 +831,7 @@ impl Plan for Paired {
     ) -> Option<Warm> {
         Some(Warm {
             key: Sha256::from_bytes([7; 32]),
-            at: PathBuf::from(AT),
+            in_output: PathBuf::from(IN_OUTPUT),
             reads: PathBuf::from("reads"),
             env: env.clone(),
         })
@@ -662,7 +853,7 @@ fn a_lone_metadata_unit_seeds_from_a_copy_and_keeps_nothing() {
             "the fused pair's empty start publishes"
         );
         let slot = sessions.join(Sha256::from_bytes([7; 32]).to_hex());
-        let before = std::fs::read(slot.join("digest")).unwrap();
+        let before = std::fs::read(slot.join("stats.json")).unwrap();
         let (seen, alone) = world.built(&engine, Paired::new(&world.store, "two")).await;
         assert_eq!(
             seeded_with(&seen),
@@ -671,7 +862,7 @@ fn a_lone_metadata_unit_seeds_from_a_copy_and_keeps_nothing() {
         );
         assert_eq!(alone.seeds.own_copy, 1);
         assert!(alone.snapshots.is_empty(), "a lone metadata unit published");
-        assert_eq!(std::fs::read(slot.join("digest")).unwrap(), before);
+        assert_eq!(std::fs::read(slot.join("stats.json")).unwrap(), before);
         assert_eq!(
             std::fs::read_to_string(slot.join("session/state")).unwrap(),
             "first\n",
@@ -689,6 +880,8 @@ struct Many {
     tag: String,
     slow: Option<&'static str>,
     failing: Option<usize>,
+    /// a unit that runs until it's killed, carrying the marker it's found by.
+    held: Option<(usize, String)>,
     store: common::Store,
 }
 
@@ -706,6 +899,7 @@ impl Many {
             tag: tag.to_owned(),
             slow: None,
             failing: None,
+            held: None,
             store: store.clone(),
         }
     }
@@ -720,14 +914,18 @@ impl Plan for Many {
         let bb = self.store.busybox_program();
         let script = if self.failing == Some(unit) {
             format!("{bb} sleep 0.2; exit 1")
+        } else if let Some((_, marker)) = self.held.as_ref().filter(|(held, _)| *held == unit) {
+            format!("{}={marker} {bb} sleep 1000", shikumi_testing::MARKER)
         } else {
             let wait = self
                 .slow
                 .map(|seconds| format!("{bb} sleep {seconds}; "))
                 .unwrap_or_default();
+            // it replaces its session's state only once its work is done, as rustc finalizes a
+            // session only once it has finished compiling.
             format!(
                 "{bb} rm -f {AT}/reads; {{ {bb} cat {AT}/state 2>/dev/null || echo none; }} > $out; \
-                 echo {tag} > {AT}/state.new; {bb} mv {AT}/state.new {AT}/state; {wait}\
+                 echo {tag} > {AT}/state.new; {wait}{bb} mv {AT}/state.new {AT}/state; \
                  echo finished > {AT}/reads",
                 tag = self.tag
             )
@@ -736,6 +934,7 @@ impl Plan for Many {
             StoreName::new(self.units[unit].name.clone()).map_err(|e| e.to_string())?,
             Family::new("test").map_err(|e| e.to_string())?,
             Work::Compile,
+            Writes::Directory,
             "x86_64-linux",
             Program {
                 package: self.store.busybox.clone(),
@@ -744,7 +943,7 @@ impl Plan for Many {
         )
         .arg("sh")
         .arg("-c")
-        .arg(Template::text(script)))
+        .arg(Template::text(lent(&self.store, &script))))
     }
 
     fn warm(
@@ -757,7 +956,7 @@ impl Plan for Many {
     ) -> Option<Warm> {
         (self.failing != Some(unit)).then(|| Warm {
             key: Sha256::from_bytes([self.keys[unit]; 32]),
-            at: PathBuf::from(AT),
+            in_output: PathBuf::from(IN_OUTPUT),
             reads: PathBuf::from("reads"),
             env: env.clone(),
         })
@@ -792,7 +991,11 @@ fn a_sibling_s_failure_leaves_every_seeded_unit_its_session() {
         };
         assert!(
             engine
-                .build(Arc::new(broken), &Arc::new(Trace::start()))
+                .build(
+                    Arc::new(broken),
+                    &Arc::new(Trace::start()),
+                    shikumi_trace::Chain::start()
+                )
                 .await
                 .is_err()
         );
@@ -805,6 +1008,93 @@ fn a_sibling_s_failure_leaves_every_seeded_unit_its_session() {
             "a sibling's failure cost a unit its session"
         );
         assert_eq!(again.seeds.own, 2);
+    });
+}
+
+// while any of a build's compilers runs, Shikumi writes nothing of its own beside it: with one
+// unit held open, the others have run, and none of their outputs is in the store, no snapshot is
+// recorded, no session is kept in its slot, no run directory has gone and every run still has the
+// pointer to where its session was lent, which goes with the run.
+#[test]
+fn nothing_of_shikumi_s_own_is_written_while_a_unit_still_runs() {
+    let world = World::new();
+    let marker = format!("shikumi-engine-quiet-{}", std::process::id());
+    runtime().block_on(async {
+        let sessions = world.sessions("a");
+        let engine = world.engine(Some(sessions.clone())).await;
+        let plan = Many {
+            held: Some((1, marker.clone())),
+            ..Many::new(&world.store, &[1, 2, 3], "first")
+        };
+        let trace = Arc::new(Trace::start());
+        let build = engine.build(Arc::new(plan), &trace, shikumi_trace::Chain::start());
+        tokio::pin!(build);
+        let quiet = async {
+            while running(&marker).is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // the other two units take a few milliseconds each; this is their whole run, many
+            // times over.
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        };
+        tokio::select! {
+            _ = &mut build => panic!("the build finished with a unit held open"),
+            () = quiet => {}
+        }
+        assert_eq!(
+            world.store.calls(Operation::AddSources),
+            0,
+            "an output was added while a unit still ran"
+        );
+        for key in [1u8, 3] {
+            assert_eq!(
+                world.snapshot(key),
+                None,
+                "a snapshot was recorded while a unit ran"
+            );
+            assert!(
+                !sessions
+                    .join(Sha256::from_bytes([key; 32]).to_hex())
+                    .exists(),
+                "a session was kept while a unit ran"
+            );
+        }
+        let lent = std::fs::read_dir(sessions.join(".runs"))
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().ends_with(".lent")
+            })
+            .count();
+        assert_eq!(lent, 3, "a run's lent pointer was removed while a unit ran");
+    });
+    shikumi_testing::assert_all_gone(&marker);
+}
+
+// a run's warm work waits for the build's last unit to end, and its trace says so: no step of a
+// build whose units end far apart starts later than its recorded reasons allow. the units end
+// 200 ms apart, so the bound asked for is far above scheduling noise on a loaded machine, as the
+// derivations tests' is, and far below the wait it catches.
+#[test]
+fn warm_work_that_waits_for_the_last_unit_says_why() {
+    let world = World::new();
+    runtime().block_on(async {
+        let engine = world.engine(Some(world.sessions("a"))).await;
+        let plan = Many {
+            failing: Some(1),
+            ..Many::new(&world.store, &[1, 2, 3], "first")
+        };
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(Arc::new(plan), &trace, shikumi_trace::Chain::start())
+            .await;
+        assert!(built.is_err(), "the failing unit's build succeeded");
+        let finished = trace.finish().unwrap();
+        let far: Vec<_> = shikumi_trace::late(&finished.spans)
+            .into_iter()
+            .filter(|late| late.at_ns - late.allowed_ns >= 50_000_000)
+            .collect();
+        assert_eq!(far, Vec::new());
     });
 }
 
@@ -825,8 +1115,9 @@ fn a_dropped_build_leaves_every_seeded_unit_its_session() {
         };
         let plan = Arc::new(slow);
         let trace = Arc::new(Trace::start());
+        let building = engine.build(plan, &trace, shikumi_trace::Chain::start());
         tokio::select! {
-            _ = engine.build(plan, &trace) => panic!("the slow build finished"),
+            _ = building => panic!("the slow build finished"),
             () = tokio::time::sleep(std::time::Duration::from_millis(1500)) => {}
         }
         // a dropped build gives back on the blocking pool, as it goes.
@@ -858,8 +1149,9 @@ fn a_failed_build_returns_once_its_warm_work_is_done() {
     let world = World::new();
     runtime().block_on(async {
         let engine = world.engine(None).await;
-        // the unit's output is in the store already, so the only add is its session's publish.
-        let nar = NarNode::regular(false, b"none\n".to_vec())
+        // the unit's output, the directory an owned run writes, is in the store already, so the
+        // only add is its session's publish.
+        let nar = NarNode::directory_of([("out", b"none\n".to_vec())])
             .to_nar()
             .unwrap();
         let output = world
@@ -880,7 +1172,7 @@ fn a_failed_build_returns_once_its_warm_work_is_done() {
             ..Many::new(&world.store, &[1, 9], "first")
         };
         let trace = Arc::new(Trace::start());
-        let build = engine.build(Arc::new(failing), &trace);
+        let build = engine.build(Arc::new(failing), &trace, shikumi_trace::Chain::start());
         let release = async {
             paused.entered.notified().await;
             // the failing unit fails while the publish waits.
@@ -889,6 +1181,12 @@ fn a_failed_build_returns_once_its_warm_work_is_done() {
         };
         let (built, ()) = tokio::join!(build, release);
         assert!(built.is_err());
+        assert_eq!(
+            world.store.calls(Operation::AddSources),
+            1,
+            "the unit's output wasn't the one the store was given, so the paused add was its \
+             output's rather than the publish's"
+        );
         assert!(
             world.snapshot(1).is_some(),
             "the failed build returned before its publish was recorded"
@@ -934,6 +1232,8 @@ fn a_no_op_after_a_build_that_published_roots_what_that_build_rooted() {
         let rooting = |cached| Rooting {
             generations: generations.clone(),
             cached,
+            late: None,
+            interrupt: None,
         };
         let build = |cached| {
             let plan = Arc::new(Warmed::new(&world.store, "first", 1, true));
@@ -941,7 +1241,12 @@ fn a_no_op_after_a_build_that_published_roots_what_that_build_rooted() {
             let engine = &engine;
             async move {
                 engine
-                    .build_rooted(plan, &Arc::new(Trace::start()), &rooting)
+                    .build_rooted(
+                        plan,
+                        &Arc::new(Trace::start()),
+                        shikumi_trace::Chain::start(),
+                        &rooting,
+                    )
                     .await
                     .unwrap()
             }
@@ -975,5 +1280,65 @@ fn a_no_op_after_a_build_that_published_roots_what_that_build_rooted() {
             through.generation, generation,
             "a no-op through the store wrote a generation without the snapshot"
         );
+    });
+}
+
+// a build that seeds from a snapshot an earlier build in the worktree handed its owner, and the
+// owner hasn't added yet, adds it first and seeds from it, rather than starting empty.
+#[test]
+fn a_build_seeding_from_a_pending_snapshot_waits_for_it() {
+    let world = World::new();
+    runtime().block_on(async {
+        let generations = Generations::for_worktree(
+            &world.directory.path().join("a"),
+            NonZeroUsize::new(2).unwrap(),
+        );
+        let rooting = |late: Option<PathBuf>| Rooting {
+            generations: generations.clone(),
+            cached: false,
+            late: late.map(|pending| shikumi_engine::Late { pending }),
+            interrupt: None,
+        };
+        let engine = world.engine(Some(world.sessions("a"))).await;
+        let first = engine
+            .build_rooted(
+                Arc::new(Warmed::new(&world.store, "first", 1, true)),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting(Some(world.directory.path().join("pending"))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            first.snapshots.len(),
+            1,
+            "an empty start publishes its session"
+        );
+        let snapshot = first.snapshots.first().unwrap().clone();
+        assert!(
+            first.pending.contains_key(&snapshot),
+            "the snapshot wasn't handed over, so the test can't fail"
+        );
+        assert_eq!(world.snapshot(1), None);
+        drop(first);
+        // another worktree's sessions, so the build seeds from the snapshot or from nothing.
+        let other = world.engine(Some(world.sessions("b"))).await;
+        let second = other
+            .build_rooted(
+                Arc::new(Warmed::new(&world.store, "second", 1, true)),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting(None),
+            )
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&world.nar(&second.units[0].output).await).into_owned();
+        assert_eq!(seeded_with(&text), "first");
+        let valid = world
+            .store
+            .query_valid(std::slice::from_ref(&snapshot))
+            .await
+            .unwrap();
+        assert!(valid.contains(&snapshot), "the seeding build didn't add it");
     });
 }

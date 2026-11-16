@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
-use shikumi_action::{Action, Family, Program, Work};
+use shikumi_action::{Action, Family, Program, Work, Writes};
 use shikumi_derivation::{StoreDir, StoreName, StorePath};
 use shikumi_engine::{Choice, Config, Engine, Executor, Plan, Unit};
 use shikumi_state::Database;
@@ -44,6 +44,7 @@ impl Plan for Chain {
             StoreName::new(self.units[unit].name.clone()).map_err(|e| e.to_string())?,
             Family::new("test").map_err(|e| e.to_string())?,
             Work::Compile,
+            Writes::File,
             "x86_64-linux",
             Program {
                 package: StorePath::from_base_name(PROGRAM).map_err(|e| e.to_string())?,
@@ -77,7 +78,6 @@ fn cost(length: usize) -> (u64, usize) {
                 slots: NonZeroUsize::new(4).unwrap(),
                 choice: Choice::Derivations,
                 queued: shikumi_engine::QUEUED,
-                options: MemoryStore::OPTIONS,
                 sessions: None,
             },
         )
@@ -87,7 +87,11 @@ fn cost(length: usize) -> (u64, usize) {
         assert_eq!(engine.executor(), Executor::Derivation);
         let trace = Arc::new(Trace::start());
         let built = engine
-            .build(Arc::new(Chain::new(length)), &trace)
+            .build(
+                Arc::new(Chain::new(length)),
+                &trace,
+                shikumi_trace::Chain::start(),
+            )
             .await
             .unwrap();
         assert_eq!(built.units.len(), length);
@@ -109,6 +113,103 @@ fn a_derivation_unit_writes_its_state_once_and_asks_for_its_path_info_once() {
     assert_eq!(
         queries, 1,
         "a derivation unit asked for its output's path info {queries} times"
+    );
+}
+
+/// a chain whose unit `at` tells `told` once its synthesis has begun, then holds that synthesis
+/// long enough for whatever `told` wakes to be running before it ends.
+struct Telling {
+    chain: Chain,
+    at: usize,
+    told: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl Plan for Telling {
+    fn units(&self) -> &[Unit] {
+        self.chain.units()
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        if unit == self.at
+            && let Some(told) = self.told.lock().unwrap().take()
+        {
+            let _ = told.send(());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.chain.action(unit, inputs)
+    }
+}
+
+/// the late steps of a chain's build in the derivation executor. with `blocked`, a task beside the
+/// build holds the runtime's one thread for that long once unit 1's synthesis has begun, as work
+/// the engine runs there and records no step for would, such as freeing what it no longer reads.
+fn late_steps(blocked: Option<std::time::Duration>) -> Vec<shikumi_trace::Late> {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+    let store = Arc::new(MemoryStore::default());
+    store.insert(
+        StorePath::from_base_name(PROGRAM).unwrap(),
+        BTreeSet::new(),
+        b"program".to_vec(),
+    );
+    let (told, telling) = tokio::sync::oneshot::channel();
+    let plan = Arc::new(Telling {
+        chain: Chain::new(3),
+        at: 1,
+        told: std::sync::Mutex::new(Some(told)),
+    });
+    let trace = runtime().block_on(async {
+        let (engine, _) = Engine::new(
+            store.clone(),
+            database,
+            Config {
+                dir: StoreDir::default(),
+                work_dir: directory.path().join("work"),
+                slots: NonZeroUsize::new(4).unwrap(),
+                choice: Choice::Derivations,
+                queued: shikumi_engine::QUEUED,
+                sessions: None,
+            },
+        )
+        .await
+        .unwrap();
+        let blocking = tokio::spawn(async move {
+            if let (Ok(()), Some(blocked)) = (telling.await, blocked) {
+                std::thread::sleep(blocked);
+            }
+        });
+        let trace = Arc::new(Trace::start());
+        engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        blocking.await.unwrap();
+        trace
+    });
+    let finished = Arc::into_inner(trace).unwrap().finish().unwrap();
+    shikumi_trace::late(&finished.spans)
+}
+
+// the wait rule is held where the gate runs: work that holds the runtime's thread while a step's
+// data is ready shows as that step starting late, named, in a real build's trace. the bound the
+// test asks for is far above any scheduling noise, so neither side flakes on a loaded machine: the
+// planted wait is caught by tens of milliseconds, and the same build without it has no step that
+// late.
+#[test]
+fn work_holding_the_runtime_while_a_step_could_start_is_named_late() {
+    let blocked = std::time::Duration::from_millis(100);
+    let far = 50_000_000;
+    let late = late_steps(Some(blocked));
+    assert!(
+        late.iter().any(|late| late.at_ns - late.allowed_ns >= far),
+        "a build whose runtime was held for {blocked:?} named no step late: {late:?}"
+    );
+    let control = late_steps(None);
+    assert!(
+        control
+            .iter()
+            .all(|late| late.at_ns - late.allowed_ns < far),
+        "a build with nothing holding its runtime named a step late by 50 ms: {control:?}"
     );
 }
 
@@ -137,7 +238,6 @@ fn a_collection_between_a_unit_s_steps_takes_nothing_the_unit_needs() {
                 slots: NonZeroUsize::new(1).unwrap(),
                 choice: Choice::Derivations,
                 queued: shikumi_engine::QUEUED,
-                options: MemoryStore::OPTIONS,
                 sessions: None,
             },
         )
@@ -156,7 +256,13 @@ fn a_collection_between_a_unit_s_steps_takes_nothing_the_unit_needs() {
             })
         };
         let trace = Arc::new(Trace::start());
-        let built = engine.build(Arc::new(Chain::new(1)), &trace).await;
+        let built = engine
+            .build(
+                Arc::new(Chain::new(1)),
+                &trace,
+                shikumi_trace::Chain::start(),
+            )
+            .await;
         // a build that failed at the first window never reaches the second.
         collector.abort();
         built
@@ -189,14 +295,17 @@ fn built_with(slots: usize, store: MemoryStore) -> (BTreeSet<StorePath>, BTreeSe
                 slots: NonZeroUsize::new(slots).unwrap(),
                 choice: Choice::Derivations,
                 queued: shikumi_engine::QUEUED,
-                options: MemoryStore::OPTIONS,
                 sessions: None,
             },
         )
         .await
         .unwrap();
         engine
-            .build(Arc::new(Chain::new(3)), &Arc::new(Trace::start()))
+            .build(
+                Arc::new(Chain::new(3)),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await
             .unwrap();
     });
@@ -219,7 +328,7 @@ fn the_cores_a_build_is_told_never_reach_a_derivation_s_hash() {
     let told = |cores: usize| {
         BTreeSet::from([Some(Told {
             cores: NonZeroU32::new(cores as u32).unwrap(),
-            // the options are the engine's config's, passed through unchanged.
+            // the options are the store's, passed through unchanged.
             options: MemoryStore::OPTIONS,
         })])
     };
@@ -269,14 +378,17 @@ fn confirmations_side_by_side_take_a_build_slot_each() {
                 slots: NonZeroUsize::MIN,
                 choice: Choice::Derivations,
                 queued: shikumi_engine::QUEUED,
-                options: MemoryStore::OPTIONS,
                 sessions: None,
             },
         )
         .await
         .unwrap();
         let trace = Arc::new(Trace::start());
-        let output = engine.build(plan.clone(), &trace).await.unwrap().units[0]
+        let output = engine
+            .build(plan.clone(), &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap()
+            .units[0]
             .output
             .clone();
         let action = plan.action(0, &[]).unwrap();
@@ -291,8 +403,8 @@ fn confirmations_side_by_side_take_a_build_slot_each() {
             beside
         };
         let (first, second, beside) = tokio::join!(
-            engine.confirm(&output, &action, &trace),
-            engine.confirm(&output, &action, &trace),
+            engine.confirm(&output, &action, &trace, shikumi_trace::Chain::start()),
+            engine.confirm(&output, &action, &trace, shikumi_trace::Chain::start()),
             watching
         );
         first.unwrap();
@@ -303,4 +415,66 @@ fn confirmations_side_by_side_take_a_build_slot_each() {
         beside, 1,
         "{beside} confirmations built at once on one slot"
     );
+}
+
+/// what a build of a three-unit chain on `store`, with a state database of its own, says it added.
+fn added_by(store: &Arc<MemoryStore>) -> Vec<String> {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+    runtime().block_on(async {
+        let (engine, _) = Engine::new(
+            store.clone(),
+            database,
+            Config {
+                dir: StoreDir::default(),
+                work_dir: directory.path().join("work"),
+                slots: NonZeroUsize::new(2).unwrap(),
+                choice: Choice::Derivations,
+                queued: shikumi_engine::QUEUED,
+                sessions: None,
+            },
+        )
+        .await
+        .unwrap();
+        let trace = Arc::new(Trace::start());
+        engine
+            .build(
+                Arc::new(Chain::new(3)),
+                &trace,
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .unwrap();
+        trace.build(shikumi_trace::BuildLine {
+            source_bytes_sent: 0,
+            output_bytes_sent: 0,
+            reused: None,
+            added: Vec::new(),
+            pending: None,
+        });
+        Arc::into_inner(trace)
+            .unwrap()
+            .finish()
+            .unwrap()
+            .end
+            .unwrap()
+            .added()
+            .to_vec()
+    })
+}
+
+// a build names only what the store lacked before it: whoever deletes what a job added mustn't
+// take a path the store already held. a second build with a state database of its own makes
+// every unit again, but its derivations, outputs and their content-addressed copies are there.
+#[test]
+fn a_path_the_store_already_held_isnt_named_as_added() {
+    let store = Arc::new(MemoryStore::default());
+    store.insert(
+        StorePath::from_base_name(PROGRAM).unwrap(),
+        BTreeSet::new(),
+        b"program".to_vec(),
+    );
+    let first = added_by(&store);
+    assert!(!first.is_empty(), "the first build added nothing");
+    assert_eq!(added_by(&store), Vec::<String>::new());
 }

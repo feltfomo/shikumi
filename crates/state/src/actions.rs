@@ -79,46 +79,50 @@ impl Write<'_> {
     /// run's, never replaces one recorded as built. an output with no record yet replaces as any
     /// other does, since a derivation records its own address in the same transaction after this.
     pub fn record_actions(&self, entries: &[(StorePath, StorePath)]) -> Result<(), StateError> {
-        let mut statement = self
-            .connection
-            .prepare_cached(
-                "INSERT INTO actions (derivation, output) VALUES (?1, ?2)
-                 ON CONFLICT (derivation) DO UPDATE SET output = excluded.output
-                 WHERE NOT (
-                     EXISTS (SELECT 1 FROM outputs
-                         WHERE outputs.path = actions.output AND outputs.provenance = ?3)
-                     AND EXISTS (SELECT 1 FROM outputs
-                         WHERE outputs.path = excluded.output AND outputs.provenance = ?4)
-                 )",
-            )
-            .map_err(self.fail("prepare an action entry"))?;
-        let (built, asserted) = (Column(Provenance::Built), Column(Provenance::Asserted));
-        for (derivation, output) in entries {
-            statement
-                .execute(rusqlite::params![
-                    derivation.base_name(),
-                    output.base_name(),
-                    built,
-                    asserted
-                ])
-                .map_err(self.fail("record an action"))?;
-        }
-        Ok(())
+        self.writing(crate::durability::Kind::Actions, || {
+            let mut statement = self
+                .connection
+                .prepare_cached(
+                    "INSERT INTO actions (derivation, output) VALUES (?1, ?2)
+                     ON CONFLICT (derivation) DO UPDATE SET output = excluded.output
+                     WHERE NOT (
+                         EXISTS (SELECT 1 FROM outputs
+                             WHERE outputs.path = actions.output AND outputs.provenance = ?3)
+                         AND EXISTS (SELECT 1 FROM outputs
+                             WHERE outputs.path = excluded.output AND outputs.provenance = ?4)
+                     )",
+                )
+                .map_err(self.fail("prepare an action entry"))?;
+            let (built, asserted) = (Column(Provenance::Built), Column(Provenance::Asserted));
+            for (derivation, output) in entries {
+                statement
+                    .execute(rusqlite::params![
+                        derivation.base_name(),
+                        output.base_name(),
+                        built,
+                        asserted
+                    ])
+                    .map_err(self.fail("record an action"))?;
+            }
+            Ok(())
+        })
     }
 
     /// drops each entry, unless a build has since recorded a different output for its
     /// derivation: that one is newer than whatever found this entry stale.
     pub fn forget_actions(&self, entries: &[(StorePath, StorePath)]) -> Result<(), StateError> {
-        let mut statement = self
-            .connection
-            .prepare_cached("DELETE FROM actions WHERE derivation = ?1 AND output = ?2")
-            .map_err(self.fail("prepare an action removal"))?;
-        for (derivation, output) in entries {
-            statement
-                .execute([derivation.base_name(), output.base_name()])
-                .map_err(self.fail("forget an action"))?;
-        }
-        Ok(())
+        self.writing(crate::durability::Kind::ForgetActions, || {
+            let mut statement = self
+                .connection
+                .prepare_cached("DELETE FROM actions WHERE derivation = ?1 AND output = ?2")
+                .map_err(self.fail("prepare an action removal"))?;
+            for (derivation, output) in entries {
+                statement
+                    .execute([derivation.base_name(), output.base_name()])
+                    .map_err(self.fail("forget an action"))?;
+            }
+            Ok(())
+        })
     }
 }
 

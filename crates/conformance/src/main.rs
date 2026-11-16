@@ -10,6 +10,8 @@
 mod cases;
 mod cutoff;
 mod engine;
+mod late;
+mod netzero;
 mod probes;
 mod push;
 mod report;
@@ -341,7 +343,10 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 report,
             )
             .await?;
-            windows::run(store, &context, report).await?;
+            windows::run(store.clone(), &context, report).await?;
+            late::refusal(store.clone(), &context, report).await?;
+            // the CLI holds nothing open between invocations, so there's nothing to close.
+            netzero::run(store, |_| async { Ok(()) }, &context, report).await?;
             let rooted =
                 roots::prepare(&cli, &dir, &system, &salt, &args.work_dir, rooting).await?;
             // the CLI holds no connection between invocations, so nothing of this run's is open.
@@ -379,10 +384,32 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 rust::run(engines.clone(), &context, &toolchain, report).await?;
             }
             windows::run(engines.clone(), &context, report).await?;
+            late::refusal(engines.clone(), &context, report).await?;
+            let local = engines.local();
             Arc::try_unwrap(engines)
                 .expect("the engine cases have dropped their engines")
                 .close()
                 .await?;
+            // its builds need a store of their own, closed before what they added is compared;
+            // the owned sandbox and the delete both need the store on this machine.
+            if local {
+                let builds = Arc::new(
+                    WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?,
+                );
+                let close = |builds: Arc<WorkerStore>| async move {
+                    Arc::try_unwrap(builds)
+                        .expect("the net-zero builds have dropped their engines")
+                        .close()
+                        .await
+                        .map_err(HarnessError::from)
+                };
+                netzero::run(builds, close, &context, report).await?;
+                // the Rust backend's whole build talks to the daemon's socket itself.
+                if args.transport == Transport::Socket {
+                    let toolchain = rust_toolchain(&args, &dir)?;
+                    late::unplaced(&context, &toolchain, &args.socket, report).await?;
+                }
+            }
             probes::trust(&store, &dir, &system, &salt, &args.work_dir, report).await?;
             probes::all_valid(&store, &dir, report).await?;
             if args.transport == Transport::Ssh {
@@ -439,7 +466,28 @@ fn finish(args: &Args, dir: &StoreDir, report: &mut Report) -> Result<(), Harnes
     Ok(())
 }
 
+/// `ingest`'s arguments, for the Rust backend's case, whose build starts this harness as the
+/// worktree's owner.
+#[derive(Debug, Parser)]
+struct Ingest {
+    #[command(flatten)]
+    args: shikumi_rust::cli::IngestArgs,
+}
+
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(shikumi_rust::cli::INGEST))
+    {
+        let ingest = Ingest::parse_from(std::env::args_os().skip(1));
+        let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+        return match shikumi_rust::cli::ingest(ingest.args, &mut out, &mut err) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("shikumi-conformance: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let args = Args::parse();
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

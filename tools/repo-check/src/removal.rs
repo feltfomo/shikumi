@@ -2,10 +2,6 @@
 //! or Tokio's, since every tree Shikumi removes goes through shikumi-tree's descriptor walk, whose
 //! header says what the walk holds that std's remover doesn't. a name in a `use`, a path or a call
 //! counts alike, so an import can't hide a call; a word in a comment or a string is only text.
-//!
-//! the one exception is the Rust builder's incremental sessions, in [`EXCEPTION`]: the builder is
-//! built from its own files and libc alone, so a change elsewhere leaves every Rust unit's identity
-//! as it was, and it prunes those sessions with std's remover.
 
 use crate::rust;
 use crate::{Finding, Position};
@@ -15,11 +11,8 @@ const REMOVER: &[u8] = b"remove_dir_all";
 /// the crate whose walk every tree removal goes through.
 const OWNER: &str = "crates/tree/";
 
-/// the one file outside [`OWNER`] that may remove a tree with std's remover.
-const EXCEPTION: &str = "crates/rust-builder/src/session.rs";
-
 pub(crate) fn applies(path: &str) -> bool {
-    rust::applies(path) && !path.starts_with(OWNER) && path != EXCEPTION
+    rust::applies(path) && !path.starts_with(OWNER)
 }
 
 /// every `remove_dir_all` in the code of `contents`, at its first byte.
@@ -74,12 +67,14 @@ mod tests {
         assert_eq!(found(source), []);
     }
 
+    // only the tree crate is passed over; every other crate is read, the Rust builder's sessions
+    // among them.
     #[test]
-    fn the_owner_and_the_one_exception_are_not_read() {
+    fn only_the_owner_is_not_read() {
         assert!(applies("crates/engine/src/warm.rs"));
         assert!(applies("bench/src/store.rs"));
         assert!(!applies("crates/tree/src/lib.rs"));
-        assert!(!applies(EXCEPTION));
+        assert!(applies("crates/rust-builder/src/session.rs"));
         assert!(applies("crates/rust-builder/src/main.rs"));
         assert!(!applies("crates/engine/Cargo.toml"));
     }

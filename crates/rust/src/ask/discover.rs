@@ -535,7 +535,11 @@ pub(super) fn covered(reads: &[Input], metadata: &Metadata) -> Result<(), Unkeye
         (&contents, root.join("Cargo.toml")),
         (&contents, root.join("Cargo.lock")),
     ];
-    for package in metadata.packages.iter().filter(|p| p.source.is_none()) {
+    for package in metadata
+        .packages
+        .iter()
+        .filter(|package| package.origin() == crate::metadata::Origin::Path)
+    {
         wanted.push((&contents, normalize(&package.manifest_path)));
         for target in &package.targets {
             wanted.push((&presences, normalize(&target.src_path)));

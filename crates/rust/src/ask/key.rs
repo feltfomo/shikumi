@@ -477,13 +477,18 @@ pub(super) fn question(
 pub(super) fn first_changed(reads: &[Input]) -> Option<InputKind> {
     reads
         .par_iter()
+        .with_min_len(shikumi_parallel::least(shikumi_parallel::STAT))
         .find_map_first(|read| (!read.holds()).then(|| read.kind()))
 }
 
 /// the reads seen again after Cargo ran, which hold only if every one is exactly as it was seen
 /// before it ran, and none was changed at or after `began`, when the reads were first seen.
 pub(super) fn settled(reads: &[Input], began: i128) -> Result<(), Unkeyed> {
-    let again: Vec<io::Result<Input>> = reads.par_iter().map(Input::again).collect();
+    let again: Vec<io::Result<Input>> = reads
+        .par_iter()
+        .with_min_len(shikumi_parallel::least(shikumi_parallel::STAT))
+        .map(Input::again)
+        .collect();
     for (before, after) in reads.iter().zip(again) {
         let after = after.map_err(|error| Unkeyed::Unread(error.to_string()))?;
         if after != *before || after.racy(began) {

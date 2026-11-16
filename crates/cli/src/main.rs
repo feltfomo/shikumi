@@ -33,6 +33,8 @@ enum Command {
         about = "Build a Cargo workspace's crates, binaries and tests as units, and root them in the workspace"
     )]
     Build(shikumi_rust::cli::BuildArgs),
+    #[command(name = shikumi_rust::cli::INGEST, hide = true)]
+    Ingest(shikumi_rust::cli::IngestArgs),
 }
 
 fn run(command: Command) -> Result<(), String> {
@@ -46,6 +48,10 @@ fn run(command: Command) -> Result<(), String> {
         }
         Command::Build(args) => {
             shikumi_rust::cli::run(args, &mut std::io::stdout(), &mut std::io::stderr())
+                .map_err(|error| error.to_string())
+        }
+        Command::Ingest(args) => {
+            shikumi_rust::cli::ingest(args, &mut std::io::stdout(), &mut std::io::stderr())
                 .map_err(|error| error.to_string())
         }
     }
@@ -94,6 +100,7 @@ mod tests {
             ],
             &["shikumi", "lock", "schema", "header"],
             &["shikumi", "build", "--toolchain", "toolchain"],
+            &["shikumi", "ingest", "--worktree", "w", "--wait"],
             &[
                 "shikumi",
                 "build",
@@ -114,10 +121,45 @@ mod tests {
     }
 
     // a thread writing to stderr while `shikumi build` runs, as a worker's panic message does,
-    // finishes while the build is still waiting on its daemon: here a socket that takes the
-    // build's connections and never answers them, which keeps the build at its handshake.
+    // finishes while the build is still waiting on its daemon. the build runs in this test
+    // binary's own process, so it reads the state of whoever runs the tests: the check runs in a
+    // child given a state directory of its own, and a home planted for it to find, which has to
+    // stay empty.
     #[test]
     fn a_thread_writing_to_stderr_mid_build_never_waits_for_the_build() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let output = shikumi_testing::rerun("tests::a_build_waiting_on_its_daemon_lets_stderr_go")
+            .env("HOME", &home)
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the check didn't run: {stdout}"
+        );
+        let planted: Vec<_> = std::fs::read_dir(&home)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(
+            planted,
+            Vec::<std::path::PathBuf>::new(),
+            "the build wrote under the home it was given, not its state directory"
+        );
+    }
+
+    // the check above, in a process of its own: a socket that takes the build's connections and
+    // never answers them keeps the build at its handshake.
+    #[test]
+    #[ignore = "run by a_thread_writing_to_stderr_mid_build_never_waits_for_the_build"]
+    fn a_build_waiting_on_its_daemon_lets_stderr_go() {
         use std::io::Write;
         use std::os::unix::net::UnixListener;
         use std::sync::mpsc;

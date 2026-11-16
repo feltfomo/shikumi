@@ -42,6 +42,13 @@
           "type": "string",
           "const": "span"
         },
+        "released": {
+          "description": "what let the run start.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Release"
+          }
+        },
         "start_ns": {
           "description": "when the run started, in nanoseconds after the trace started.",
           "type": "integer",
@@ -67,6 +74,7 @@
       "required": [
         "end_ns",
         "kind",
+        "released",
         "start_ns",
         "step",
         "unit"
@@ -83,6 +91,17 @@
         "outcome": {
           "$ref": "#/$defs/Outcome"
         },
+        "tool": {
+          "description": "when the tool the unit's program runs, such as the compiler the Rust builder starts, ran:\nfrom its start to its exit, as the program read the clock. absent for a unit whose program\nsaid nothing of it, and from every trace before a program could say it, which is why it's\nadditive.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Interval"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "unit": {
           "$ref": "#/$defs/Text"
         }
@@ -91,6 +110,7 @@
       "required": [
         "kind",
         "outcome",
+        "tool",
         "unit"
       ]
     },
@@ -98,6 +118,13 @@
       "description": "what the whole build sent to the store, and what its kept incremental sessions took from\ntheir seeds, at most once, after the units: a session is kept after its unit's line, so no\nunit's line can say it.",
       "type": "object",
       "properties": {
+        "added": {
+          "description": "every store path the build added to the store, as absolute paths in sorted order: the\nsources and derivations it sent, the outputs it added or had built, its snapshots and its\nroots' generation. the trace fills it from what its build recorded with [`Trace::added`],\nso whoever made the paths can delete them once nothing needs them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "kind": {
           "type": "string",
           "const": "build"
@@ -107,6 +134,18 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "pending": {
+          "description": "the paths the build returned before their adds landed, as absolute paths in sorted order,\nwhich the worktree's ingest owner adds and its own trace names once it has. null for a\nbuild that waited for every add, and absent from a trace written before builds handed\nany over.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Pending"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "reused": {
           "description": "the work products in the kept sessions that rustc took from their seeds rather than made\nagain, which is what shows a seed was used, not only given; null for a build that keeps no\nsessions.",
@@ -126,10 +165,32 @@
       },
       "additionalProperties": false,
       "required": [
+        "added",
         "kind",
         "output_bytes_sent",
         "reused",
         "source_bytes_sent"
+      ]
+    },
+    {
+      "description": "the build failed, and what it added to the store before it stopped: a trace has this or a\nbuild line, never both.",
+      "type": "object",
+      "properties": {
+        "added": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "kind": {
+          "type": "string",
+          "const": "failed"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "added",
+        "kind"
       ]
     }
   ],
@@ -147,6 +208,27 @@
           "type": "string",
           "const": "derivation"
         }
+      ]
+    },
+    "Interval": {
+      "description": "a stretch of a trace's time, in nanoseconds from the trace's start, as a span's are.",
+      "type": "object",
+      "properties": {
+        "end_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "start_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "start_ns",
+        "end_ns"
       ]
     },
     "Outcome": {
@@ -189,6 +271,20 @@
           ]
         },
         {
+          "description": "the unit is a node, which the engine wrote rather than ran.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "written"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
           "description": "an executor ran the unit and it failed.",
           "type": "object",
           "properties": {
@@ -208,6 +304,14 @@
         }
       ]
     },
+    "Pending": {
+      "description": "the paths a build returned before their adds landed: at least one, as absolute paths in sorted\norder. a build that handed none over says null.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    },
     "Provenance": {
       "description": "whether a sandboxed derivation produced an output from its declared inputs. the state database\nrecords it per output and the build trace reports it per unit, both from this one definition.",
       "oneOf": [
@@ -220,6 +324,151 @@
           "description": "Shikumi produced or reused it some other way, such as in its own sandbox, or a derivation\nbuilt it from an asserted input. it stays local until a sandboxed build confirms it.",
           "type": "string",
           "const": "asserted"
+        }
+      ]
+    },
+    "Release": {
+      "description": "one reason a step started when it did.",
+      "oneOf": [
+        {
+          "description": "the command's start: the step needs nothing another step makes.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "start"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "data another step made, which exists once that step's span ends.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "after"
+            },
+            "span": {
+              "$ref": "#/$defs/SpanId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "span"
+          ]
+        },
+        {
+          "description": "data another unit's step wrote part way through its run, as a fused pair's process writes\nits metadata, at `at_ns`: as written, nanoseconds after the trace started, inside a span of\nthat step and unit, which may be written later, since the step is still running.",
+          "type": "object",
+          "properties": {
+            "at_ns": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "partway"
+            },
+            "step": {
+              "$ref": "#/$defs/Step"
+            },
+            "unit": {
+              "$ref": "#/$defs/Text"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "step",
+            "unit",
+            "at_ns"
+          ]
+        },
+        {
+          "description": "a bounded resource that was full. as written, both times are nanoseconds after the trace\nstarted; [`crate::Trace::record`] takes them as monotonic-clock readings.",
+          "type": "object",
+          "properties": {
+            "asked_ns": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "granted_ns": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "queued"
+            },
+            "resource": {
+              "$ref": "#/$defs/Resource"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "resource",
+            "asked_ns",
+            "granted_ns"
+          ]
+        }
+      ]
+    },
+    "Resource": {
+      "description": "a bounded resource a step can queue for once the data it needs exists. these and data\nare the only reasons a step may wait.",
+      "oneOf": [
+        {
+          "description": "a thread of the data-parallel pool or the runtime's blocking pool.",
+          "type": "string",
+          "const": "core"
+        },
+        {
+          "description": "a pooled connection to the daemon.",
+          "type": "string",
+          "const": "connection"
+        },
+        {
+          "description": "the state database's write lock.",
+          "type": "string",
+          "const": "write-lock"
+        },
+        {
+          "description": "one of the engine's build slots, which bound how many units' processes run at once: a\nslot is held only for its process's run.",
+          "type": "string",
+          "const": "build-slot"
+        },
+        {
+          "description": "the engine's room for units' work around their processes' runs, outside any build slot:\nseeding, setting up, waiting for inputs and addressing and queueing outputs.",
+          "type": "string",
+          "const": "unit-work"
+        },
+        {
+          "description": "the build's quiet: while any of its units' processes runs, Shikumi does no file work of\nits own that can wait, so such work queues for the last one to end.",
+          "type": "string",
+          "const": "quiet"
+        },
+        {
+          "description": "the build's room for the owned outputs it holds until its units are done.",
+          "type": "string",
+          "const": "output-room"
+        },
+        {
+          "description": "the lock on one key's warm session in the worktree.",
+          "type": "string",
+          "const": "session-lock"
+        },
+        {
+          "description": "the worktree's ingest owner, adding what an earlier build in it returned before its adds\nlanded, which a build waits for before it reads the worktree's generations.",
+          "type": "string",
+          "const": "ingest"
         }
       ]
     },
@@ -263,6 +512,12 @@
           ]
         }
       ]
+    },
+    "SpanId": {
+      "description": "a span's place among a trace's spans, in the order they're written, which is the order they\nwere recorded: a span is recorded when it ends, so whatever released one was recorded first.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
     },
     "Step": {
       "description": "a kind of step a build pays for. each is its own span in a trace and its own bucket in\na record, so a cost the product pays can't hide inside another step or outside the\ntimer.",
@@ -313,9 +568,14 @@
           "const": "hold"
         },
         {
-          "description": "computing `.drv` contents and paths in memory.",
+          "description": "computing `.drv` contents and paths in memory, or a node's file and path.",
           "type": "string",
           "const": "drv-synthesis"
+        },
+        {
+          "description": "computing a unit's source-reads key, once the action index has missed its derivation.",
+          "type": "string",
+          "const": "reads-key"
         },
         {
           "description": "sending `.drv` files to the store.",
@@ -388,10 +648,10 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 3
+          "const": 4
         },
         "minor": {
-          "const": 1
+          "const": 3
         }
       },
       "additionalProperties": false,

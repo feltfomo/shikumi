@@ -282,7 +282,7 @@ the command that started it and is cancelled with it; Ctrl-C stops outstanding b
 transport before the process exits.
 
 **Current:** the engine, `shikumi-engine` in `crates/engine/`, owns a build's concurrency and
-cancellation. One build-slot semaphore bounds how many units run at once, whichever executor runs
+cancellation. One set of build slots bounds how many units' processes run at once, whichever executor runs
 them; the daemon's `max-jobs` is counted per connection, so it never does. Each unit is a task in
 one set owned by the build, so dropping the build's future aborts every unit: a sandboxed program
 dies with its whole process tree, and the transport's connections close, which makes the daemon stop
@@ -328,6 +328,9 @@ how it evaluates. A hit skips the evaluator.
   can't hide behind an unchanged stat, even one made between the run's read of a file and its write
   of the cache. That moment stays with the entry, whichever run writes the cache next, so a command
   that sees only part of the keyed set and keeps the rest never vouches for an entry it didn't hash.
+  A cache is never synced, and an unclean end of the system can leave a file with the stat it had
+  and other bytes, so a cache vouches only in the boot that wrote it: Linux's boot id, or the time
+  macOS booted, is recorded with it, and a cache from another boot is read as empty.
   It's the time a file of the run's own took when its load wrote it beside the cache, never a file
   another run writes too, whose later write would move the moment past an edit this run hasn't
   seen. That file may be on another file system than the checkout: the rule rests on both taking
@@ -371,7 +374,8 @@ how it evaluates. A hit skips the evaluator.
   first is reading.
 - **What a run leaves.** Staging directories, evaluation databases, roots and every file written
   to be renamed into place are named for the process that made them, and maintenance removes those
-  whose process is gone. A store no run has used for 30 days goes with its pins, its state and its
+  whose process is gone. A stat cache's temporaries go once no writer holds their lock, which the
+  kernel drops when the writer ends, so a writer in another pid namespace keeps its own. A store no run has used for 30 days goes with its pins, its state and its
   twin, and a store with no mark yet, one another run has only just made, is kept.
 - **Keyed copies are placed, not copied.** The staged tree of a part is its copy, already hashed
   from the bytes staging read. The producer makes it read-only with Nix's canonical mtime, renames
@@ -466,15 +470,18 @@ leaves every unit's identity as it was.
 
 - **Command.** `shikumi build` is `shikumi_rust::cli`: it limits the data-parallel pool before
   anything uses it, runs the process's one current-thread runtime, and plans, scans the sources
-  and makes the plan from them while it reads the client's Nix configuration, since none of these
-  needs the store. It connects to the local daemon beside them only when it already knows the
-  build will ask the store: when the daemon's files can't be read here, when the plan cache can't
-  answer, which it learns before Cargo starts, or when the scan hashes a source whose bytes
-  changed, since its store path is then new. Any other build learns from the engine's
-  [no-op guards](#caches-and-roots) whether it needs the store at all, and connects only when one
-  fails. The engine then adds the sources the store lacks, builds, and roots what it built in the
+  and makes the plan from them while it opens the state database, since none of these needs the
+  store or the others. It connects to the local daemon beside them only when it already knows the
+  build will ask the store: when the daemon's files can't be read here, or when the plan cache
+  can't answer, which it learns before Cargo starts. Any other build connects once its source scan
+  sees a file whose stat changed, which its units may read, or once the engine's walk finds a unit
+  the action index doesn't know, while the walk goes on, or once a
+  [no-op guard](#caches-and-roots) fails, so a build that changed nothing connects to nothing. The engine then adds the sources the
+  store lacks that it has to hold, builds, and roots what it built in the
   workspace's next generation before the build's hold goes, unless the newest generation already
-  roots exactly that. Its trace runs from the command's start, so connecting, planning (the plan
+  roots exactly that; a build whose last adds hadn't landed when its units were done roots
+  what's in the store and hands the rest to the worktree's ingest owner, as
+  [Execution](#execution) says. Its trace runs from the command's start, so connecting, planning (the plan
   cache, or Cargo and rustc), scanning and adding sources, and rooting are spans beside the
   units'. The
   toolchain is a directory of links to store paths, one per name in `TOOLCHAIN_LINKS`, which the
@@ -514,9 +521,11 @@ leaves every unit's identity as it was.
   for it without the variable, so the cfg Cargo resolves target-specific dependencies against is
   the one a stable build sees. The planning cargos and the rustc probes run side by side.
 - **Sources.** A crates.io crate is a fixed-output derivation that downloads its `.crate` by its
-  checksum, unpacked by a unit. Any other package is read from disk and added by content, laid out
-  from the workspace's root, so a test's `CARGO_MANIFEST_DIR/../..` lands where it does in the
-  checkout, and a checkout's location never reaches a unit. Its source holds what its units may
+  checksum, unpacked by a unit that runs GNU tar under the builder's `wait`, which holds the
+  builder's output open until tar has exited. Any other package is read from disk and
+  added by content, laid out from the workspace's root, so a test's `CARGO_MANIFEST_DIR/../..`
+  lands where it does in the checkout, and a checkout's location never reaches a unit. Its source
+  holds what its units may
   read and nothing else Git doesn't track: the package's files Git tracks, less `target`, hidden
   entries and nested packages, and every existing file one of its Rust sources names, wherever it
   is. A scan of each source finds those, followed from the package's crate roots the way rustc
@@ -553,16 +562,50 @@ leaves every unit's identity as it was.
 - **Hashing sources.** A source's files are hashed, and Rust sources scanned, only when their stat
   changes, through the [stat cache](#context-cache) in `.shikumi/sources/` under the workspace's
   root, and a source's NAR hash is kept by the digests of its files, so an unchanged source costs a
-  stat per file. Every file streams from disk through a buffer, into its digest, the NAR's hash and
-  the add, which holds each file to the digest it was keyed by and refuses one that changed since.
+  stat per file. Every file streams from disk through a buffer, into its digest and the NAR's hash.
+- **Source trees.** A build that may run in the owned sandbox keeps each source read from disk as a
+  tree under `.shikumi/sources/trees/`, in a directory of its package's own: a directory named for
+  its store path and laid out as its NAR, whose files are hard links into `.shikumi/sources/files/`,
+  one per digest, beside a list of the files it links. A file goes there once, copied from the
+  checkout and held to the digest its source was keyed by as it's copied, so one that changed since,
+  or that's turned into anything but a file, is refused. A file takes its digest's name only once
+  it's whole, and a tree its store path's once it's made, so a build that dies, or a tree that fails
+  part way, leaves only temporaries. Nothing is synced: the trees are rebuilt from the checkout, so
+  they're made crash-safe by the boot they were made in, which the trees' directory records, and
+  the first build of another boot, the one time a file renamed into place can come back short,
+  discards every tree and stored file under the trees' lock alone and makes them again. A temporary
+  takes a name nothing else holds, since another process can hold the one this process would take.
+  A tree is never written again, and its files are read-only; its directories
+  stay writable by their owner, as a checkout's are, so `rm -r` or `git worktree remove` removes the
+  trees with their worktree. An edit's tree costs a link per file and the bytes of the files it
+  changed. The owned sandbox shows a unit the tree in its source's place, and the engine adds a
+  source only once an output that refers to it is added, as a test that reads its package at run
+  time does, so an edit sends the store none of its package's source unless something it keeps names
+  it. No other executor reads a tree, so a build that asks for derivations, or runs where the owned
+  sandbox doesn't exist, keeps none and adds every source the store lacks before its units run; one
+  that asks for the owned sandbox and falls back has made its trees for nothing. Confirming an
+  output reads its sources from the store, so the engine refuses a confirmation whose sources an
+  edit build never added, naming them; the push path's derivation builds add them. Each of a plan's
+  inputs holds the trees' lock shared for as long as it lives. A build that can take the lock alone
+  removes, once its own trees are made, every other tree of the packages it built, the trees of
+  every package outside the workspace's metadata, and the files only those trees linked, read from
+  their lists, so a build of one selection keeps another's trees and a build that removed nothing
+  lists no file. Where a list can't say what its tree linked, because temporaries were left, or a
+  list is missing or names anything but a stored file, that build removes every stored file no tree
+  links. rust-project.json gives a package read from disk its directory on disk, since its source
+  needn't be in the store.
 - **Units.** A library is a metadata unit and a codegen unit running the same rustc command, which
   the builder stops at the `.rmeta` for the metadata unit, so both give one crate hash. A library
-  compiles against the metadata of every library it reaches; whatever links reads rlibs. A proc
-  macro, a build script's compile and its run, and each workspace member's binaries, examples,
-  tests and benches are units of their own, a test or bench as its harness. The owned sandbox runs a library's two units as [one process](#execution).
+  compiles against the metadata of every library it reaches; whatever links reads rlibs. Its unit
+  names only its direct libraries, and finds the rest through their
+  [reach nodes](#rust-reach-nodes). A proc macro, a build script's compile and its run, and each
+  workspace member's binaries, examples, tests and benches are units of their own, a test or bench
+  as its harness. The owned sandbox runs a library's two units as [one process](#execution).
 - **Flags.** `-C metadata` is a hash of the package's name, version, origin, features, compiler and
-  its dependencies' hashes. On Linux rustc reads a package's source through a link the builder makes
-  at `/build/source`, the same path under either executor and after every edit, since rustc hashes
+  its dependencies' hashes. A library's is the first hash, of that and then of it with a count,
+  that puts its [crate id](#rust-crate-ids) below every path package's for a registry or git
+  package, and above every other's for a path package. On Linux rustc reads a package's source
+  through a link the builder makes at `/build/source`, the same path under either executor and after every edit, since rustc hashes
   a source's path into its incremental session through the remapping. A unit's `CARGO_MANIFEST_DIR`
   is the package's directory in its source's store path, which is the same in every checkout of the
   same files and holds what a test reads of its package at run time, as the checkout does under
@@ -570,8 +613,72 @@ leaves every unit's identity as it was.
   compile's environment with each source's store path compared by its name: rustc expands `env!`
   afresh in every session, so the new value reaches the compile. The link's path is remapped to the
   source's place relative to the workspace's root, with `--remap-path-scope=all`. Every link on
-  Linux uses wild, on one thread: wild 0.11.0 on several gives a test binary's merged `.rodata` a
-  different entry size from run to run.
+  Linux uses lld, on every core: its output is the same bytes whatever its thread count, which a
+  test links on one thread and on every core to hold. wild's output on several threads differs
+  from run to run, and wild on one thread links far slower than lld on every core.
+- **Named libraries.** A compile gives rustc each library it reads, in `--extern` for its direct
+  ones and `-L dependency=` for all of them, at a path named for the library's unit,
+  `.shikumi-<unit>` in the store directory, never at the library's store path. rustc 1.99.0 hashes every dependency's path into
+  each codegen unit of a crate that links, through `used_crate_source`, and canonicalizes a crate's
+  location first, so a library rebuilt at a new store path, or a link to it, would have every
+  binary and test harness downstream compile every codegen unit again. The owned sandbox binds the
+  library there read-only, an entry of the store view like its inputs, which
+  [Execution](#execution) describes. A daemon's sandbox can't bind, so under a derivation the
+  builder links each library its action and its nodes name there, in the store directory the
+  daemon makes for each build and lets the builder's group write; those runs start empty, so where rustc read a library from
+  decides nothing. rustc writes its output into one fixed name there, `.rustc-out`, a link the
+  builder makes to a directory inside the output, and the builder renames the files into the
+  output, on its own mount: rustc hashes `--out-dir` as given into its dependency graph, so a
+  session made under one gives none of its codegen to a compile under another, and a link keeps
+  the name the same while the output's path changes.
+- <a id="rust-reach-nodes"></a>**Reach nodes.** A library with libraries below it has two nodes,
+  small files the engine writes rather than runs: one for what reads its metadata and one for what
+  links it. Each names what a compile reading the library needs beside it, which is the library's
+  own direct libraries, as metadata or rlibs, a proc macro's library either way, and for a link
+  their build script runs, and their nodes in turn. A unit's action lists its direct libraries,
+  their nodes and, when it links, their runs, so making it costs what its direct dependencies
+  cost. The builder reads the nodes when it runs and gives rustc every library they reach, in the
+  order of their units' names. A node's store path refers to everything it names, so it stands
+  for every library under it: a change two levels down changes the nodes above it, and with them
+  every action that reads them, as it changes every crate Cargo rebuilds. The engine checks that a
+  node's file names, by store path, exactly what the node refers to, so nothing it names is
+  outside its closure, and refuses a node naming a node the build doesn't have, or naming an input
+  by anything but a store name. A name given two libraries by what one compile reads, its own
+  libraries included, is refused by the engine and the builder alike, rather than shown as
+  either; a node's file refuses to hold a word it couldn't read back as itself. The adder never
+  sends a node before the node it names: an output that refers to one waiting for an earlier
+  batch waits with it. Under a derivation the engine holds a node before adding it, as it holds a
+  batch of outputs. A derivation's build is given the node's whole closure, which CppNix 2.35.3
+  and Lix 2.95.4 and 2.96.0 compute from its input sources and bind into the sandbox
+  (`derivation-building-goal.cc`, `derivation-goal.cc`), as Determinate Nix 3.24.2 does through
+  the same files. A node depends only on what's below its
+  library, so it's ready before the library's own compile is, and never waits for it.
+- <a id="rust-crate-ids"></a>**Crate ids.** rustc picks which upstream crate supplies a generic
+  instance several of them export by the id it derives from each one's name and `-C metadata`:
+  the lowest supplies (rustc 1.99.0 `upstream_monomorphizations_provider`,
+  `rustc_codegen_ssa/src/back/symbol_export.rs`), and its id is in the instance's symbol. An edit
+  that made a crate stop exporting such an instance, or start, could move the supplier, and every
+  dependent's codegen units that use it would compile again, byte for byte as they were. Shikumi
+  computes the id as rustc does (`StableCrateId::new`, `rustc_span/src/def_id.rs`): SipHash-1-3
+  with zero keys over the crate's name, its `-C metadata` values, whether it's an executable and
+  the version string `rustc -vV` prints first, asked with `RUSTC_OVERRIDE_VERSION_STRING` unset,
+  since that changes what rustc prints and never what it hashes. It picks each library's
+  `-C metadata` so a registry or git package's id is in the lower half of the range and a path
+  package's in the upper, so a registry or git crate that exports an instance supplies it whatever
+  path packages do. Among path packages the lowest still supplies, so where no registry crate
+  exports an instance an edit can still move it between them. A crate built at opt-level 2 or 3
+  shares no generics, and one at 0, 1, `s` or `z` does (rustc 1.99.0 `share_generics`,
+  `rustc_session/src/config.rs`). The id is rustc's internal one, verified only for the toolchain
+  the flake pins: a test reads every id that rustc gave the crates it compiles from their symbols
+  and fails when one isn't the id computed here, and then checks rustc took the instance from the
+  crate the ids put lowest. Nothing checks the formula at run time, so a toolchain set through
+  `SHIKUMI_RUST_TOOLCHAIN` whose formula differs builds correctly and loses only the saving.
+- **Lints.** A workspace member's units take the lint flags Cargo 1.99.0 gives them for its
+  `[lints]` table, its own or the `[workspace.lints]` it inherits, read from the manifests Cargo
+  read, each parsed once and side by side however many members inherit the root's table, since
+  neither Cargo's metadata nor its unit graph carries them, and kept in the plan cache
+  with what Cargo printed. They come after the codegen options and before the cfgs, where Cargo
+  puts them. A package outside the workspace keeps `--cap-lints allow`.
 - **Families.** A path package's compiles keep an incremental session, as Cargo's dev profile
   does, in the `rust-dev-incremental` family; registry and git packages, and everything on macOS,
   build in `rust-dev` without one. `RustFamily` is the one definition of the two. An incremental
@@ -600,8 +707,8 @@ leaves every unit's identity as it was.
 ### Rust below the crate
 
 Dev builds reuse work inside a crate through seeded incremental state, on plain stable rustc,
-Linux first. Each crate builds with Cargo's codegen-unit count and links with wild. There's no codegen
-driver.
+Linux first. Each crate builds with Cargo's codegen-unit count and links with lld. There's no
+codegen driver.
 
 - **Warm state is trusted input.** A unit starts from a session of an earlier compile, which changes
   how fast it builds. rustc doesn't verify its incremental cache, so a wrong session can change what
@@ -642,25 +749,76 @@ driver.
   publishes another or leaves the plan, so a build seeded from its own sessions, which publishes
   none, keeps the ones it has. Once no worktree roots a snapshot and the store collects, a new
   checkout starts empty.
-- **However a run ends.** A run holds the session it took as hard links until it finishes, since
-  rustc replaces a session's files rather than writing them. A run that fails, a run a sibling's
-  failure or a dropped build stopped, and a run whose process was killed all give it back to the
-  worktree, at once, when the build ends, or at the next build. Each run owns its scratch through a
-  lock held as long as it runs, which the kernel releases when its process ends; a run is taken back
-  only once its lock is free, whatever pid namespace its process was in. A build joins its warm work
-  before it returns, failed or not. Warm state is a cache: anything that goes wrong with it, a slot
-  that doesn't check out included, is a warning, and the unit runs unseeded.
+- **Where a run works.** Under the owned sandbox, a run's session is renamed into its output
+  directory, under `.shikumi-session`, before its program starts, and the builder points rustc's
+  incremental directory there. rustc's work directory is inside the session, so its work, the
+  links it makes into the session and its moves into the output are all on the output's one
+  mount, with no bind between them, and an output moves into place by a rename. The one
+  exception is a file rustc also linked into the session, the crate's metadata, which it keeps as
+  a work product: that's copied, as the metadata released early is, since an output sharing an
+  inode with the session would change the kept session's file when the output's directory goes
+  after its add. rustc's incremental directory is untracked and a session is found by crate name
+  inside it, so the move costs no reuse. Once the program has ended, however it ended, the engine
+  renames the session back before anything reads or adds the output. The rename is recorded
+  beside the run's warm directory and on the run's staging first, so a dropped build's run
+  directories take it home before they're removed, and a run killed with it lent is brought home
+  by the next engine's sweep before that engine claims its working directory. A derivation's
+  build has nothing lent, and keeps its session at the fixed path its action names, which goes
+  with the build.
+- **What a run replaces.** Shikumi removes no session rustc replaced: rustc 1.99.0 collects its
+  own, inside its process, when it loads a session and again once it has finished its own, and
+  deletes every finished session but its own and the most recent other (`load.rs` 197-205 and
+  `fs.rs` 296-350 and 590-866, `all_except_most_recent`, in `rustc_incremental/src/persist/`).
+  That happens after the engine checked the session it lent and before the keep records what
+  rustc left, so a removed session's links into the kept one, whose ctime the removal moves, never
+  read as a change since the keep. The kept session is whatever rustc left, two sessions of a
+  crate at most, as under Cargo.
+- **What a keep leaves to remove.** The slot a keep replaces, a run given back that rustc had
+  finished a session in, and a slot that's unusable or past its bound are renamed whole into the
+  worktree's sessions directory's set-aside, which shares no inode with a kept session. The
+  worktree's ingest owner removes it once it has let the ingest lock go, with the run directories
+  builds set aside in the engine's work directory, as [Execution](#execution) says, so no build
+  waits for either and a wait for the owner waits for all of it; a build that hands the owner
+  nothing starts it only to remove, in a process group of its own, handing it the owners' running
+  lock it took, and goes on. A remover holds the set-aside's lock, so the next one waits and finds
+  whatever came meanwhile, and takes the directory once it's empty, so a build tells there's
+  something to remove from one stat. A crash between a rename and the removal leaves only whole
+  trees nobody reads, which the next remover takes. Where no owner can start, the build removes
+  them itself.
+- **However a run ends.** rustc 1.99.0 never changes the session it was given while it compiles:
+  it hard-links the last finished session's files into a working session of its own and lets the
+  old one go only once the new one is finished, and the next compile passes over a working session
+  it finds. So a run that fails, a run a sibling's failure or a dropped build stopped, and a run
+  whose process was killed all give the session they took back to the worktree as they left it,
+  with the reads file the builder removed as the run started put back from a link the run kept,
+  and its stats recorded as it goes back, at once, when the build ends, or at the next build. One
+  in which rustc finished a session of its own isn't the seed any more, and goes instead. Each run
+  owns its scratch through a lock held as long as it runs, which the kernel releases when its
+  process ends; a run is taken back only once its lock is free, whatever pid namespace its process
+  was in. A build joins its warm work before it returns, failed or not. Warm state is a cache:
+  anything that goes wrong with it, a slot that doesn't check out included, is a warning, and the
+  unit runs unseeded.
 - **Bounds.** A worktree's sessions go with its root directory, and only the latest per key is
-  kept. After each build that ran a unit, a slot nothing took, copied or kept in seven days goes,
+  kept, which holds what rustc left: a crate's newest session and the one before it, two sessions
+  of disk a crate, whose files share the work products the newer reused. After each build that ran a unit, a slot nothing took, copied or kept in seven days goes,
   and past 8192 slots the ones used longest ago go too; no one build's size sets the bound, so
   selections of different sizes keep each other's sessions. A build that ran nothing kept no
   slot, so it leaves the bound, and its stat of every slot, to the next build that runs one.
 - **Integrity.** A store snapshot is a content-addressed store path, so one that changed doesn't
   match the path it's looked up by, and the NAR it's restored from is held to the hash the store
   recorded; substitution from a cache verifies its hash. A worktree's own session has no store path,
-  so a digest is recorded when it's kept and checked before it's seeded, and a mismatch is a miss.
-  rustc itself doesn't verify the session it's given, so these checks are the only integrity there
-  is.
+  so the stats of its files are recorded when it's kept, through shikumi-stat's stat cache, and
+  checked before it's seeded: a file written, added or removed after the session was kept is a miss.
+  Each file is stat'ed once, by the walk that lists it. A keep's stats are timed by one clock file
+  the build holds open, stamped and read for each keep, and a check reads the stats alone. A
+  session kept in another boot is a miss,
+  as the stat cache's rule for a boot says, since an unclean end can tear its files and keep their
+  stats. A file changed in the same clock tick its
+  stat was recorded in could keep every stat field, so the stat cache's rule for that tick holds
+  such a file to its bytes, and a symlink to its target, never what it points at. That catches any
+  write to a kept session. It doesn't catch the disk's own corruption, which a store snapshot's hash
+  doesn't guard against either once it's restored, and nor does Cargo's target directory. rustc
+  itself doesn't verify the session it's given, so these checks are the only integrity there is.
 - **A stopped compile.** A metadata unit run alone stops rustc at its `.rmeta`, which leaves its
   session unfinished, so the next run seeds from the last finished one. It's seeded from a copy of
   its worktree's session, never by taking it, and keeps and publishes nothing.
@@ -681,8 +839,8 @@ driver.
     own bytes.
 
 **Current:** seeding, in `crates/engine/src/warm.rs` for the engine's side and the Rust backend's
-`SessionKey` for the key. The builder leaves a compile's session pruned to its newest finished one,
-with its lock file and the environment it read. A worktree's sessions are in
+`SessionKey` for the key. The builder leaves a compile's sessions as rustc left them, with the
+environment the compile read beside them. A worktree's sessions are in
 `.shikumi/roots/sessions/` beside its root generations. The store snapshots are the state database's
 `snapshots` table, and a build roots its units' last ones in its generation.
 
@@ -702,12 +860,15 @@ generate per-unit derivations. A one-file edit writes O(affected units) `.drv` f
 
 **Current:** the `shikumi-derivation` crate, in `crates/derivation/`, is the one place Shikumi
 computes a store path. It models input-addressed and fixed-output derivations, writes their ATerm,
-and computes the hash modulo, the output paths, fixed-output paths (flat and recursive sha256) and the
-`.drv` file's text-addressed path. It also serializes NARs and computes the content-addressed path of
-a source from its NAR hash, name and references, refusing a self-reference. The store transport and
-the conformance harness take paths from it and never derive one. The `conformance-*` gate checks
-compare it with CppNix 2.35.3, Determinate Nix 3.24.2 and Lix 2.95.4 and 2.96.0, each in a NixOS VM,
-as [the capability page](../reference/capabilities.md#store-conformance) lists.
+and computes the hash modulo, the output paths, fixed-output paths (flat and recursive sha256) and
+the `.drv` file's text-addressed path. A derivation's text is written once on the way to its paths:
+the form with its output paths left out is what they're hashed from, and filling them in gives the
+`.drv` itself, or, for one with input derivations, the form its dependents hash it through. It also
+serializes NARs and computes the content-addressed path of a source from its NAR hash, name and
+references, refusing a self-reference. The store transport and the conformance harness take paths
+from it and never derive one. The `conformance-*` gate checks compare it with CppNix 2.35.3,
+Determinate Nix 3.24.2 and Lix 2.95.4 and 2.96.0, each in a NixOS VM, as [the capability
+page](../reference/capabilities.md#store-conformance) lists.
 
 It refuses what not every implementation handles the same way: environment variable `__json`, which
 CppNix reserves for structured attributes; a system string holding a quote or a backslash, which
@@ -749,7 +910,8 @@ no cutoff, because nothing in the graph depends on their bytes.
 
 **Dataflow, not barriers.** A downstream `.drv` can only be written once its inputs are re-addressed,
 so the scheduler starts each unit as soon as its own inputs are ready, never waiting for a level of
-the graph. The latency floor of an edit is then the depth of the edited path times one step's
+the graph, and each of a build's other steps follows [the same rule](#execution). The latency
+floor of an edit is then the depth of the edited path times one step's
 overhead: the derivation's fixed cost, the re-add, and a validity query. That floor is measured as a
 curve over depth.
 
@@ -757,19 +919,47 @@ curve over depth.
 paths its units read that none of them makes, such as packages' sources, and makes a unit's action
 once the engine gives it the outputs of the unit's inputs. A build then runs in three steps:
 
-1. The walk goes through the plan a wave at a time: the units whose inputs the action index
-   already names have their actions and derivations made side by side on the data-parallel pool,
-   and the wave is looked up in the index in one read.
+1. The walk starts a unit as soon as the action index has named an output for each of its
+   inputs, when the lookup that found the last one answers. The units one answer releases have
+   their actions and derivations made side by side on the data-parallel pool and are looked up
+   in the index in one read, while the groups other answers released go on.
 2. For a build that roots its outputs in a worktree, the [no-op guards](#caches-and-roots), which
    read files and nothing of the store's: when they hold, every unit is reused and the store is
    never opened. Otherwise one hold over the plan's inputs, everything the walk found, and the
    manifests and snapshots the worktree's generations name, which is one batched query; the
-   inputs it found missing are added or built before any unit runs. A unit whose output is still
+   inputs it found missing are added or built beside the units, and a unit waits for them only
+   once it would run its program on one. A unit whose output is still
    valid, with all its inputs valid too, is reused, and a no-op roots from that answer without
    asking again.
 3. The rest run as dataflow, each unit a task that starts once its own inputs are done. It looks
    itself up again first, since an input it waited for may have given the bytes it had before, which
    is early cutoff, and takes a build slot only to run.
+
+**Build slots go to the critical chain.** A free build slot goes to the waiting unit with the most
+work still depending on it, not to the one that asked first: a build's units ask as they become
+ready, so a first-come order hands the slot to whichever ready leaf asked first while the unit
+heading the longest chain waits, and that chain's wait is the build's. A unit's claim is its
+height in the plan's graph, the units on the longest chain of dependents from it to the build's
+end, itself included, a fused pair's two units each the taller one's. No unit's cost is known
+before it runs, so each counts as one: the critical-path priority of Hu's list scheduling, computed
+once per plan in one reverse pass over its order, linear in units and edges. Cargo instead weighs a
+unit by the cost of every transitive dependent it has, a set of them per unit, which grows with
+their product on a wide graph (`src/cargo/util/dependency_queue.rs`, `queue_finished` and
+`dequeue`, read at Cargo's rust-1.80.0 branch; the pinned 1.99.0's isn't verified). Across the builds and confirmations
+on one engine the one that started first is served first, so a later build never starves an
+earlier one, and equal claims go by the unit's place in its plan, the same way every time. A
+waiter that gives up its place is passed over, and one granted as it gave up gives the slot
+back.
+
+**A build slot is the process's alone.** A unit takes its slot just before its program's process
+starts, or before its derivation's build, and gives it back when that exits; a fused pair's one
+process holds one slot. Everything around the run, working out and seeding its warm state, setting
+up its sandbox, waiting for its inputs, and addressing and queueing its output, runs outside any
+slot: a slot is a core for a compiler, and nothing that waits on a disk or the daemon may hold one.
+That work has its own bound, the engine's room for unit work, twice the slots and granted in the
+same order, so lifting it out of the slots can't queue without limit; a unit holds it from when it's
+ready until its output is queued. Waiting for a slot and waiting for that room are each their own
+reason in the trace, `build-slot` and `unit-work`.
 
 Every lookup has a second place to look. A unit whose action exposes more source than its program
 reads, as a compile is given its package's whole source, has a source-reads key from its backend:
@@ -860,66 +1050,104 @@ action index keys on.
 - **Its invariant:** a unit sees only its declared inputs, and nothing a run does reaches the next
   run in its slot. On Linux each run gets its own user, PID, network, IPC and UTS namespaces and a
   session keyring of its own, and the program has no capability over its slot's namespaces. Its
-  store view holds exactly its declared closure, every mount below each input included, bound
-  read-only, an input that's a link shown as that link, and listing the store shows only that
-  closure. Its `/build` is a fresh tmpfs, the
-  slot's root is read-only to it, and what it left in the store view beside its output, the view's
-  mode, times, attributes and flags included, is put back before the next run. Its output is taken
-  out of the view whatever permissions it left on it, and read as a daemon reads a builder's.
-  Descriptors it would inherit are closed at its exec, and its PID namespace dies with it, so
-  nothing it forked outlives it.
-- **What a program can still touch.** The store view is a writable directory its program owns, so
-  from a mount namespace of its own, where an input's mountpoint is no mountpoint, the program can
-  remove or rename that mountpoint, which takes the bind away from the slot's namespaces too, and
-  rename any directory above an input as it is. After a run the slot looks up each such bind the
-  run made and checks it's still its bind of its source, and does the same for every one it kept
-  if it heard a change; when one isn't, the slot starts again with new namespaces and an emptied
-  view.
-- **Hearing a change.** The slot's process watches every directory above a bind a program could
-  reach for an entry renamed or removed, and its own namespace for a mount leaving. Where the
-  watch can't be had, it looks every bind up after every run, and at a user's inotify limit the
-  build says which setting to raise.
-- **Trees a program wrote.** Whatever Shikumi removes, copies or takes out of such a tree, it walks
-  by descriptor without following a link, so a link the program swapped in leads nowhere. Shikumi
-  removes the trees it made itself the same way, apart from the Rust builder's own incremental
-  sessions, which it prunes with std's remover because it's built from its own files and libc
-  alone. The gate's `lint-removal` check holds both.
-- **Build slots.** A slot keeps one user namespace and two mount namespaces in it for its build:
-  the run namespace a program runs in, and beside it a control namespace where every host path
-  still resolves, which makes the binds the run namespace sees. Between runs the slot changes the
-  store view by the difference in binds, so a path the last run had and this one doesn't is gone.
-  The slot's process is the init of a PID namespace of its own, so every process its runs start is
+  store directory is its slot's view, which holds exactly its declared closure, every mount below
+  each input included, bound read-only, an input that's a link shown as that link, and the inputs
+  its action names, each also bound read-only at the name the action gives it, as the Rust backend
+  names a library for its unit, with every input a node it reads names, through the nodes those
+  name in turn; listing the store shows only those. Its `/build` is a fresh tmpfs, the slot's root
+  is read-only to it, and what it left in the view beside its output, the view's mode, times,
+  attributes and flags included, is put back before the next run. Its output is a directory the
+  engine makes in a run directory on disk and binds at the output's path in the view for the run,
+  so the program writes it straight to disk; after the run the slot checks it's still that bind,
+  takes it down, and the output is read there, whatever permissions it left on it, as a daemon
+  reads a builder's. Descriptors it would inherit are closed at its exec, and its PID namespace
+  dies with it, so nothing it forked outlives it.
+- **The view.** A slot's view is a tmpfs the slot's process mounts in its control namespace when
+  it starts, at the store's directory under its root, so it reaches the run namespace as every
+  bind does, and keeps for the slot's life. The host's filesystems never see it, so binding and
+  taking down entries writes nothing to disk, and Shikumi reaches it through a descriptor of a
+  detached copy of the same tmpfs, which shows the entries' mountpoints as the empty directories
+  and files they are. Its output isn't in it, so what it holds in memory is its entries'
+  mountpoints and whatever a program writes in the store directory beside its output, which a
+  daemon's builder would leave behind unread: 64 MiB at most, and an inode for each KiB of that,
+  which the Rust builder's link leaves nearly all of: rustc works inside the output, or, stopped
+  at its metadata, in the run's own `/build`, which goes with the run. A program that writes more
+  bytes or more files is refused with ENOSPC, and its unit fails naming the bound it reached
+  beside its output. A slot whose view can't mount can't start, as any step of its setup can't,
+  and the probe below mounts one as every slot does, so an engine whose views can't mount names
+  that step; there's no view on disk to fall back to.
+  No other bind may lie in the view, or in any writable bind, since only the view is emptied
+  between runs.
+- **What a program can still touch.** The view is a writable directory its program owns, so from a
+  mount namespace of its own, where an entry's mountpoint is no mountpoint, the program can remove
+  or rename that mountpoint, which takes the bind away from the slot's namespaces too; it can do
+  the same to its output's bind, which the slot checks after every run, whatever it heard, and
+  takes down before the run's scratch, since a view shown in a scratch is the view's peer and the
+  scratch's unmount takes the output's bind with it. After a run the slot looks up each entry the
+  run bound and checks it's still its bind of its source, and does the same for every one it kept
+  if it heard a change; when one isn't, or the output's bind has moved, which leaves the run's
+  directory bound in the view under a name the slot never made, the slot starts again with new
+  namespaces and a new view, and an unmount it can't make ends it.
+- **Hearing a change.** The slot's process watches the view and every directory above it for an
+  entry renamed or removed, and its own namespace for a mount leaving. Only an event naming an
+  entry or a directory on the way to the view counts, or one saying a watch or events were lost:
+  what a program does to its own files there, such as writing its output, isn't a change to an
+  entry. Where the watch can't be had, it looks every entry up after every run, and at a user's
+  inotify limit the build says which setting to raise.
+- **Trees a program wrote.** Whatever Shikumi removes from such a tree, empties of it or copies out
+  of it, it walks by descriptor without following a link, so a link the program swapped in leads
+  nowhere. Shikumi removes the trees it made itself the same way. The Rust builder removes no tree:
+  rustc collects the sessions it replaced itself. The gate's `lint-removal` check holds the walk.
+- **Build slots.** A slot keeps one user namespace and two mount namespaces in it for its build,
+  and its view: the run namespace a program runs in, and beside it a control namespace where every
+  host path still resolves, which makes the binds the run namespace sees. Between runs the slot
+  changes the view by the difference in entries, so a path the last run had and this one doesn't
+  is gone, and keeps its mountpoints: one an entry the run removes leaves is renamed to the one an
+  entry it adds needs, so the view's directory work is a name changed per path that changed. The
+  slot's process is the init of a PID namespace of its own, so every process its runs start is
   ended with it, whatever it did to itself, and it dies with Shikumi's process. So a slot ends with
-  its build however the build ends, the engine killed outright included, and its view goes only
-  once its processes have. A run that fails to set up ends its slot at once. It needs Linux 5.12
-  or later. macOS has no per-unit sandbox, since no Seatbelt profile provides one, so there every
-  unit runs as a derivation.
+  its build however the build ends, the engine killed outright included, and its view's memory goes
+  with the last descriptor of it, once its processes have. A run that fails to set up ends its
+  slot at once. It needs Linux 5.12 or later. macOS has no per-unit sandbox, since no Seatbelt
+  profile provides one, so there every unit runs as a derivation.
 - **Why slots.** Every per-path bind takes the kernel's global mount lock, so binding a run's whole
   closure for every run would serialize every slot's setup on its reach. A slot takes the lock only
-  for what changed between its runs. The engine hands it a unit's closure as its entries, the
+  for what changed between its runs, and a ready unit takes the free slot whose last closure
+  differs least from its own, compared off the runtime's thread, so the binds and unmounts a run
+  pays follow how far its closure is from one a slot already shows. The engine hands it a unit's closure as its entries, the
   difference from the closure the slot's last run had, which it finds by comparing the two in
   order, a path at a time; the slot works out the run from that difference alone, and refuses one
   handed against any run but its last. Clearing what the last run left in the view still reads
-  each name there, about 213 ns a name on btrfs, since that listing is what finds anything a run
-  left: a watch could say where to look, but then what the next run sees would rest on the watch
-  having heard every change.
+  each name there, in memory, since that listing is what finds anything a run left: a watch could
+  say where to look, but then what the next run sees would rest on the watch having heard every
+  change.
 - **What the program sees** is what a daemon's Linux sandbox shows the action's derivation's
   builder: the same arguments and environment with the output at the derivation's own output path,
   `/build` as its working directory, uid 1000 and gid 100, `localhost`, and the daemon's `/etc`
-  files. Its supplementary groups are the one difference: a daemon's builder has none, and an
+  files. Its supplementary groups are one difference: a daemon's builder has none, and an
   unprivileged sandbox can't drop its caller's, since mapping a group needs `setgroups` denied.
   The jobserver in `CARGO_MAKEFLAGS` is the other, which decides how many threads a program runs,
   never what it writes. The model is one definition in `shikumi-action`, read from CppNix 2.35.3 and
   Lix 2.95.4 and 2.96.0. The conformance checks compare what a program sees under both executors on every
   implementation.
+- **An owned run's output is a directory.** The third difference: the owned sandbox makes the
+  output before the program starts, an empty directory bound from disk, where a daemon's builder
+  starts with nothing there. A program that writes into it, or runs `mkdir -p $out`, sees no
+  difference; one that runs `mkdir $out` fails, and one that removes or moves it fails its run,
+  since what it wrote then isn't on disk. An action records which it writes, a directory or a
+  file, and one that writes a file is built as its own derivation, which the build says. The Rust
+  backend's actions all write directories.
 - **Availability.** Unprivileged user namespaces aren't everywhere. Ubuntu 24.04 and later restrict
   them through AppArmor by default (`kernel.apparmor_restrict_unprivileged_userns = 1`; 23.10
   shipped it at 0): the namespace is made, but every capability in it is denied. Debian's
   `kernel.unprivileged_userns_clone = 0` and `user.max_user_namespaces = 0` refuse the namespace
   itself. So the engine probes before it relies on the sandbox, by setting one up the way every run
-  does. When it can't start, every unit runs as a derivation, and the engine says which setting
-  stopped it and what would lift it, or, when the probe failed before any namespace was tried, that
-  no setting is to blame.
+  does, its view included. When it can't start, every unit runs as a derivation, and the engine
+  says which setting stopped it and what would lift it, or, when the probe failed before any
+  namespace was tried, that no setting is to blame. The view is a tmpfs mounted inside the slot's
+  unprivileged user namespace, as the root already is; whether every distribution's policy allows
+  that, Ubuntu's AppArmor restriction among them, is unverified until the platform matrix checks
+  it.
 - **One derivation per unit** is the sandboxed build that makes an output built, and the only kind a
   shared cache or a remote builder sees. Its output is built unless one of its inputs is asserted.
   Batched derivations aren't built.
@@ -929,41 +1157,207 @@ action index keys on.
 
 **Current:** the action record is `shikumi-action` in `crates/action/`, the sandbox
 `shikumi-sandbox` in `crates/sandbox/`, the walk every tree removal and copy-out takes
-`shikumi-tree` in `crates/tree/`, and the scheduler, both executors and confirmation
-`shikumi-engine` in `crates/engine/`. An owned unit's dependents bind its output from where it was
-written while an adder beside the schedule records it and adds it to the store, so no unit waits for
-the store or the database's commit. An output is hashed and scanned for references as it streams
+`shikumi-tree` in `crates/tree/`, and the scheduler, both executors, confirmation and the ingest
+owner `shikumi-engine` in `crates/engine/`. An owned unit's dependents bind its output from where it was
+written, and an adder beside the schedule holds it, with what it will record of it, until every unit
+is done, as [no file work beside a compiler](#execution) says; no unit waits for the store or the
+database. Then the adder records what it holds in one transaction and holds and adds it in batches,
+every output recorded before it's held or added. An output that refers to a path an earlier batch is
+still adding waits for that batch, since a daemon refuses a path whose references it doesn't hold,
+and its batch's other outputs go without it. A node is staged and added the same way, and recorded
+nowhere, since no action made it. An output is hashed and scanned for references as it streams
 from its run directory through a buffer, and streamed from there again to the store, so no output is
 ever whole in memory. A large output's read runs ahead of its hash. Every build can record a
 [trace](#contracts) of where its time went.
 
-A run's directory goes once its output is in the store, unless a unit holding a slot leases it. A
-unit leases its inputs still staged only once it holds its slot, and binds the rest from the store,
-as it does any input another build made; a unit that's ready but waiting for a slot leases
-nothing. The room is given back only once the directories it covered have gone. So a build's run
-directories hold, at any moment:
+A build that roots in a worktree doesn't wait for its adds, whatever their size: the daemon
+runs at whatever priority its host gives it, and a build's end can't depend on that. Once its
+units are done, what the adder holds, and any add still in flight, becomes pending: a record of each path, with the NAR
+hash and references it was addressed with, goes in the state database for the worktree, and then
+each output moves out of its run directory into a directory of the build's own under Shikumi's
+state, on the same filesystem. The build roots what's in the store, the worktree's ingest owner
+adds the rest, and the build returns:
 
-- the outputs waiting for the store, within the build's room for waiting outputs;
-- one written output per slot whose unit waits for room;
-- the outputs the store has taken that a unit holding a slot leased while they waited. Each was
-  among the first two when its unit took its slot, and goes when the last unit leasing it ends, so
-  this is never more than the inputs of the units holding slots.
+- **What's pending.** A unit's output, as its program left it. A source an output refers to that
+  the build hadn't added yet, read from the tree the Rust backend keeps it as. A warm session's
+  snapshot the store lacks, already a NAR in a file, whose snapshot record is written only once
+  it's in the store, so a recorded snapshot is always whole there. Each batch holds its paths
+  before it adds, so the build knows which the store had before it: those aren't its adds, and no
+  trace names them. An add the store took as the build stopped it isn't pending: the build holds
+  it, names it in its trace and keeps it as added. One the store takes once the build has let go,
+  as a daemon does with an add whose bytes it had all read, was missing when the build last held
+  it, so whoever finds it there, the owner or a build that reads it, names it in its own trace.
+- **Record, then move.** A record goes in before its bytes move, so a build killed between the two
+  leaves a record whose copy isn't there, which is discarded, never a copy no record names.
+- **Pending isn't present.** Nothing reuses, roots, shares, substitutes or reports a pending path
+  as a store path until its add has landed. A build adds the pending paths it reads before it
+  reads them: the outputs its walk found, with the pending paths they refer to, before its guards
+  read the generations, and a pending snapshot it seeds from, before it restores it. It waits
+  only for those, and for the generation an owner is writing once nothing is left to add. A
+  pending source it reads it adds itself, as it adds any source the store lacks. Nothing pending
+  costs a build one stat.
+- **One adder per path.** Whoever adds a pending path, the owner or a build that reads it, holds
+  that path's lock in `adding/` beside the generations and reads its record again under the lock,
+  so a path is added once, and a build that finds another adder at it waits for that add, which
+  its trace shows as a queued span. An adder takes the paths it adds after those they refer to,
+  as many at once as half the process's descriptor limit lets it lock, read when it starts, and
+  adds them in one hold and one add, not a level at a time with each waiting on the one before.
+  It lets a chunk's locks go before it takes the next, so what it holds stays within the limit
+  whatever a handover's size; a build that wants one path waits for the add holding it. If the
+  store refuses the add, each path goes alone, in the same order, so a changed copy discards
+  only its own path and those above it.
+- **One generation writer at a time.** `ingest.lock` beside the generations serializes every
+  write of the worktree's generations and of `pending`, the file that says paths are on their
+  way. A build that hands over holds it from its first record until it has named its set: it
+  writes a generation of what's in the store now, its set without what's pending, and names its
+  whole set in `pending`, with its keep count. A build that hands nothing over takes it to write
+  its generation, which an earlier build's named set is older than, so that set is forgotten. The
+  owner takes it only once no record is left, writes the named set and clears `pending`.
+- **The handover.** The build starts the owner as `shikumi ingest` in a session of its own, so the
+  terminal's Ctrl-C doesn't reach it. The owner takes temporary roots on every store path a pending
+  path refers to, and a shared lock on every kept tree a pending source is read from, while the
+  build still holds them; then it says it holds them, and only then does the build let its own
+  hold go. What the build's generation roots needs no hold. No collection in between can take
+  what a pending path needs. An owner that doesn't say it in two minutes is killed, and the build
+  does its work.
+- **The owner.** It adds every pending path of the worktree, its build's and any a later build
+  records meanwhile, as one adder adds them; then it writes
+  the named set. Last, it forgets the records of worktrees whose generations are gone, with their
+  staged copies, and removes each build's directory that no record names and no running build
+  holds, which a lock in it shows. With the ingest lock let go, it removes what builds set aside:
+  the slots keeping the worktree's sessions replaced, and the run directories of every build that
+  returned. It's the one owner of late adds, never a task the command
+  leaves behind. Every owner holds `running.lock` beside the generations shared until it has
+  written down what it did, and `shikumi ingest --wait` takes it whole first, so a wait returns
+  only once each owner's trace is complete. Spawned owners append what they say to `ingest.log` beside the generations,
+  started again past 1 MiB.
+- **Bounded.** A build hands over at most 1 GiB of NAR bytes, adds in flight and snapshots
+  together. Past that, it stops its adds in flight all the same and adds what's left itself, in
+  one add, and adds a snapshot that doesn't fit itself. A stopped add the store took anyway is
+  among what's left: handed over, the owner finds it in the store and names it added; added
+  again, the daemon reads its NAR through and keeps the path it has.
+- **Stopping the adds.** At a handover the adds in flight stop where every connection stays
+  readable: a hold already asked finishes, since the hold's connection keeps the build's
+  temporary roots, and an add part way through is dropped with its own connection.
+- **After a crash.** Records survive, since the state database keeps its commits. Nothing else a
+  handover writes is synced: `pending` is replaced whole, and one an unclean end left torn reads as
+  a build that recorded paths and never named its set, whose paths are added with no generation
+  written for them. Whoever adds a path next hands the store its
+  staged copy under the NAR hash, size and path it was recorded with, and the store refuses bytes
+  that don't give them. A path the store refuses, one whose copy isn't there, one read from a kept
+  tree whose lock is gone and one that refers to a path the store lost is discarded with its
+  record, along with every pending path above it; the build says so, and its unit runs again. A
+  path is never asserted from bytes nobody verified.
+- **Where no owner can run.** A build that can't start the owner does its work before returning,
+  its adds in flight stopped once its units are done, then adds what's left itself, in one hold and
+  one add: the same promise, kept slower, not a second path. A build asked for a project model,
+  which names output paths for an editor to read, waits for its adds the same way.
+- **Executables.** A build reports an executable whose output is pending at a stable path,
+  `.shikumi/bin/<package>/` in the worktree: a hard link to the staged file, or a copy across
+  filesystems, made beside it and renamed over what an earlier build left, never written in place,
+  so a program still running from there keeps the file it started from. Each build removes what
+  it didn't put there, so the directory holds the last build's pending executables, whose bytes
+  the link keeps once the owner has removed the staged copy. One that can't be put there is
+  reported at its store path with a warning; it fails nothing, and the handover goes ahead.
+- **Its trace.** A build's line names what it handed over, and an owner a build started writes its
+  own trace beside the build's, with `.ingest` appended to its name, naming what it added.
+  `shikumi ingest --wait` returns once nothing is pending for the worktree, doing the owner's work
+  if none is at it, and writes its trace with `.wait` appended; the benchmark harness waits on it
+  outside a build's timer, recording the wait beside the row. `OwnerTrace` in `shikumi-rust` names
+  both.
+- **Its cost.** The bytes are on disk already, so a handover is a record per path and a rename per
+  output, beside a generation write. At 3,000 crates an edit hands over what it rebuilt and
+  nothing a no-op reused; the owner holds what a row per pending path refers to, and the largest
+  thing it stages is a snapshot's NAR file, which goes once its add lands.
 
-However many readers an output has, and however long they wait to start, its directory doesn't
-wait for them. Each path's references are asked of the store once, by whichever unit needs them
+Each build's run directories are in one directory of the build's own, and a dependent binds a staged
+output from its run directory, under a lease its run holds until it ends. A build that returns
+renames that directory whole into the engine's work directory's set-aside, once its handover has
+moved what it hands over out, and the worktree's ingest owner removes it there, after the build,
+off every unit's path; a back-to-back build pays for the removal only where its own runs overlap
+it. A build that fails or is dropped removes what's left of its directories once it's done.
+
+**The room.** What a build's held outputs take on disk has one bound, its room, 256 MiB by default,
+which an ordinary build never reaches: a gen03 cold build's outputs are about a third of it. A
+unit's output takes its share of the room before the adder holds it. At the room, the build makes
+room rather than waiting on nothing, since under [the rule below](#execution) the store takes
+nothing while units run: the adder adds the oldest outputs it holds, just enough to fit, records
+them first as always, and removes their run directories once no running unit leases them, a later
+reader binding them from the store. That's the one file work of Shikumi's own a build does beside a
+compiler, since a hang is worse than a slower compile. So a build's run directories hold its room,
+an output for each unit waiting for room, which [the room for unit work](#execution) bounds at
+twice the slots, and the leased inputs of the units running.
+
+**No file work beside a compiler.** While any of a build's compilers runs, Shikumi does no file
+work of its own beyond what a unit's process needs to start, making its run directory, seeding
+its session, lending it into the output, emptying the slot's view of the last run's mountpoints,
+which is a tmpfs of the slot's own, and binding its inputs, and what handing its output back
+needs, taking the session back out, which dependents mustn't see, reclaiming the output, copying
+out a released metadata file, addressing it and staging it. What a unit's start would otherwise
+make each time is made before the first: the engine makes the directory run directories go in
+when it starts, and the state database opens every connection its reads use when it opens. The
+pointer saying where a run's session was lent stays until the run is finished, with the keep. Any filesystem's locks slow a
+compiler that shares them with a writer, as btrfs's tree locks and rename mutex were measured
+slowing rustc, while Cargo writes nothing of its own beside a running rustc. So the store's adds,
+the state database's records and commits, the warm finish's publish and keep, and removals all
+wait until every unit is done: the adds and records go to the worktree's ingest owner, or the
+build makes them itself where no owner can run, and the warm finish runs in the build then, in
+parallel, before it returns, each run's queued in its trace for the build's quiet, with its publish
+and its keep each a step of their own. The exceptions are the room's above, and a unit built as a
+derivation, whose daemon reads its inputs from the store: the adder adds those, with what they
+refer to, when it asks.
+
+**A build asked to stop.** The first Ctrl-C asks a build to stop: its compilers are killed at once,
+and then, with nothing compiling, it saves what it had finished, recording and adding its outputs
+itself and keeping the sessions they left, before it says it was interrupted. It writes no
+generation, since it didn't finish its plan; the next build finds what it saved through the action
+index and reuses it. A second Ctrl-C ends the build without saving: its processes are killed and its
+connections closed, as cancellation always ends what a build owns. A build killed outright, or by
+a power loss, loses that build's unsaved work and nothing else: a record is written only beside its
+output's add, so none is left without its output, and the next build runs the lost units again.
+
+Each path's references are asked of the store once, by whichever unit needs them
 first, and kept; a unit's closure is walked over them from its inputs when it starts, with units
 walking side by side.
 
-Each engine's run directories, slot views and jobservers are in a directory of its own in the work
-directory, named for that engine alone, since a pid is reused and repeats across PID namespaces. A
+Each engine's builds' directories, slot views and jobservers are in a directory of its own in the
+work directory, named for that engine alone, since a pid is reused and repeats across PID namespaces. A
 lock beside it is held while anything of the engine's may write there. The directory and its lock
 go when the engine ends, and the next engine to start removes those of every engine whose lock it
 can take, one that was killed among them.
 
+**No wait without a reason.** A step starts as soon as the data it needs exists. It may wait for
+only two kinds of reason: data it needs from another step, or a bounded resource that's full, such
+as every core busy, every pooled connection in use, the state database's write lock, a build slot,
+the room for unit work, the build's room for the outputs it holds, a session's lock, or the build's
+quiet, which work that waits for the last compiler to end queues for. A step that takes two
+resources in turn, as a run takes its slot and then a token, asks for the second once the first is
+granted. Independent work runs at
+the same time, I/O on the runtime and CPU work on the data-parallel pool: a build reads its options,
+opens its state, adds the sources the store lacks and has to hold, seeds a unit's session, tidies
+the sessions and roots its outputs each beside whatever doesn't need it. Every step in the build's
+trace records what released it, from that closed set, so a wait nobody wrote down shows as a step
+that started later than its reasons allow, which the benchmark harness fails a measured build for,
+and which an engine test in the gate plants, as work holding the runtime's thread while a step could
+start, and finds named. A wait inside a step, such as a hold waiting for a pooled connection, is
+that step's cost. Nothing a build is done reading is freed on the runtime's thread: what the walk
+made of each unit and the plan's graph go back to the build's caller, and however the caller lets go
+of them, the data-parallel pool frees them; `shikumi build`, which exits once it has reported,
+leaves them to the process's end.
+
+The same releases give a build's critical path: from the step that ended last, back through
+whatever released each step last. The compiler's and the linker's own runs along it, inside each
+compile or link step from the tool's start to its exit, are the floor a build's wall time is held
+to, since nothing Shikumi does around them makes them shorter; the rest of each such step is the
+program's own work around its tool. The rest of the path is what Shikumi adds, each stretch a
+step, a full resource or a wait no trace says, and the benchmark harness names it.
+
 **Fused pairs.** A backend can pair a metadata unit with its codegen unit when the codegen unit's
 program writes, part way through, exactly what the metadata unit's would. The owned sandbox then
 runs the pair as one process: the metadata unit is done once the program says its file is written,
-which is copied out while the process goes on, and its dependents start then. The engine checks every
+which is copied out while the process goes on, and its dependents start then. The release is
+timed when the sandbox read that line, which is before it saw the program end, however late the
+engine gets to it. The engine checks every
 pair once, with the plan: a codegen unit may read only what its metadata unit reads, never its
 metadata unit's own output. The pair's two tasks start together and settle which runs. When both
 have to, the codegen unit's task runs the process and holds its one build slot until the process
@@ -991,9 +1385,10 @@ it: each unit is still told one core.
 
 `SetOptions` sets every field it carries, with nothing that keeps the daemon's own value, so its
 other fields are what the client's Nix configuration says, read through the host's `nix` as Nix's
-own client sends them. A daemon reached over `ssh-ng` builds on its own machine, whose cores this
-machine's count says nothing about, so its builds are told nothing, and its own `cores` and every
-other setting decide.
+own client sends them, the first time a derivation build on this machine needs them, beside that
+build's `.drv` being added. A daemon reached over `ssh-ng` builds on its own machine, whose cores
+this machine's count says nothing about, so its builds are told nothing, and its own `cores` and
+every other setting decide.
 
 The choice rests on the overhead fixture's numbers. The owned sandbox adds 0.64 to 0.90 ms per unit and
 1.2 to 1.8 ms per graph level, against 33 to 75 ms per level for one derivation per unit. The rest of
@@ -1045,7 +1440,7 @@ a time on the data-parallel pool rather than on the runtime's thread that reads 
 
 Lix plans to replace the legacy protocol with Cap'n Proto RPC once that's stable. When it does, that
 becomes a third implementation of the same trait. The core owns global concurrency: a pool of
-long-lived connections and one build-slot semaphore. It doesn't rely on the daemon's `max-jobs`, which
+long-lived connections and one set of build slots. It doesn't rely on the daemon's `max-jobs`, which
 is counted per connection.
 
 **Trust.** Shikumi works as an untrusted daemon user. Adding `.drv` files, building them, adding
@@ -1100,6 +1495,10 @@ instead of failing silently:
     `shikumi-outputs` is that one rule. Each generation lists its snapshots in a file beside its
     link, written before the link, so the next build, a no-op among them, finds them without
     the store; a generation without one roots none, and the next build lists them again.
+  - A build that handed paths to the worktree's ingest owner writes a generation of its set
+    without them and names the whole set in `pending` beside the generations, and the owner
+    writes it once the paths are in. `ingest.lock` keeps one writer at a time, as
+    [Execution](#execution) says. `PendingGeneration` in `shikumi-outputs` reads the file.
   - A worktree moved or copied keeps its links, but the daemon's registration of its root names
     where the link was made, so the next collection would drop it and take what it roots. A build
     whose set is unchanged registers the root again when the registration doesn't point back.
@@ -1163,8 +1562,17 @@ instead of failing silently:
     `BEGIN IMMEDIATE`, taking the write lock before it reads, so two commands can't both read a
     value and lose one's update. A transaction that finds another command holding the lock waits
     for it.
-  - Commits are synchronous to the disk, since a lost provenance record would leave an asserted output
-    unrecorded.
+  - A commit's durability is a property of what it wrote, each kind of write declaring what losing
+    it costs. A commit carrying a provenance record waits for the disk before anyone hears it
+    committed: a path the push only reaches passes with no record, and a derivation built from an
+    input with no record is recorded built, so a record lost to a power cut while the daemon's
+    registration survives would let an asserted output's bytes reach a shared cache. A commit of
+    writes whose loss is a miss, an index entry, a source-reads refresh or the warm manifest's
+    times, doesn't wait: the database runs `synchronous=NORMAL`, whose WAL keeps it whole and can
+    lose only the last commits, and a durable commit syncs the WAL, which makes every earlier
+    commit durable with it. A group mixing both waits. A reused source-reads record is refreshed
+    only once it's older than a quarter of its expiry, once per build, so most builds that reuse
+    one write nothing.
   - A process's writes have one owner, its committer: a thread with its own connection that takes
     every write queued for it into one transaction, each under a savepoint, and answers each caller
     once that transaction has committed. A write that fails rolls back alone. A wide build's units
@@ -1225,21 +1633,30 @@ Its lifetime rules, each with a test that drives it:
 | Serialized declarations `shikumi.declarations` | JSON with a schema, `declarations.schema.json` version 1.0 | declaration layer | the checker |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 3.1 | core | benchmarks, profiling tools |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 4.3 | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
 | Benchmark record | JSON lines with a schema, `record.schema.json` version 7.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
+| Operation counts | JSON lines with a schema, `counts.schema.json` version 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement |
 
-A contract changes only through a reviewed design change, by a version bump its schema records. Seven
-contracts are current: the two benchmark contracts, with their schemas in `bench/schema/`; the build
+A contract changes only through a reviewed design change, by a version bump its schema records. Eight
+contracts are current: the three benchmark contracts, with their schemas in `bench/schema/`; the build
 trace, owned by `shikumi-trace` with its schema in `crates/trace/schema/`; the registry document, the
 serialized declarations and the toolchain context, with their schemas in `crates/registry/schema/`;
 and the lock, with its schemas in `crates/lock/schema/`. A trace is a header line, then a line per run
-of a step, timed on the monotonic clock from the trace's start, and a line per unit saying which
-executor ran it, and whether as one process with its pair, or that it was reused. A build ends it
+of a step, timed on the monotonic clock from the trace's start, with what released it: the
+command's start, the step whose data it needed, a time part way through another unit's step, as a
+fused pair releases its metadata unit, or a resource it queued for and when it asked and got it. A
+step it names was written before it and ended by its start, which reading a trace checks. Then a
+line per unit saying which executor ran it, and whether as one process with its pair, or that it
+was reused, and, where its program said, when the tool it runs started and exited: the Rust
+builder stamps rustc's start and exit on the clock the trace reads and prints them in a line the
+backend names, which the engine keeps out of what the program printed. A build ends it
 with a line saying the source and output bytes it sent and, when it keeps incremental sessions, how
 many work products those took from the sessions they were seeded with, since a session is kept
-after its unit's line. Its steps are the same closed set a benchmark record's buckets name, so a
+after its unit's line, and every store path it added: the engine records each where it adds it or
+has it built, and the paths its roots' links gained, so a measurement can delete what each of its
+jobs made. Its steps are the same closed set a benchmark record's buckets name, so a
 measurement and a trace of the same build agree.
 
 The state database isn't a contract: no other program reads it. It's the core's internal state, with
@@ -1248,8 +1665,26 @@ a versioned schema and migrations so a newer Shikumi opens an older database.
 ### The benchmark harness
 
 The benchmark harness is a maintained component, the `shikumi-bench` crate in `bench/`, and it's
-current. It owns the fixture generators, the native-tool baselines and the two benchmark contracts
-above. Every speed claim in Shikumi is measured through it. [The capability page](../reference/capabilities.md#benchmark-fixtures)
+current. It owns the fixture generators, the native-tool baselines and the three benchmark contracts
+above. After its timed rounds a bar runs counted rounds, in which every build of both candidates
+runs under `shikumi_sandbox::count`: a seccomp filter on the build's thread hands each sync,
+create, unlink, rename, mkdir, rmdir, mount, unmount and connect its process tree makes to a
+listener, which counts it by the program that made it and lets it go on. Counting slows every call
+it counts, so a counted round gives counts and no timings, and the verdict sets each row's counts
+beside Cargo's, per crate the scenario builds.
+
+A measurement measures one checkout: the bench builds that checkout's own flake outputs, fetched as
+Git tracks the checkout, its `shikumi` package, built with the release profile, and its
+`rust-toolchain`, the builder every Rust unit runs among it. A `--shikumi` or `--toolchain` that
+isn't one of those store paths is refused, naming both, so no row measures a binary or a builder
+the checkout doesn't make. Every record and count of the run names them, with the digest of the
+checkout's diff from its commit, in a field earlier records omit, which is why it's additive. A
+diagnostic run can place Shikumi's own directories elsewhere, one typed set of them the option,
+the records and the verdict all read; its records name the placement in another additive field,
+and the verdict never judges its rows. The verdict judges a row on its pairs, Shikumi's wall minus
+Cargo's in each round the two built one after the other, so load that slows a round moves both
+halves together; one definition of the pairs, read by the verdict and its table. Every speed
+claim in Shikumi is measured through it. [The capability page](../reference/capabilities.md#benchmark-fixtures)
 says what it provides today.
 
 ## Scale
@@ -1261,12 +1696,16 @@ Shikumi is designed for repositories of 100k source files, a few thousand crates
   be reused, one more round trip on the build's hold.
 - **No-op build:** a stat per input of the plan cache's key and a read and parse of its entry,
   which grows with the units; a stat of each file of every path package's source; one read of the
-  action index per wave of the walk; then the no-op guards, a stat per output and kept snapshot,
+  action index per group of the walk; then the no-op guards, a stat per output and kept snapshot,
   a few links and the newest generation's snapshot list, with no connection to the daemon, or,
   when one fails, one batched validity query over the sources, what the walk found and the
   generations' manifests and snapshots.
-  Synthesizing every unit's derivation for the lookup is linear in the plan, spread across the
-  data-parallel pool a wave at a time. Target 300 ms or less.
+  Synthesizing every unit's derivation for the lookup, and writing every node's file and path,
+  grows with each unit's direct dependencies, since a unit names only its direct libraries and
+  their [reach nodes](#rust-reach-nodes), so a no-op grows with the crates, not with crates times
+  what each reaches. It's spread across the data-parallel pool as each unit's inputs are found,
+  and every pass over all the units, taking what the walk found and holding it to the newest
+  generation, runs there too. Target 300 ms or less.
 - **Shell entry on a cache hit:** a stat per keyed Nix file, rehashing only changed ones, and a read of
   the kept document. Target 0.2 s or less. Producing the registry document on a hit measures 89 ms
   at 3000 projects and 6002 tracked `.nix` files and 281 ms at 10000 projects and 20002 files, on 16
@@ -1277,11 +1716,17 @@ Shikumi is designed for repositories of 100k source files, a few thousand crates
   path, and hands the slot only the difference, which the slot works out and mounts and unmounts
   alone, so the slot's work and the kernel's serialized mount work follow what changed between a
   slot's runs rather than a unit's reach. Clearing the slot's view reads each name in it, a lookup
-  by name each. After a run its process looks up each bind the run made,
-  and the ones it kept only when it heard a change. It holds an inotify watch for each directory
-  above a bind a program could reach, so a slot's watches grow with the directories its reach
-  spans, against the user's `fs.inotify.max_user_watches`, and each slot holds one instance
-  against `fs.inotify.max_user_instances`.
+  by name each, in memory. After a run its process looks up each entry the run bound, and the
+  ones it kept only when it heard a change to one. It holds an inotify watch for the view and each
+  directory above it, a handful per slot whatever the reach, against the user's
+  `fs.inotify.max_user_watches`, and each slot holds one instance against
+  `fs.inotify.max_user_instances`.
+- **Views:** a view holds an inode and a dentry per entry, its mountpoint, about a kilobyte of
+  kernel memory each, so a slot whose unit reaches 3,000 crates' outputs holds a few megabytes for
+  them, and the machine's full set of slots a few tens; what programs write there beside their
+  outputs is bounded at 64 MiB a view. Setting a view up is one tmpfs mount per slot process; each
+  run then costs a bind per entry added, an unmount and a rename per entry removed, all in memory,
+  and a bind and an unmount for its output, under the kernel's mount lock as every bind is.
 - **Store:** one path per unit stage, so millions of small paths over time. GC and SQLite
   registration at that scale are measured before anything depends on them.
 - **Roots:** a generation re-adds the manifests above the outputs that changed, about one per 4096

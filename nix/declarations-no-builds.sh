@@ -1,7 +1,11 @@
 # the `registry-no-builds-*` checks' body, run once per Nix implementation with that
 # implementation's `nix-instantiate` first on PATH, beside `shikumi` and `git`.
 #
-# usage: declarations-no-builds.sh LAYER NIXPKGS FIXTURES PLANTED REFERENCES REPOSITORY NIXPKGS_HASH OUT [STEP...]
+# usage: declarations-no-builds.sh LAYER NIXPKGS FIXTURES PLANTED REFERENCES REPOSITORY NIXPKGS_HASH
+#        UNWRAPPED OUT [STEP...]
+#
+# UNWRAPPED is the program the `shikumi` package wraps, which only the planted fault's run reaches,
+# with the layer it's given; every other step runs the packaged `shikumi`, as a user does.
 #
 # the check is a set of steps that share nothing but the fixture repositories they read, each with
 # its output in OUT/<step>.log, printed in the order below once all have ended. given STEPs, only
@@ -82,8 +86,9 @@ planted=$4
 references=$5
 helpers=$6
 nixpkgs_hash=$7
-out=$8
-shift 8
+unwrapped=$8
+out=$9
+shift 9
 steps=("$@")
 [ "${#steps[@]}" -gt 0 ] || steps=(fixtures window placed unregistered failures planted)
 alone=(window placed unregistered)
@@ -370,14 +375,10 @@ step_failures() {
     echo "the fault wasn't planted: compose.nix no longer has the line it replaces" >&2
     return 1
   }
-  # the package sets the layer it ships, so a copy of its wrapper points at the planted one instead.
-  sed "s|$layer|$TMPDIR/planted-layer|g" "$(command -v shikumi)" > "$TMPDIR/shikumi-planted"
-  chmod +x "$TMPDIR/shikumi-planted"
-  grep -q "$TMPDIR/planted-layer" "$TMPDIR/shikumi-planted" || {
-    echo "the shikumi wrapper doesn't name the layer it ships" >&2
-    return 1
-  }
-  if "$TMPDIR/shikumi-planted" registry check --format json --root "$failures" \
+  # the package sets the layer it ships and lets nothing override it, so the planted layer goes to
+  # the program it wraps.
+  if env SHIKUMI_NIX="$TMPDIR/planted-layer" "$unwrapped" registry check --format json \
+    --root "$failures" \
     > "$out/planted-bug.json" 2> "$out/planted-bug.stderr"; then
     echo "the planted fault in Shikumi's Nix was accepted" >&2
     return 1

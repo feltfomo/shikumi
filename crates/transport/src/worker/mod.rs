@@ -261,6 +261,10 @@ impl StoreTransport for WorkerStore {
             .copied()
     }
 
+    async fn options(&self) -> Result<crate::ClientOptions, TransportError> {
+        crate::ClientOptions::read().await
+    }
+
     fn local(&self) -> bool {
         match self.endpoint() {
             Endpoint::Socket(_) => true,
@@ -393,10 +397,14 @@ impl StoreTransport for WorkerStore {
         if paths.is_empty() {
             return Ok(BTreeSet::new());
         }
+        // as many connections as a validity query of these paths would open fresh, so a large
+        // build's hold spreads over daemon processes and an edit's stays on one.
+        let lanes = (paths.len() / FRESH).clamp(1, self.operations.limit());
         hold.grow(
             self.dir(),
             paths,
-            self.operations.take_unpooled(),
+            lanes,
+            || self.operations.take_unpooled(),
             self.endpoint(),
         )
         .await
@@ -1043,6 +1051,46 @@ mod tests {
             .collect()
     }
 
+    // a build's daemon connections are its pools' and its hold's, whatever its unit count: every
+    // unit's queries, all at once, go over connections the pools keep, so a build of a thousand
+    // units opens no more than one of a few hundred.
+    #[test]
+    fn a_build_s_connections_are_its_pools_whatever_its_unit_count() {
+        let slots = NonZeroUsize::new(4).unwrap();
+        let opened = |units: usize| {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("socket");
+            runtime().block_on(async {
+                let (seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+                let store = Arc::new(
+                    WorkerStore::connect(
+                        Endpoint::Socket(socket.clone()),
+                        StoreDir::default(),
+                        slots,
+                    )
+                    .await
+                    .unwrap(),
+                );
+                let hold = WorkerHold::default();
+                let named = paths(units);
+                store.hold(&hold, &named).await.unwrap();
+                let mut units = tokio::task::JoinSet::new();
+                for path in named {
+                    let store = store.clone();
+                    units.spawn(async move { store.query_valid(&[path]).await.unwrap() });
+                }
+                while units.join_next().await.is_some() {}
+                seen.lock().unwrap().len()
+            })
+        };
+        let (few, many) = (opened(300), opened(1200));
+        assert_eq!(few, many, "a larger build opened more connections");
+        assert!(
+            few <= CONNECTED + slots.get() + 1,
+            "{few} connections is more than the pools and the hold keep"
+        );
+    }
+
     // an edit's validity query names a few hundred paths, which the daemon answers in well under
     // the cost of opening a connection, so splitting it across a connection the pool doesn't
     // have yet makes it slower, not faster. it has to go on the one connection already open.
@@ -1276,6 +1324,41 @@ mod tests {
                 "{} calls growing the hold at once took {queries} round trips",
                 all.len()
             );
+        });
+    }
+
+    // a daemon answers one connection's temporary roots one after another, so a hold of a large
+    // build's every path spreads over a connection for each batch worth opening one for, as a
+    // validity query does, and every path is held once, on one of them.
+    #[test]
+    fn a_hold_worth_several_connections_spreads_over_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+            let store = WorkerStore::connect(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::new(16).unwrap(),
+            )
+            .await
+            .unwrap();
+            let all = paths(3 * FRESH);
+            let hold = WorkerHold::default();
+            store.hold(&hold, &all).await.unwrap();
+            let seen = seen.lock().unwrap();
+            let holding = held_on(&seen);
+            assert_eq!(
+                holding.len(),
+                3,
+                "{} connections held the paths",
+                holding.len()
+            );
+            let temp_roots: usize = holding
+                .iter()
+                .map(|ops| ops.iter().filter(|&&op| op == op::ADD_TEMP_ROOT).count())
+                .sum();
+            assert_eq!(temp_roots, all.len());
         });
     }
 

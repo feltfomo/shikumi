@@ -7,6 +7,7 @@
 //! [`Line`] is the contract's one definition: the schema is generated from it, and a trace is
 //! read back, and checked, through it.
 
+mod release;
 mod step;
 
 use std::fmt;
@@ -17,14 +18,17 @@ use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
 use shikumi_contract::{ContractError, Text, contract_version};
 
+pub use release::{
+    Chain, Critical, Late, Lateness, Release, Resource, SCHEDULING_BOUND_NS, SpanId, critical, late,
+};
 pub use shikumi_contract::Provenance;
 pub use step::Step;
 
 contract_version!(
     /// the trace contract's version.
     TraceVersion,
-    3,
-    1
+    4,
+    3
 );
 
 /// where the trace's schema is tracked, from the repository's root.
@@ -70,6 +74,8 @@ pub enum Outcome {
     Ran { run: Run, provenance: Provenance },
     /// the action index named an output the store still held, so nothing ran.
     Reused,
+    /// the unit is a node, which the engine wrote rather than ran.
+    Written,
     /// an executor ran the unit and it failed.
     Failed { executor: Executor },
 }
@@ -117,6 +123,9 @@ pub enum Line {
     /// their seeds, at most once, after the units: a session is kept after its unit's line, so no
     /// unit's line can say it.
     Build(BuildLine),
+    /// the build failed, and what it added to the store before it stopped: a trace has this or a
+    /// build line, never both.
+    Failed(FailedLine),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -127,8 +136,11 @@ pub struct Header {
     pub started_at_unix_ms: u64,
 }
 
-/// one run of a step. a step whose runs overlap, such as units compiling side by side, has a span
-/// per run. it ends no earlier than it starts, which [`Span::new`] and reading one both check.
+/// one run of a step, with what let it start. a step whose runs overlap, such as units compiling
+/// side by side, has a span per run. it ends no earlier than it starts, its releases name at least
+/// one piece of data or the command's start, and a resource it queued for was granted no later than
+/// it started; [`Span::new`] and reading one both check that, and reading a whole trace checks that
+/// each span it names came earlier and ended first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawSpan", into = "RawSpan")]
 pub struct Span {
@@ -136,6 +148,7 @@ pub struct Span {
     unit: Option<Text>,
     start_ns: u64,
     end_ns: u64,
+    released: Vec<Release>,
 }
 
 impl Span {
@@ -144,12 +157,14 @@ impl Span {
         unit: Option<Text>,
         start_ns: u64,
         end_ns: u64,
+        released: Vec<Release>,
     ) -> Result<Self, ContractError> {
         Self::try_from(RawSpan {
             step,
             unit,
             start_ns,
             end_ns,
+            released,
         })
     }
 
@@ -170,9 +185,14 @@ impl Span {
     pub fn end_ns(&self) -> u64 {
         self.end_ns
     }
+
+    /// what let the run start: the data it needed and any resource it queued for.
+    pub fn released(&self) -> &[Release] {
+        &self.released
+    }
 }
 
-/// a span as written, before its rule that it ends no earlier than it starts.
+/// a span as written, before its rules.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = shikumi_contract::require_all_properties)]
@@ -185,6 +205,8 @@ struct RawSpan {
     start_ns: u64,
     /// when the run ended, in nanoseconds after the trace started.
     end_ns: u64,
+    /// what let the run start.
+    released: Vec<Release>,
 }
 
 impl TryFrom<RawSpan> for Span {
@@ -197,11 +219,38 @@ impl TryFrom<RawSpan> for Span {
                 raw.step, raw.end_ns, raw.start_ns
             )));
         }
+        if !raw.released.iter().any(|release| {
+            matches!(
+                release,
+                Release::Start | Release::After { .. } | Release::Partway { .. }
+            )
+        }) {
+            return Err(ContractError::new(format!(
+                "a {:?} span names no data it waited for, nor the command's start",
+                raw.step
+            )));
+        }
+        for release in &raw.released {
+            if let Release::Queued {
+                resource,
+                asked_ns,
+                granted_ns,
+            } = *release
+                && !(asked_ns <= granted_ns && granted_ns <= raw.start_ns)
+            {
+                return Err(ContractError::new(format!(
+                    "a {:?} span queued for {resource:?} from {asked_ns} ns to {granted_ns} ns, \
+                     which doesn't end by its start at {} ns",
+                    raw.step, raw.start_ns
+                )));
+            }
+        }
         Ok(Self {
             step: raw.step,
             unit: raw.unit,
             start_ns: raw.start_ns,
             end_ns: raw.end_ns,
+            released: raw.released,
         })
     }
 }
@@ -213,6 +262,7 @@ impl From<Span> for RawSpan {
             unit: span.unit,
             start_ns: span.start_ns,
             end_ns: span.end_ns,
+            released: span.released,
         }
     }
 }
@@ -222,9 +272,23 @@ impl From<Span> for RawSpan {
 pub struct UnitLine {
     pub unit: Text,
     pub outcome: Outcome,
+    /// when the tool the unit's program runs, such as the compiler the Rust builder starts, ran:
+    /// from its start to its exit, as the program read the clock. absent for a unit whose program
+    /// said nothing of it, and from every trace before a program could say it, which is why it's
+    /// additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<Interval>,
 }
 
+/// a stretch of a trace's time, in nanoseconds from the trace's start, as a span's are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Interval {
+    pub start_ns: u64,
+    pub end_ns: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = shikumi_contract::require_all_properties)]
 pub struct BuildLine {
@@ -237,6 +301,72 @@ pub struct BuildLine {
     /// sessions.
     #[serde(deserialize_with = "Option::deserialize")]
     pub reused: Option<u64>,
+    /// every store path the build added to the store, as absolute paths in sorted order: the
+    /// sources and derivations it sent, the outputs it added or had built, its snapshots and its
+    /// roots' generation. the trace fills it from what its build recorded with [`Trace::added`],
+    /// so whoever made the paths can delete them once nothing needs them.
+    pub added: Vec<String>,
+    /// the paths the build returned before their adds landed, as absolute paths in sorted order,
+    /// which the worktree's ingest owner adds and its own trace names once it has. null for a
+    /// build that waited for every add, and absent from a trace written before builds handed
+    /// any over.
+    #[serde(default)]
+    pub pending: Option<Pending>,
+}
+
+/// the paths a build returned before their adds landed: at least one, as absolute paths in sorted
+/// order. a build that handed none over says null.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
+#[schemars(transform = at_least_one)]
+pub struct Pending(Vec<String>);
+
+impl Pending {
+    /// `paths` sorted, or none for none.
+    pub fn of(paths: impl IntoIterator<Item = String>) -> Option<Self> {
+        let mut paths: Vec<String> = paths.into_iter().collect();
+        paths.sort();
+        (!paths.is_empty()).then_some(Self(paths))
+    }
+
+    pub fn paths(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl TryFrom<Vec<String>> for Pending {
+    type Error = ContractError;
+
+    fn try_from(paths: Vec<String>) -> Result<Self, Self::Error> {
+        if paths.is_empty() {
+            return Err(ContractError::new(
+                "a build's pending paths are null where it handed none over, never empty",
+            ));
+        }
+        if !paths.is_sorted() {
+            return Err(ContractError::new("a build's pending paths aren't sorted"));
+        }
+        Ok(Self(paths))
+    }
+}
+
+impl From<Pending> for Vec<String> {
+    fn from(pending: Pending) -> Self {
+        pending.0
+    }
+}
+
+/// a list's schema holding at least one item.
+fn at_least_one(schema: &mut Schema) {
+    schema.insert("minItems".to_owned(), 1.into());
+}
+
+/// what a failed build added to the store before it stopped, as [`BuildLine::added`] says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct FailedLine {
+    pub added: Vec<String>,
 }
 
 /// the published schema of one trace line.
@@ -245,14 +375,22 @@ pub fn line_schema() -> Schema {
 }
 
 /// a trace's lines read back and checked against the rules that span lines: one header, first,
-/// each unit's outcome at most once, and the build's line at most once.
+/// each unit's outcome at most once, one build or failed line at most, and a span released by
+/// another's data naming one written before it that ended by its start.
 pub fn read(text: &str) -> Result<Vec<Line>, ContractError> {
     let mut lines = Vec::new();
     let mut units = std::collections::HashSet::new();
-    let mut build = false;
+    let mut ended = false;
+    // the spans so far, by their place among the spans.
+    let mut spans: Vec<Span> = Vec::new();
     for (number, line) in text.lines().enumerate() {
         let line: Line = serde_json::from_str(line)
             .map_err(|error| ContractError::new(format!("line {}: {error}", number + 1)))?;
+        if let Line::Span(span) = &line {
+            follows(&spans, span)
+                .map_err(|error| ContractError::new(format!("line {}: {error}", number + 1)))?;
+            spans.push(span.clone());
+        }
         match (&line, number) {
             (Line::Header(_), 0) => {}
             (Line::Header(_), _) => {
@@ -273,9 +411,9 @@ pub fn read(text: &str) -> Result<Vec<Line>, ContractError> {
                     unit.unit.as_str()
                 )));
             }
-            (Line::Build(_), _) if std::mem::replace(&mut build, true) => {
+            (Line::Build(_) | Line::Failed(_), _) if std::mem::replace(&mut ended, true) => {
                 return Err(ContractError::new(format!(
-                    "line {}: a trace has one build line at most",
+                    "line {}: a trace has one build or failed line at most",
                     number + 1
                 )));
             }
@@ -288,21 +426,85 @@ pub fn read(text: &str) -> Result<Vec<Line>, ContractError> {
             "a trace starts with its header".to_owned(),
         ));
     }
+    partway(&spans.iter().collect::<Vec<_>>())?;
     Ok(lines)
 }
 
-/// a step that couldn't go into the trace: it ran before the trace started, which a span can't
-/// say, so the step would vanish.
+/// checks that each span `span`'s data was released by is among `before`, the spans written
+/// before it, and ended by its start.
+fn follows(before: &[Span], span: &Span) -> Result<(), ContractError> {
+    let named = |span: &Span| match span.unit() {
+        Some(unit) => format!("{:?} of {}", span.step(), unit.as_str()),
+        None => format!("{:?}", span.step()),
+    };
+    for release in span.released() {
+        if let Release::After { span: by } = release {
+            match before.get(by.index()) {
+                Some(by) if by.end_ns() <= span.start_ns() => {}
+                Some(earlier) => {
+                    return Err(ContractError::new(format!(
+                        "a {} span released by span {} ({}) starts at {} ns, before that one \
+                         ends at {} ns",
+                        named(span),
+                        by.index(),
+                        named(earlier),
+                        span.start_ns(),
+                        earlier.end_ns()
+                    )));
+                }
+                None => {
+                    return Err(ContractError::new(format!(
+                        "a {} span is released by span {}, which isn't written before it",
+                        named(span),
+                        by.index()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// checks that each span released part way through another unit's step names a time inside a
+/// span of that step and unit, as [`release::Covering`] finds one, no later than its own start.
+fn partway(spans: &[&Span]) -> Result<(), ContractError> {
+    let covering = release::Covering::new(spans.iter().copied());
+    for span in spans {
+        for release in span.released() {
+            if let Release::Partway { step, unit, at_ns } = release {
+                let inside = covering.covering(*step, unit, *at_ns).is_some();
+                if !inside || *at_ns > span.start_ns() {
+                    return Err(ContractError::new(format!(
+                        "a {:?} span is released part way through {step:?} of {} at {at_ns} ns, \
+                         which no such span covers after its start, by this one's at {} ns",
+                        span.step(),
+                        unit.as_str(),
+                        span.start_ns()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// a trace that can't be written: a step ran before the trace started, which a span can't say,
+/// so the step would vanish, or a span breaks a rule reading it back would refuse it for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TraceError(pub Step);
+pub enum TraceError {
+    BeforeStart(Step),
+    Span(ContractError),
+}
 
 impl fmt::Display for TraceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "a {:?} step started before the trace did, so the trace can't place it",
-            self.0
-        )
+        match self {
+            Self::BeforeStart(step) => write!(
+                f,
+                "a {step:?} step started before the trace did, so the trace can't place it"
+            ),
+            Self::Span(error) => write!(f, "a recorded span breaks the trace's rules: {error}"),
+        }
     }
 }
 
@@ -321,10 +523,24 @@ pub struct Trace {
 
 #[derive(Debug, Default)]
 struct Recorded {
-    spans: Vec<(Step, Option<UnitName>, u64, u64)>,
+    spans: Vec<Recording>,
     units: Vec<(UnitName, Outcome)>,
+    /// when each unit's tool ran, as its program said, its times already offsets.
+    tools: Vec<(UnitName, Interval)>,
     build: Option<BuildLine>,
+    failed: bool,
+    added: std::collections::BTreeSet<String>,
     before_start: Option<Step>,
+}
+
+/// one span as recorded, its times already offsets from the trace's start.
+#[derive(Debug)]
+struct Recording {
+    step: Step,
+    unit: Option<UnitName>,
+    start_ns: u64,
+    end_ns: u64,
+    released: Vec<Release>,
 }
 
 /// a unit's name as a trace records it: checked once, when the unit's handle is made, and shared
@@ -339,6 +555,16 @@ impl UnitName {
 
     pub fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+
+    /// what releases a step that reads data this unit's `step` wrote part way through its run, at
+    /// the monotonic-clock reading `at_ns`.
+    pub fn partway(&self, step: Step, at_ns: u64) -> Release {
+        Release::Partway {
+            step,
+            unit: Text::clone(&self.0),
+            at_ns,
+        }
     }
 }
 
@@ -355,7 +581,31 @@ pub struct Finished {
     pub spans: Vec<Span>,
     pub units: Vec<UnitLine>,
     /// none for a trace whose recorder had no whole build to say it of, such as an engine's own.
-    pub build: Option<BuildLine>,
+    pub end: Option<End>,
+}
+
+/// how a whole build ended, as its trace's last line says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    Built(BuildLine),
+    Failed(FailedLine),
+}
+
+impl End {
+    /// every store path the build added, whether it finished or not.
+    pub fn added(&self) -> &[String] {
+        match self {
+            Self::Built(build) => &build.added,
+            Self::Failed(failed) => &failed.added,
+        }
+    }
+
+    fn line(&self) -> Line {
+        match self {
+            Self::Built(build) => Line::Build(build.clone()),
+            Self::Failed(failed) => Line::Failed(failed.clone()),
+        }
+    }
 }
 
 impl Trace {
@@ -379,28 +629,51 @@ impl Trace {
     }
 
     /// records one run of `step` between two monotonic-clock readings, for `unit` or for the
-    /// whole build. readings can come from another process on this machine, since the clock is
-    /// shared.
-    pub fn record(&self, step: Step, unit: Option<&UnitName>, start_ns: u64, end_ns: u64) {
+    /// whole build, released by `released`, whose queued times are readings too. readings can come
+    /// from another process on this machine, since the clock is shared. the span's id is what a
+    /// step its data releases names.
+    pub fn record(
+        &self,
+        step: Step,
+        unit: Option<&UnitName>,
+        released: &[Release],
+        start_ns: u64,
+        end_ns: u64,
+    ) -> SpanId {
+        // made before the trace's lock is taken, which every step of the build shares.
+        let since = |at: u64| at.checked_sub(self.start_ns);
+        let released: Option<Vec<Release>> = released
+            .iter()
+            .map(|release| release.map_times(since))
+            .collect();
         let mut recorded = self.recorded();
-        if start_ns < self.start_ns {
+        let (Some(start), Some(released)) = (since(start_ns), released) else {
             recorded.before_start.get_or_insert(step);
-            return;
-        }
-        recorded.spans.push((
+            // never written: a trace with a step before its start finishes as an error.
+            return SpanId(u32::MAX);
+        };
+        let id = SpanId(u32::try_from(recorded.spans.len()).unwrap_or(u32::MAX));
+        recorded.spans.push(Recording {
             step,
-            unit.cloned(),
-            start_ns - self.start_ns,
-            end_ns.max(start_ns) - self.start_ns,
-        ));
+            unit: unit.cloned(),
+            start_ns: start,
+            end_ns: end_ns.max(start_ns) - self.start_ns,
+            released,
+        });
+        id
     }
 
     /// times `run` as one run of `step` for the whole build.
-    pub fn time<T>(&self, step: Step, run: impl FnOnce() -> T) -> T {
+    pub fn time<T>(
+        &self,
+        step: Step,
+        released: &[Release],
+        run: impl FnOnce() -> T,
+    ) -> (T, SpanId) {
         let start = monotonic_ns();
         let value = run();
-        self.record(step, None, start, monotonic_ns());
-        value
+        let span = self.record(step, None, released, start, monotonic_ns());
+        (value, span)
     }
 
     /// times a future as one run of `step`, from its first poll to its completion, for `unit` or
@@ -409,11 +682,41 @@ impl Trace {
         &self,
         step: Step,
         unit: Option<&UnitName>,
+        released: &[Release],
+        run: impl Future<Output = T>,
+    ) -> (T, SpanId) {
+        let start = monotonic_ns();
+        let value = run.await;
+        let span = self.record(step, unit, released, start, monotonic_ns());
+        (value, span)
+    }
+
+    /// records a step of `chain`'s sequence between two monotonic-clock readings, released by
+    /// what the chain says, and makes it the data the chain's next step waits for.
+    pub fn step(
+        &self,
+        chain: &mut Chain,
+        step: Step,
+        unit: Option<&UnitName>,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> SpanId {
+        let span = self.record(step, unit, chain.released(), start_ns, end_ns);
+        chain.followed(span);
+        span
+    }
+
+    /// times a future as a step of `chain`'s sequence, as [`Trace::step`] records one.
+    pub async fn time_step<T>(
+        &self,
+        chain: &mut Chain,
+        step: Step,
+        unit: Option<&UnitName>,
         run: impl Future<Output = T>,
     ) -> T {
         let start = monotonic_ns();
         let value = run.await;
-        self.record(step, unit, start, monotonic_ns());
+        self.step(chain, step, unit, start, monotonic_ns());
         value
     }
 
@@ -422,66 +725,144 @@ impl Trace {
         self.recorded().units.push((unit.clone(), outcome));
     }
 
+    /// records when `unit`'s tool ran, between two monotonic-clock readings its program took,
+    /// for its unit's line. a reading from before the trace's start isn't one the trace can hold,
+    /// so it's left out, and the unit says nothing of its tool.
+    pub fn tool(&self, unit: &UnitName, start_ns: u64, end_ns: u64) {
+        let (Some(start), Some(end)) = (
+            start_ns.checked_sub(self.start_ns),
+            end_ns.max(start_ns).checked_sub(self.start_ns),
+        ) else {
+            return;
+        };
+        let interval = Interval {
+            start_ns: start,
+            end_ns: end,
+        };
+        self.recorded().tools.push((unit.clone(), interval));
+    }
+
+    /// records what happened to each of many units, taking the trace's lock once.
+    pub fn units(&self, units: impl IntoIterator<Item = (UnitName, Outcome)>) {
+        self.recorded().units.extend(units);
+    }
+
+    /// records store paths the build added, as absolute paths, for its build line.
+    pub fn added(&self, paths: impl IntoIterator<Item = String>) {
+        self.recorded().added.extend(paths);
+    }
+
     /// records what the whole build sent and reused.
     pub fn build(&self, build: BuildLine) {
         self.recorded().build = Some(build);
     }
 
-    /// the trace's lines, or the first step recorded as starting before it.
-    pub fn finish(self) -> Result<Finished, TraceError> {
-        let recorded = self
-            .recorded
-            .into_inner()
-            .expect("no panic holds a trace's lock");
+    /// records that the build failed, so its trace ends with what it added rather than a build
+    /// line.
+    pub fn failed(&self) {
+        self.recorded().failed = true;
+    }
+
+    /// the trace's lines, or the first step recorded as starting before it. it takes what was
+    /// recorded, so a failed build's caller can finish it while a task it stopped still holds a
+    /// handle.
+    pub fn finish(&self) -> Result<Finished, TraceError> {
+        let recorded = std::mem::take(&mut *self.recorded());
         if let Some(step) = recorded.before_start {
-            return Err(TraceError(step));
+            return Err(TraceError::BeforeStart(step));
         }
         let text = |name: UnitName| Arc::unwrap_or_clone(name.0);
+        let mut spans = Vec::with_capacity(recorded.spans.len());
+        for recording in recorded.spans {
+            let span = Span::new(
+                recording.step,
+                recording.unit.map(text),
+                recording.start_ns,
+                recording.end_ns,
+                recording.released,
+            )
+            .map_err(TraceError::Span)?;
+            follows(&spans, &span).map_err(TraceError::Span)?;
+            spans.push(span);
+        }
+        partway(&spans.iter().collect::<Vec<_>>()).map_err(TraceError::Span)?;
+        let mut tools: std::collections::HashMap<Text, Interval> = recorded
+            .tools
+            .into_iter()
+            .map(|(unit, interval)| (text(unit), interval))
+            .collect();
         Ok(Finished {
             header: Header {
                 schema_version: TraceVersion,
                 started_at_unix_ms: self.started_at_unix_ms,
             },
-            spans: recorded
-                .spans
-                .into_iter()
-                .map(|(step, unit, start_ns, end_ns)| Span {
-                    step,
-                    unit: unit.map(text),
-                    start_ns,
-                    // recorded as no earlier than its start.
-                    end_ns,
-                })
-                .collect(),
+            spans,
             units: recorded
                 .units
                 .into_iter()
-                .map(|(unit, outcome)| UnitLine {
-                    unit: text(unit),
-                    outcome,
+                .map(|(unit, outcome)| {
+                    let unit = text(unit);
+                    UnitLine {
+                        tool: tools.remove(&unit),
+                        unit,
+                        outcome,
+                    }
                 })
                 .collect(),
-            build: recorded.build,
+            end: match (recorded.failed, recorded.build) {
+                (true, _) => Some(End::Failed(FailedLine {
+                    added: recorded.added.into_iter().collect(),
+                })),
+                (false, Some(build)) => Some(End::Built(BuildLine {
+                    added: recorded.added.into_iter().collect(),
+                    ..build
+                })),
+                (false, None) => None,
+            },
         })
     }
 }
 
 impl Finished {
     /// writes the trace as JSON lines: the header, the spans, the units, then the build's line.
+    /// a large build's spans and units are most of its trace, so they're serialized in chunks on
+    /// the data-parallel pool and written in their order.
     pub fn write(&self, out: &mut impl io::Write) -> io::Result<()> {
-        let mut line = |line: &Line| {
+        fn line(line: &Line, out: &mut Vec<u8>) -> io::Result<()> {
             serde_json::to_writer(&mut *out, line).map_err(io::Error::from)?;
-            out.write_all(b"\n")
-        };
-        line(&Line::Header(self.header.clone()))?;
-        for span in &self.spans {
-            line(&Line::Span(span.clone()))?;
+            out.push(b'\n');
+            Ok(())
         }
-        for unit in &self.units {
-            line(&Line::Unit(unit.clone()))?;
+        fn chunked<T: Sync>(
+            items: &[T],
+            each: impl Fn(&T) -> Line + Sync,
+        ) -> io::Result<Vec<Vec<u8>>> {
+            use shikumi_parallel::rayon::prelude::*;
+            items
+                .par_chunks(CHUNK)
+                .map(|chunk| {
+                    let mut bytes = Vec::new();
+                    for item in chunk {
+                        line(&each(item), &mut bytes)?;
+                    }
+                    Ok(bytes)
+                })
+                .collect()
         }
-        if let Some(build) = self.build {
-            line(&Line::Build(build))?;
+        const CHUNK: usize = 1024;
+        let mut head = Vec::new();
+        line(&Line::Header(self.header.clone()), &mut head)?;
+        out.write_all(&head)?;
+        for chunk in chunked(&self.spans, |span| Line::Span(span.clone()))? {
+            out.write_all(&chunk)?;
+        }
+        for chunk in chunked(&self.units, |unit| Line::Unit(unit.clone()))? {
+            out.write_all(&chunk)?;
+        }
+        if let Some(end) = &self.end {
+            let mut tail = Vec::new();
+            line(&end.line(), &mut tail)?;
+            out.write_all(&tail)?;
         }
         Ok(())
     }
@@ -517,15 +898,57 @@ mod tests {
                 schema_version: TraceVersion,
                 started_at_unix_ms: 1,
             }),
-            Line::Span(Span::new(Step::Compile, Some(unit.clone()), 1, 2).unwrap()),
+            Line::Span(
+                Span::new(
+                    Step::Compile,
+                    Some(unit.clone()),
+                    1,
+                    2,
+                    vec![
+                        Release::Start,
+                        Release::Queued {
+                            resource: Resource::BuildSlot,
+                            asked_ns: 0,
+                            granted_ns: 1,
+                        },
+                    ],
+                )
+                .unwrap(),
+            ),
+            Line::Span(
+                Span::new(
+                    Step::OutputAdd,
+                    Some(unit.clone()),
+                    2,
+                    3,
+                    vec![
+                        Release::After { span: SpanId(0) },
+                        Release::Partway {
+                            step: Step::Compile,
+                            unit: unit.clone(),
+                            at_ns: 1,
+                        },
+                    ],
+                )
+                .unwrap(),
+            ),
             Line::Unit(UnitLine {
                 unit,
                 outcome: Outcome::Reused,
+                tool: Some(Interval {
+                    start_ns: 1,
+                    end_ns: 2,
+                }),
             }),
             Line::Build(BuildLine {
                 source_bytes_sent: 1,
                 output_bytes_sent: 2,
                 reused: Some(3),
+                added: vec!["/nix/store/00000000000000000000000000000000-a".to_owned()],
+                pending: Pending::of(["/nix/store/00000000000000000000000000000000-b".to_owned()]),
+            }),
+            Line::Failed(FailedLine {
+                added: vec!["/nix/store/00000000000000000000000000000000-a".to_owned()],
             }),
         ]
     }
@@ -560,6 +983,44 @@ mod tests {
             let name = serde_json::to_string(step).unwrap();
             assert!(rendered.contains(&name), "the schema has no step {name}");
         }
+        for resource in Resource::ALL {
+            let name = serde_json::to_string(resource).unwrap();
+            assert!(
+                rendered.contains(&name),
+                "the schema has no resource {name}"
+            );
+            assert_eq!(name, format!("\"{}\"", resource.name()));
+        }
+        // every kind of release the schema allows is one a written line carries.
+        let released: std::collections::BTreeSet<String> = schema["$defs"]["Release"]["oneOf"]
+            .as_array()
+            .expect("a release is one of its kinds")
+            .iter()
+            .map(|variant| {
+                variant["properties"]["kind"]["const"]
+                    .as_str()
+                    .expect("each release kind names itself")
+                    .to_owned()
+            })
+            .collect();
+        let carried: std::collections::BTreeSet<String> = one_of_each()
+            .iter()
+            .filter_map(|line| match line {
+                Line::Span(span) => Some(span.released().to_vec()),
+                _ => None,
+            })
+            .flatten()
+            .map(|release| {
+                serde_json::to_value(release).unwrap()["kind"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(released, carried);
+        for step in Step::ALL {
+            assert_eq!(serde_json::to_value(step).unwrap(), step.name(), "{step:?}");
+        }
     }
 
     // the tracked schema is generated from [`Line`]; this fails when it drifts, and
@@ -580,9 +1041,24 @@ mod tests {
     #[test]
     fn a_finished_trace_reads_back_as_written() {
         let trace = Trace::starting_at(monotonic_ns());
-        trace.time(Step::Connect, || ());
+        let ((), connected) = trace.time(Step::Connect, &[Release::Start], || ());
         let unit = UnitName::new("u0000").unwrap();
-        trace.record(Step::Compile, Some(&unit), monotonic_ns(), monotonic_ns());
+        let asked = monotonic_ns();
+        let granted = monotonic_ns();
+        trace.record(
+            Step::Compile,
+            Some(&unit),
+            &[
+                Release::After { span: connected },
+                Release::Queued {
+                    resource: Resource::BuildSlot,
+                    asked_ns: asked,
+                    granted_ns: granted,
+                },
+            ],
+            monotonic_ns(),
+            monotonic_ns(),
+        );
         trace.unit(
             &unit,
             Outcome::Ran {
@@ -612,21 +1088,49 @@ mod tests {
             source_bytes_sent: 5,
             output_bytes_sent: 0,
             reused: None,
+            added: Vec::new(),
+            pending: None,
         };
-        trace.build(line);
+        trace.build(line.clone());
         trace.unit(&unit, Outcome::Reused);
+        // what the build recorded it added fills the line, each path once, in order.
+        trace.added(["/nix/store/b".to_owned(), "/nix/store/a".to_owned()]);
+        trace.added(["/nix/store/a".to_owned()]);
         let (written, _) = lines(trace);
+        let line = BuildLine {
+            added: vec!["/nix/store/a".to_owned(), "/nix/store/b".to_owned()],
+            ..line
+        };
         assert_eq!(written.last(), Some(&Line::Build(line)));
     }
 
     #[test]
     fn a_trace_that_breaks_a_rule_is_refused() {
         let header =
-            r#"{"kind":"header","schema_version":{"major":3,"minor":1},"started_at_unix_ms":1}"#;
-        let build = r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"reused":null}"#;
-        let span = |start: u64, end: u64| {
+            r#"{"kind":"header","schema_version":{"major":4,"minor":3},"started_at_unix_ms":1}"#;
+        let build = concat!(
+            r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"#,
+            r#""reused":null,"added":[]}"#
+        );
+        let failed = r#"{"kind":"failed","added":[]}"#;
+        let released = |start: u64, end: u64, released: &str| {
             format!(
-                r#"{{"kind":"span","step":"compile","unit":null,"start_ns":{start},"end_ns":{end}}}"#
+                concat!(
+                    r#"{{"kind":"span","step":"compile","unit":null,"#,
+                    r#""start_ns":{},"end_ns":{},"released":[{}]}}"#
+                ),
+                start, end, released
+            )
+        };
+        let span = |start: u64, end: u64| released(start, end, r#"{"kind":"start"}"#);
+        let after = |by: u32| format!(r#"{{"kind":"after","span":{by}}}"#);
+        let queued = |asked: u64, granted: u64| {
+            format!(
+                concat!(
+                    r#"{{"kind":"queued","resource":"build-slot","#,
+                    r#""asked_ns":{},"granted_ns":{}}}"#
+                ),
+                asked, granted
             )
         };
         let unit = r#"{"kind":"unit","unit":"a","outcome":{"kind":"reused"}}"#;
@@ -636,33 +1140,170 @@ mod tests {
             format!("{header}\n{}", span(5, 4)),
             format!("{header}\n{unit}\n{unit}"),
             r#"{"kind":"header","schema_version":1,"started_at_unix_ms":1}"#.to_owned(),
-            r#"{"kind":"header","schema_version":{"major":3,"minor":2},"started_at_unix_ms":1}"#
+            r#"{"kind":"header","schema_version":{"major":4,"minor":9},"started_at_unix_ms":1}"#
                 .to_owned(),
             format!("{header}\n{build}\n{build}"),
+            // a build that both finished and failed.
+            format!("{header}\n{build}\n{failed}"),
+            format!("{header}\n{failed}\n{failed}"),
             format!(
                 "{header}\n{}",
-                r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0}"#
+                r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"added":[]}"#
             ),
             format!(
                 "{header}\n{}",
-                r#"{"kind":"span","step":"compile","start_ns":1,"end_ns":2}"#
+                r#"{"kind":"span","step":"compile","unit":null,"start_ns":1,"end_ns":2}"#
             ),
             format!(
                 "{header}\n{}",
                 r#"{"kind":"unit","unit":"","outcome":{"kind":"reused"}}"#
             ),
+            // a span that names no reason it started, or only a resource.
+            format!("{header}\n{}", released(1, 2, "")),
+            format!("{header}\n{}", released(1, 2, &queued(0, 1))),
+            // a resource granted after the span started.
+            format!(
+                "{header}\n{}",
+                released(1, 2, &format!(r#"{{"kind":"start"}},{}"#, queued(0, 3)))
+            ),
+            // released by a span not written before it, or one that hadn't ended.
+            format!("{header}\n{}", released(3, 4, &after(0))),
+            format!("{header}\n{}\n{}", span(1, 5), released(3, 6, &after(0))),
             String::new(),
         ];
         for case in cases {
             assert!(read(&case).is_err(), "accepted {case:?}");
         }
-        assert!(read(&format!("{header}\n{}\n{unit}\n{build}", span(1, 2))).is_ok());
+        let good = format!(
+            "{header}\n{}\n{}\n{unit}\n{build}",
+            span(1, 2),
+            released(3, 4, &format!("{},{}", after(0), queued(2, 3)))
+        );
+        assert!(read(&good).is_ok(), "{:?}", read(&good));
+        let failed = format!("{header}\n{}\n{unit}\n{failed}", span(1, 2));
+        assert!(read(&failed).is_ok(), "{:?}", read(&failed));
+    }
+
+    // a build that fails still says what it added, so whoever ran it can delete that, and says
+    // it failed rather than giving a build line, whatever it recorded of one.
+    // a large trace's spans are serialized in chunks side by side, and read back in the order
+    // they were recorded, each released by the one before.
+    #[test]
+    fn a_trace_of_many_spans_is_written_in_its_order() {
+        let trace = Trace::starting_at(0);
+        let mut released = vec![Release::Start];
+        for n in 0..5000u64 {
+            let span = trace.record(Step::State, None, &released, n * 10 + 1, n * 10 + 5);
+            released = vec![Release::After { span }];
+        }
+        let finished = trace.finish().unwrap();
+        let mut written = Vec::new();
+        finished.write(&mut written).unwrap();
+        let lines = read(std::str::from_utf8(&written).unwrap()).unwrap();
+        let spans: Vec<&Span> = lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::Span(span) => Some(span),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(spans.len(), 5000);
+        assert!(
+            spans
+                .iter()
+                .zip(&finished.spans)
+                .all(|(read, made)| *read == made)
+        );
+    }
+
+    #[test]
+    fn a_failed_build_s_trace_ends_with_what_it_added() {
+        let trace = Trace::start();
+        trace.added(["/nix/store/b".to_owned(), "/nix/store/a".to_owned()]);
+        trace.build(BuildLine {
+            source_bytes_sent: 1,
+            output_bytes_sent: 0,
+            reused: None,
+            added: Vec::new(),
+            pending: None,
+        });
+        trace.failed();
+        let finished = trace.finish().unwrap();
+        let mut written = Vec::new();
+        finished.write(&mut written).unwrap();
+        let lines = read(std::str::from_utf8(&written).unwrap()).unwrap();
+        let failed = FailedLine {
+            added: vec!["/nix/store/a".to_owned(), "/nix/store/b".to_owned()],
+        };
+        assert_eq!(lines.last(), Some(&Line::Failed(failed)));
+        assert_eq!(
+            finished.end.unwrap().added(),
+            ["/nix/store/a", "/nix/store/b"]
+        );
+    }
+
+    // a part-way release names a moment inside a span of the step and unit it names, at or
+    // before its own start: one outside every such span, inside another unit's or another step's,
+    // or after its own start is refused, and one inside its unit's span is read.
+    #[test]
+    fn a_part_way_release_has_to_fall_inside_its_units_step() {
+        let header =
+            r#"{"kind":"header","schema_version":{"major":4,"minor":3},"started_at_unix_ms":1}"#;
+        let span = |step: &str, unit: &str, start: u64, end: u64, released: &str| {
+            format!(
+                concat!(
+                    r#"{{"kind":"span","step":"{}","unit":"{}","start_ns":{},"end_ns":{},"#,
+                    r#""released":[{}]}}"#
+                ),
+                step, unit, start, end, released
+            )
+        };
+        let compiles = format!(
+            "{}\n{}",
+            span("compile", "a", 10, 20, r#"{"kind":"start"}"#),
+            span("compile", "b", 30, 40, r#"{"kind":"start"}"#)
+        );
+        let partway = |step: &str, unit: &str, at: u64, start: u64| {
+            let release =
+                format!(r#"{{"kind":"partway","step":"{step}","unit":"{unit}","at_ns":{at}}}"#);
+            format!(
+                "{header}\n{compiles}\n{}",
+                span("output-add", "c", start, start + 1, &release)
+            )
+        };
+        for case in [
+            partway("compile", "a", 25, 50),
+            partway("compile", "b", 15, 50),
+            partway("link", "a", 15, 50),
+            partway("compile", "a", 15, 12),
+        ] {
+            assert!(read(&case).is_err(), "accepted {case:?}");
+        }
+        let good = partway("compile", "a", 15, 50);
+        assert!(read(&good).is_ok(), "{:?}", read(&good));
+    }
+
+    #[test]
+    fn a_recorded_span_with_no_reason_fails_the_trace_where_its_recorded() {
+        let trace = Trace::start();
+        trace.record(Step::Compile, None, &[], monotonic_ns(), monotonic_ns());
+        assert!(matches!(trace.finish(), Err(TraceError::Span(_))));
+        let trace = Trace::start();
+        trace.record(
+            Step::Compile,
+            None,
+            &[Release::After { span: SpanId(3) }],
+            monotonic_ns(),
+            monotonic_ns(),
+        );
+        assert!(matches!(trace.finish(), Err(TraceError::Span(_))));
     }
 
     // an owned run says whether it was seeded, which no 2.x reader required, so a trace any 2.x
     // version wrote is refused by its version rather than read with a seeded run filled in. a 3.0
     // reader knows no build line, so a 3.0 trace is refused by its version too, rather than
-    // read as a build that sent and reused nothing.
+    // read as a build that sent and reused nothing. a 3.x span says nothing of what released it,
+    // so a 3.1 trace is refused rather than read as a build with no waits to check.
     #[test]
     fn a_trace_an_earlier_version_wrote_is_refused() {
         let unit = |run: &str| {
@@ -707,6 +1348,24 @@ mod tests {
                     r#"{"executor":"owned-sandbox","fused":false,"seeded":true}"#,
                 ),
             ),
+            (
+                "3.1",
+                trace(
+                    3,
+                    1,
+                    "client-configuration",
+                    r#"{"executor":"owned-sandbox","fused":false,"seeded":true}"#,
+                ),
+            ),
+            (
+                "4.1",
+                trace(
+                    4,
+                    1,
+                    "compile",
+                    r#"{"executor":"owned-sandbox","fused":false,"seeded":true}"#,
+                ),
+            ),
         ] {
             let error = read(&document).expect_err(version).to_string();
             assert!(
@@ -719,7 +1378,21 @@ mod tests {
     #[test]
     fn a_step_recorded_before_the_trace_started_is_refused() {
         let trace = Trace::starting_at(1_000);
-        trace.record(Step::Readdress, None, 900, 1_100);
-        assert_eq!(trace.finish(), Err(TraceError(Step::Readdress)));
+        trace.record(Step::Readdress, None, &[Release::Start], 900, 1_100);
+        assert_eq!(
+            trace.finish(),
+            Err(TraceError::BeforeStart(Step::Readdress))
+        );
+    }
+
+    // a build that handed nothing over says null; an empty list is refused, as is an unsorted one.
+    #[test]
+    fn pending_paths_are_null_or_some_in_order() {
+        assert_eq!(Pending::of(Vec::new()), None);
+        let refused = |text: &str| serde_json::from_str::<Pending>(text).is_err();
+        assert!(refused("[]"));
+        assert!(refused(r#"["/nix/store/b", "/nix/store/a"]"#));
+        let read: Pending = serde_json::from_str(r#"["/nix/store/a", "/nix/store/b"]"#).unwrap();
+        assert_eq!(read.paths(), ["/nix/store/a", "/nix/store/b"]);
     }
 }

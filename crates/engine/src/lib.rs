@@ -12,13 +12,16 @@
 //! every check whose answer decides what's reused or named holds what it found, in one hold for
 //! the whole build, which [`Built`] hands to the caller to keep until it has rooted the outputs.
 
+mod aside;
 mod closure;
 mod confirm;
 mod derive;
+mod ingest;
 mod inputs;
 mod jobserver;
 mod owned;
 mod plan;
+mod queue;
 mod schedule;
 mod warm;
 mod workdir;
@@ -37,11 +40,14 @@ pub use shikumi_sandbox::WatchLimit;
 use shikumi_sandbox::{Availability, Cause, Sandbox, SandboxError};
 use shikumi_state::{Database, StateError};
 pub use shikumi_trace::Executor;
-use shikumi_trace::{Outcome, Trace};
+use shikumi_trace::{Chain, Outcome, Trace};
 use shikumi_transport::{ClientOptions, StoreTransport, TransportError};
-use tokio::sync::Semaphore;
 
-pub use plan::{Input, Pair, Plan, Unit, Warm};
+pub use aside::{has_set_aside, remove_set_aside};
+pub use ingest::{
+    Discard, Discarded, Ingested, LateAdds, Owner, Running, running, wait as wait_for_owner,
+};
+pub use plan::{Input, Node, Pair, Plan, Tree, Unit, Warm};
 pub use shikumi_state::Confirmation;
 pub use workdir::layout;
 
@@ -59,33 +65,41 @@ pub enum Choice {
     Derivations,
 }
 
+impl Choice {
+    /// whether a build that asks for this may run its units in the owned sandbox, the one
+    /// executor that shows an input's [`Tree`]: what a plan's inputs need kept beside them.
+    pub fn may_run_owned(self) -> bool {
+        match self {
+            Self::Edit => shikumi_sandbox::SUPPORTED,
+            Self::Derivations => false,
+        }
+    }
+}
+
 /// the engine's settings for one command.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub dir: StoreDir,
     /// a directory of the engine's own, for the owned sandbox's root and its runs' outputs.
     pub work_dir: PathBuf,
-    /// how many units run at once.
+    /// how many units' processes run at once.
     pub slots: NonZeroUsize,
     pub choice: Choice,
-    /// the most bytes of owned outputs a build keeps waiting for the store, by their NARs' sizes.
-    /// a unit whose output doesn't fit waits, holding its slot, until the store has taken earlier
-    /// ones, so a slow store slows the build rather than piling up outputs it hasn't taken; an
-    /// output waits on disk, never in memory. it bounds the outputs not yet in the store, beside
-    /// the one each waiting unit has written; what that makes of the build's run directories is
-    /// in docs/explanation/architecture.md, under Execution. [`QUEUED`] suits a build.
+    /// the build's room: the most bytes of owned outputs it holds on disk until its units are
+    /// done, by their NARs' sizes. a unit whose output doesn't fit waits, holding no slot, while
+    /// the build makes room by adding its oldest outputs and removing their directories; an output
+    /// waits on disk, never in memory. what that makes of the build's run directories is in
+    /// docs/explanation/architecture.md, under Execution. [`QUEUED`] suits a build.
     pub queued: NonZeroUsize,
-    /// what the client's Nix configuration says, which every derivation build tells the daemon
-    /// beside its cores.
-    pub options: ClientOptions,
     /// the worktree's directory for its own warm sessions, one per key, which the owned sandbox
     /// seeds from first and keeps each finished run's in. without one, a run seeds only from a
     /// store snapshot and keeps nothing locally.
     pub sessions: Option<PathBuf>,
 }
 
-/// the owned outputs' NAR bytes a build keeps waiting for the store unless its config says
-/// otherwise: room for many small outputs, or a few large ones beside the units still running.
+/// the bytes the owned outputs a build holds until its units are done may take on disk, unless its
+/// config says otherwise: past it the build makes room by adding its oldest. an ordinary build's
+/// outputs never reach it.
 pub const QUEUED: NonZeroUsize = NonZeroUsize::new(256 << 20).expect("256 MiB isn't zero");
 
 /// why a build that asked for the owned sandbox runs every unit as a derivation instead, with
@@ -121,6 +135,14 @@ pub enum EngineError {
         unit: String,
         detail: String,
     },
+    /// a confirmation whose derivation reads paths the store lacks, such as a source an edit
+    /// build kept on disk and never added.
+    Unadded {
+        unit: String,
+        missing: Vec<StorePath>,
+    },
+    /// a build asked to stop, which stopped its compilers and saved what it had finished.
+    Interrupted,
     /// a build that failed, with what went wrong with its warm state on the way.
     Warned {
         error: Box<EngineError>,
@@ -139,6 +161,22 @@ impl fmt::Display for EngineError {
             Self::Sandbox(error) => error.fmt(f),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Unit { unit, detail } => write!(f, "unit {unit}: {detail}"),
+            Self::Unadded { unit, missing } => {
+                write!(
+                    f,
+                    "confirming unit {unit} reads paths the store doesn't have:"
+                )?;
+                for path in missing {
+                    write!(f, " {path}")?;
+                }
+                f.write_str(
+                    "; a build in the owned sandbox adds a source only once an output refers to \
+                     it, and a build of derivations, such as push's, adds every one",
+                )
+            }
+            Self::Interrupted => f.write_str(
+                "interrupted: its compilers were stopped, and what it had finished is saved",
+            ),
             Self::Warned { error, warnings } => {
                 write!(f, "{error}")?;
                 for warning in warnings {
@@ -210,6 +248,20 @@ pub struct Produced {
 pub struct Rooting {
     pub generations: Generations,
     pub cached: bool,
+    /// set once the build is asked to stop, as a first Ctrl-C does: its compilers are stopped at
+    /// once, and with nothing compiling it saves what it had finished, its outputs and their
+    /// records and the sessions they left, before it returns. none where nothing can ask.
+    pub interrupt: Option<tokio::sync::watch::Receiver<bool>>,
+    /// how the build may leave the adds that haven't landed when its units are done to the
+    /// worktree's ingest owner and return; without it, it waits for every add.
+    pub late: Option<Late>,
+}
+
+/// how a build hands its late adds over.
+#[derive(Debug, Clone)]
+pub struct Late {
+    /// where it moves the paths it hands over: the state directory's place for them.
+    pub pending: PathBuf,
 }
 
 /// how a build learned what it could reuse.
@@ -234,8 +286,12 @@ pub struct Built<H> {
     pub asked: Asked,
     /// the NAR bytes of the plan's inputs it sent to the store.
     pub source_bytes: u64,
-    /// the generation that roots the outputs, for a build given a [`Rooting`].
+    /// the generation that roots the outputs, for a build given a [`Rooting`] that waited for
+    /// its adds; one that handed some over names its generation for the worktree's owner to write.
     pub generation: Option<Generation>,
+    /// the paths the build returned before their adds landed, each with where its bytes are
+    /// until its owner adds it. none is present: nothing names one as a store path until it is.
+    pub pending: std::collections::BTreeMap<StorePath, PathBuf>,
     /// what the build's runs were seeded from.
     pub seeds: Seeds,
     /// how many work products the runs' finished sessions kept from their seeds rather than made
@@ -246,7 +302,54 @@ pub struct Built<H> {
     /// the inotify limit the owned sandbox's slots ran into, which costs speed and never fails a
     /// build.
     pub unwatched: Option<WatchLimit>,
+    /// what each unit's program printed when it ran and succeeded, such as its compiler's
+    /// warnings, by its place in the plan, in plan order; a unit whose program printed nothing,
+    /// or that didn't run, has none.
+    pub printed: Vec<(usize, String)>,
+    /// what released the build's end, its last steps, which releases whatever the caller does
+    /// with what it built.
+    pub chain: Chain,
     pub hold: H,
+    pub spent: Spent,
+}
+
+/// what a build made and reads no more, such as what its walk made of each unit, given to its
+/// caller rather than freed before the build returns: freeing it costs about what making it did,
+/// and nothing waits for it. however it's let go of, it's freed on the data-parallel pool, never
+/// on the thread that lets go: dropped, the pool frees it on its own, and [`Spent::free`] waits
+/// for that. a command about to exit leaves it to the process's end, where the system takes the
+/// memory back whole.
+#[derive(Default)]
+pub struct Spent(Vec<Box<dyn Send>>);
+
+impl Spent {
+    /// keeps `value` until the spent work is freed.
+    pub fn keep<T: Send + 'static>(&mut self, value: T) {
+        self.0.push(Box::new(value));
+    }
+
+    /// frees what's kept on the data-parallel pool; the future ends once it's freed.
+    pub fn free(mut self) -> impl Future<Output = ()> + Send + 'static {
+        shikumi_parallel::free(std::mem::take(&mut self.0))
+    }
+}
+
+impl Drop for Spent {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            // the pool frees it whether or not anyone waits, since freeing is CPU work that ends
+            // on its own.
+            drop(shikumi_parallel::free(std::mem::take(&mut self.0)));
+        }
+    }
+}
+
+impl fmt::Debug for Spent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Spent")
+            .field("kept", &self.0.len())
+            .finish()
+    }
 }
 
 /// how many of a build's runs started from each kind of seed; the rest started empty.
@@ -285,16 +388,28 @@ pub(crate) struct Core<T> {
     pub(crate) dir: StoreDir,
     pub(crate) database: Database,
     pub(crate) owned: Option<Owned>,
-    /// one permit per unit or confirmation allowed to run at once, whichever executor runs it.
-    pub(crate) slots: Arc<Semaphore>,
+    /// one permit per unit or confirmation allowed to run at once, whichever executor runs it,
+    /// each free one granted by [`queue::Priority`]: an earlier build's first, then the tallest
+    /// unit waiting.
+    pub(crate) slots: Arc<queue::Queue>,
+    /// the room for units' work around their processes' runs, outside any build slot, granted in
+    /// the slots' order: twice the slots, so a unit can be ready for each slot as another finishes
+    /// with its own, while that work, which waits on disks and the daemon, can't queue without
+    /// bound.
+    pub(crate) units: Arc<queue::Queue>,
+    /// how many builds and confirmations have started on the engine, which orders their claims on
+    /// its slots.
+    pub(crate) started: std::sync::atomic::AtomicU64,
     /// what a unit's `NIX_BUILD_CORES` says, whichever executor runs it: the cores the process
     /// may use split over the slots, and at least one, so the units running at once use the
     /// machine's cores together, never each. a derivation is told it through the transport, never
     /// through anything its hash covers, and only when its daemon builds on this machine: one
     /// elsewhere has cores of its own, which its own setting gives.
     pub(crate) cores: NonZeroU32,
-    /// [`Config::options`].
-    pub(crate) options: ClientOptions,
+    /// what the client's Nix configuration says, which every derivation build on this machine
+    /// tells the daemon beside its cores: read the first time one needs it, with the span that
+    /// read it, so a build that runs no derivation never reads it.
+    pub(crate) options: tokio::sync::OnceCell<(ClientOptions, shikumi_trace::SpanId)>,
     pub(crate) closures: Closures,
     /// [`Config::queued`], in the permits a build's room for waiting outputs starts with.
     pub(crate) queued: u32,
@@ -357,9 +472,11 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
             dir: config.dir,
             database,
             owned,
-            slots: Arc::new(Semaphore::new(config.slots.get())),
+            slots: queue::Queue::new(config.slots.get()),
+            units: queue::Queue::new(config.slots.get().saturating_mul(2)),
+            started: std::sync::atomic::AtomicU64::new(0),
             cores,
-            options: config.options,
+            options: tokio::sync::OnceCell::new(),
             closures: Closures::default(),
             // a semaphore hands out at most u32 permits at once, which is 4 GiB here.
             queued: u32::try_from(config.queued.get()).unwrap_or(u32::MAX),
@@ -383,14 +500,16 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
         self.core.cores
     }
 
-    /// builds `plan`, recording where its time went in `trace`. dropping the future stops the
-    /// build: every unit's task is aborted, killing what it ran and closing its connections.
+    /// builds `plan`, recording where its time went in `trace`, where `released` is what made
+    /// the plan, which releases the build's first steps. dropping the future stops the build:
+    /// every unit's task is aborted, killing what it ran and closing its connections.
     pub async fn build<P: Plan>(
         &self,
         plan: Arc<P>,
         trace: &Arc<Trace>,
+        released: Chain,
     ) -> Result<Built<T::Hold>, EngineError> {
-        schedule::build(&self.core, plan, trace, None).await
+        schedule::build(&self.core, plan, trace, released, None).await
     }
 
     /// [`Engine::build`], rooting what it built in `rooting`'s generations before the hold is
@@ -401,9 +520,10 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
         &self,
         plan: Arc<P>,
         trace: &Arc<Trace>,
+        released: Chain,
         rooting: &Rooting,
     ) -> Result<Built<T::Hold>, EngineError> {
-        schedule::build(&self.core, plan, trace, Some(rooting)).await
+        schedule::build(&self.core, plan, trace, released, Some(rooting)).await
     }
 
     /// confirms an asserted output by building `action`, the action that asserted it, as a
@@ -413,8 +533,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
         asserted: &StorePath,
         action: &shikumi_action::Action,
         trace: &Arc<Trace>,
+        released: Chain,
     ) -> Result<(Confirmation, T::Hold), EngineError> {
-        confirm::confirm(&self.core, asserted, action, trace).await
+        confirm::confirm(&self.core, asserted, action, trace, released).await
     }
 }
 
@@ -430,21 +551,67 @@ impl fmt::Display for Interrupted {
 
 impl std::error::Error for Interrupted {}
 
-/// runs `work` until it finishes or the process gets Ctrl-C. on Ctrl-C the work's future is
-/// dropped before this returns, which is what stops it: its sandboxed programs are killed and its
-/// daemon connections close, so the daemon stops their builds and drops their temporary roots.
-pub async fn interruptible<F: Future>(work: F) -> Result<F::Output, Interrupted> {
+/// runs the work `work` makes until it finishes or the process gets Ctrl-C twice. the first Ctrl-C
+/// sets the signal `work` was handed, which asks a build to stop its compilers and save what it
+/// finished, and the work goes on until it has; work that let the signal go has nothing to save,
+/// and ends then. the second drops the work's future before this returns, which stops it
+/// without saving: its sandboxed programs are killed and its daemon connections close, so the
+/// daemon stops their builds and drops their temporary roots.
+pub async fn interruptible<F: Future>(
+    work: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> F,
+) -> Result<F::Output, Interrupted> {
     // a process that can't listen for the signal still runs its work; Ctrl-C then ends it the
     // default way, which kills the sandboxes with it and closes its connections.
-    let interrupted = async {
+    let ctrl_c = || async {
         if tokio::signal::ctrl_c().await.is_err() {
             std::future::pending::<()>().await;
         }
     };
+    let (ask, asked) = tokio::sync::watch::channel(false);
+    let work = work(asked);
+    tokio::pin!(work);
     tokio::select! {
-        output = work => Ok(output),
-        () = interrupted => Err(Interrupted),
+        output = &mut work => return Ok(output),
+        () = ctrl_c() => {
+            if ask.send(true).is_err() {
+                return Err(Interrupted);
+            }
+        }
     }
+    tokio::select! {
+        output = &mut work => Ok(output),
+        () = ctrl_c() => Err(Interrupted),
+    }
+}
+
+/// the store paths the links in `roots` name, such as a worktree's root generations: a directory
+/// that isn't there names none.
+pub fn linked(roots: &std::path::Path, dir: &StoreDir) -> std::io::Result<BTreeSet<String>> {
+    let prefix = format!("{}/", dir.as_str());
+    let entries = match std::fs::read_dir(roots) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) => return Err(error),
+    };
+    let mut linked = BTreeSet::new();
+    for entry in entries {
+        if let Ok(target) = std::fs::read_link(entry?.path())
+            && let Some(target) = target.to_str()
+            && target.starts_with(&prefix)
+        {
+            linked.insert(target.to_owned());
+        }
+    }
+    Ok(linked)
+}
+
+/// records `paths` in `trace` as store paths the build added, so its build line names them.
+pub(crate) fn added<'a>(
+    trace: &Trace,
+    dir: &StoreDir,
+    paths: impl IntoIterator<Item = &'a StorePath>,
+) {
+    trace.added(paths.into_iter().map(|path| dir.display(path)));
 }
 
 /// runs blocking work on the runtime's blocking pool, off its workers, and gives back what it
@@ -454,5 +621,40 @@ pub(crate) async fn blocking<R: Send + 'static>(work: impl FnOnce() -> R + Send 
     match tokio::task::spawn_blocking(work).await {
         Ok(done) => done,
         Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// says which thread dropped it.
+    struct Telling(std::sync::mpsc::Sender<std::thread::ThreadId>);
+
+    impl Drop for Telling {
+        fn drop(&mut self) {
+            let _ = self.0.send(std::thread::current().id());
+        }
+    }
+
+    // what a build spent is freed off whichever thread lets go of it, however it's let go of:
+    // a caller that drops it on its runtime's thread mustn't hold every other task there for as
+    // long as the freeing takes, as a build's own walk records once held its adder.
+    #[test]
+    fn spent_work_dropped_on_a_runtime_is_freed_off_its_thread() {
+        let (told, telling) = std::sync::mpsc::channel();
+        let here = std::thread::current().id();
+        shikumi_testing::runtime().block_on(async {
+            let mut spent = Spent::default();
+            spent.keep(Telling(told));
+            drop(spent);
+        });
+        let freed_on = telling
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the spent work was never freed");
+        assert_ne!(
+            freed_on, here,
+            "the spent work was freed on the thread that dropped it"
+        );
     }
 }

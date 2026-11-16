@@ -77,6 +77,11 @@ pub(super) fn rmdir(path: &CStr) -> bool {
     ok(unsafe { libc::rmdir(path.as_ptr()) })
 }
 
+pub(super) fn rename(from: &CStr, to: &CStr) -> bool {
+    // SAFETY: both paths are NUL-terminated.
+    ok(unsafe { libc::rename(from.as_ptr(), to.as_ptr()) })
+}
+
 pub(super) fn unlink(path: &CStr) -> bool {
     // SAFETY: the path is NUL-terminated.
     ok(unsafe { libc::unlink(path.as_ptr()) })
@@ -140,8 +145,13 @@ pub(super) fn mount_setattr(at: RawFd, path: &CStr, flags: libc::c_int, attr: &M
 
 /// a descriptor for a detached copy of the mount tree at `path`, or -1.
 pub(super) fn open_tree(path: &CStr, flags: libc::c_uint) -> RawFd {
+    open_tree_at(libc::AT_FDCWD, path, flags)
+}
+
+/// [`open_tree`] of `path` under `at`, which an empty path with `AT_EMPTY_PATH` makes `at` itself.
+pub(super) fn open_tree_at(at: RawFd, path: &CStr, flags: libc::c_uint) -> RawFd {
     // SAFETY: the path is NUL-terminated.
-    let fd = unsafe { libc::syscall(libc::SYS_open_tree, libc::AT_FDCWD, path.as_ptr(), flags) };
+    let fd = unsafe { libc::syscall(libc::SYS_open_tree, at, path.as_ptr(), flags) };
     fd as RawFd
 }
 

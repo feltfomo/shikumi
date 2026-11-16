@@ -1,10 +1,12 @@
-//! a worker hold: the daemon's temporary roots on a connection of the hold's own. every task that
-//! grows the hold queues its paths, and whichever finds the connection free takes it, sends what
-//! every queued task asked for as one request, and hands each task its part of the answer, so no
-//! lock is held while the daemon answers.
+//! a worker hold: the daemon's temporary roots on connections of the hold's own, its lanes. every
+//! task that grows a lane queues its paths, and whichever finds the lane's connection free takes
+//! it, sends what every queued task asked for as one request, and hands each task its part of the
+//! answer, so no lock is held while the daemon answers. a daemon answers one connection's requests
+//! one after another, so a grow worth several connections spreads over as many lanes, each a
+//! daemon process of its own, and every lane's roots last as long as the hold.
 
 use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use shikumi_derivation::{StoreDir, StorePath};
 use tokio::sync::{OnceCell, oneshot};
@@ -14,20 +16,24 @@ use super::exchange;
 use super::wire::op;
 use crate::TransportError;
 
-/// a [`crate::WorkerStore`]'s hold. its connection opens on the first call that grows it, and the
-/// daemon drops its temporary roots when the hold is dropped and the connection closes: each
-/// connection is a daemon process of its own, whose temporary roots file goes with its store
+/// a [`crate::WorkerStore`]'s hold. a lane's connection opens on the first call that grows it,
+/// and the daemon drops its temporary roots when the hold is dropped and the connection closes:
+/// each connection is a daemon process of its own, whose temporary roots file goes with its store
 /// (`LocalStore::~LocalStore` in CppNix 2.35.3 `src/libstore/local-store.cc`, and in Lix 2.95.4
 /// and 2.96.0 `lix/libstore/local-store.cc`).
 #[derive(Default)]
 pub struct WorkerHold {
-    held: OnceCell<Held>,
+    lanes: Mutex<Vec<Arc<OnceCell<Held>>>>,
 }
 
 impl std::fmt::Debug for WorkerHold {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lanes = self.lanes.lock().expect("no panic holds a hold's lanes");
         f.debug_struct("WorkerHold")
-            .field("open", &self.held.initialized())
+            .field(
+                "open",
+                &lanes.iter().filter(|lane| lane.initialized()).count(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -53,56 +59,89 @@ struct Asked {
 }
 
 impl WorkerHold {
-    /// adds `paths` to the hold and returns which are valid, opening the hold's connection with
-    /// `open` if this is its first call.
-    pub(super) async fn grow(
+    /// adds `paths` to the hold, spread over `lanes` of its connections, and returns which are
+    /// valid, opening a lane's connection with `open` on its first call. a grow on one lane goes
+    /// to the first, which every small grow shares.
+    pub(super) async fn grow<F>(
         &self,
         dir: &StoreDir,
         paths: &[StorePath],
-        open: impl Future<Output = Result<Connection, TransportError>>,
-        endpoint: impl std::fmt::Display,
-    ) -> Result<BTreeSet<StorePath>, TransportError> {
-        let held = self
-            .held
-            .get_or_try_init(|| async {
-                Ok::<_, TransportError>(Held {
-                    state: Mutex::new(State {
-                        connection: Some(open.await?),
-                        queue: Vec::new(),
-                        broken: false,
-                    }),
-                })
-            })
-            .await?;
-        let broken = || {
-            TransportError::Unsupported(format!(
-                "a hold on {endpoint} stopped part way through an earlier call, so its connection can't be read again"
-            ))
-        };
-        let (answer, answered) = oneshot::channel();
-        let free = {
-            let mut state = held.lock();
-            if state.broken {
-                return Err(broken());
+        lanes: usize,
+        open: impl Fn() -> F,
+        endpoint: impl std::fmt::Display + Copy,
+    ) -> Result<BTreeSet<StorePath>, TransportError>
+    where
+        F: Future<Output = Result<Connection, TransportError>>,
+    {
+        let lanes = lanes.clamp(1, paths.len().max(1));
+        let taken: Vec<Arc<OnceCell<Held>>> = {
+            let mut held = self.lanes.lock().expect("no panic holds a hold's lanes");
+            while held.len() < lanes {
+                held.push(Arc::default());
             }
-            state.queue.push(Asked {
-                paths: paths.to_vec(),
-                answer,
-            });
-            state.connection.take()
+            held[..lanes].to_vec()
         };
-        if let Some(connection) = free {
-            let mut sending = Sending {
-                held,
-                connection: Some(connection),
-            };
-            sending.send_queued(dir).await;
+        let size = paths.len().div_ceil(lanes).max(1);
+        let answers = crate::jobs::join_all(
+            taken
+                .iter()
+                .zip(paths.chunks(size))
+                .map(|(lane, part)| grow_on(lane, dir, part, open(), endpoint))
+                .collect(),
+        )
+        .await?;
+        Ok(answers.into_iter().flatten().collect())
+    }
+}
+
+/// adds `paths` to `lane` and returns which are valid, opening its connection with `open` if this
+/// is its first call.
+async fn grow_on(
+    lane: &OnceCell<Held>,
+    dir: &StoreDir,
+    paths: &[StorePath],
+    open: impl Future<Output = Result<Connection, TransportError>>,
+    endpoint: impl std::fmt::Display,
+) -> Result<BTreeSet<StorePath>, TransportError> {
+    let held = lane
+        .get_or_try_init(|| async {
+            Ok::<_, TransportError>(Held {
+                state: Mutex::new(State {
+                    connection: Some(open.await?),
+                    queue: Vec::new(),
+                    broken: false,
+                }),
+            })
+        })
+        .await?;
+    let broken = || {
+        TransportError::Unsupported(format!(
+            "a hold on {endpoint} stopped part way through an earlier call, so its connection can't be read again"
+        ))
+    };
+    let (answer, answered) = oneshot::channel();
+    let free = {
+        let mut state = held.lock();
+        if state.broken {
+            return Err(broken());
         }
-        match answered.await {
-            Ok(answer) => answer.map_err(TransportError::Unsupported),
-            // the task sending this request was dropped part way, which broke the connection.
-            Err(_) => Err(broken()),
-        }
+        state.queue.push(Asked {
+            paths: paths.to_vec(),
+            answer,
+        });
+        state.connection.take()
+    };
+    if let Some(connection) = free {
+        let mut sending = Sending {
+            held,
+            connection: Some(connection),
+        };
+        sending.send_queued(dir).await;
+    }
+    match answered.await {
+        Ok(answer) => answer.map_err(TransportError::Unsupported),
+        // the task sending this request was dropped part way, which broke the connection.
+        Err(_) => Err(broken()),
     }
 }
 

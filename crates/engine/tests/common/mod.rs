@@ -30,6 +30,19 @@ impl Store {
     pub(crate) fn busybox_program(&self) -> String {
         format!("{}/bin/busybox", self.memory.dir().display(&self.busybox))
     }
+
+    /// `script` as one whose output is a directory, which the owned sandbox makes before the
+    /// program starts: a script that writes a file writes it as `out` inside, and one that makes
+    /// its directory itself makes it only if it isn't there.
+    pub(crate) fn in_directory(&self, script: &str) -> String {
+        if script.contains("$out/") {
+            return script.replace("mkdir $out", "mkdir -p $out");
+        }
+        format!(
+            "{} mkdir -p $out; out=$out/out; {script}",
+            self.busybox_program()
+        )
+    }
 }
 
 impl std::ops::Deref for Store {

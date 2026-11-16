@@ -12,6 +12,8 @@
 mod ask;
 mod build;
 pub mod cli;
+mod crate_id;
+mod lints;
 mod lock;
 mod metadata;
 mod plan;
@@ -22,14 +24,14 @@ mod source;
 mod unit_graph;
 
 use shikumi_derivation::{StoreDir, StorePath};
-use shikumi_trace::Trace;
+use shikumi_engine::Choice;
+use shikumi_trace::{Release, SpanId, Trace};
 use shikumi_transport::TransportError;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 pub use ask::{InputKind, Missed, Planned, Unkeyed};
-pub use build::{Built, Report, Request, Seeding, Unseeded, build, sessions_dir};
+pub use build::{Built, OwnerTrace, Report, Request, Seeding, Unseeded, build, sessions_dir};
 pub use plan::{Executable, HostVariable, RustFamily, RustPlan};
 pub use project::rust_project;
 pub use source::source_bytes;
@@ -43,9 +45,9 @@ pub struct Toolchain {
     pub cc: StorePath,
     /// the binary tools beside it, `ar` among them, at `bin/`.
     pub bintools: StorePath,
-    /// the wild linker, wrapped for the store as `bin/wild`, which every link uses where it's
-    /// given: Linux, the one system wild links for.
-    pub wild: Option<StorePath>,
+    /// LLVM's lld, wrapped for the store as `bin/ld.lld`, which every link uses where it's
+    /// given: Linux.
+    pub lld: Option<StorePath>,
     /// Shikumi's Rust builder, at `bin/shikumi-rust-builder`.
     pub builder: StorePath,
     /// curl, at `bin/curl`, and a CA bundle at `etc/ssl/certs/ca-bundle.crt`, for registry
@@ -96,9 +98,8 @@ pub const TOOLCHAIN_LINKS: [&str; 10] = [
     "rustc", "cc", "bintools", "builder", "curl", "cacert", "tar", "gzip", "rust-src", "cargo",
 ];
 
-/// the name of the toolchain directory's link to the wild linker, which the flake makes only on
-/// Linux.
-pub const WILD_LINK: &str = "wild";
+/// the name of the toolchain directory's link to lld, which the flake makes only on Linux.
+pub const LLD_LINK: &str = "lld";
 
 impl Toolchain {
     /// the toolchain a directory of [`TOOLCHAIN_LINKS`] names, building for this machine's system.
@@ -129,8 +130,8 @@ impl Toolchain {
             cargo,
         ]: [StorePath; TOOLCHAIN_LINKS.len()] =
             paths.try_into().expect("one path was read per link");
-        let link = root.join(WILD_LINK);
-        let wild = match std::fs::read_link(&link) {
+        let link = root.join(LLD_LINK);
+        let lld = match std::fs::read_link(&link) {
             Ok(target) => Some(dir.parse(&target.to_string_lossy()).map_err(|error| {
                 RustError::Toolchain(format!(
                     "{} isn't a link into the store: {error}",
@@ -144,7 +145,7 @@ impl Toolchain {
             rustc,
             cc,
             bintools,
-            wild,
+            lld,
             builder,
             curl,
             cacert,
@@ -258,7 +259,27 @@ pub(crate) struct Host {
     pub(crate) cfg: Vec<(String, Option<String>)>,
 }
 
+/// what makes rustc print another version than its own (rustc 1.99.0
+/// `rustc_driver_impl/src/lib.rs`).
+pub(crate) const VERSION_OVERRIDE: &str = "RUSTC_OVERRIDE_VERSION_STRING";
+
 impl Host {
+    /// the version string rustc hashes into every crate's id: the first line `rustc -vV` prints,
+    /// after `rustc ` (rustc 1.99.0 `rustc_driver_impl/src/lib.rs`), which a build of the same
+    /// release by someone else prints differently.
+    pub(crate) fn crate_id_version(&self) -> Result<&str, RustError> {
+        self.version
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("rustc "))
+            .ok_or_else(|| {
+                RustError::Toolchain(format!(
+                    "`rustc -vV` didn't start with its version: {}",
+                    self.version
+                ))
+            })
+    }
+
     /// what the toolchain's rustc prints for `-vV` and for `--print cfg`, for [`Host::read`] and
     /// for the plan cache to keep.
     async fn probe(
@@ -270,8 +291,11 @@ impl Host {
         let run = |args: &'static [&'static str]| {
             let rustc = rustc.clone();
             async move {
+                // the variable changes the version rustc prints and never the one it hashes into
+                // a crate's id, and no unit's rustc sees the caller's environment.
                 let output = caller
                     .command(Path::new(&rustc))
+                    .env_remove(VERSION_OVERRIDE)
                     .args(args)
                     .output()
                     .await
@@ -319,109 +343,110 @@ impl Host {
 /// the workspace at `manifest` as a plan of the units the selection's Cargo command would build:
 /// its graph from Cargo, or from the plan cache when nothing Cargo's planning reads has changed,
 /// and its packages' sources scanned, at the store paths they'll have once the engine adds them.
-/// asking is timed in `trace` as planning, and scanning as the source scan.
+/// asking is timed in `trace` as planning, and scanning as the source scan. `choice` is the
+/// executor the plan's build asks for, which decides whether its sources are kept as trees.
 pub async fn plan(
     dir: &StoreDir,
     toolchain: &Toolchain,
     manifest: &Path,
     selection: Selection,
+    choice: Choice,
     trace: &Trace,
 ) -> Result<RustPlan, RustError> {
     let caller = ask::Caller::current()?;
-    let needed = Needed::new(|| {});
-    let (plan, _) = make(dir, toolchain, manifest, selection, &caller, needed, trace).await?;
-    Ok(plan)
+    let asking = Asking {
+        manifest,
+        selection,
+        choice,
+    };
+    let made = make(dir, toolchain, &asking, &caller, |_| {}, trace).await?;
+    Ok(made.plan)
 }
 
-/// says, once, that a build will ask the store: as soon as its plan cache can't answer, or its
-/// scan finds a source whose bytes changed, neither of which a guarded no-op ever has.
-#[derive(Clone)]
-pub(crate) struct Needed(Arc<Mutex<Option<Say>>>);
-
-/// what [`Needed`] calls, once.
-type Say = Box<dyn FnOnce() + Send>;
-
-impl Needed {
-    pub(crate) fn new(say: impl FnOnce() + Send + 'static) -> Self {
-        Self(Arc::new(Mutex::new(Some(Box::new(say)))))
-    }
-
-    pub(crate) fn say(&self) {
-        let said = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(say) = said {
-            say();
-        }
-    }
+/// what a plan is asked for: the workspace's manifest, the selection, and the executor its
+/// build asks for.
+#[derive(Debug)]
+pub(crate) struct Asking<'a> {
+    pub(crate) manifest: &'a Path,
+    pub(crate) selection: Selection,
+    pub(crate) choice: Choice,
 }
 
-impl fmt::Debug for Needed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Needed")
-    }
+/// a plan, how it was come by, and the span that finished it, which releases whatever needs it.
+#[derive(Debug)]
+pub(crate) struct Made {
+    pub(crate) plan: RustPlan,
+    pub(crate) planned: Planned,
+    pub(crate) span: SpanId,
 }
 
-/// [`plan`] for `caller`, with how the plan was come by, saying through `needed` when the build
-/// will ask the store. none of it needs the store, so a build makes its plan while it connects.
+/// [`plan`] for `caller`, telling `missed` the first span that says a build will ask the store:
+/// the plan cache's check that can't answer, or the source scan's look that finds a file changed.
+/// none of it needs the store, so a build makes its plan while it connects.
 pub(crate) async fn make(
     dir: &StoreDir,
     toolchain: &Toolchain,
-    manifest: &Path,
-    selection: Selection,
+    asking: &Asking<'_>,
     caller: &ask::Caller,
-    needed: Needed,
+    missed: impl FnOnce(SpanId),
     trace: &Trace,
-) -> Result<(RustPlan, Planned), RustError> {
-    let missed = {
-        let needed = needed.clone();
-        move || needed.say()
+) -> Result<Made, RustError> {
+    // told once, by whichever comes first: the plan cache that can't answer, or the scan that
+    // finds a changed file.
+    let missed = std::sync::Mutex::new(Some(missed));
+    let tell = |span: SpanId| {
+        if let Some(missed) = missed.lock().expect("no panic holds the signal").take() {
+            missed(span);
+        }
     };
-    let (asked, planned) = trace
-        .time_async(
-            shikumi_trace::Step::Planning,
-            None,
-            ask::ask(dir, toolchain, manifest, selection, caller, missed),
-        )
-        .await?;
-    let wanted: std::collections::BTreeSet<&str> = asked
-        .graph
-        .units
-        .iter()
-        .map(|unit| unit.pkg_id.as_str())
-        .collect();
-    let sources = source::scan(
+    let (asked, planned, planning) = ask::ask(
+        dir,
+        toolchain,
+        asking.manifest,
+        asking.selection,
+        caller,
+        trace,
+        tell,
+    )
+    .await?;
+    let wanted = source::Wants {
+        packages: asked
+            .graph
+            .units
+            .iter()
+            .map(|unit| unit.pkg_id.as_str())
+            .collect(),
+        trees: asking.choice.may_run_owned(),
+    };
+    let (sources, scanned) = source::scan(
         dir,
         toolchain,
         &asked.metadata,
         &wanted,
         &asked.lock,
-        needed,
-        trace,
+        source::Told {
+            released: &[Release::After { span: planning }],
+            trace,
+            changed: tell,
+        },
     )
     .await?;
     let (dir, toolchain) = (dir.clone(), toolchain.clone());
-    let plan = shikumi_parallel::run(move || {
-        let ask::Asked {
-            host,
-            metadata,
-            graph,
-            ..
-        } = asked;
-        RustPlan::new(
-            &dir,
-            toolchain,
-            host,
-            &metadata,
-            &graph,
-            sources.sources(),
-            sources.inputs(),
+    let (plan, span) = trace
+        .time_async(
+            shikumi_trace::Step::Planning,
+            None,
+            &[Release::After { span: scanned }],
+            shikumi_parallel::run(move || {
+                RustPlan::new(&dir, toolchain, asked, sources.sources(), sources.inputs())
+            }),
         )
+        .await;
+    Ok(Made {
+        plan: plan?,
+        planned,
+        span,
     })
-    .await?;
-    Ok((plan, planned))
 }
 
 #[cfg(test)]
@@ -443,7 +468,7 @@ mod tests {
             .collect();
         let read: BTreeSet<String> = TOOLCHAIN_LINKS
             .iter()
-            .chain(cfg!(target_os = "linux").then_some(&WILD_LINK))
+            .chain(cfg!(target_os = "linux").then_some(&LLD_LINK))
             .map(|&name| name.to_owned())
             .collect();
         assert_eq!(linked, read);

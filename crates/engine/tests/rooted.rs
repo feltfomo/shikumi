@@ -8,7 +8,7 @@ use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use shikumi_action::{Action, Family, Program, Work};
+use shikumi_action::{Action, Family, Program, Work, Writes};
 use shikumi_derivation::{NarNode, References, StoreName, StorePath};
 use shikumi_engine::{Asked, Choice, Config, Engine, Guard, Input, Plan, Rooting, Unit};
 use shikumi_outputs::Generations;
@@ -50,6 +50,7 @@ impl Sourced {
                 address,
                 nar_size: bytes.len() as u64,
                 nar: Arc::new(move || Box::new(Cursor::new(bytes.clone()))),
+                tree: None,
             }],
         }
     }
@@ -76,6 +77,7 @@ impl Plan for Sourced {
             StoreName::new(self.units[unit].name.clone()).map_err(|e| e.to_string())?,
             Family::new("test").map_err(|e| e.to_string())?,
             Work::Compile,
+            Writes::File,
             "x86_64-linux",
             Program {
                 package: StorePath::from_base_name(PROGRAM).map_err(|e| e.to_string())?,
@@ -134,6 +136,8 @@ impl World {
                 NonZeroUsize::new(2).unwrap(),
             ),
             cached: true,
+            late: None,
+            interrupt: None,
         };
         Self {
             directory,
@@ -148,6 +152,25 @@ impl World {
         plan: Sourced,
         rooting: &Rooting,
     ) -> shikumi_engine::Built<shikumi_transport::MemoryHold> {
+        self.attempt(plan, rooting).unwrap()
+    }
+
+    fn attempt(
+        &self,
+        plan: Sourced,
+        rooting: &Rooting,
+    ) -> Result<shikumi_engine::Built<shikumi_transport::MemoryHold>, shikumi_engine::EngineError>
+    {
+        self.traced(plan, rooting, &Arc::new(Trace::start()))
+    }
+
+    fn traced(
+        &self,
+        plan: Sourced,
+        rooting: &Rooting,
+        trace: &Arc<Trace>,
+    ) -> Result<shikumi_engine::Built<shikumi_transport::MemoryHold>, shikumi_engine::EngineError>
+    {
         runtime().block_on(async {
             let (engine, _) = Engine::new(
                 self.store.clone(),
@@ -158,18 +181,45 @@ impl World {
                     slots: NonZeroUsize::new(2).unwrap(),
                     choice: Choice::Derivations,
                     queued: shikumi_engine::QUEUED,
-                    options: MemoryStore::OPTIONS,
                     sessions: None,
                 },
             )
             .await
             .unwrap();
             engine
-                .build_rooted(Arc::new(plan), &Arc::new(Trace::start()), rooting)
+                .build_rooted(
+                    Arc::new(plan),
+                    trace,
+                    shikumi_trace::Chain::start(),
+                    rooting,
+                )
                 .await
-                .unwrap()
         })
     }
+}
+
+// a part of the build that fails while a unit waits on it, here the add of the source the first
+// unit reads, stops the build's other parts, and the build returns that failure once every unit's
+// task has ended, never finding one still holding the build.
+#[test]
+fn a_failed_source_add_returns_its_error_once_the_units_waiting_on_it_end() {
+    let world = World::new();
+    let mut plan = Sourced::new(&world.store, 3, "source");
+    let Input::Added { nar, nar_size, .. } = &mut plan.inputs[0] else {
+        unreachable!("the plan adds its one source");
+    };
+    // bytes other than the ones the source's address was computed from, which the store refuses.
+    let other: Arc<[u8]> = vec![0; *nar_size as usize].into();
+    *nar = Arc::new(move || Box::new(Cursor::new(other.clone())));
+    let Err(error) = world.attempt(plan, &world.rooting) else {
+        panic!("a source the store refuses failed nothing");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("isn't the NAR its address was computed from"),
+        "{error}"
+    );
 }
 
 // a no-op whose guards hold opens no connection and asks the store nothing, and a build that
@@ -242,6 +292,56 @@ fn a_no_op_through_the_store_asks_it_once() {
         .map(|(&(operation, before), &(_, after))| (operation, after - before))
         .collect();
     assert_eq!(changed, vec![(Operation::Hold, 1)]);
+}
+
+// what a build makes of its hold's answer, a pass over every unit, is a step of its own, so the
+// steps after the hold, such as rooting, name it as what released them, and nothing they waited
+// for goes unrecorded on the runtime's thread.
+#[test]
+fn what_follows_the_hold_waits_for_a_step_that_records_the_hold_s_answer() {
+    let world = World::new();
+    drop(world.build(Sourced::new(&world.store, 3, "one"), &world.rooting));
+    let unguarded = Rooting {
+        cached: false,
+        ..world.rooting.clone()
+    };
+    let trace = Arc::new(Trace::start());
+    drop(
+        world
+            .traced(Sourced::new(&world.store, 3, "one"), &unguarded, &trace)
+            .unwrap(),
+    );
+    let finished = Arc::into_inner(trace).unwrap().finish().unwrap();
+    let spans = &finished.spans;
+    let at = |step: shikumi_trace::Step| {
+        spans
+            .iter()
+            .position(|span| span.step() == step && span.unit().is_none())
+            .unwrap_or_else(|| panic!("the build recorded no {step:?} step"))
+    };
+    let (hold, rooting) = (
+        at(shikumi_trace::Step::Hold),
+        at(shikumi_trace::Step::Rooting),
+    );
+    let released: Vec<usize> = spans[rooting]
+        .released()
+        .iter()
+        .filter_map(|release| match release {
+            shikumi_trace::Release::After { span } => Some(span.index()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !released.contains(&hold),
+        "rooting names the hold itself as what released it, so the work between went unrecorded"
+    );
+    let answer = released
+        .iter()
+        .map(|&span| &spans[span])
+        .find(|span| span.step() == shikumi_trace::Step::State)
+        .expect("rooting waits for no state step");
+    assert!(answer.start_ns() >= spans[hold].end_ns());
+    assert!(shikumi_trace::late(spans).is_empty());
 }
 
 // a source the store lacks is added by the engine before its unit runs, and only it is sent.

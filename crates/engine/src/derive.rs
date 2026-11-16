@@ -12,8 +12,8 @@ use shikumi_action::{Action, OUTPUT, output};
 use shikumi_derivation::{StoreDerivation, StorePath};
 use shikumi_outputs::{Readdressed, readdress_with};
 use shikumi_state::{Facts, OutputRecord, Provenance, Redistribution, StateError, Write};
-use shikumi_trace::{Step, Trace, UnitName};
-use shikumi_transport::{BuildTarget, StoreTransport, Told};
+use shikumi_trace::{Chain, Resource, SpanId, Step, Trace, UnitName, monotonic_ns};
+use shikumi_transport::{BuildTarget, ClientOptions, StoreTransport, Told};
 
 use crate::{Core, EngineError};
 
@@ -34,18 +34,51 @@ pub(crate) struct Deriving<'a> {
     pub(crate) action: &'a Action,
     pub(crate) drv: &'a StoreDerivation,
     pub(crate) rests: bool,
+    /// the build slot the daemon's build takes, and only it: adding the derivation, holding its
+    /// paths and recording what it gave work outside the slot.
+    pub(crate) build_slot: crate::queue::Claim<'a>,
+    /// the engine's pool of tokens and how many the build takes after its slot, for a build
+    /// whose cores this machine's other work shares.
+    pub(crate) tokens: Option<(&'a crate::jobserver::Jobserver, usize)>,
 }
 
 impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
+    /// the client's Nix configuration, read through the host's `nix` the first time a derivation
+    /// build needs it, released by that build's `chain`, and kept for every later one, with the
+    /// span that read it. a build that runs nothing as a derivation never reads it.
+    async fn options(
+        &self,
+        trace: &Trace,
+        chain: &Chain,
+    ) -> Result<(ClientOptions, SpanId), EngineError> {
+        let read = self
+            .options
+            .get_or_try_init(|| async {
+                let (options, span) = trace
+                    .time_async(
+                        Step::ClientConfiguration,
+                        None,
+                        chain.released(),
+                        self.store.options(),
+                    )
+                    .await;
+                Ok::<_, EngineError>((options?, span))
+            })
+            .await?;
+        Ok(*read)
+    }
+
     /// builds `deriving`'s derivation, records its output and the action's entry, and
     /// re-addresses it into `hold`. `within` runs in the same write, after the output's record
     /// and before the address carries one, as confirmation needs to compare what was asserted
-    /// with what was built; what it returns comes back beside the build.
+    /// with what was built; what it returns comes back beside the build. `chain` is what released
+    /// the build, and what releases a step that reads its output once it returns.
     pub(crate) async fn run_derivation<R: Send + 'static>(
         &self,
         deriving: Deriving<'_>,
         hold: &T::Hold,
         trace: &Trace,
+        chain: &mut Chain,
         within: impl FnOnce(&Write<'_>, &OutputRecord) -> Result<R, StateError> + Send + 'static,
     ) -> Result<(Derived, R), EngineError> {
         let Deriving {
@@ -53,6 +86,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             action,
             drv,
             rests,
+            build_slot,
+            tokens,
         } = deriving;
         let name = Some(unit);
         // held before they exist: the `.drv` between its add and its build, and the output between
@@ -64,31 +99,73 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 .expect("an action's derivation has its one output")
                 .clone(),
         ];
-        trace
-            .time_async(Step::Hold, name, self.store.hold(hold, &produced))
-            .await?;
-        trace
-            .time_async(Step::DrvWrite, name, self.store.add_derivations(&[drv]))
-            .await?;
+        // the derivation is added while the options it's built with are read, since neither
+        // needs the other; a daemon on another machine builds on that machine's cores, which
+        // these aren't, so it's told nothing and its own settings decide.
+        let mut written = chain.clone();
+        let adding = async {
+            let held = trace
+                .time_step(
+                    &mut written,
+                    Step::Hold,
+                    name,
+                    self.store.hold(hold, &produced),
+                )
+                .await?;
+            trace
+                .time_step(
+                    &mut written,
+                    Step::DrvWrite,
+                    name,
+                    self.store.add_derivations(&[drv]),
+                )
+                .await?;
+            Ok::<_, EngineError>(held)
+        };
+        let reading = async {
+            match self.store.local() {
+                true => self.options(trace, chain).await.map(Some),
+                false => Ok(None),
+            }
+        };
+        let (held, read) = tokio::try_join!(adding, reading)?;
+        *chain = written;
+        let told = read.map(|(options, span)| {
+            chain.wait_for(span);
+            Told {
+                cores: self.cores,
+                options,
+            }
+        });
         let target = BuildTarget {
             derivation: drv.path().clone(),
             outputs: BTreeSet::from([output().clone()]),
         };
+        let build_slot = build_slot.take(Resource::BuildSlot, chain).await;
+        let asked = monotonic_ns();
+        let _tokens = match tokens {
+            Some((pool, count)) => {
+                let taken = pool
+                    .take_many(count)
+                    .await
+                    .map_err(|source| EngineError::Io {
+                        path: pool.path().to_owned(),
+                        source,
+                    })?;
+                chain.queued(Resource::Core, asked, monotonic_ns());
+                Some(taken)
+            }
+            None => None,
+        };
         let mut reported = trace
-            .time_async(
+            .time_step(
+                chain,
                 Step::Build,
                 name,
-                self.store.build(
-                    std::slice::from_ref(&target),
-                    // a daemon on another machine builds on that machine's cores, which these
-                    // aren't, so it's told nothing and its own settings decide.
-                    self.store.local().then_some(Told {
-                        cores: self.cores,
-                        options: self.options,
-                    }),
-                ),
+                self.store.build(std::slice::from_ref(&target), told),
             )
             .await?;
+        drop((build_slot, _tokens));
         let output = reported
             .pop()
             .and_then(|mut outputs| outputs.remove(OUTPUT))
@@ -96,11 +173,19 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 unit: unit.to_string(),
                 detail: format!("the daemon reported no output for {}", drv.path()),
             })?;
+        // only what the store lacked before this build is its own to name.
+        crate::added(
+            trace,
+            &self.dir,
+            [drv.path(), &output]
+                .into_iter()
+                .filter(|path| !held.contains(*path)),
+        );
         let inputs: Vec<StorePath> = action.inputs().iter().cloned().collect();
         let family = action.family().clone();
         let derivation = drv.path().clone();
         let (mut readdressed, (built, within)) = trace
-            .time_async(Step::Readdress, name, async {
+            .time_step(chain, Step::Readdress, name, async {
                 let infos = self
                     .store
                     .query_path_info(std::slice::from_ref(&output))
@@ -124,6 +209,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             })
             .await?;
         let readdressed = readdressed.pop().expect("one output in, one out");
+        if readdressed.sent > 0 {
+            crate::added(trace, &self.dir, [readdressed.address.path()]);
+        }
         self.closures.insert(
             readdressed.address.path().clone(),
             readdressed.address.references(),

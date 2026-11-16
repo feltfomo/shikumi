@@ -1,5 +1,5 @@
 //! the owned sandbox's part of an engine's work directory: each engine's own directory, holding its
-//! run directories, its slots' views and its jobservers, and the lock beside it that says the
+//! run directories and its jobservers, and the lock beside it that says the
 //! engine is running. [`layout`] is the one place that layout is named, so the engine that makes an
 //! entry, the sweep that removes an ended engine's, and the tests that look at them agree on it.
 //!
@@ -18,16 +18,17 @@ pub mod layout {
     pub const ENGINES: &str = "engines";
     /// a lock's name is its engine's, then this.
     pub const LOCK: &str = ".lock";
-    /// where an engine's run directories are, in its directory.
+    /// where an engine's builds' directories are, in its directory, each holding the build's run
+    /// directories by number.
     pub const STAGING: &str = "staging";
-    /// where an engine's slots' views are, in its directory, beside the run directories rather
-    /// than among them, so whatever walks those finds only runs.
-    pub const SLOTS: &str = "slots";
     /// an engine's jobserver's name, in its directory, is this and its number.
     pub const JOBSERVER: &str = "jobserver-";
+    /// where a build that returned sets its run directories aside, in the work directory, and
+    /// the lock their remover holds.
+    pub use crate::aside::{SET_ASIDE, SET_ASIDE_LOCK};
 }
 
-use layout::{ENGINES, JOBSERVER, LOCK, SLOTS, STAGING};
+use layout::{ENGINES, JOBSERVER, LOCK, STAGING};
 
 /// one engine's place in the work directory, held by everything that writes there.
 #[derive(Debug, Clone)]
@@ -41,6 +42,8 @@ pub(crate) struct WorkDir {
 /// last holder lets go, the engine ended cleanly, and both go.
 #[derive(Debug)]
 pub(crate) struct Claim {
+    /// the work directory every engine's directory is in.
+    root: PathBuf,
     dir: PathBuf,
     lock_path: PathBuf,
     _lock: File,
@@ -67,14 +70,15 @@ fn remove_engine(dir: &Path, lock: &Path) {
 }
 
 impl WorkDir {
-    /// this engine's run directory `number`.
-    pub(crate) fn run_dir(&self, number: u64) -> PathBuf {
+    /// this engine's build directory `number`, which holds that build's run directories.
+    pub(crate) fn build_dir(&self, number: u64) -> PathBuf {
         self.claim.dir.join(STAGING).join(number.to_string())
     }
 
-    /// this engine's slot view `number`.
-    pub(crate) fn view(&self, number: u64) -> PathBuf {
-        self.claim.dir.join(SLOTS).join(number.to_string())
+    /// the work directory every engine's directory is in, where a build that returned sets its
+    /// run directories aside for a remover.
+    pub(crate) fn root(&self) -> &Path {
+        &self.claim.root
     }
 
     /// this engine's jobserver `number`.
@@ -107,11 +111,10 @@ impl WorkDir {
             }
         };
         let dir = engines.join(&name);
-        for below in [STAGING, SLOTS] {
-            std::fs::create_dir_all(dir.join(below))?;
-        }
+        std::fs::create_dir_all(dir.join(STAGING))?;
         let work = Self {
             claim: Arc::new(Claim {
+                root: root.to_owned(),
                 dir,
                 lock_path,
                 _lock: lock,
@@ -221,7 +224,7 @@ mod tests {
     fn a_claim_let_go_takes_its_directory_and_lock() {
         let directory = tempfile::tempdir().unwrap();
         let work = WorkDir::claim_in(directory.path()).unwrap();
-        std::fs::create_dir_all(work.run_dir(0).join("out")).unwrap();
+        std::fs::create_dir_all(work.build_dir(0).join("0/out")).unwrap();
         let held = work.claim();
         drop(work);
         let engines = directory.path().join(ENGINES);

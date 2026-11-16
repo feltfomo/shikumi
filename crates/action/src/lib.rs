@@ -9,6 +9,13 @@
 //! with the same arguments, environment, user, working directory and output path a daemon's Linux
 //! sandbox gives the derivation's builder ([`builder`]), so the program can't tell which one ran
 //! it and a backend never has to.
+//!
+//! an action can name some of its inputs, so its program sees each at a path in the store
+//! directory that says what the input is, not which bytes: a tool that hashes where it read an
+//! input from then sees the same path after an edit that rebuilt the input. the owned sandbox binds
+//! a named input there. a daemon's sandbox can't bind, so a program run as a derivation makes the
+//! path a link to its input itself, as its backend tells it to: the store directory a daemon's
+//! Linux sandbox gives a builder is writable by its group, and new for each build.
 
 pub mod builder;
 
@@ -17,8 +24,8 @@ use std::fmt;
 use std::sync::LazyLock;
 
 use shikumi_derivation::{
-    Derivation, DerivationError, Labelled, OutputName, Outputs, Sha256, StoreDerivation, StoreDir,
-    StoreName, StorePath,
+    Derivation, DerivationError, Labelled, OutputName, Outputs, PathError, Sha256, StoreDerivation,
+    StoreDir, StoreName, StorePath,
 };
 use shikumi_trace::Step;
 
@@ -31,11 +38,42 @@ pub const BOOTSTRAP: &str = "RUSTC_BOOTSTRAP";
 /// the name of an action's one output.
 pub const OUTPUT: &str = "out";
 
+/// what a named input's entry in the store directory starts with: a name no store path has, since
+/// a store path's starts with its hash.
+const NAMED: &str = ".shikumi-";
+
+/// the entry in the store directory a program sees the input named `name` at.
+pub fn named_entry(name: &str) -> String {
+    format!("{NAMED}{name}")
+}
+
+/// `name` as a named input's name. a program sees the input at [`named_path`], so the name is
+/// one a store path could carry, never a path of its own.
+pub fn input_name(name: &str) -> Result<StoreName, ActionError> {
+    StoreName::new(name).map_err(|error| ActionError::Named(name.to_owned(), error))
+}
+
+/// the path a program sees the input named `name` at.
+pub fn named_path(dir: &StoreDir, name: &str) -> String {
+    format!("{}/{}", dir.as_str(), named_entry(name))
+}
+
 /// [`OUTPUT`] as a derivation's output name.
 pub fn output() -> &'static OutputName {
     static OUTPUT_NAME: LazyLock<OutputName> =
         LazyLock::new(|| OutputName::new(OUTPUT).expect("`out` is an output name"));
     &OUTPUT_NAME
+}
+
+/// what an action's program writes at its output path. a daemon's builder starts with nothing
+/// there and makes either. the owned sandbox makes a directory output itself, on disk, before the
+/// program starts, so a program that writes one finds it there, empty, where a daemon's builder
+/// would make it; a file output it doesn't run, and builds as a derivation. the action's
+/// derivation doesn't record which, since a daemon doesn't need it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Writes {
+    Directory,
+    File,
 }
 
 /// what an action's program does, which decides the step a trace times it as.
@@ -130,15 +168,19 @@ pub struct Action {
     args: Vec<Template>,
     env: BTreeMap<String, Template>,
     inputs: BTreeSet<StorePath>,
+    /// inputs the program sees at [`named_path`], by name.
+    named: BTreeMap<String, StorePath>,
+    writes: Writes,
 }
 
 impl Action {
-    /// an action running `program`, whose package is a declared input from the start. `name` is
-    /// the output's name, the unit's.
+    /// an action running `program`, whose package is a declared input from the start, doing
+    /// `work`, and which `writes` its output, named `name`, the unit's.
     pub fn new(
         name: StoreName,
         family: Family,
         work: Work,
+        writes: Writes,
         system: impl Into<String>,
         program: Program,
     ) -> Self {
@@ -147,10 +189,12 @@ impl Action {
             name,
             family,
             work,
+            writes,
             system: system.into(),
             program,
             args: Vec::new(),
             env: BTreeMap::new(),
+            named: BTreeMap::new(),
         }
     }
 
@@ -189,12 +233,30 @@ impl Action {
         self
     }
 
+    /// declares an input the program also sees at [`named_path`] for `name`, which
+    /// [`input_name`] has to accept.
+    pub fn named(mut self, name: &str, path: StorePath) -> Result<Self, ActionError> {
+        input_name(name)?;
+        self.inputs.insert(path.clone());
+        self.named.insert(name.to_owned(), path);
+        Ok(self)
+    }
+
+    /// the inputs the program sees at a path of their name's, by name.
+    pub fn named_inputs(&self) -> &BTreeMap<String, StorePath> {
+        &self.named
+    }
+
     pub fn name(&self) -> &StoreName {
         &self.name
     }
 
     pub fn family(&self) -> &Family {
         &self.family
+    }
+
+    pub fn writes(&self) -> Writes {
+        self.writes
     }
 
     pub fn work(&self) -> Work {
@@ -266,9 +328,11 @@ impl Action {
             args,
             env,
             inputs,
+            named,
+            writes,
         } = self;
         let path = dir.display(exposed);
-        let named = |text: &str| text.replace(&path, "<exposed>");
+        let stand_in = |text: &str| text.replace(&path, "<exposed>");
         let mut key = Labelled::default();
         key.field("name", name.as_str());
         key.field("family", family.as_str());
@@ -279,17 +343,28 @@ impl Action {
                 Work::Link => "link",
             },
         );
+        key.field(
+            "writes",
+            match writes {
+                Writes::Directory => "directory",
+                Writes::File => "file",
+            },
+        );
         key.field("system", system);
-        key.field("program", &named(&program.absolute(dir)));
+        key.field("program", &stand_in(&program.absolute(dir)));
         for arg in args {
-            key.field("arg", &named(&arg.render("/out")));
+            key.field("arg", &stand_in(&arg.render("/out")));
         }
         for (variable, value) in env {
             key.field("env", variable);
-            key.field("value", &named(&value.render("/out")));
+            key.field("value", &stand_in(&value.render("/out")));
         }
         for input in inputs.iter().filter(|input| *input != exposed) {
             key.field("input", &dir.display(input));
+        }
+        for (name, input) in named {
+            key.field("named", name);
+            key.field("as", &stand_in(&dir.display(input)));
         }
         key.finish()
     }
@@ -315,6 +390,8 @@ pub enum ActionError {
     Reserved(String),
     /// [`BOOTSTRAP`], which no unit is given.
     Bootstrap,
+    /// a named input's name that isn't a store name, and why.
+    Named(String, PathError),
     Derivation(DerivationError),
 }
 
@@ -329,6 +406,10 @@ impl fmt::Display for ActionError {
                 f,
                 "an action can't set {BOOTSTRAP}: no unit built through Shikumi uses unstable features"
             ),
+            Self::Named(name, error) => write!(
+                f,
+                "an input can't be named {name:?}, which isn't a store name: {error}"
+            ),
             Self::Derivation(error) => write!(f, "the action's derivation: {error}"),
         }
     }
@@ -338,6 +419,7 @@ impl std::error::Error for ActionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Derivation(error) => Some(error),
+            Self::Named(_, error) => Some(error),
             Self::Reserved(_) | Self::Bootstrap => None,
         }
     }
@@ -369,6 +451,7 @@ mod tests {
                 StoreName::new("unit").unwrap(),
                 Family::new("test").unwrap(),
                 Work::Compile,
+                Writes::File,
                 "x86_64-linux",
                 program.clone(),
             )
@@ -402,6 +485,7 @@ mod tests {
             StoreName::new("unit").unwrap(),
             Family::new(family).unwrap(),
             Work::Compile,
+            Writes::File,
             "x86_64-linux",
             Program {
                 package: path("busybox"),
