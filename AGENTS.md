@@ -136,7 +136,10 @@ it. For quick passes while working, run the same tools inside `nix develop`: `ca
 `history`, `attributes`, `pipes`, `errexit`, `removal` or `manifests`).
 One conformance VM builds on its own with `nix build .#checks.x86_64-linux.conformance-lix-2-95`; its
 reports are `report-cli.txt`, `report-socket.txt` and `report-ssh.txt` in the result, each beside the
-run's stderr, and the build log prints them too.
+run's stderr, and the build log prints them too. A run's stderr has a line as each of its steps
+starts and as each store operation starts and ends or is dropped, numbered so they pair up, and an
+operation left unanswered for ten minutes fails the run, naming its step and operation: a run that
+hangs says where.
 
 The declaration checks build alone the same way, such as `nix build .#checks.x86_64-linux.declarations`.
 The `registry-no-builds-*`, `registry-cli` and `registry-worktrees` checks keep each run's output and

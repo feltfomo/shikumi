@@ -17,6 +17,7 @@ mod push;
 mod report;
 mod roots;
 mod rust;
+mod watch;
 mod windows;
 
 use std::fmt;
@@ -35,6 +36,7 @@ use shikumi_state::{Database, StateError};
 use shikumi_transport::{CliStore, Endpoint, StoreTransport, TransportError, WorkerStore};
 
 use crate::report::Report;
+use crate::watch::Watched;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Transport {
@@ -227,13 +229,20 @@ async fn common<T: StoreTransport>(
             .join(format!("cutoff-{}", salt.as_str()))
             .join("state.sqlite"),
     )?;
+    watch::step("cases");
     cases::run(store, dir, &system, salt, report).await?;
+    watch::step("cutoff-shared");
     cutoff::shared(store, dir, &system, report).await?;
     let readdressing = args.remove != Some(Step::Readdressing);
+    watch::step("cutoff");
     cutoff::run(store, dir, &system, salt, &database, readdressing, report).await?;
+    watch::step("cutoff-self-reference");
     cutoff::self_reference(store, dir, &system, salt, &database, report).await?;
+    watch::step("cancelled-build");
     probes::cancel(store, dir, &system, salt, report).await?;
+    watch::step("hold");
     probes::hold(store, dir, salt, &args.work_dir, report).await?;
+    watch::step("push");
     push::run(store, dir, &system, salt, &args.work_dir, report).await?;
     Ok(())
 }
@@ -304,8 +313,9 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
         work_dir: &args.work_dir,
         daemon_cores: args.expect_daemon_cores,
     };
-    let cli = CliStore::connect(dir.clone(), &args.work_dir).await?;
-    let found = cli.implementation();
+    watch::step("connect");
+    let cli = Watched::new(CliStore::connect(dir.clone(), &args.work_dir).await?);
+    let found = cli.inner().implementation();
     println!("implementation\t{}", found.banner);
     if let Some(expected) = &args.expect {
         report.push(
@@ -334,8 +344,12 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
     match args.transport {
         Transport::Cli => {
             common(&cli, &dir, &salt, &args, report).await?;
-            let store = Arc::new(CliStore::connect(dir.clone(), &args.work_dir).await?);
+            let store = Arc::new(Watched::new(
+                CliStore::connect(dir.clone(), &args.work_dir).await?,
+            ));
+            watch::step("engine");
             engine::run(store.clone(), &context, report).await?;
+            watch::step("rust");
             rust::run(
                 store.clone(),
                 &context,
@@ -343,14 +357,19 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 report,
             )
             .await?;
+            watch::step("windows");
             windows::run(store.clone(), &context, report).await?;
+            watch::step("late-refusal");
             late::refusal(store.clone(), &context, report).await?;
+            watch::step("net-zero");
             // the CLI holds nothing open between invocations, so there's nothing to close.
             netzero::run(store, |_| async { Ok(()) }, &context, report).await?;
+            watch::step("roots");
             let rooted =
                 roots::prepare(&cli, &dir, &system, &salt, &args.work_dir, rooting).await?;
             // the CLI holds no connection between invocations, so nothing of this run's is open.
             if args.collect_garbage {
+                watch::step("collect");
                 roots::collect(report).await?;
                 roots::check(&cli, &rooted, report).await?;
             }
@@ -365,40 +384,54 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 }
                 _ => Endpoint::Socket(args.socket.clone()),
             };
-            let store = WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?;
+            let store = Watched::new(
+                WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?,
+            );
             println!(
                 "endpoint\t{endpoint}\tdaemon {}\tprotocol {}",
-                store.daemon_version(),
-                store.protocol()
+                store.inner().daemon_version(),
+                store.inner().protocol()
             );
-            report.note("transport", "daemon version", store.daemon_version());
-            report.note("transport", "protocol", store.protocol());
+            report.note(
+                "transport",
+                "daemon version",
+                store.inner().daemon_version(),
+            );
+            report.note("transport", "protocol", store.inner().protocol());
             common(&store, &dir, &salt, &args, report).await?;
             // the engine's own store, closed before the collection like this one: a daemon
             // worker it left open would keep what it held.
-            let engines =
-                Arc::new(WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?);
+            let engines = Arc::new(Watched::new(
+                WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?,
+            ));
+            watch::step("engine");
             engine::run(engines.clone(), &context, report).await?;
             if engines.local() {
+                watch::step("rust");
                 let toolchain = rust_toolchain(&args, &dir)?;
                 rust::run(engines.clone(), &context, &toolchain, report).await?;
             }
+            watch::step("windows");
             windows::run(engines.clone(), &context, report).await?;
+            watch::step("late-refusal");
             late::refusal(engines.clone(), &context, report).await?;
             let local = engines.local();
             Arc::try_unwrap(engines)
                 .expect("the engine cases have dropped their engines")
+                .into_inner()
                 .close()
                 .await?;
             // its builds need a store of their own, closed before what they added is compared;
             // the owned sandbox and the delete both need the store on this machine.
             if local {
-                let builds = Arc::new(
+                watch::step("net-zero");
+                let builds = Arc::new(Watched::new(
                     WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?,
-                );
-                let close = |builds: Arc<WorkerStore>| async move {
+                ));
+                let close = |builds: Arc<Watched<WorkerStore>>| async move {
                     Arc::try_unwrap(builds)
                         .expect("the net-zero builds have dropped their engines")
+                        .into_inner()
                         .close()
                         .await
                         .map_err(HarnessError::from)
@@ -406,12 +439,16 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 netzero::run(builds, close, &context, report).await?;
                 // the Rust backend's whole build talks to the daemon's socket itself.
                 if args.transport == Transport::Socket {
+                    watch::step("late-unplaced");
                     let toolchain = rust_toolchain(&args, &dir)?;
                     late::unplaced(&context, &toolchain, &args.socket, report).await?;
                 }
             }
-            probes::trust(&store, &dir, &system, &salt, &args.work_dir, report).await?;
-            probes::all_valid(&store, &dir, report).await?;
+            watch::step("trust");
+            probes::trust(store.inner(), &dir, &system, &salt, &args.work_dir, report).await?;
+            watch::step("all-valid");
+            probes::all_valid(store.inner(), &dir, report).await?;
+            watch::step("roots");
             if args.transport == Transport::Ssh {
                 // a root is a link on the daemon's machine, which a client reached through ssh
                 // doesn't make, so the transport has to refuse rather than leave it dangling. the
@@ -434,15 +471,16 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                     Ok(_) => "registered".to_owned(),
                 };
                 report.push("indirect-root", "a root over ssh-ng", "refused", answer);
-                store.close().await?;
+                store.into_inner().close().await?;
                 return finish(&args, &dir, report);
             }
             let rooted =
                 roots::prepare(&store, &dir, &system, &salt, &args.work_dir, rooting).await?;
             // every daemon worker of this run has to be gone before the collection, or its
             // temporary roots would keep what it added and the root would prove nothing.
-            store.close().await?;
+            store.into_inner().close().await?;
             if args.collect_garbage {
+                watch::step("collect");
                 roots::collect(report).await?;
                 let fresh = WorkerStore::connect(endpoint, dir.clone(), connections).await?;
                 roots::check(&fresh, &rooted, report).await?;
