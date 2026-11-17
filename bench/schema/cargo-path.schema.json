@@ -915,6 +915,11 @@
           "const": "rooting"
         },
         {
+          "description": "setting up a build's run once its walk and holds are done: its fused pairs' ends, its\njobserver and the state its units share, until its first unit can start.",
+          "type": "string",
+          "const": "run-setup"
+        },
+        {
           "description": "creating the process a unit runs in, up to the point its sandbox setup starts.",
           "type": "string",
           "const": "process-start"

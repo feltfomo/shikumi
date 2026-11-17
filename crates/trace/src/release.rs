@@ -363,7 +363,7 @@ impl Activity {
     fn of(step: Step, build: bool) -> Self {
         match step {
             Step::Compile | Step::Link => Self::Program,
-            Step::ProcessStart | Step::SandboxSetup => Self::Setup,
+            Step::ProcessStart | Step::SandboxSetup | Step::RunSetup => Self::Setup,
             Step::State
             | Step::ClientConfiguration
             | Step::SourceScan

@@ -77,6 +77,9 @@ steps! {
     OutputAdd = "output-add",
     /// writing the root manifest and registering its root.
     Rooting = "rooting",
+    /// setting up a build's run once its walk and holds are done: its fused pairs' ends, its
+    /// jobserver and the state its units share, until its first unit can start.
+    RunSetup = "run-setup",
     /// creating the process a unit runs in, up to the point its sandbox setup starts.
     ProcessStart = "process-start",
     /// setting up a sandbox the executor owns: namespaces, mounts and identity maps.

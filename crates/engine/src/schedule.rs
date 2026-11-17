@@ -782,6 +782,9 @@ where
     // the reused records' refresh and the lost ones' forgetting are bookkeeping no unit reads, so
     // they're written beside the run.
     let bookkeeping = refresh(core, trace, &chain, refreshed, gone);
+    // setting up the run, from here until its units start, is a step of the build's own: no unit
+    // can start before it ends, and nothing else names the time it takes.
+    let setting_up = monotonic_ns();
     // only the owned sandbox runs a pair as one process, and only when neither unit was reused.
     let mut ends: Vec<Option<End>> = (0..units.len()).map(|_| None).collect();
     if core.owned.is_some() {
@@ -892,9 +895,18 @@ where
     };
     // from here until every unit is done, the build's quiet is held.
     let units_from = monotonic_ns();
+    let set_up = trace.record(
+        Step::RunSetup,
+        None,
+        chain.released(),
+        setting_up,
+        units_from,
+    );
+    let mut ready = chain.clone();
+    ready.followed(set_up);
     let (ran, added, placed, booked) = tokio::join!(
         async {
-            run(&shared, &graph, done, walked, ends, adds, &chain)
+            run(&shared, &graph, done, walked, ends, adds, &ready)
                 .await
                 .map_err(failing(0))
         },
@@ -1075,6 +1087,7 @@ where
             // and waits for every unit to end, which a build that didn't finish its units has no
             // output of each to say.
             chain.join(&warmed);
+            chain.wait_for(set_up);
             chain.queued(Resource::Quiet, units_from, quiet);
             let (tidied, ()) = tokio::join!(tidy(core, trace, &chain, ran), spent.free());
             warnings.extend(tidied);

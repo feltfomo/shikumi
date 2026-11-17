@@ -1105,6 +1105,75 @@ fn warm_work_that_waits_for_the_last_unit_says_why() {
     });
 }
 
+// a failed build's steps that wait for its quiet asked for it as its units started, once the run
+// was set up, and they name that setup, so no time before the units started is left unnamed
+// between their data and their ask, however long setting up took and whatever else they wait
+// for. a loaded machine once stretched that time past half a second, when they waited for
+// nothing later, and the steps read as asking late.
+#[test]
+fn a_failed_build_s_wait_for_its_quiet_names_the_run_s_setup() {
+    use shikumi_trace::{Release, Resource, Step};
+    let world = World::new();
+    runtime().block_on(async {
+        let engine = world.engine(Some(world.sessions("a"))).await;
+        let plan = Many {
+            failing: Some(1),
+            ..Many::new(&world.store, &[1, 2, 3], "first")
+        };
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(Arc::new(plan), &trace, shikumi_trace::Chain::start())
+            .await;
+        assert!(built.is_err(), "the failing unit's build succeeded");
+        let finished = trace.finish().unwrap();
+        let spans = &finished.spans;
+        let (setup, set_up) = spans
+            .iter()
+            .enumerate()
+            .find(|(_, span)| span.step() == Step::RunSetup)
+            .map(|(index, span)| (index, span.end_ns()))
+            .expect("the build's run was set up");
+        let mut asked = 0;
+        for span in spans {
+            let data = span
+                .released()
+                .iter()
+                .filter_map(|release| match release {
+                    Release::After { span } => Some(spans[span.index()].end_ns()),
+                    Release::Partway { at_ns, .. } => Some(*at_ns),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            let from_the_start = span.released().iter().any(|release| {
+                matches!(
+                    *release,
+                    Release::Queued {
+                        resource: Resource::Quiet,
+                        asked_ns,
+                        ..
+                    } if asked_ns == set_up
+                )
+            });
+            if from_the_start {
+                asked += 1;
+                let names = span.released().iter().any(
+                    |release| matches!(release, Release::After { span } if span.index() == setup),
+                );
+                assert!(
+                    names && data >= set_up,
+                    "a {:?} step asked for the quiet at the units' start without naming the run's setup",
+                    span.step()
+                );
+            }
+        }
+        assert!(
+            asked > 0,
+            "no step of the failed build waited for its quiet from its start"
+        );
+    });
+}
+
 // a build dropped while its units run, as Ctrl-C drops one, gives back every session its units
 // took, so the next build seeds from them.
 #[test]
