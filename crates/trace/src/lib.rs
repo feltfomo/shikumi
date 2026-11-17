@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use shikumi_contract::{ContractError, Text, contract_version};
 
 pub use release::{
-    Chain, Critical, Late, Lateness, Release, Resource, SCHEDULING_BOUND_NS, SpanId, critical, late,
+    Activity, Chain, Critical, Late, Lateness, Release, Resource, SCHEDULING_BOUND_NS, SpanId,
+    Tail, critical, late,
 };
 pub use shikumi_contract::Provenance;
 pub use step::Step;
@@ -134,6 +135,10 @@ pub struct Header {
     pub schema_version: TraceVersion,
     /// when the trace started, in milliseconds since the Unix epoch.
     pub started_at_unix_ms: u64,
+    /// when the trace started on the machine's monotonic clock, in nanoseconds, which every
+    /// process on the machine shares: what puts the trace's spans on the clock of a process that
+    /// timed the build, to the nanosecond.
+    pub started_at_monotonic_ns: u64,
 }
 
 /// one run of a step, with what let it start. a step whose runs overlap, such as units compiling
@@ -283,6 +288,25 @@ pub struct UnitLine {
     /// the unit's sandbox-setup, process-start or compile spans, so no bucket counts it twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<Part>,
+    /// each bounded resource the unit held, from its grant to its release, in the order they were
+    /// given back: what a step queued for the resource waited behind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<Hold>,
+}
+
+/// one stretch a unit held a bounded resource for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct Hold {
+    pub resource: Resource,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    /// the data-parallel pool's thread the hold ran on, by its index in the pool; null for a hold
+    /// that isn't of one of the pool's threads. a thread's gaps between its holds are the pool
+    /// handing out work.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub thread: Option<u32>,
 }
 
 /// one part of a unit's setup or of its program's work around its tool.
@@ -585,6 +609,8 @@ struct Recorded {
     tools: Vec<(UnitName, Interval)>,
     /// each unit's setup parts, its times already offsets.
     parts: Vec<(UnitName, Part)>,
+    /// each unit's holds of a bounded resource, its times already offsets.
+    holds: Vec<(UnitName, Hold)>,
     build: Option<BuildLine>,
     failed: bool,
     added: std::collections::BTreeSet<String>,
@@ -819,6 +845,29 @@ impl Trace {
         ));
     }
 
+    /// records that `unit` held `resource` between two monotonic-clock readings, its grant and its
+    /// release, with the data-parallel pool's thread it's recorded on, if any, as the pool's work
+    /// records its holds; a reading from before the trace's start is left out, as a tool's is.
+    pub fn hold(&self, unit: &UnitName, resource: Resource, start_ns: u64, end_ns: u64) {
+        let (Some(start), Some(end)) = (
+            start_ns.checked_sub(self.start_ns),
+            end_ns.max(start_ns).checked_sub(self.start_ns),
+        ) else {
+            return;
+        };
+        let thread = shikumi_parallel::rayon::current_thread_index()
+            .map(|index| u32::try_from(index).unwrap_or(u32::MAX));
+        self.recorded().holds.push((
+            unit.clone(),
+            Hold {
+                resource,
+                start_ns: start,
+                end_ns: end,
+                thread,
+            },
+        ));
+    }
+
     /// records what happened to each of many units, taking the trace's lock once.
     pub fn units(&self, units: impl IntoIterator<Item = (UnitName, Outcome)>) {
         self.recorded().units.extend(units);
@@ -873,10 +922,16 @@ impl Trace {
         for (unit, part) in recorded.parts {
             parts.entry(text(unit)).or_default().push(part);
         }
+        let mut holds: std::collections::HashMap<Text, Vec<Hold>> =
+            std::collections::HashMap::new();
+        for (unit, hold) in recorded.holds {
+            holds.entry(text(unit)).or_default().push(hold);
+        }
         Ok(Finished {
             header: Header {
                 schema_version: TraceVersion,
                 started_at_unix_ms: self.started_at_unix_ms,
+                started_at_monotonic_ns: self.start_ns,
             },
             spans,
             units: recorded
@@ -887,6 +942,7 @@ impl Trace {
                     UnitLine {
                         tool: tools.remove(&unit),
                         parts: parts.remove(&unit).unwrap_or_default(),
+                        holds: holds.remove(&unit).unwrap_or_default(),
                         unit,
                         outcome,
                     }
@@ -980,6 +1036,7 @@ mod tests {
             Line::Header(Header {
                 schema_version: TraceVersion,
                 started_at_unix_ms: 1,
+                started_at_monotonic_ns: 1,
             }),
             Line::Span(
                 Span::new(
@@ -1026,6 +1083,12 @@ mod tests {
                     part: SetupPart::Binds,
                     start_ns: 1,
                     end_ns: 2,
+                }],
+                holds: vec![Hold {
+                    resource: Resource::BuildSlot,
+                    start_ns: 1,
+                    end_ns: 2,
+                    thread: None,
                 }],
             }),
             Line::Build(BuildLine {
@@ -1194,8 +1257,7 @@ mod tests {
 
     #[test]
     fn a_trace_that_breaks_a_rule_is_refused() {
-        let header =
-            r#"{"kind":"header","schema_version":{"major":5,"minor":0},"started_at_unix_ms":1}"#;
+        let header = r#"{"kind":"header","schema_version":{"major":5,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
         let build = concat!(
             r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"#,
             r#""reused":null,"added":[]}"#
@@ -1335,8 +1397,7 @@ mod tests {
     // or after its own start is refused, and one inside its unit's span is read.
     #[test]
     fn a_part_way_release_has_to_fall_inside_its_units_step() {
-        let header =
-            r#"{"kind":"header","schema_version":{"major":5,"minor":0},"started_at_unix_ms":1}"#;
+        let header = r#"{"kind":"header","schema_version":{"major":5,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
         let span = |step: &str, unit: &str, start: u64, end: u64, released: &str| {
             format!(
                 concat!(

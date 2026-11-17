@@ -11,7 +11,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::sync::{Arc, Mutex};
 
-use shikumi_trace::{Chain, Resource, monotonic_ns};
+use shikumi_trace::{Chain, Resource, Trace, UnitName, monotonic_ns};
 use tokio::sync::oneshot;
 
 /// what decides who gets a free unit of the resource: the build that asked first, so nothing a
@@ -56,13 +56,61 @@ pub(crate) struct Claim<'a> {
 }
 
 impl Claim<'_> {
-    /// takes the unit, waiting as [`Queue::acquire`] does, and says on `chain` that it queued for
-    /// `resource`.
-    pub(crate) async fn take(self, resource: Resource, chain: &mut Chain) -> Permit {
+    /// takes the unit for `holder`, waiting as [`Queue::acquire`] does, says on `chain` that it
+    /// queued for `resource`, and records the hold once the unit is given back.
+    pub(crate) async fn take<'t>(
+        self,
+        resource: Resource,
+        chain: &mut Chain,
+        holder: Holder<'t>,
+    ) -> Held<'t, Permit> {
         let asked = monotonic_ns();
         let permit = self.queue.acquire(self.priority).await;
-        chain.queued(resource, asked, monotonic_ns());
-        permit
+        let granted = monotonic_ns();
+        chain.queued(resource, asked, granted);
+        holder.held(permit, resource, granted)
+    }
+}
+
+/// the unit of a build a bounded resource is held for, and the trace its holds go in.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Holder<'t> {
+    pub(crate) trace: &'t Trace,
+    pub(crate) unit: &'t UnitName,
+}
+
+impl<'t> Holder<'t> {
+    /// `held`, granted to the holder at the monotonic-clock reading `granted_ns`.
+    pub(crate) fn held<T>(self, held: T, resource: Resource, granted_ns: u64) -> Held<'t, T> {
+        Held {
+            _held: held,
+            holder: self,
+            resource,
+            granted_ns,
+        }
+    }
+}
+
+/// a bounded resource held for a unit, whose hold goes in the build's trace as it's given back:
+/// what a step that queued for the resource meanwhile waited behind. the hold ends before the
+/// resource is given back, since a field is dropped only after its owner's `drop`.
+#[derive(Debug)]
+pub(crate) struct Held<'t, T> {
+    /// read by nothing: dropping it gives the resource back.
+    _held: T,
+    holder: Holder<'t>,
+    resource: Resource,
+    granted_ns: u64,
+}
+
+impl<T> Drop for Held<'_, T> {
+    fn drop(&mut self) {
+        self.holder.trace.hold(
+            self.holder.unit,
+            self.resource,
+            self.granted_ns,
+            monotonic_ns(),
+        );
     }
 }
 

@@ -512,6 +512,35 @@ pub(crate) fn build(
     ))
 }
 
+/// one untimed incremental Cargo build of `dir`, as [`build`] runs one but with `--timings`, which
+/// samples the machine through the build and renders a report at its end: its wall time, and the
+/// report Cargo wrote.
+pub(crate) fn timings(
+    cargo: &Path,
+    dir: &Path,
+    selection: Selection,
+    scenario: Scenario,
+    isolation: &Isolation,
+) -> Result<(u64, String), BaselineError> {
+    let mut command = command(cargo, dir, selection, true, isolation);
+    command.arg("--timings");
+    let started = std::time::Instant::now();
+    let output = command
+        .output()
+        .map_err(io_error("running cargo with --timings"))?;
+    let wall_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    if !output.status.success() {
+        return Err(BaselineError::Build {
+            scenario,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    let report = dir.join("target/cargo-timings/cargo-timing.html");
+    let html = std::fs::read_to_string(&report)
+        .map_err(io_error(format!("reading {}", report.display())))?;
+    Ok((wall_ns, html))
+}
+
 /// a scenario that compiled other than the fixture's dependency model predicts measured
 /// something other than its name: a no-op that rebuilt, an edit Cargo never saw, or an edit that
 /// landed in the wrong crate.

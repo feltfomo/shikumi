@@ -511,6 +511,137 @@ fn a_ran_unit_s_line_carries_every_part_of_its_setup() {
     });
 }
 
+// a build's run directories go aside once its units are done and their outputs are added, and the
+// step that sets them aside names that: what released it ends no earlier than the last unit's
+// compile, so the step doesn't read as starting as late as the whole run was long.
+#[test]
+fn setting_the_run_directories_aside_names_the_units_it_waits_for() {
+    use shikumi_trace::{Release, Step};
+    let world = World::new();
+    let plan = Arc::new(world.shells(&[
+        ("a", &[], "echo a > $out"),
+        ("b", &[0], "{bb} cat {input} > $out; echo b >> $out"),
+    ]));
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let spans: Vec<shikumi_trace::Span> = lines(trace)
+            .into_iter()
+            .filter_map(|line| match line {
+                Line::Span(span) => Some(span),
+                _ => None,
+            })
+            .collect();
+        let compiled = spans
+            .iter()
+            .filter(|span| span.step() == Step::Compile)
+            .map(shikumi_trace::Span::end_ns)
+            .max()
+            .expect("the build compiled its units");
+        let aside = spans
+            .iter()
+            .find(|span| span.step() == Step::SetAside)
+            .expect("the build set its run directories aside");
+        let named = aside
+            .released()
+            .iter()
+            .filter_map(|release| match release {
+                Release::After { span } => Some(spans[span.index()].end_ns()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            named >= compiled,
+            "setting aside names data ending at {named} ns, before the last compile's end at \
+             {compiled} ns"
+        );
+    });
+}
+
+// a ran unit's line says each bounded resource it held and when: its build slot over its
+// process's run, the token the engine took for its program inside that, the pool's threads its
+// action was made on before, by the build's walk or its own task, its room for the work around the process over the slot, and the
+// build's quiet for as long as its task ran. a step queued for any of them waited behind these,
+// so a critical path can say what that wait was.
+#[test]
+fn a_ran_unit_s_line_carries_what_it_held_and_when() {
+    use shikumi_trace::{Hold, Resource};
+    let world = World::new();
+    let plan = Arc::new(world.shells(&[("a", &[], "echo a > $out")]));
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let lines = lines(trace);
+        let unit = lines
+            .iter()
+            .find_map(|line| match line {
+                Line::Unit(unit) if unit.unit.as_str() == "a" => Some(unit),
+                _ => None,
+            })
+            .expect("the unit has its line");
+        let all = |resource: Resource| -> Vec<Hold> {
+            unit.holds
+                .iter()
+                .filter(|hold| hold.resource == resource)
+                .copied()
+                .collect()
+        };
+        let held = |resource: Resource| -> Hold {
+            let holds = all(resource);
+            assert_eq!(holds.len(), 1, "a held {resource:?} {holds:?}");
+            holds[0]
+        };
+        let within = |inner: Hold, outer: Hold| {
+            assert!(
+                outer.start_ns <= inner.start_ns && inner.end_ns <= outer.end_ns,
+                "{inner:?} isn't within {outer:?}"
+            );
+        };
+        let (slot, room, quiet) = (
+            held(Resource::BuildSlot),
+            held(Resource::UnitWork),
+            held(Resource::Quiet),
+        );
+        within(slot, room);
+        within(room, quiet);
+        let cores = all(Resource::Core);
+        let (token, pool): (Vec<Hold>, Vec<Hold>) = cores
+            .iter()
+            .partition(|core| slot.start_ns <= core.start_ns && core.end_ns <= slot.end_ns);
+        assert_eq!(token.len(), 1, "the engine's token for a: {cores:?}");
+        assert!(
+            !pool.is_empty(),
+            "a made its action on no thread: {cores:?}"
+        );
+        for core in pool {
+            assert!(
+                core.end_ns <= room.start_ns,
+                "{core:?} after the room {room:?}"
+            );
+        }
+        let compile = lines
+            .iter()
+            .find_map(|line| match line {
+                Line::Span(span) if span.step() == shikumi_trace::Step::Compile => Some(span),
+                _ => None,
+            })
+            .expect("the unit's compile has its span");
+        assert!(
+            slot.start_ns <= compile.start_ns() && compile.end_ns() <= slot.end_ns,
+            "the slot {slot:?} doesn't cover the compile {compile:?}"
+        );
+    });
+}
+
 // a chain builds in order, each unit reading its input's output, and every output is asserted,
 // recorded in its family and added to the store. the trace the build wrote validates against its
 // published contract, and names a compile for every unit.

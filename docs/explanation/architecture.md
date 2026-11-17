@@ -1360,6 +1360,24 @@ to, since nothing Shikumi does around them makes them shorter; the rest of each 
 program's own work around its tool. The rest of the path is what Shikumi adds, each stretch a
 step, a full resource or a wait no trace says, and the benchmark harness names it.
 
+A wait on the path for a full resource counts as what the resource's holders were doing over it.
+Each unit's line records every resource it held, from grant to release: its build slot and room
+for unit work as their permits are given back, a jobserver token or a thread of the data-parallel
+pool for as long as it ran on one, and the build's quiet for as long as its task ran, since the
+quiet waits for every unit to be done. The build's own steps that still run then hold the quiet
+too. Each instant of the wait is shared evenly among the holders at that instant, and each share
+goes to what its holder was doing: its tool running, its program around the tool, its sandbox's
+setup, Shikumi's file work, the daemon's work, Shikumi's work in memory, or nothing. A thread of
+the data-parallel pool records which it is, so a wait for one also counts the pool handing out
+work: on a thread, from a group's submit to its first item there, between its items, and until the
+waiting item starts on it. An instant no recorded hold covers stays a wait for the resource, so the
+parts of each wait sum to it and the path still sums to the build's wall time. A step that starts
+within the scheduling bound of what released it waited for the runtime to get to it, which the path
+counts as the runtime between steps; one that starts later waited for something no trace says.
+Where the benchmark harness timed them, the time after the last step is the command writing its own
+trace, which it does before it returns, then its report, up to its last output, then its teardown
+and exit.
+
 **Fused pairs.** A backend can pair a metadata unit with its codegen unit when the codegen unit's
 program writes, part way through, exactly what the metadata unit's would. The owned sandbox then
 runs the pair as one process: the metadata unit is done once the program says its file is written,
@@ -1647,8 +1665,9 @@ Its lifetime rules, each with a test that drives it:
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist |
 | Build trace | JSON lines with a schema, `trace.schema.json` version 5.0 | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 7.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 8.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work |
+| Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 1.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement |
 
 A contract changes only through a reviewed design change, by a version bump its schema records. Eight
@@ -1658,12 +1677,15 @@ serialized declarations and the toolchain context, with their schemas in `crates
 and the lock, with its schemas in `crates/lock/schema/`. A trace is a header line, then a line per run
 of a step, timed on the monotonic clock from the trace's start, with what released it: the
 command's start, the step whose data it needed, a time part way through another unit's step, as a
-fused pair releases its metadata unit, or a resource it queued for and when it asked and got it. A
-step it names was written before it and ended by its start, which reading a trace checks. Then a
+fused pair releases its metadata unit, or a resource it queued for and when it asked and got it.
+The header holds when the trace started on the Unix clock and on the machine's monotonic clock,
+which puts the spans on the clock of whatever process timed the build. A step it names was written before it and ended by its start, which reading a trace checks. Then a
 line per unit saying which executor ran it, and whether as one process with its pair, or that it
 was reused, and, where its program said, when the tool it runs started and exited: the Rust
 builder stamps rustc's start and exit on the clock the trace reads and prints them in a line the
-backend names, which the engine keeps out of what the program printed. A build ends it
+backend names, which the engine keeps out of what the program printed. The same line holds each
+part of the unit's setup and of its program's work around its tool, and each bounded resource the
+unit held, with when it was granted and given back. A build ends it
 with a line saying the source and output bytes it sent and, when it keeps incremental sessions, how
 many work products those took from the sessions they were seeded with, since a session is kept
 after its unit's line, and every store path it added: the engine records each where it adds it or

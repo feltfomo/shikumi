@@ -22,7 +22,7 @@ use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 use crate::steps::{Bucket, Step};
 
-contract_version!(RecordVersion, 7, 0);
+contract_version!(RecordVersion, 8, 0);
 
 /// one measured build whose buckets, outcome and fixture agree with each other. it holds the
 /// record as written, checked, so writing it out never regenerates or re-checks anything.
@@ -1076,15 +1076,17 @@ pub struct Stretch {
 }
 
 impl Stretch {
-    /// the critical path of a build whose trace has `spans`, and `tools`, each unit's tool's run,
-    /// which started `before_ns` into the build's `wall_ns`.
+    /// the critical path of a build whose trace has `spans` and `units`' lines, which started
+    /// `before_ns` into the build's `wall_ns`, with its end's moments where the harness timed
+    /// them, `tail`.
     pub fn path(
         spans: &[shikumi_trace::Span],
-        tools: &std::collections::HashMap<&str, shikumi_trace::Interval>,
+        units: &[shikumi_trace::UnitLine],
         before_ns: u64,
         wall_ns: u64,
+        tail: shikumi_trace::Tail,
     ) -> Vec<Self> {
-        shikumi_trace::critical(spans, tools, before_ns, wall_ns)
+        shikumi_trace::critical(spans, units, before_ns, wall_ns, tail)
             .into_iter()
             .map(|(on, ns)| Self { on, ns })
             .collect()
@@ -1683,7 +1685,7 @@ pub(crate) mod tests {
     pub(crate) fn valid() -> Value {
         let digest = workspace().render().digest().to_string();
         json!({
-            "schema_version": { "major": 7, "minor": 0 },
+            "schema_version": { "major": 8, "minor": 0 },
             "started_at_unix_ms": 1_790_000_000_000u64,
             "machine": {
                 "name": "bench-host",
@@ -1966,17 +1968,18 @@ pub(crate) mod tests {
         );
         rejects(|v| v["schema_version"] = json!(4), "is a bare number");
         // a version 4 record held executor rows to a model of rebuilds the product left behind,
-        // a 5.0 record's sized overhead outputs were zeros, which no 6.0 fixture makes, and a 6.0
-        // Cargo row has no machine CPU to show its load by, so the one reader is 7.0's.
-        for major in [4, 5, 6] {
+        // a 5.0 record's sized overhead outputs were zeros, which no 6.0 fixture makes, a 6.0
+        // Cargo row has no machine CPU to show its load by, and a 7.0 critical path counts a wait
+        // for a full resource whole, without its holders, so the one reader is 8.0's.
+        for major in [4, 5, 6, 7] {
             rejects(
                 |v| v["schema_version"] = json!({ "major": major, "minor": 0 }),
-                "not the supported version 7.0",
+                "not the supported version 8.0",
             );
         }
         rejects(
-            |v| v["schema_version"] = json!({ "major": 7, "minor": 1 }),
-            "not the supported version 7.0",
+            |v| v["schema_version"] = json!({ "major": 8, "minor": 1 }),
+            "not the supported version 8.0",
         );
     }
 
@@ -2050,7 +2053,7 @@ pub(crate) mod tests {
         rejects(|v| v["wall_time_s"] = json!(1.5), "unknown field");
         rejects(
             |v| v["schema_version"] = json!(1),
-            r#"written {"major": 7, "minor": 0}"#,
+            r#"written {"major": 8, "minor": 0}"#,
         );
         rejects(|v| v["scenario"] = json!("warm"), "unknown variant");
         rejects(

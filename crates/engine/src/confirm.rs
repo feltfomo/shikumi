@@ -89,7 +89,11 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
         queue: &engine.units,
         priority,
     }
-    .take(Resource::UnitWork, &mut chain)
+    .take(
+        Resource::UnitWork,
+        &mut chain,
+        crate::queue::Holder { trace, unit: &unit },
+    )
     .await;
     let pool = match &engine.owned {
         Some(owned) if engine.store.local() => Some(owned.pool()?),

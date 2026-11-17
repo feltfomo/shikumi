@@ -529,9 +529,18 @@ fn named(stretch: &Stretch) -> String {
         shikumi_trace::Critical::Untimed { step } => {
             format!("{} whose tool's run wasn't said", step.name())
         }
-        shikumi_trace::Critical::Queued { resource } => format!("waiting for {}", resource.name()),
+        shikumi_trace::Critical::Held { resource, activity } => {
+            format!("waiting for {} behind {activity}", resource.name())
+        }
+        shikumi_trace::Critical::Queued { resource } => {
+            format!("waiting for {} with no holder recorded", resource.name())
+        }
+        shikumi_trace::Critical::Between => "the runtime between steps".to_owned(),
         shikumi_trace::Critical::Unrecorded => "waiting for what no trace says".to_owned(),
         shikumi_trace::Critical::Ended => "after the last step".to_owned(),
+        shikumi_trace::Critical::Written => "writing the build's trace".to_owned(),
+        shikumi_trace::Critical::Report => "the command's report".to_owned(),
+        shikumi_trace::Critical::Exit => "the command's teardown and exit".to_owned(),
     }
 }
 

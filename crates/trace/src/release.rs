@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use shikumi_contract::Text;
 
-use crate::{Interval, Span, Step};
+use crate::{Interval, Span, Step, UnitLine};
 
 /// a span's place among a trace's spans, in the order they're written, which is the order they
 /// were recorded: a span is recorded when it ends, so whatever released one was recorded first.
@@ -339,6 +339,61 @@ impl<'a> Covering<'a> {
     }
 }
 
+shikumi_contract::closed_set! {
+    /// what a holder of a bounded resource was doing at an instant, which a step queued for the
+    /// resource waited behind. a holder doing more than one at once counts as the first of them
+    /// in this list's order, so each instant of a holder's is one activity.
+    Activity {
+        Tool = "tool": "the holder's tool, such as rustc, running",
+        Program = "program": "the holder's compile or link program working around its tool",
+        Setup = "setup": "setting up the holder's sandbox and starting its process",
+        FileWork = "file-work": "Shikumi's own file work: its state, sources, outputs on disk and incremental sessions",
+        Daemon = "daemon": "the daemon's work Shikumi waits on",
+        Compute = "compute": "Shikumi's own work in memory, and asking a backend's tools what to build",
+        Dispatch = "dispatch": "the data-parallel pool handing out work: on a thread, from a group's submit to its first item there, and between its items",
+        Idle = "idle": "held with nothing of the holder's running",
+    }
+}
+
+impl Activity {
+    /// what a span of `step` is, for a unit's span or, with `build`, one of the whole build's. a
+    /// compile or link counts as its program's here, its tool's run being the unit's apart; a
+    /// unit's output-add in the owned sandbox reads its output on disk, while the build's sends
+    /// outputs to the daemon.
+    fn of(step: Step, build: bool) -> Self {
+        match step {
+            Step::Compile | Step::Link => Self::Program,
+            Step::ProcessStart | Step::SandboxSetup => Self::Setup,
+            Step::State
+            | Step::ClientConfiguration
+            | Step::SourceScan
+            | Step::IncrementalState
+            | Step::SetAside => Self::FileWork,
+            Step::OutputAdd if build => Self::Daemon,
+            Step::OutputAdd => Self::FileWork,
+            Step::Connect
+            | Step::SourceAdd
+            | Step::ValidityQuery
+            | Step::Hold
+            | Step::DrvWrite
+            | Step::Build
+            | Step::Readdress
+            | Step::Rooting
+            | Step::Substitution
+            | Step::GarbageCollection => Self::Daemon,
+            Step::Evaluation | Step::Planning | Step::DrvSynthesis | Step::ReadsKey => {
+                Self::Compute
+            }
+        }
+    }
+
+    const COUNT: usize = Self::ALL.len();
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// what a stretch of a build's critical path was spent on.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
@@ -357,12 +412,40 @@ pub enum Critical {
     /// a compile or link whose program didn't say when its tool ran, so its time can't be told
     /// apart into the tool's and the program's.
     Untimed { step: Step },
-    /// a bounded resource that was full.
+    /// a bounded resource that was full, by what its holders were doing: each instant of the wait
+    /// is shared evenly among the holders then, and each holder's share goes to its activity.
+    Held {
+        resource: Resource,
+        activity: Activity,
+    },
+    /// a bounded resource that was full, at instants no holder the trace records accounts for:
+    /// the part of a wait [`Critical::Held`] can't attribute.
     Queued { resource: Resource },
-    /// between what released a step and its start: a wait its trace doesn't say.
+    /// between what released a step and its start, within [`SCHEDULING_BOUND_NS`]: the runtime
+    /// getting from one step to the next.
+    Between,
+    /// between what released a step and its start, past [`SCHEDULING_BOUND_NS`]: a wait its trace
+    /// doesn't say.
     Unrecorded,
-    /// after the build's last step ended, until the build did.
+    /// after the build's last step ended, until the build did, for a build whose trace's writing
+    /// wasn't timed.
     Ended,
+    /// after the build's last step ended, until its trace was written: the command finishing and
+    /// writing its own trace, which it does before it returns.
+    Written,
+    /// after the build's trace was written, until the command's last output: its report.
+    Report,
+    /// after the build's last output, or its trace's writing where its output wasn't timed, until
+    /// its command ended: its teardown and its process's exit.
+    Exit,
+}
+
+/// when the end of a build happened, from the build's start as its wall time is, where the
+/// harness timing it could tell: its trace's writing and its last output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tail {
+    pub written_ns: Option<u64>,
+    pub said_ns: Option<u64>,
 }
 
 impl Critical {
@@ -396,7 +479,7 @@ impl Critical {
     /// whether the time is a finding: neither the floor nor a full resource, so Shikumi added it
     /// and can take it away.
     pub fn finding(self) -> bool {
-        !self.floor() && !matches!(self, Self::Queued { .. })
+        !self.floor() && !matches!(self, Self::Held { .. } | Self::Queued { .. })
     }
 }
 
@@ -404,13 +487,17 @@ impl Critical {
 /// `before_ns` from the build's start to its trace's, then from the span that ended last back
 /// through whatever released each span last, then what's left of the build after it until
 /// `wall_ns`, the build's whole time. a span released part way through another counts that one
-/// only up to the release, and a compile or link counts its tool's run, by `tools`, each unit's,
-/// apart from the rest. the stretches sum to `wall_ns`, or to the path's end if that's later.
+/// only up to the release, and a compile or link counts its tool's run, by `units`' lines, apart
+/// from the rest. a wait for a full resource counts as what that resource's holders, by `units`'
+/// holds, were doing over it. with `tail`, the time after the last step is told apart into the
+/// trace's writing, the report and the command's exit. the stretches sum to `wall_ns`, or to the
+/// path's end if that's later.
 pub fn critical(
     spans: &[Span],
-    tools: &std::collections::HashMap<&str, Interval>,
+    units: &[UnitLine],
     before_ns: u64,
     wall_ns: u64,
+    tail: Tail,
 ) -> Vec<(Critical, u64)> {
     let mut spent: std::collections::BTreeMap<Critical, u64> = std::collections::BTreeMap::new();
     let mut add = |on: Critical, ns: u64| {
@@ -424,11 +511,27 @@ pub fn critical(
         add(Critical::Ended, traced_ns);
         return spent.into_iter().collect();
     };
-    add(
-        Critical::Ended,
-        traced_ns.saturating_sub(spans[last].end_ns()),
-    );
+    let last_end = spans[last].end_ns().min(traced_ns);
+    // each of the end's moments falls no earlier than the one before it: two clocks' readings
+    // can put one out of order, and the stretches still sum to the build's time.
+    let at = |ns: u64, from: u64| ns.saturating_sub(before_ns).clamp(from, traced_ns);
+    match tail.written_ns {
+        Some(written) => {
+            let written = at(written, last_end);
+            let said = tail.said_ns.map_or(written, |said| at(said, written));
+            add(Critical::Written, written - last_end);
+            add(Critical::Report, said - written);
+            add(Critical::Exit, traced_ns - said);
+        }
+        None => add(Critical::Ended, traced_ns - last_end),
+    }
+    let tools: std::collections::HashMap<&str, Interval> = units
+        .iter()
+        .filter_map(|unit| Some((unit.unit.as_str(), unit.tool?)))
+        .collect();
     let covering = Covering::new(spans);
+    // each wait for a full resource on the path, attributed once the walk has found them all.
+    let mut waits: Vec<Wait> = Vec::new();
     let (mut at, mut until) = (last, spans[last].end_ns());
     loop {
         let span = &spans[at];
@@ -470,14 +573,23 @@ pub fn critical(
         }
         let allowed = match queued {
             Some((resource, granted)) if granted > data.0 => {
-                add(Critical::Queued { resource }, granted - data.0);
+                waits.push(Wait {
+                    resource,
+                    from: data.0,
+                    to: granted,
+                });
                 granted
             }
             _ => data.0,
         };
+        let gap = span.start_ns().saturating_sub(allowed);
         add(
-            Critical::Unrecorded,
-            span.start_ns().saturating_sub(allowed),
+            if gap <= SCHEDULING_BOUND_NS {
+                Critical::Between
+            } else {
+                Critical::Unrecorded
+            },
+            gap,
         );
         match data.1 {
             Some(next) => (at, until) = (next, data.0),
@@ -489,7 +601,287 @@ pub fn critical(
             }
         }
     }
+    Holders::new(spans, units, &tools).attribute(&mut waits, &mut add);
     spent.into_iter().collect()
+}
+
+/// a wait on the critical path for a full resource, from when the step's data allowed it to
+/// start until the resource was granted.
+#[derive(Debug, Clone, Copy)]
+struct Wait {
+    resource: Resource,
+    from: u64,
+    to: u64,
+}
+
+/// who held each resource when, and what each holder was doing, for attributing the path's waits.
+struct Holders<'a> {
+    /// each resource's holds, by when they started: the holding unit's name, start and end.
+    holds: std::collections::HashMap<Resource, Vec<(&'a str, u64, u64)>>,
+    /// each unit's spans.
+    spans: std::collections::HashMap<&'a str, Vec<&'a Span>>,
+    /// the whole build's spans, by when they started.
+    build: Vec<&'a Span>,
+    /// each of the data-parallel pool's threads' holds, by when they started, which never overlap.
+    threads: std::collections::HashMap<u32, Vec<(u64, u64)>>,
+    tools: &'a std::collections::HashMap<&'a str, Interval>,
+}
+
+impl<'a> Holders<'a> {
+    fn new(
+        spans: &'a [Span],
+        units: &'a [UnitLine],
+        tools: &'a std::collections::HashMap<&'a str, Interval>,
+    ) -> Self {
+        let mut holds: std::collections::HashMap<Resource, Vec<(&str, u64, u64)>> =
+            std::collections::HashMap::new();
+        let mut threads: std::collections::HashMap<u32, Vec<(u64, u64)>> =
+            std::collections::HashMap::new();
+        for unit in units {
+            for hold in &unit.holds {
+                holds.entry(hold.resource).or_default().push((
+                    unit.unit.as_str(),
+                    hold.start_ns,
+                    hold.end_ns,
+                ));
+                if let (Resource::Core, Some(thread)) = (hold.resource, hold.thread) {
+                    threads
+                        .entry(thread)
+                        .or_default()
+                        .push((hold.start_ns, hold.end_ns));
+                }
+            }
+        }
+        for held in holds.values_mut() {
+            held.sort_unstable_by_key(|&(_, start, _)| start);
+        }
+        for held in threads.values_mut() {
+            held.sort_unstable();
+        }
+        let mut of: std::collections::HashMap<&str, Vec<&Span>> = std::collections::HashMap::new();
+        let mut build = Vec::new();
+        for span in spans {
+            match span.unit() {
+                Some(unit) => of.entry(unit.as_str()).or_default().push(span),
+                None => build.push(span),
+            }
+        }
+        build.sort_unstable_by_key(|span| span.start_ns());
+        Self {
+            holds,
+            spans: of,
+            build,
+            threads,
+            tools,
+        }
+    }
+
+    /// adds each of `waits`' time to what its resource's holders were doing over it, each instant
+    /// shared evenly among the holders then, and what no holder accounts for to the resource's
+    /// [`Critical::Queued`]. the path's waits never overlap, so taking them in time order lets
+    /// each resource's holds be walked once.
+    fn attribute(&self, waits: &mut [Wait], add: &mut impl FnMut(Critical, u64)) {
+        waits.sort_unstable_by_key(|wait| wait.from);
+        let mut next: std::collections::HashMap<Resource, usize> = std::collections::HashMap::new();
+        let mut active: std::collections::HashMap<Resource, Vec<(&str, u64, u64)>> =
+            std::collections::HashMap::new();
+        let none = Vec::new();
+        for wait in waits.iter() {
+            let held = self.holds.get(&wait.resource).unwrap_or(&none);
+            let from = next.entry(wait.resource).or_default();
+            let active = active.entry(wait.resource).or_default();
+            while *from < held.len() && held[*from].1 < wait.to {
+                active.push(held[*from]);
+                *from += 1;
+            }
+            active.retain(|&(_, _, end)| end > wait.from);
+            // when each holder starts and stops each activity over the wait.
+            let mut changes: Vec<(u64, Activity, i32)> = Vec::new();
+            for &(unit, start, end) in active.iter() {
+                let (start, end) = (start.max(wait.from), end.min(wait.to));
+                if start < end {
+                    let spans = self.spans.get(unit).map_or(&[][..], Vec::as_slice);
+                    let tool = self.tools.get(unit).copied();
+                    timeline(spans, tool, false, start, end, &mut changes);
+                }
+            }
+            // the build's quiet is held by its own steps as well as its units: whatever of the
+            // build's work still runs once its units are done is what a step queued for it waits
+            // behind, and the build holds it only while one of them runs.
+            if wait.resource == Resource::Quiet {
+                let end = self.build.partition_point(|span| span.start_ns() < wait.to);
+                let running: Vec<&Span> = self.build[..end]
+                    .iter()
+                    .filter(|span| span.end_ns() > wait.from)
+                    .copied()
+                    .collect();
+                timeline(&running, None, true, wait.from, wait.to, &mut changes);
+            }
+            // a thread of the pool between its items, or before its first since the group was
+            // submitted, is the pool handing work out: the thread is the pool's, though no unit
+            // holds it then.
+            if wait.resource == Resource::Core {
+                for held in self.threads.values() {
+                    let first = held.partition_point(|&(_, end)| end <= wait.from);
+                    let mut free = wait.from;
+                    // after its last item over the wait, a thread is handing out work only if
+                    // its next item is the waiter's, which starts on the reading that granted
+                    // the wait; any other thread's time after its last item may be free, so it
+                    // stays the remainder.
+                    for &(start, end) in &held[first..] {
+                        if start > wait.to {
+                            break;
+                        }
+                        let to = start.min(wait.to);
+                        if to > free {
+                            changes.push((free, Activity::Dispatch, 1));
+                            changes.push((to, Activity::Dispatch, -1));
+                        }
+                        if start >= wait.to {
+                            break;
+                        }
+                        free = free.max(end);
+                    }
+                }
+            }
+            share(*wait, &mut changes, add);
+        }
+    }
+}
+
+/// pushes onto `changes` when a holder starts and stops each activity between `from` and `to`, by
+/// `spans`, the holder's, and `tool`, its tool's run: a unit's instant with none of them running
+/// is idle, while the whole build, with `build`, holds nothing then.
+fn timeline(
+    spans: &[&Span],
+    tool: Option<Interval>,
+    build: bool,
+    from: u64,
+    to: u64,
+    changes: &mut Vec<(u64, Activity, i32)>,
+) {
+    // each activity's running count as its spans start and end.
+    let mut edges: Vec<(u64, Activity, i32)> = Vec::new();
+    for span in spans {
+        let (start, end) = (span.start_ns().max(from), span.end_ns().min(to));
+        if start < end {
+            let activity = Activity::of(span.step(), build);
+            edges.push((start, activity, 1));
+            edges.push((end, activity, -1));
+        }
+    }
+    if let Some(tool) = tool {
+        let (start, end) = (tool.start_ns.max(from), tool.end_ns.min(to));
+        if start < end {
+            edges.push((start, Activity::Tool, 1));
+            edges.push((end, Activity::Tool, -1));
+        }
+    }
+    edges.sort_unstable_by_key(|&(at, _, _)| at);
+    let mut running = [0i32; Activity::COUNT];
+    let first = |running: &[i32; Activity::COUNT]| {
+        Activity::ALL
+            .iter()
+            .copied()
+            .find(|activity| running[activity.index()] > 0)
+            .or((!build).then_some(Activity::Idle))
+    };
+    let mut doing = (!build).then_some(Activity::Idle);
+    let mut since = from;
+    let mut index = 0;
+    while index < edges.len() {
+        let at = edges[index].0;
+        while index < edges.len() && edges[index].0 == at {
+            running[edges[index].1.index()] += edges[index].2;
+            index += 1;
+        }
+        let now = first(&running);
+        if now != doing {
+            if let Some(doing) = doing
+                && at > since
+            {
+                changes.push((since, doing, 1));
+                changes.push((at, doing, -1));
+            }
+            (doing, since) = (now, at);
+        }
+    }
+    if let Some(doing) = doing
+        && to > since
+    {
+        changes.push((since, doing, 1));
+        changes.push((to, doing, -1));
+    }
+}
+
+/// adds `wait`'s time, by `changes` to what its holders were doing, to each activity: an instant
+/// with holders is shared evenly among them, rounded to whole nanoseconds so the parts of each
+/// stretch between changes sum to it, and an instant with none is the resource's remainder.
+fn share(wait: Wait, changes: &mut [(u64, Activity, i32)], add: &mut impl FnMut(Critical, u64)) {
+    changes.sort_unstable_by_key(|&(at, _, _)| at);
+    let mut doing = [0i32; Activity::COUNT];
+    let mut held = [0u64; Activity::COUNT];
+    let mut unheld = 0;
+    let mut since = wait.from;
+    let mut index = 0;
+    loop {
+        let at = changes.get(index).map_or(wait.to, |&(at, _, _)| at);
+        let ns = at - since;
+        let holders: u64 = doing.iter().map(|&count| count as u64).sum();
+        if ns > 0 {
+            if holders == 0 {
+                unheld += ns;
+            } else {
+                // whole shares first, then the nanoseconds left over, one each, to the
+                // activities whose shares lost the most to rounding, in the list's order on a tie.
+                let mut parts = [0u64; Activity::COUNT];
+                let mut lost = [0u64; Activity::COUNT];
+                for activity in Activity::ALL {
+                    let whole = u128::from(ns) * doing[activity.index()] as u128;
+                    parts[activity.index()] = (whole / u128::from(holders)) as u64;
+                    lost[activity.index()] = (whole % u128::from(holders)) as u64;
+                }
+                let mut left = ns - parts.iter().sum::<u64>();
+                let mut order: Vec<usize> = (0..Activity::COUNT).collect();
+                order.sort_by_key(|&index| std::cmp::Reverse(lost[index]));
+                for index in order {
+                    if left == 0 {
+                        break;
+                    }
+                    if lost[index] > 0 {
+                        parts[index] += 1;
+                        left -= 1;
+                    }
+                }
+                for (total, part) in held.iter_mut().zip(parts) {
+                    *total += part;
+                }
+            }
+        }
+        if index == changes.len() {
+            break;
+        }
+        while index < changes.len() && changes[index].0 == at {
+            doing[changes[index].1.index()] += changes[index].2;
+            index += 1;
+        }
+        since = at;
+    }
+    for activity in Activity::ALL {
+        add(
+            Critical::Held {
+                resource: wait.resource,
+                activity: *activity,
+            },
+            held[activity.index()],
+        );
+    }
+    add(
+        Critical::Queued {
+            resource: wait.resource,
+        },
+        unheld,
+    );
 }
 
 #[cfg(test)]
@@ -498,6 +890,386 @@ mod tests {
 
     fn span(start: u64, end: u64, released: Vec<Release>) -> Span {
         Span::new(Step::Compile, None, start, end, released).unwrap()
+    }
+
+    const MS: u64 = 1_000_000;
+
+    /// a unit's line, with its tool's run and its holds, in milliseconds for the holds.
+    fn line(name: &str, tool: Option<Interval>, holds: Vec<(Resource, u64, u64)>) -> UnitLine {
+        UnitLine {
+            unit: Text::new(name).unwrap(),
+            outcome: crate::Outcome::Reused,
+            tool,
+            parts: Vec::new(),
+            holds: holds
+                .into_iter()
+                .map(|(resource, start, end)| crate::Hold {
+                    resource,
+                    start_ns: start * MS,
+                    end_ns: end * MS,
+                    thread: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn of(step: Step, unit: Option<&str>, start: u64, end: u64, released: Vec<Release>) -> Span {
+        Span::new(
+            step,
+            unit.map(|unit| Text::new(unit).unwrap()),
+            start * MS,
+            end * MS,
+            released,
+        )
+        .unwrap()
+    }
+
+    fn ran(start: u64, end: u64) -> Option<Interval> {
+        Some(Interval {
+            start_ns: start * MS,
+            end_ns: end * MS,
+        })
+    }
+
+    fn queued(resource: Resource, asked: u64, granted: u64) -> Release {
+        Release::Queued {
+            resource,
+            asked_ns: asked * MS,
+            granted_ns: granted * MS,
+        }
+    }
+
+    fn spent(path: &[(Critical, u64)], on: Critical) -> u64 {
+        path.iter()
+            .find(|(found, _)| *found == on)
+            .map_or(0, |(_, ns)| *ns)
+    }
+
+    fn held(resource: Resource, activity: Activity) -> Critical {
+        Critical::Held { resource, activity }
+    }
+
+    /// the path's sum, which is the build's whole time.
+    fn sum(path: &[(Critical, u64)]) -> u64 {
+        path.iter().map(|(_, ns)| ns).sum()
+    }
+
+    // a unit waiting for a build slot while another unit's compile held it waited behind that
+    // compile: its tool's run where rustc ran, and its program's work around it the rest.
+    #[test]
+    fn a_wait_for_a_slot_a_compiling_unit_held_is_its_tool_s_time() {
+        let spans = [
+            of(Step::Planning, None, 0, 10, vec![Release::Start]),
+            of(
+                Step::Compile,
+                Some("a"),
+                10,
+                100,
+                vec![Release::After { span: SpanId(0) }],
+            ),
+            of(
+                Step::Compile,
+                Some("b"),
+                100,
+                120,
+                vec![
+                    Release::After { span: SpanId(0) },
+                    queued(Resource::BuildSlot, 10, 100),
+                ],
+            ),
+        ];
+        let units = [
+            line("a", ran(20, 95), vec![(Resource::BuildSlot, 10, 100)]),
+            line("b", None, vec![(Resource::BuildSlot, 100, 120)]),
+        ];
+        let path = critical(&spans, &units, 0, 120 * MS, Tail::default());
+        let slot = |activity| spent(&path, held(Resource::BuildSlot, activity));
+        assert_eq!(slot(Activity::Tool), 75 * MS);
+        assert_eq!(slot(Activity::Program), 15 * MS);
+        assert_eq!(
+            spent(
+                &path,
+                Critical::Queued {
+                    resource: Resource::BuildSlot
+                }
+            ),
+            0
+        );
+        assert_eq!(sum(&path), 120 * MS);
+    }
+
+    // a slot held while its unit's sandbox is set up, or after its process ended with nothing of
+    // its unit's running, holds no core: the wait behind it is that setup, and that idle time,
+    // not a compiler's.
+    #[test]
+    fn a_wait_for_a_slot_held_without_a_compiler_is_what_its_holder_did() {
+        let spans = [
+            of(Step::Planning, None, 0, 10, vec![Release::Start]),
+            of(
+                Step::SandboxSetup,
+                Some("a"),
+                10,
+                60,
+                vec![Release::After { span: SpanId(0) }],
+            ),
+            of(
+                Step::Compile,
+                Some("a"),
+                60,
+                100,
+                vec![Release::After { span: SpanId(1) }],
+            ),
+            of(
+                Step::Compile,
+                Some("b"),
+                110,
+                120,
+                vec![
+                    Release::After { span: SpanId(0) },
+                    queued(Resource::BuildSlot, 10, 110),
+                ],
+            ),
+        ];
+        let units = [line(
+            "a",
+            ran(60, 100),
+            vec![(Resource::BuildSlot, 10, 110)],
+        )];
+        let path = critical(&spans, &units, 0, 120 * MS, Tail::default());
+        let slot = |activity| spent(&path, held(Resource::BuildSlot, activity));
+        assert_eq!(slot(Activity::Setup), 50 * MS);
+        assert_eq!(slot(Activity::Tool), 40 * MS);
+        assert_eq!(slot(Activity::Idle), 10 * MS);
+        assert_eq!(sum(&path), 120 * MS);
+    }
+
+    // two holders at once share each instant evenly, and an instant no hold covers is the
+    // resource's remainder; the parts still sum to the wait, and the path to the build's time.
+    #[test]
+    fn holders_at_once_share_the_wait_and_what_none_holds_is_the_remainder() {
+        let spans = [
+            of(Step::Planning, None, 0, 10, vec![Release::Start]),
+            of(
+                Step::Compile,
+                Some("a"),
+                10,
+                50,
+                vec![Release::After { span: SpanId(0) }],
+            ),
+            of(
+                Step::SandboxSetup,
+                Some("b"),
+                10,
+                40,
+                vec![Release::After { span: SpanId(0) }],
+            ),
+            of(
+                Step::Compile,
+                Some("c"),
+                61,
+                70,
+                vec![
+                    Release::After { span: SpanId(0) },
+                    queued(Resource::UnitWork, 10, 61),
+                ],
+            ),
+        ];
+        let units = [
+            line("a", ran(10, 50), vec![(Resource::UnitWork, 10, 50)]),
+            line("b", None, vec![(Resource::UnitWork, 10, 40)]),
+        ];
+        let path = critical(&spans, &units, 0, 70 * MS, Tail::default());
+        let room = |activity| spent(&path, held(Resource::UnitWork, activity));
+        // 10-40 ms shared by a's rustc and b's setup, 40-50 ms a's rustc alone, 50-61 ms nobody's.
+        assert_eq!(room(Activity::Tool), 25 * MS);
+        assert_eq!(room(Activity::Setup), 15 * MS);
+        assert_eq!(
+            spent(
+                &path,
+                Critical::Queued {
+                    resource: Resource::UnitWork
+                }
+            ),
+            11 * MS
+        );
+        assert_eq!(sum(&path), 70 * MS);
+    }
+
+    // a share that isn't a whole nanosecond is rounded so the wait's parts still sum to it.
+    #[test]
+    fn shares_of_an_odd_wait_sum_to_it() {
+        let spans = [
+            Span::new(Step::Planning, None, 0, 10, vec![Release::Start]).unwrap(),
+            Span::new(
+                Step::Compile,
+                Some(Text::new("d").unwrap()),
+                17,
+                20,
+                vec![
+                    Release::After { span: SpanId(0) },
+                    Release::Queued {
+                        resource: Resource::Core,
+                        asked_ns: 10,
+                        granted_ns: 17,
+                    },
+                ],
+            )
+            .unwrap(),
+        ];
+        let hold = |name: &str, tool| UnitLine {
+            unit: Text::new(name).unwrap(),
+            outcome: crate::Outcome::Reused,
+            tool,
+            parts: Vec::new(),
+            holds: vec![crate::Hold {
+                resource: Resource::Core,
+                start_ns: 10,
+                end_ns: 17,
+                thread: None,
+            }],
+        };
+        let units = [
+            hold(
+                "a",
+                Some(Interval {
+                    start_ns: 0,
+                    end_ns: 30,
+                }),
+            ),
+            hold("b", None),
+            hold("c", None),
+        ];
+        let path = critical(&spans, &units, 0, 20, Tail::default());
+        let core = |activity| spent(&path, held(Resource::Core, activity));
+        assert_eq!(core(Activity::Tool) + core(Activity::Idle), 7);
+        assert!(core(Activity::Tool).abs_diff(7 / 3) <= 1);
+        assert_eq!(sum(&path), 20);
+    }
+
+    // a wait for the pool's threads with no unit's work on one of them is the pool handing work
+    // out: from the group's submit to a thread's first item, between its items, and on the
+    // waiter's own thread until the waiter starts. a thread whose next item comes after the wait
+    // may have been free since its last, so that time isn't the pool's.
+    #[test]
+    fn a_pool_thread_between_its_items_is_the_pool_dispatching() {
+        let spans = [
+            of(Step::Planning, None, 0, 10, vec![Release::Start]),
+            of(
+                Step::DrvSynthesis,
+                Some("a"),
+                12,
+                20,
+                vec![Release::After { span: SpanId(0) }],
+            ),
+            of(
+                Step::DrvSynthesis,
+                Some("b"),
+                23,
+                30,
+                vec![Release::After { span: SpanId(0) }],
+            ),
+            of(
+                Step::DrvSynthesis,
+                Some("c"),
+                32,
+                40,
+                vec![
+                    Release::After { span: SpanId(0) },
+                    queued(Resource::Core, 10, 32),
+                ],
+            ),
+            of(
+                Step::DrvSynthesis,
+                Some("d"),
+                12,
+                15,
+                vec![Release::After { span: SpanId(0) }],
+            ),
+        ];
+        let on = |name: &str, thread: u32, start: u64, end: u64| UnitLine {
+            holds: vec![crate::Hold {
+                resource: Resource::Core,
+                start_ns: start * MS,
+                end_ns: end * MS,
+                thread: Some(thread),
+            }],
+            ..line(name, None, Vec::new())
+        };
+        let units = [
+            on("a", 0, 12, 20),
+            on("b", 0, 23, 30),
+            on("c", 0, 32, 40),
+            on("d", 1, 12, 15),
+            on("e", 1, 50, 60),
+        ];
+        let path = critical(&spans, &units, 0, 40 * MS, Tail::default());
+        let core = |activity| spent(&path, held(Resource::Core, activity));
+        // 10-12 ms before a and d on both threads, shared; 20-23 ms between a and b, and 30-32 ms
+        // between b and c, the waiter: dispatch. after d, its thread's next item is e, after the
+        // wait, so 15-32 ms on it is no one's.
+        assert_eq!(core(Activity::Dispatch), 7 * MS);
+        assert_eq!(core(Activity::Compute), 15 * MS);
+        assert_eq!(
+            spent(
+                &path,
+                Critical::Queued {
+                    resource: Resource::Core
+                }
+            ),
+            0
+        );
+        assert_eq!(sum(&path), 40 * MS);
+    }
+
+    // the build's quiet is held by its units until each is done, and by the build's own steps
+    // that still run once they are: a wait for it is what each did, and only what neither holds
+    // is the remainder.
+    #[test]
+    fn a_wait_for_quiet_is_what_the_units_and_the_build_s_own_steps_did() {
+        let spans = [
+            of(Step::Planning, None, 0, 10, vec![Release::Start]),
+            of(
+                Step::Compile,
+                Some("a"),
+                10,
+                50,
+                vec![Release::After { span: SpanId(0) }],
+            ),
+            of(
+                Step::Hold,
+                None,
+                40,
+                70,
+                vec![Release::After { span: SpanId(0) }],
+            ),
+            of(
+                Step::IncrementalState,
+                Some("b"),
+                75,
+                80,
+                vec![
+                    Release::After { span: SpanId(0) },
+                    queued(Resource::Quiet, 10, 75),
+                ],
+            ),
+        ];
+        let units = [line("a", ran(10, 50), vec![(Resource::Quiet, 10, 50)])];
+        let path = critical(&spans, &units, 0, 80 * MS, Tail::default());
+        let quiet = |activity| spent(&path, held(Resource::Quiet, activity));
+        // 10-40 ms a's rustc, 40-50 ms shared with the build's hold, 50-70 ms the hold alone.
+        assert_eq!(quiet(Activity::Tool), 35 * MS);
+        assert_eq!(quiet(Activity::Daemon), 25 * MS);
+        assert_eq!(quiet(Activity::Idle), 0);
+        assert_eq!(
+            spent(
+                &path,
+                Critical::Queued {
+                    resource: Resource::Quiet
+                }
+            ),
+            5 * MS
+        );
+        assert_eq!(sum(&path), 80 * MS);
     }
 
     // a unit joins the chain of every library below it, which overlap: each reason is kept once,
@@ -622,7 +1394,7 @@ mod tests {
             let (walked, walking) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 walked
-                    .send(critical(&spans, &Default::default(), 0, 30))
+                    .send(critical(&spans, &[], 0, 30, Tail::default()))
                     .unwrap()
             });
             let path = walking
@@ -676,7 +1448,7 @@ mod tests {
         ];
         let step = |step| Critical::Step { step };
         assert_eq!(
-            critical(&spans, &Default::default(), 0, 65 * ms),
+            critical(&spans, &[], 0, 65 * ms, Tail::default()),
             [
                 (step(Step::Planning), 10 * ms),
                 (
@@ -695,6 +1467,69 @@ mod tests {
                 (Critical::Ended, 5 * ms),
             ]
         );
+    }
+
+    // once the bench says when the build's trace was written, the time after its last step is
+    // the trace's writing up to then and the command's exit after it; a write timed outside that
+    // stretch, as two clocks' readings can put one, is held to it, so the path still sums to the
+    // build's time.
+    #[test]
+    fn the_time_after_the_last_step_is_the_trace_s_writing_then_the_exit() {
+        let spans = [of(Step::Planning, None, 0, 50, vec![Release::Start])];
+        // the trace started 2 ms into the build, its last step ended 52 ms in, and the build 60.
+        let written = |written_ns| Tail {
+            written_ns: Some(written_ns),
+            said_ns: None,
+        };
+        let path = critical(&spans, &[], 2 * MS, 60 * MS, written(55 * MS));
+        assert_eq!(spent(&path, Critical::Written), 3 * MS);
+        assert_eq!(spent(&path, Critical::Exit), 5 * MS);
+        assert_eq!(spent(&path, Critical::Ended), 0);
+        assert_eq!(sum(&path), 60 * MS);
+        let early = critical(&spans, &[], 2 * MS, 60 * MS, written(MS));
+        assert_eq!(spent(&early, Critical::Written), 0);
+        assert_eq!(spent(&early, Critical::Exit), 8 * MS);
+        assert_eq!(sum(&early), 60 * MS);
+        let untimed = critical(&spans, &[], 2 * MS, 60 * MS, Tail::default());
+        assert_eq!(spent(&untimed, Critical::Ended), 8 * MS);
+        // the command's last output, at 57 ms, tells its report from its teardown.
+        let said = Tail {
+            written_ns: Some(55 * MS),
+            said_ns: Some(57 * MS),
+        };
+        let path = critical(&spans, &[], 2 * MS, 60 * MS, said);
+        assert_eq!(spent(&path, Critical::Written), 3 * MS);
+        assert_eq!(spent(&path, Critical::Report), 2 * MS);
+        assert_eq!(spent(&path, Critical::Exit), 3 * MS);
+        assert_eq!(sum(&path), 60 * MS);
+    }
+
+    // a step that starts within the scheduling bound of what released it waited for the runtime
+    // to get to it, which has a row of its own; one that starts later waited for something its
+    // trace doesn't say.
+    #[test]
+    fn a_start_within_the_scheduling_bound_is_the_runtime_between_steps() {
+        let spans = [
+            of(Step::Planning, None, 0, 10, vec![Release::Start]),
+            of(
+                Step::State,
+                None,
+                11,
+                20,
+                vec![Release::After { span: SpanId(0) }],
+            ),
+            of(
+                Step::Hold,
+                None,
+                30,
+                40,
+                vec![Release::After { span: SpanId(1) }],
+            ),
+        ];
+        let path = critical(&spans, &[], 0, 40 * MS, Tail::default());
+        assert_eq!(spent(&path, Critical::Between), MS);
+        assert_eq!(spent(&path, Critical::Unrecorded), 10 * MS);
+        assert_eq!(sum(&path), 40 * MS);
     }
 
     // a compile on the path counts its tool's run apart from the program's work around it, as far
@@ -730,9 +1565,11 @@ mod tests {
             start_ns: start * ms,
             end_ns: end * ms,
         };
-        let tools =
-            std::collections::HashMap::from([("a", interval(15, 45)), ("b", interval(42, 58))]);
-        let path = critical(&spans, &tools, 0, 60 * ms);
+        let units = [
+            line("a", Some(interval(15, 45)), Vec::new()),
+            line("b", Some(interval(42, 58)), Vec::new()),
+        ];
+        let path = critical(&spans, &units, 0, 60 * ms, Tail::default());
         let spent = |on: Critical| {
             path.iter()
                 .find(|(found, _)| *found == on)
@@ -757,7 +1594,7 @@ mod tests {
             .map(|(_, ns)| *ns)
             .sum();
         assert_eq!(floor, 31 * ms);
-        let untimed = critical(&spans, &Default::default(), 0, 60 * ms);
+        let untimed = critical(&spans, &[], 0, 60 * ms, Tail::default());
         assert!(
             untimed.iter().all(|(on, _)| !on.floor()),
             "a compile with no tool's run counted as the floor"

@@ -214,13 +214,16 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         Some(_) => Some(miss),
     };
     let connecting = async {
-        if let Ok(mut chain) = missed.await {
-            trace
-                .time_step(&mut chain, Step::Connect, None, store.open())
-                .await
-                .map_err(RustError::from)?;
+        match missed.await {
+            Ok(mut chain) => {
+                trace
+                    .time_step(&mut chain, Step::Connect, None, store.open())
+                    .await
+                    .map_err(RustError::from)?;
+                Ok::<_, RustError>(Some(chain))
+            }
+            Err(_) => Ok(None),
         }
-        Ok::<_, RustError>(())
     };
     let asking = crate::Asking {
         manifest: &request.manifest,
@@ -241,7 +244,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     );
     // the state database needs nothing the plan says, so it opens beside planning.
     let opening = async {
-        let (opened, _) = trace
+        let (opened, span) = trace
             .time_async(
                 Step::State,
                 None,
@@ -256,8 +259,10 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         opened
             .expect("opening the state database doesn't panic")
             .map_err(RustError::State)
+            .map(|opened| (opened, span))
     };
-    let ((), made, (state, database)) = tokio::try_join!(connecting, planning, opening)?;
+    let (connected, made, ((state, database), opened)) =
+        tokio::try_join!(connecting, planning, opening)?;
     let crate::Made {
         plan,
         planned,
@@ -265,8 +270,13 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     } = made;
     let plan = Arc::new(plan);
     // the engine keeps the worktree's sessions, whose directory the plan's root names, so it's
-    // made once the plan is.
+    // made once the plan is, and once the store is connected and the state open, which the join
+    // above waits for too.
     let mut made = Chain::after(span);
+    made.wait_for(opened);
+    if let Some(connected) = &connected {
+        made.join(connected);
+    }
     let (engine, fallback) = trace
         .time_step(
             &mut made,

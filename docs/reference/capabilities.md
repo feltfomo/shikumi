@@ -526,7 +526,7 @@ shikumi.lock/toolchain/nixpkgs.jsonl
 - **Traces.** Every build can record where its time went: evaluation, `.drv` writing, store round
   trips, holds, sandbox setup, compiling and linking, per unit, and which executor ran each unit or
   that it was reused, and what let each step start: the steps whose data it needed, or the
-  resource it queued for. Its build line names every store path the build added: the sources and
+  resource it queued for, and each resource a unit held and when. Its build line names every store path the build added: the sources and
   derivations it sent, the outputs it added or had built, its snapshots and its roots'
   generation, so whoever ran it can delete them once nothing needs them. A build that fails still
   writes its trace, ending in a failed line that names what it added before it stopped, and a
@@ -1089,7 +1089,7 @@ Every candidate's and every backend's speed claims are measured with the same fi
   never reads, whose rebuilt output is byte-identical. It runs with incremental compilation on and
   off, and builds
   the target selection it's given with the Cargo command `shikumi build` plans that selection from.
-- **The result record.** One JSON line per measured build, in a published schema at version 7.0, so
+- **The result record.** One JSON line per measured build, in a published schema at version 8.0, so
   comparing a candidate with the baseline is a join on the record's fields. Each record names the
   commit that measured it, which run of its campaign it came from and, for a candidate with build
   slots, how many; one without them is refused. A Rust build names its target selection, and rows
@@ -1159,8 +1159,14 @@ Every candidate's and every backend's speed claims are measured with the same fi
   beside both wall times: rustc's and the linker's own runs along its median round's critical
   path, which each Shikumi record carries from its trace, and beside it the builder's share of
   the compile and link steps on that path. The rest of the path is broken down by what it was
-  spent on, and any of it that isn't the compiler, the linker or a full resource is named as a
-  finding. A row whose path crosses a compile that didn't say when its compiler ran isn't
+  spent on, a wait for a full resource by what its holders were doing over it, and any of it that
+  isn't the compiler, the linker or a full resource is named as a finding. Cargo's records carry
+  no critical path, since Cargo writes no per-unit timing unless it's asked to, which changes the
+  command the bar times. With `--cargo-paths`, each timed round builds Cargo's side again, untimed
+  and with `--timings`, in a copy of its own that follows the timed one's, and appends Cargo's
+  critical path for each build in a published schema at version 1.0: rustc's runs, waits for a job
+  slot while every job ran a rustc, and what Cargo's report doesn't name, to its 10 ms resolution,
+  beside the timed walls and never in them. A row whose path crosses a compile that didn't say when its compiler ran isn't
   measured. Each Shikumi build a run timed has rows of its own, named by its package's and
   toolchain's store hashes, each paired with the Cargo build of the same round and never with the
   other Shikumi build's; the two are set against each other only in a table of their own, their

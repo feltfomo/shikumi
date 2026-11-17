@@ -996,10 +996,24 @@ where
     };
     // with what was handed over out of them, the run directories go aside whole, off every
     // unit's path, for the worktree's ingest owner to remove; a failed build's go with its staging.
-    if built.is_ok() {
+    if let Ok((done, added, ..)) = &built {
         let set_aside = {
             let shared = shared.clone();
-            crate::blocking(move || shared.staging.set_aside()).await
+            // it waits for the units to be done and their outputs added, which the build's own
+            // chain names only further on.
+            let mut aside = chain.clone();
+            aside
+                .join_all(std::iter::once(&added.chain).chain(done.iter().map(|done| &done.chain)));
+            let (set_aside, span) = trace
+                .time_async(
+                    Step::SetAside,
+                    None,
+                    aside.released(),
+                    crate::blocking(move || shared.staging.set_aside()),
+                )
+                .await;
+            chain.wait_for(span);
+            set_aside
         };
         if let Err(error) = set_aside {
             shared
@@ -1383,8 +1397,8 @@ struct Taken {
 /// codegen unit's: then the two outputs came from one compile and name one crate hash. any other
 /// source-reads hit of a pair is dropped, so the pair runs, as one, from this build's actions;
 /// an index hit stays, since it's for this build's own action. it looks only at the pairs of the
-/// group's own units. returns whether it compared any outputs.
-async fn paired_hits<T, P>(core: &Core<T>, plan: &P, taken: &Taken, hits: &mut [Hit]) -> bool
+/// group's own units.
+async fn paired_hits<T, P>(core: &Core<T>, plan: &P, taken: &Taken, hits: &mut [Hit])
 where
     T: StoreTransport + Send + Sync + 'static,
     P: Plan,
@@ -1425,8 +1439,7 @@ where
         }
     }
     // most groups have no pair to compare, and wake no pool thread for it.
-    let compared = !checks.is_empty();
-    let disagree: Vec<Pair> = if !compared {
+    let disagree: Vec<Pair> = if checks.is_empty() {
         Vec::new()
     } else {
         shikumi_parallel::run(move || {
@@ -1452,7 +1465,6 @@ where
             }
         }
     }
-    compared
 }
 
 /// writes the source-reads records due for a refresh and forgets the ones whose output the store
@@ -1653,7 +1665,8 @@ where
                     // a unit waits for a thread of the pool, once the group's other units have
                     // every one.
                     let mut chain = released.clone();
-                    chain.queued(Resource::Core, asked, monotonic_ns());
+                    let granted = monotonic_ns();
+                    chain.queued(Resource::Core, asked, granted);
                     let inputs: Vec<StorePath> = plan.units()[unit]
                         .inputs
                         .iter()
@@ -1664,7 +1677,7 @@ where
                                 .expect("a unit is ready once every input has an indexed output")
                         })
                         .collect();
-                    let (recipe, key, made) = derive(
+                    let derived = derive(
                         &*plan,
                         &names[unit],
                         &dir,
@@ -1672,7 +1685,9 @@ where
                         &inputs,
                         &trace,
                         &mut chain,
-                    )?;
+                    );
+                    trace.hold(&names[unit], Resource::Core, granted, monotonic_ns());
+                    let (recipe, key, made) = derived?;
                     Ok((unit, inputs, recipe, key, made))
                 })
                 .collect::<Result<Vec<_>, EngineError>>()
@@ -1727,7 +1742,8 @@ where
                     };
                     let action = &ran.action;
                     let mut chain = released.clone();
-                    chain.queued(Resource::Core, asked, monotonic_ns());
+                    let granted = monotonic_ns();
+                    chain.queued(Resource::Core, asked, granted);
                     *key = keyed(
                         &*plan,
                         &names[*unit],
@@ -1737,6 +1753,7 @@ where
                         &tracing,
                         &mut chain,
                     );
+                    tracing.hold(&names[*unit], Resource::Core, granted, monotonic_ns());
                     keyed_at
                         .lock()
                         .expect("no panic holds the keys' spans")
@@ -1764,6 +1781,10 @@ where
                 .await?;
         }
     }
+    // finding each unit in the lookup's answer, and comparing a pair's outputs, which reads them
+    // as an answer does, is a state step of the group's own, which the units it releases wait
+    // for, and no other group does.
+    let checking = monotonic_ns();
     let mut hits: Vec<Hit> = made
         .into_iter()
         .map(|(unit, inputs, recipe, key, _)| {
@@ -1782,12 +1803,8 @@ where
             }
         })
         .collect();
-    // comparing a pair's outputs reads them as a lookup's answer does, so it's a state step of
-    // the group's own, which the units it releases wait for, and no other group does.
-    let checking = monotonic_ns();
-    if paired_hits(&*core, &*plan, &taken, &mut hits).await {
-        trace.step(&mut looked, Step::State, None, checking, monotonic_ns());
-    }
+    paired_hits(&*core, &*plan, &taken, &mut hits).await;
+    trace.step(&mut looked, Step::State, None, checking, monotonic_ns());
     // a found unit's action and derivation go on the pool, where they were made, so the walk
     // keeps one group's at a time, not the build's. a node stays: reuse reads what it names.
     let let_go: Vec<Box<Ran>> = hits
@@ -2086,7 +2103,19 @@ where
             rests,
             chain,
         };
-        tasks.spawn(async move { (unit, shared.decide(unit, ready, walked, end, &adds).await) });
+        // the unit's task holds the build's quiet until it ends, which a step queued for the
+        // quiet waits behind.
+        tasks.spawn(async move {
+            let started = monotonic_ns();
+            let decided = Arc::clone(&shared)
+                .decide(unit, ready, walked, end, &adds)
+                .await;
+            let name = &shared.names[unit];
+            shared
+                .trace
+                .hold(name, Resource::Quiet, started, monotonic_ns());
+            (unit, decided)
+        });
     };
     for unit in 0..units.len() {
         if done[unit].is_none() && waiting[unit] == 0 {
@@ -2196,9 +2225,11 @@ where
                 );
                 let asked = monotonic_ns();
                 let (derived, released) = shikumi_parallel::run(move || {
-                    chain.queued(Resource::Core, asked, monotonic_ns());
+                    let granted = monotonic_ns();
+                    chain.queued(Resource::Core, asked, granted);
                     let derived =
                         derive(&*plan, &names[unit], &dir, unit, &owned, &trace, &mut chain);
+                    trace.hold(&names[unit], Resource::Core, granted, monotonic_ns());
                     (derived, chain)
                 })
                 .await;
@@ -2403,7 +2434,14 @@ where
             queue: &core.units,
             priority,
         }
-        .take(Resource::UnitWork, &mut chain)
+        .take(
+            Resource::UnitWork,
+            &mut chain,
+            crate::queue::Holder {
+                trace: &self.trace,
+                unit: name,
+            },
+        )
         .await;
         let made = Made {
             unit,

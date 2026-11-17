@@ -4,6 +4,7 @@
 pub mod backend;
 pub mod bar;
 pub mod baseline;
+pub mod cargo_path;
 pub mod compare;
 pub mod counts;
 pub mod fixture;
@@ -21,10 +22,14 @@ mod rng;
 
 /// the benchmark contracts' schemas, by the path each is tracked under from the repository's
 /// root.
-pub fn schemas() -> [(&'static str, schemars::Schema); 3] {
+pub fn schemas() -> [(&'static str, schemars::Schema); 4] {
     [
         ("bench/schema/record.schema.json", record::record_schema()),
         ("bench/schema/counts.schema.json", counts::counts_schema()),
+        (
+            "bench/schema/cargo-path.schema.json",
+            cargo_path::cargo_path_schema(),
+        ),
         (
             "bench/schema/overhead-units.schema.json",
             fixture::overhead::unit_graph_schema(),

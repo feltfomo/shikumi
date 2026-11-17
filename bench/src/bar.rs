@@ -22,6 +22,7 @@ use shikumi_trace::Executor;
 
 use crate::backend::{self, Job, Reference, Session, Shikumi};
 use crate::baseline::{self, BACK_TO_BACK, Isolation, Measured, SEQUENCE};
+use crate::cargo_path::CargoPath;
 use crate::counts::Counted;
 use crate::fixture::checkout::{self, Checkout, EditFile, Graph, Snapshot};
 use crate::fixture::rust_workspace::{Edit, Edits, RustWorkspace, RustWorkspaceParams};
@@ -47,6 +48,9 @@ pub struct Bar {
     /// where a diagnostic places Shikumi's own directories in every round; empty for the layout
     /// Shikumi makes.
     pub placement: crate::placement::Placement,
+    /// whether each timed round builds Cargo's side again, untimed, with `--timings`, in a copy of
+    /// its own, for Cargo's critical path, a [`CargoPath`] line per build.
+    pub cargo_paths: bool,
 }
 
 /// what each round builds.
@@ -197,6 +201,7 @@ pub async fn measure(
     bar: &Bar,
     write: &mut dyn FnMut(&Record) -> Result<(), String>,
     count: &mut dyn FnMut(&Counted) -> Result<(), String>,
+    path: &mut dyn FnMut(&CargoPath) -> Result<(), String>,
 ) -> Result<(), String> {
     let first = bar
         .shikumi
@@ -275,7 +280,7 @@ pub async fn measure(
     for round in 0..bar.rounds + bar.counted_rounds {
         let counted = round >= bar.rounds;
         let dir = bar.work_dir.join(format!("round-{round}"));
-        let trees = Trees::new(&dir, shikumi.len());
+        let trees = Trees::new(&dir, shikumi.len(), bar.cargo_paths && !counted);
         let written = write_round(bar, &sessions, &trees, &mut measuring, round).await?;
         // a round's records go out together once it's measured whole, so a round that stops
         // partway leaves none, rather than a cold row with no edits after it.
@@ -286,7 +291,7 @@ pub async fn measure(
             isolation: &isolation,
             cargo: &cargo,
         };
-        let (records, counts, added) =
+        let (records, counts, paths, added) =
             measure_round(&run, &written, round, &trees, counted).await?;
         // a round counts only if no Shikumi build found another's outputs in the store.
         backend::distinct_outputs(&trees.state).await?;
@@ -304,6 +309,9 @@ pub async fn measure(
         }
         for counts in &counts {
             count(counts)?;
+        }
+        for cargo_path in &paths {
+            path(cargo_path)?;
         }
         // everything the round's builds added goes before the next round adds its own: a bar
         // ends with the store as it began.
@@ -545,7 +553,7 @@ async fn measure_round(
     number: u32,
     trees: &Trees,
     counted: bool,
-) -> Result<(Vec<Record>, Vec<Counted>, Vec<String>), String> {
+) -> Result<(Vec<Record>, Vec<Counted>, Vec<CargoPath>, Vec<String>), String> {
     let Run {
         bar,
         shikumi,
@@ -584,6 +592,7 @@ async fn measure_round(
     }
     let mut records = Vec::new();
     let mut counts = Vec::new();
+    let mut paths = Vec::new();
     let mut added = Vec::new();
     let mut lineages: Vec<backend::Lineage> = shikumi
         .iter()
@@ -693,6 +702,30 @@ async fn measure_round(
                         model.graph.units,
                     )
                     .map_err(|e| e.to_string())?;
+                if let Some(timings) = &trees.timings {
+                    let root = timings.join(&round.workspace);
+                    // the copy follows Cargo's own: a back-to-back row's first build, then the
+                    // item the timed build was of.
+                    if let Some(edit) = scenario.back_to_back() {
+                        let (path, _) = round.source.patch(edit, applied);
+                        append(&timings.join(&path), &item(edit, scenario, "lead")).await?;
+                        lead_cargo(bar, isolation, &root, scenario).await?;
+                        append(&timings.join(&path), &item(edit, scenario, "timed")).await?;
+                    }
+                    let (wall_ns, html) = cargo_timings(bar, isolation, &root, scenario).await?;
+                    let build = crate::cargo_path::Build {
+                        run: &cargo_run,
+                        fixture: round.fixture.clone(),
+                        selection: shikumi[0].selection,
+                        scenario,
+                        candidate: cargo.clone(),
+                        round: number,
+                    };
+                    paths.push(
+                        CargoPath::of(build, &html, wall_ns)
+                            .map_err(|e| format!("Cargo's {scenario:?} timings: {e}"))?,
+                    );
+                }
                 (record, counted_by, &cargo_run)
             }
             Side::Shikumi(at) => {
@@ -764,7 +797,7 @@ async fn measure_round(
         }
         records.push(record);
     }
-    Ok((records, counts, added))
+    Ok((records, counts, paths, added))
 }
 
 /// makes `tree` a Git repository with every file it holds committed, as a developer's checkout
@@ -821,13 +854,16 @@ struct Trees {
     shikumi: Vec<PathBuf>,
     state: Vec<PathBuf>,
     reference: Vec<PathBuf>,
+    /// the copy Cargo's untimed `--timings` builds are of, when the round makes them.
+    timings: Option<PathBuf>,
 }
 
 impl Trees {
-    fn new(dir: &Path, shikumi: usize) -> Self {
+    fn new(dir: &Path, shikumi: usize, timings: bool) -> Self {
         Self {
             dir: dir.to_owned(),
             cargo: dir.join("cargo"),
+            timings: timings.then(|| dir.join("cargo-timings")),
             shikumi: (0..shikumi)
                 .map(|at| dir.join(format!("shikumi-{at}")))
                 .collect(),
@@ -842,6 +878,7 @@ impl Trees {
 
     fn all(&self) -> impl Iterator<Item = &Path> {
         std::iter::once(self.cargo.as_path())
+            .chain(self.timings.as_deref())
             .chain(self.shikumi.iter().map(PathBuf::as_path))
             .chain(self.reference.iter().map(PathBuf::as_path))
     }
@@ -923,6 +960,24 @@ async fn lead_cargo(
     let selection = bar.shikumi[0].selection;
     tokio::task::spawn_blocking(move || {
         baseline::build(&cargo, &tree, selection, true, scenario, &isolation, false).map(drop)
+    })
+    .await
+    .expect("a Cargo build doesn't panic")
+    .map_err(|e: baseline::BaselineError| e.to_string())
+}
+
+/// one untimed Cargo build of `tree`, incremental on, with `--timings`: its wall time and the
+/// report Cargo wrote.
+async fn cargo_timings(
+    bar: &Bar,
+    isolation: &Isolation,
+    tree: &Path,
+    scenario: Scenario,
+) -> Result<(u64, String), String> {
+    let (cargo, tree, isolation) = (bar.cargo.clone(), tree.to_owned(), isolation.clone());
+    let selection = bar.shikumi[0].selection;
+    tokio::task::spawn_blocking(move || {
+        baseline::timings(&cargo, &tree, selection, scenario, &isolation)
     })
     .await
     .expect("a Cargo build doesn't panic")

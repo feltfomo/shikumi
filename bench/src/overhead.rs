@@ -608,13 +608,11 @@ pub async fn measure(
                 // its trace starts with the timer.
                 critical_path: Some(crate::record::Stretch::path(
                     &finished.spans,
-                    &finished
-                        .units
-                        .iter()
-                        .filter_map(|unit| Some((unit.unit.as_str(), unit.tool?)))
-                        .collect(),
+                    &finished.units,
                     0,
                     ran.wall_time_ns,
+                    // the engine runs in the harness's process, whose trace is never written.
+                    shikumi_trace::Tail::default(),
                 )),
                 // the overhead fixture's engine roots nothing, so it hands nothing over.
                 owner_wait_ns: None,

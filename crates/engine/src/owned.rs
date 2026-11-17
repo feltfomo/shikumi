@@ -27,6 +27,7 @@ use shikumi_transport::StoreTransport;
 use tokio::sync::oneshot;
 
 use crate::jobserver::{self, Jobserver};
+use crate::queue::Holder;
 use crate::warm::{Loan, WarmDir, WarmStore};
 use crate::workdir::{Claim, WorkDir};
 use crate::{Core, EngineError, blocking};
@@ -1108,7 +1109,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         // while its tool runs, so the slot's setup and its own work around the tool hold no core;
         // any other holds one for as long as it runs. either way it's taken after the slot, in
         // the one order everything that takes both keeps.
-        let build_slot = build_slot.take(Resource::BuildSlot, chain).await;
+        let holder = Holder { trace, unit };
+        let build_slot = build_slot.take(Resource::BuildSlot, chain, holder).await;
         let token = if tool.takes_tokens() {
             None
         } else {
@@ -1117,8 +1119,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 path: jobserver.path().to_owned(),
                 source,
             })?;
-            chain.queued(Resource::Core, asked, monotonic_ns());
-            Some(token)
+            let granted = monotonic_ns();
+            chain.queued(Resource::Core, asked, granted);
+            Some(holder.held(token, Resource::Core, granted))
         };
         let mut handed_span = None;
         // the line a pair's program says to release its metadata unit, and the one it says its

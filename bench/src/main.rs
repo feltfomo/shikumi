@@ -8,6 +8,7 @@ use clap::{Args, Parser, Subcommand};
 
 use shikumi_bench::bar::BarFixture;
 use shikumi_bench::baseline::{self, BaselineConfig};
+use shikumi_bench::cargo_path::CargoPath;
 use shikumi_bench::counts::Counted;
 use shikumi_bench::fixture::checkout::{Checkout, Checkouts};
 use shikumi_bench::fixture::overhead::{Action, Shape, UnitGraph};
@@ -67,7 +68,7 @@ enum Command {
         ),
         subcommand
     )]
-    Bar(BarCommand),
+    Bar(Box<BarCommand>),
     #[command(
         about = concat!(
             "Build a generated workspace cold with Cargo and with `shikumi build`, make an edit, ",
@@ -502,6 +503,14 @@ struct BarArgs {
         long
     )]
     counts: PathBuf,
+    #[arg(
+        help = concat!(
+            "A JSON lines file to append Cargo's critical path in each timed round's builds to, ",
+            "from an untimed build of each with --timings in a copy of its own"
+        ),
+        long
+    )]
+    cargo_paths: Option<PathBuf>,
     #[arg(help = CARGO, long, default_value = "cargo")]
     cargo: PathBuf,
     #[arg(
@@ -823,7 +832,7 @@ fn run(command: Command) -> Result<(), String> {
         Command::Store(command) => store_command(command),
         Command::Overhead(args) => overhead(args),
         Command::Backend(args) => backend(args),
-        Command::Bar(args) => bar(args),
+        Command::Bar(args) => bar(*args),
         Command::CompareRustc(args) => compare_rustc(args),
         Command::Waits { trace } => waits(&trace),
         Command::Verdict {
@@ -1047,11 +1056,19 @@ fn bar(command: BarCommand) -> Result<(), String> {
         shikumi,
         traces: args.traces,
         placement,
+        cargo_paths: args.cargo_paths.is_some(),
+    };
+    let measure = |count: &mut dyn FnMut(&Counted) -> Result<(), String>,
+                   path: &mut dyn FnMut(&CargoPath) -> Result<(), String>| {
+        appending(&out, Record::to_json_line, |write| {
+            current_thread()?.block_on(shikumi_bench::bar::measure(&bar, write, count, path))
+        })
     };
     appending(&args.counts, Counted::to_json_line, |count| {
-        appending(&out, Record::to_json_line, |write| {
-            current_thread()?.block_on(shikumi_bench::bar::measure(&bar, write, count))
-        })
+        match &args.cargo_paths {
+            Some(paths) => appending(paths, CargoPath::to_json_line, |path| measure(count, path)),
+            None => measure(count, &mut |_| Ok(())),
+        }
     })
 }
 

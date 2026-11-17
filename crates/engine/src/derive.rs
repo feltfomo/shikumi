@@ -15,6 +15,7 @@ use shikumi_state::{Facts, OutputRecord, Provenance, Redistribution, StateError,
 use shikumi_trace::{Chain, Resource, SpanId, Step, Trace, UnitName, monotonic_ns};
 use shikumi_transport::{BuildTarget, ClientOptions, StoreTransport, Told};
 
+use crate::queue::Holder;
 use crate::{Core, EngineError};
 
 /// what one derivation build gave: the output the daemon registered, its record, and its
@@ -141,7 +142,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             derivation: drv.path().clone(),
             outputs: BTreeSet::from([output().clone()]),
         };
-        let build_slot = build_slot.take(Resource::BuildSlot, chain).await;
+        let holder = Holder { trace, unit };
+        let build_slot = build_slot.take(Resource::BuildSlot, chain, holder).await;
         let asked = monotonic_ns();
         let _tokens = match tokens {
             Some((pool, count)) => {
@@ -152,8 +154,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                         path: pool.path().to_owned(),
                         source,
                     })?;
-                chain.queued(Resource::Core, asked, monotonic_ns());
-                Some(taken)
+                let granted = monotonic_ns();
+                chain.queued(Resource::Core, asked, granted);
+                Some(holder.held(taken, Resource::Core, granted))
             }
             None => None,
         };

@@ -14,6 +14,12 @@
         "schema_version": {
           "$ref": "#/$defs/TraceVersion"
         },
+        "started_at_monotonic_ns": {
+          "description": "when the trace started on the machine's monotonic clock, in nanoseconds, which every\nprocess on the machine shares: what puts the trace's spans on the clock of a process that\ntimed the build, to the nanosecond.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "started_at_unix_ms": {
           "description": "when the trace started, in milliseconds since the Unix epoch.",
           "type": "integer",
@@ -25,6 +31,7 @@
       "required": [
         "kind",
         "schema_version",
+        "started_at_monotonic_ns",
         "started_at_unix_ms"
       ]
     },
@@ -84,6 +91,13 @@
       "description": "what happened to one unit.",
       "type": "object",
       "properties": {
+        "holds": {
+          "description": "each bounded resource the unit held, from its grant to its release, in the order they were\ngiven back: what a step queued for the resource waited behind.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Hold"
+          }
+        },
         "kind": {
           "type": "string",
           "const": "unit"
@@ -115,6 +129,7 @@
       },
       "additionalProperties": false,
       "required": [
+        "holds",
         "kind",
         "outcome",
         "parts",
@@ -216,6 +231,41 @@
           "type": "string",
           "const": "derivation"
         }
+      ]
+    },
+    "Hold": {
+      "description": "one stretch a unit held a bounded resource for.",
+      "type": "object",
+      "properties": {
+        "end_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "resource": {
+          "$ref": "#/$defs/Resource"
+        },
+        "start_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "thread": {
+          "description": "the data-parallel pool's thread the hold ran on, by its index in the pool; null for a hold\nthat isn't of one of the pool's threads. a thread's gaps between its holds are the pool\nhanding out work.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "end_ns",
+        "resource",
+        "start_ns",
+        "thread"
       ]
     },
     "Interval": {
@@ -699,6 +749,11 @@
           "description": "a unit's warm incremental state outside the compile: seeding the session it starts from\nand checking it, then keeping or publishing the one it leaves.",
           "type": "string",
           "const": "incremental-state"
+        },
+        {
+          "description": "setting a build's run directories aside once its units are done, off every unit's path,\nfor the worktree's ingest owner to remove.",
+          "type": "string",
+          "const": "set-aside"
         },
         {
           "description": "fetching paths from a binary cache into the store.",

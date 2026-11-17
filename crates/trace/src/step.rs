@@ -88,6 +88,9 @@ steps! {
     /// a unit's warm incremental state outside the compile: seeding the session it starts from
     /// and checking it, then keeping or publishing the one it leaves.
     IncrementalState = "incremental-state",
+    /// setting a build's run directories aside once its units are done, off every unit's path,
+    /// for the worktree's ingest owner to remove.
+    SetAside = "set-aside",
     /// fetching paths from a binary cache into the store.
     Substitution = "substitution",
     /// the daemon's garbage collection.

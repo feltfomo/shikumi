@@ -73,6 +73,9 @@ pub(crate) struct Timed {
     /// the calls the build made, its ingest owner's included, when it was counted, which makes
     /// its times no measurement.
     counts: Option<Counts>,
+    /// the monotonic-clock reading at which the command's output last gave bytes, on either
+    /// stream: the end of its report. none for a counted build, whose output isn't timed.
+    said_ns: Option<u64>,
 }
 
 /// the store and the Nix every record of a measurement names, opened once for it.
@@ -219,6 +222,13 @@ pub(crate) async fn row(
         job.counted,
     )
     .await?;
+    // read at once, while the clocks the conversion pairs have drifted least.
+    let tail = shikumi_trace::Tail {
+        written_ns: written(job.trace, timed.start_ns),
+        said_ns: timed
+            .said_ns
+            .and_then(|said| said.checked_sub(timed.start_ns)),
+    };
     // counted before any reference build, which may keep sessions of its own.
     let work_products = tokio::task::spawn_blocking({
         let sessions = shikumi_rust::sessions_dir(job.root);
@@ -233,7 +243,7 @@ pub(crate) async fn row(
     let lines = shikumi_trace::read(&text).map_err(|e| e.to_string())?;
     let (trace, ran, before_ns) = rebuild(&lines, &timed, job.executor)?;
     let steps = steps::of(trace).map_err(|e| e.to_string())?;
-    let (late, critical_path) = waits(&lines, before_ns, timed.wall_time_ns);
+    let (late, critical_path) = waits(&lines, before_ns, timed.wall_time_ns, tail);
     let built = crates_built(job.crates, &ran);
     let sent = build_line(&lines).ok_or("the build's trace doesn't say what it sent")?;
     let mut added = sent.added.clone();
@@ -655,7 +665,7 @@ async fn run(
     let machine = machine_cpu().map_err(|e| e.to_string())?;
     let start_ns = monotonic_ns();
     let running = |error: std::io::Error| format!("running {}: {error}", backend.shikumi.display());
-    let (output, counts) = match counted {
+    let (output, counts, said_ns) = match counted {
         true => {
             let (output, counts) = tokio::task::spawn_blocking(move || {
                 shikumi_sandbox::count::count(|| command.output())
@@ -663,15 +673,12 @@ async fn run(
             .await
             .expect("counting a build doesn't panic")
             .map_err(running)?;
-            (output.map_err(running)?, Some(counts))
+            (output.map_err(running)?, Some(counts), None)
         }
-        false => (
-            tokio::process::Command::from(command)
-                .output()
-                .await
-                .map_err(running)?,
-            None,
-        ),
+        false => {
+            let (output, said) = output_said(command).await.map_err(running)?;
+            (output, None, said)
+        }
     };
     let wall_time_ns = monotonic_ns() - start_ns;
     let machine = machine_cpu().map_err(|e| e.to_string())?.since(machine);
@@ -706,7 +713,49 @@ async fn run(
         machine,
         owner_wait_ns: None,
         counts,
+        said_ns,
     })
+}
+
+/// runs `command` as `Output` does, with no input, and says when its output last gave bytes, on
+/// either stream: both are read as they're written, so that moment is when the command wrote its
+/// last. its standard output closes only as its process exits, so no earlier moment of its end
+/// shows on it.
+async fn output_said(
+    command: std::process::Command,
+) -> std::io::Result<(std::process::Output, Option<u64>)> {
+    use tokio::io::AsyncReadExt;
+    async fn drain(
+        mut pipe: impl tokio::io::AsyncRead + Unpin,
+    ) -> std::io::Result<(Vec<u8>, Option<u64>)> {
+        let (mut read, mut buffer, mut last) = (Vec::new(), vec![0; 64 << 10], None);
+        loop {
+            let got = pipe.read(&mut buffer).await?;
+            if got == 0 {
+                return Ok((read, last));
+            }
+            last = Some(monotonic_ns());
+            read.extend_from_slice(&buffer[..got]);
+        }
+    }
+    let mut command = tokio::process::Command::from(command);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn()?;
+    let out = child.stdout.take().expect("the command's output is piped");
+    let err = child.stderr.take().expect("the command's errors are piped");
+    let ((stdout, out_said), (stderr, err_said)) = tokio::try_join!(drain(out), drain(err))?;
+    let status = child.wait().await?;
+    Ok((
+        std::process::Output {
+            status,
+            stdout,
+            stderr,
+        },
+        out_said.max(err_said),
+    ))
 }
 
 /// `state` as the `XDG_STATE_HOME` a build is given: absolute, since Shikumi ignores a relative
@@ -941,10 +990,10 @@ fn rebuild(
         })
         .max()
         .unwrap_or(0);
+    // the trace's start on the clock the timer read, which every process on the machine shares.
     let late = header
-        .started_at_unix_ms
-        .saturating_sub(timed.started_at_unix_ms)
-        .saturating_mul(1_000_000)
+        .started_at_monotonic_ns
+        .saturating_sub(timed.start_ns)
         .min(timed.wall_time_ns.saturating_sub(last_end));
     let trace = Trace::starting_at(timed.start_ns);
     let mut ran = Vec::new();
@@ -996,20 +1045,39 @@ fn rebuild(
 
 /// what a build's trace says of its waits: every late step, and its critical path over the build's
 /// `wall_ns`, whose trace started `before_ns` after the timer did.
-fn waits(lines: &[Line], before_ns: u64, wall_ns: u64) -> (Vec<LateStep>, Vec<Stretch>) {
+fn waits(
+    lines: &[Line],
+    before_ns: u64,
+    wall_ns: u64,
+    tail: shikumi_trace::Tail,
+) -> (Vec<LateStep>, Vec<Stretch>) {
     let spans = steps::spans(lines);
     let late = shikumi_trace::late(&spans)
         .iter()
         .map(LateStep::of)
         .collect();
-    let tools = lines
+    let units: Vec<shikumi_trace::UnitLine> = lines
         .iter()
         .filter_map(|line| match line {
-            Line::Unit(unit) => Some((unit.unit.as_str(), unit.tool?)),
+            Line::Unit(unit) => Some(unit.clone()),
             _ => None,
         })
         .collect();
-    (late, Stretch::path(&spans, &tools, before_ns, wall_ns))
+    (
+        late,
+        Stretch::path(&spans, &units, before_ns, wall_ns, tail),
+    )
+}
+
+/// when the build's trace at `path` was written, as nanoseconds after its timer started at the
+/// monotonic-clock reading `start_ns`: its last modification, which is on the realtime clock, put
+/// on the monotonic one by a reading of each taken together now. none if the file's time can't
+/// be read or falls before the timer, since then nothing can be told apart by it.
+fn written(path: &Path, start_ns: u64) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let (now, now_ns) = (std::time::SystemTime::now(), shikumi_trace::monotonic_ns());
+    let ago = u64::try_from(now.duration_since(modified).ok()?.as_nanos()).ok()?;
+    now_ns.checked_sub(ago)?.checked_sub(start_ns)
 }
 
 /// how many of the workspace's packages had a unit run: a unit is named for its package, its
@@ -1113,7 +1181,7 @@ mod tests {
             list(pending)
         };
         format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":5,\"minor\":0}},\"started_at_unix_ms\":0}}\n\
+            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":5,\"minor\":0}},\"started_at_unix_ms\":0,\"started_at_monotonic_ns\":0}}\n\
              {{\"kind\":\"build\",\"source_bytes_sent\":0,\"output_bytes_sent\":{output_bytes},\"reused\":null,\"added\":{},\"pending\":{pending}}}\n",
             list(added)
         )
@@ -1206,10 +1274,13 @@ mod tests {
         assert!(home.ends_with(given));
     }
 
-    fn lines(started_at_unix_ms: u64, run: &str) -> Vec<Line> {
+    /// a trace that started `started_ms` milliseconds into both clocks, the monotonic one as
+    /// [`timed`]'s timer reads it.
+    fn lines(started_ms: u64, run: &str) -> Vec<Line> {
+        let monotonic = started_ms * 1_000_000;
         let text = format!(
             "{{\"kind\":\"header\",\"schema_version\":{{\"major\":5,\"minor\":0}},\
-             \"started_at_unix_ms\":{started_at_unix_ms}}}\n\
+             \"started_at_unix_ms\":{started_ms},\"started_at_monotonic_ns\":{monotonic}}}\n\
              {{\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
              \"released\":[{{\"kind\":\"start\"}}]}}\n\
              {{\"kind\":\"span\",\"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\
@@ -1221,14 +1292,16 @@ mod tests {
 
     const OWNED: &str = r#"{"executor":"owned-sandbox","fused":false,"seeded":false}"#;
 
-    fn timed(started_at_unix_ms: u64, wall_time_ns: u64) -> Timed {
+    /// a build whose timer started `started_ms` milliseconds into both clocks.
+    fn timed(started_ms: u64, wall_time_ns: u64) -> Timed {
         Timed {
-            started_at_unix_ms,
-            start_ns: monotonic_ns(),
+            started_at_unix_ms: started_ms,
+            start_ns: started_ms * 1_000_000,
             wall_time_ns,
             machine: CpuTime::default(),
             owner_wait_ns: None,
             counts: None,
+            said_ns: None,
         }
     }
 
@@ -1266,7 +1339,7 @@ mod tests {
         let timed = timed(997, 3_000_000_000);
         let lines = lines(1_000, OWNED);
         let (_, _, before_ns) = rebuild(&lines, &timed, Executor::OwnedSandbox).unwrap();
-        let (_, path) = waits(&lines, before_ns, timed.wall_time_ns);
+        let (_, path) = waits(&lines, before_ns, timed.wall_time_ns, Default::default());
         let spent = |on| {
             path.iter()
                 .find(|stretch| stretch.on == on)
@@ -1286,7 +1359,7 @@ mod tests {
     fn a_release_part_way_through_a_compile_survives_the_placing() {
         let lines = shikumi_trace::read(
             "{\"kind\":\"header\",\"schema_version\":{\"major\":5,\"minor\":0},\
-             \"started_at_unix_ms\":1000}\n\
+             \"started_at_unix_ms\":1000,\"started_at_monotonic_ns\":1000000000}\n\
              {\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
              \"released\":[{\"kind\":\"start\"}]}\n\
              {\"kind\":\"span\",\"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\
@@ -1362,6 +1435,7 @@ mod tests {
                 },
                 tool: None,
                 parts: Vec::new(),
+                holds: Vec::new(),
             })
         };
         let incremental = [family("rust-dev"), family("rust-dev-incremental")];
@@ -1429,6 +1503,7 @@ mod tests {
                 outcome,
                 tool: None,
                 parts: Vec::new(),
+                holds: Vec::new(),
             })
         };
         let ran = |seeded| UnitOutcome::Ran {
