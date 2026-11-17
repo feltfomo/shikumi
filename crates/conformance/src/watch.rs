@@ -2,7 +2,9 @@
 //! step starts, and a line as each store operation starts and as it ends or is dropped, numbered so
 //! operations running side by side pair up. a store operation still unanswered past [`DEADLINE`]
 //! fails the run, naming its step and operation. the deadline only makes a hang visible: it sits
-//! far above any operation's time, and a run that reaches it still fails its check.
+//! far above any operation's time, and a run that reaches it still fails its check. one still
+//! unanswered past [`STALL`] first prints the machine's file locks and processes, once, so a hang
+//! names what it waits on while whatever holds it is still there.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -20,6 +22,22 @@ use shikumi_transport::{
 /// how long one store operation may go unanswered. a whole run of every transport takes a small
 /// part of it, so only an operation that will never answer reaches it.
 const DEADLINE: Duration = Duration::from_secs(600);
+
+/// how long an operation goes unanswered before the run prints what the machine holds: far above
+/// any operation's time, far below the deadline.
+const STALL: Duration = Duration::from_secs(60);
+
+/// the stores whose adds a stall report says the state of, by what the run calls each.
+static WATCHED_ADDS: Mutex<Vec<(&'static str, shikumi_transport::Watching)>> =
+    Mutex::new(Vec::new());
+
+/// has a stall report say which await each of `store`'s adds is at, under `name`.
+pub(crate) fn watch_adds(name: &'static str, store: shikumi_transport::Watching) {
+    WATCHED_ADDS
+        .lock()
+        .expect("no panic holds the watched adds")
+        .push((name, store));
+}
 
 /// the step the run is in, which every operation names.
 static STEP: Mutex<&'static str> = Mutex::new("start");
@@ -89,7 +107,16 @@ async fn within<R>(
         seconds(),
         running.number
     );
-    let answer = tokio::time::timeout(deadline, run).await;
+    let mut run = std::pin::pin!(run);
+    let number = running.number;
+    let answer = tokio::time::timeout(deadline, async {
+        tokio::select! {
+            answer = &mut run => return answer,
+            () = tokio::time::sleep(STALL), if deadline > STALL => stalled(step, operation, number),
+        }
+        run.await
+    })
+    .await;
     running.answered = true;
     answer.unwrap_or_else(|_| {
         Err(TransportError::Daemon {
@@ -99,6 +126,133 @@ async fn within<R>(
             log: Vec::new(),
         })
     })
+}
+
+/// prints what every process on the machine holds and waits in, for an operation still unanswered
+/// past [`STALL`]: each file lock from `/proc/locks`, with the inode and pid that hold or wait for
+/// it, and each process's pid, parent, state, name and kernel wait channel. the run's user reads
+/// all of it, the daemon's workers' included.
+fn stalled(step: &str, operation: &str, number: u64) {
+    eprintln!(
+        "conformance: {:.3}s op {number} {step} {operation} unanswered for {} s; what the machine holds:",
+        seconds(),
+        STALL.as_secs()
+    );
+    let mut locked = std::collections::BTreeSet::new();
+    match std::fs::read_to_string("/proc/locks") {
+        Ok(locks) => {
+            for line in locks.lines() {
+                eprintln!("conformance: lock {line}");
+                // the sixth field is the file, as major:minor:inode.
+                if let Some(inode) = line
+                    .split_ascii_whitespace()
+                    .nth(5)
+                    .and_then(|file| file.rsplit(':').next()?.parse::<u64>().ok())
+                {
+                    locked.insert(inode);
+                }
+            }
+        }
+        Err(error) => eprintln!("conformance: /proc/locks: {error}"),
+    }
+    // which file each lock is on, among the store's path locks and Nix's state, the places a
+    // daemon worker locks: the VMs' daemons keep the default store.
+    let lock_files = std::fs::read_dir("/nix/store")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".lock"))
+        .map(|entry| entry.path());
+    let state_files = ["/nix/var/nix/db", "/nix/var/nix/temproots", "/nix/var/nix"]
+        .into_iter()
+        .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
+        .map(|entry| entry.path());
+    for path in lock_files.chain(state_files) {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && locked.contains(&meta.ino())
+        {
+            eprintln!(
+                "conformance: locked inode {} is {}",
+                meta.ino(),
+                path.display()
+            );
+        }
+    }
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    let mut pids: Vec<u32> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect();
+    pids.sort_unstable();
+    for pid in pids {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // the name is in parentheses and may hold spaces, so the fields after it are found from
+        // its last closing parenthesis.
+        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+            continue;
+        };
+        let name = &stat[open + 1..close];
+        let mut rest = stat[close + 1..].split_ascii_whitespace();
+        let (state, parent) = (rest.next().unwrap_or("?"), rest.next().unwrap_or("?"));
+        let wchan = std::fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap_or_default();
+        eprintln!("conformance: process {pid} parent {parent} {state} {name} waits in {wchan}");
+    }
+    // each watched store's adds by the await they're at, and its operations slots: an add the
+    // daemon never answers is reading, one that never got a connection is acquiring.
+    for (name, store) in WATCHED_ADDS
+        .lock()
+        .expect("no panic holds the watched adds")
+        .iter()
+    {
+        let now = store.now();
+        eprintln!(
+            "conformance: store {name} adds acquiring {} sending {} (on a source {}, on the socket {}) reading {}, bytes sent {}, slots free {}, idle connections {}",
+            now.acquiring,
+            now.sending,
+            now.source,
+            now.writing,
+            now.reading,
+            now.bytes,
+            now.free_slots,
+            now.idle
+        );
+    }
+    // the process's NAR producers: a reader waiting for one while every one waits for a reader
+    // nobody reads is an add that streams no more bytes and never ends.
+    let producers = shikumi_transport::producers_now();
+    eprintln!(
+        "conformance: NAR producers bound {} free {} readers waiting {} producers blocked on a full channel {}",
+        producers.bound, producers.free, producers.waiting, producers.blocked
+    );
+    // this process's own threads, whose wait channels it may read where the daemon's are hidden
+    // from it: whether the client is sending, or waiting on the daemon or on itself.
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return;
+    };
+    for task in tasks.flatten() {
+        let at = task.path();
+        let stat = std::fs::read_to_string(at.join("stat")).unwrap_or_default();
+        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+            continue;
+        };
+        let state = stat[close + 1..]
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or("?");
+        let wchan = std::fs::read_to_string(at.join("wchan")).unwrap_or_default();
+        let syscall = std::fs::read_to_string(at.join("syscall")).unwrap_or_default();
+        eprintln!(
+            "conformance: thread {} {state} {} waits in {wchan} syscall {}",
+            task.file_name().to_string_lossy(),
+            &stat[open + 1..close],
+            syscall.trim()
+        );
+    }
 }
 
 /// a store whose every operation is watched as [`watched`] says.

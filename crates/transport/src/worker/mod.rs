@@ -53,6 +53,82 @@ pub struct WorkerStore {
     hello: Arc<OnceLock<Hello>>,
     /// set once [`StoreTransport::open`] has opened the store's first connections.
     opened: tokio::sync::OnceCell<()>,
+    /// which await each add in flight is at, for [`WorkerStore::watching`].
+    stages: Arc<AddStages>,
+}
+
+/// how many of a store's adds are at each await: waiting for an operations slot, sending their
+/// stream, and waiting on the daemon's reply, which starts as the stream does. it exists so a run
+/// that hangs can say which await an add sits in; it reports and decides nothing, and an add pays
+/// a relaxed atomic add and subtract per stage.
+#[derive(Debug, Default)]
+struct AddStages {
+    acquiring: std::sync::atomic::AtomicUsize,
+    sending: std::sync::atomic::AtomicUsize,
+    reading: std::sync::atomic::AtomicUsize,
+    /// inside sending: waiting on a source's NAR for bytes, its opening included.
+    source: std::sync::atomic::AtomicUsize,
+    /// inside sending: waiting on the connection to take a frame.
+    writing: std::sync::atomic::AtomicUsize,
+    /// every byte of every add's NAR frames handed to a connection.
+    bytes: std::sync::atomic::AtomicU64,
+}
+
+/// an add's stay in one stage, ended when it's dropped, so an add dropped part way counts nowhere.
+struct InStage<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> InStage<'a> {
+    fn enter(stage: &'a std::sync::atomic::AtomicUsize) -> Self {
+        stage.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(stage)
+    }
+}
+
+impl Drop for InStage<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// a store's adds and operations slots as they stand, from [`Watching::now`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddsNow {
+    pub acquiring: usize,
+    pub sending: usize,
+    pub reading: usize,
+    /// of those sending, the ones waiting on a source's bytes.
+    pub source: usize,
+    /// of those sending, the ones waiting on their connection to take a frame.
+    pub writing: usize,
+    /// NAR bytes the store's adds have handed their connections, all told.
+    pub bytes: u64,
+    /// operations slots no operation holds.
+    pub free_slots: usize,
+    /// open connections waiting in the operations pool.
+    pub idle: usize,
+}
+
+/// a read-only view of a [`WorkerStore`]'s adds, which outlives no store state it reads.
+#[derive(Debug, Clone)]
+pub struct Watching {
+    stages: Arc<AddStages>,
+    operations: Arc<Pool>,
+}
+
+impl Watching {
+    pub fn now(&self) -> AddsNow {
+        use std::sync::atomic::Ordering::Relaxed;
+        AddsNow {
+            acquiring: self.stages.acquiring.load(Relaxed),
+            sending: self.stages.sending.load(Relaxed),
+            reading: self.stages.reading.load(Relaxed),
+            source: self.stages.source.load(Relaxed),
+            writing: self.stages.writing.load(Relaxed),
+            bytes: self.stages.bytes.load(Relaxed),
+            free_slots: self.operations.free_slots(),
+            idle: self.operations.idle(),
+        }
+    }
 }
 
 impl WorkerStore {
@@ -72,6 +148,15 @@ impl WorkerStore {
             nars: Arc::new(Pool::new(endpoint, store_dir, connections, hello.clone())),
             hello,
             opened: tokio::sync::OnceCell::new(),
+            stages: Arc::default(),
+        }
+    }
+
+    /// what the store's adds are waiting on, as a run that hangs reports it.
+    pub fn watching(&self) -> Watching {
+        Watching {
+            stages: self.stages.clone(),
+            operations: self.operations.clone(),
         }
     }
 
@@ -162,7 +247,11 @@ impl WorkerStore {
             })
             .collect();
         let dir = self.dir();
+        let acquiring = InStage::enter(&self.stages.acquiring);
         let mut connection = self.operations.acquire().await?;
+        drop(acquiring);
+        let sending = InStage::enter(&self.stages.sending);
+        let reading = InStage::enter(&self.stages.reading);
         connection
             .writer
             .message
@@ -178,7 +267,7 @@ impl WorkerStore {
             writer.frame(&header.bytes).await?;
             let mut buffer = vec![0; FRAME];
             while let Some(current) = queue.pop_front() {
-                let send = send(writer, dir, &mut header, &mut buffer, current);
+                let send = send(writer, dir, &mut header, &mut buffer, current, &self.stages);
                 let ahead = prime(queue.iter_mut().take(AHEAD));
                 tokio::pin!(send, ahead);
                 let mut primed = false;
@@ -196,9 +285,12 @@ impl WorkerStore {
                 }
             }
             writer.frame(&[]).await?;
-            writer.flush().await
+            let flushed = writer.flush().await;
+            drop(sending);
+            flushed
         };
         exchange(write, reader.finish_work("add paths")).await?;
+        drop(reading);
         connection.release();
         Ok(())
     }
@@ -662,6 +754,7 @@ async fn send(
     header: &mut Encoder,
     buffer: &mut [u8],
     queued: Queued<'_>,
+    stages: &AddStages,
 ) -> Result<(), TransportError> {
     header.bytes.clear();
     match queued.added {
@@ -676,9 +769,9 @@ async fn send(
                 (&nar.hash, nar.bytes.len() as u64),
                 drv.content_address(),
             );
-            writer.frame(&header.bytes).await?;
+            frame(writer, &header.bytes, stages).await?;
             for chunk in nar.bytes.chunks(buffer.len()) {
-                writer.frame(chunk).await?;
+                frame(writer, chunk, stages).await?;
             }
             Ok(())
         }
@@ -691,7 +784,7 @@ async fn send(
                 (address.nar_hash(), source.nar_size),
                 address.content_address(),
             );
-            writer.frame(&header.bytes).await?;
+            frame(writer, &header.bytes, stages).await?;
             let path = dir.display(address.path());
             let failed = |error| TransportError::Nar {
                 path: path.clone(),
@@ -699,7 +792,7 @@ async fn send(
             };
             let mut left = source.nar_size;
             if let Some(head) = queued.head {
-                writer.frame(&head).await?;
+                frame(writer, &head, stages).await?;
                 left -= head.len() as u64;
                 if head.is_empty() && left > 0 {
                     return Err(failed(short(left, source.nar_size)));
@@ -709,11 +802,13 @@ async fn send(
                 let want = buffer
                     .len()
                     .min(usize::try_from(left).unwrap_or(usize::MAX));
+                let waiting = InStage::enter(&stages.source);
                 let got = source.nar.read(&mut buffer[..want]).await.map_err(failed)?;
+                drop(waiting);
                 if got == 0 {
                     return Err(failed(short(left, source.nar_size)));
                 }
-                writer.frame(&buffer[..got]).await?;
+                frame(writer, &buffer[..got], stages).await?;
                 left -= got as u64;
             }
             // the daemon reads exactly the declared size, so bytes past it would be lost
@@ -727,6 +822,22 @@ async fn send(
             Ok(())
         }
     }
+}
+
+/// hands `bytes` to the connection as one frame, counted in `stages` while it waits there and in
+/// the bytes sent once it's taken.
+async fn frame(
+    writer: &mut Writer,
+    bytes: &[u8],
+    stages: &AddStages,
+) -> Result<(), TransportError> {
+    let writing = InStage::enter(&stages.writing);
+    let framed = writer.frame(bytes).await;
+    drop(writing);
+    stages
+        .bytes
+        .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    framed
 }
 
 fn short(left: u64, size: u64) -> io::Error {
@@ -983,6 +1094,108 @@ mod tests {
                 .await
                 .expect("the second source opens while the first waits on it")
                 .unwrap();
+            assert!(daemon.await.unwrap() > 0);
+        });
+    }
+
+    // an add moves through its stages as its awaits pass, and the store's view of it says which
+    // one it's at: a second add waits for the one operations slot while the first's source won't
+    // open, the first then sends and waits for a reply the daemon holds back, and once the daemon
+    // answers both finish and count nowhere.
+    #[test]
+    fn the_store_says_which_await_each_add_is_at() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let listener = UnixListener::bind(&socket).unwrap();
+            let answer = Arc::new(tokio::sync::Notify::new());
+            let answering = answer.clone();
+            let daemon = tokio::spawn(async move {
+                let (mut stream, op, _others) = first_operation(&listener).await;
+                assert_eq!(op, op::ADD_MULTIPLE_TO_STORE);
+                answering.notified().await;
+                let first = take_add(&mut stream).await;
+                // the second add takes the connection the first gave back to the pool.
+                assert_eq!(read_op(&mut stream).await, op::ADD_MULTIPLE_TO_STORE);
+                first + take_add(&mut stream).await
+            });
+            let store = WorkerStore::connect(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::MIN,
+            )
+            .await
+            .unwrap();
+            let watching = store.watching();
+            let open = Arc::new(tokio::sync::Notify::new());
+            let opening = open.clone();
+            // more than a socket buffer holds, so the stream waits on the daemon to read it.
+            let big = vec![7u8; 4 << 20];
+            let bytes = NarNode::regular(false, big.clone()).to_nar().unwrap().bytes;
+            let sent = bytes.len() as u64;
+            let first = vec![source(
+                "first",
+                &big,
+                Box::pin(async move {
+                    opening.notified().await;
+                    Ok(Box::new(io::Cursor::new(bytes)) as NarReader)
+                }),
+            )];
+            let second_bytes = NarNode::regular(false, b"second".to_vec())
+                .to_nar()
+                .unwrap()
+                .bytes;
+            let second = vec![source(
+                "second",
+                b"second",
+                Box::pin(async move { Ok(Box::new(io::Cursor::new(second_bytes)) as NarReader) }),
+            )];
+            let adds = async {
+                let (a, b) = tokio::join!(store.add_sources(first), async {
+                    tokio::task::yield_now().await;
+                    store.add_sources(second).await
+                });
+                a.and(b)
+            };
+            let watched = async {
+                let until = |want: fn(&AddsNow) -> bool| {
+                    let watching = watching.clone();
+                    async move {
+                        while !want(&watching.now()) {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                };
+                until(|now| {
+                    now.acquiring == 1 && now.sending == 1 && now.source == 1 && now.free_slots == 0
+                })
+                .await;
+                open.notify_one();
+                until(|now| now.source == 0 && now.writing == 1).await;
+                answer.notify_one();
+            };
+            let (added, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(adds, watched)
+            })
+            .await
+            .expect("an add's stages never showed as its awaits passed");
+            added.unwrap();
+            let now = watching.now();
+            assert_eq!(
+                (
+                    now.acquiring,
+                    now.sending,
+                    now.reading,
+                    now.source,
+                    now.writing
+                ),
+                (0, 0, 0, 0, 0),
+                "{now:?}"
+            );
+            assert!(
+                now.bytes >= sent,
+                "the stream's bytes weren't counted: {now:?}"
+            );
             assert!(daemon.await.unwrap() > 0);
         });
     }

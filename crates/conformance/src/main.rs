@@ -9,6 +9,7 @@
 
 mod cases;
 mod cutoff;
+mod dropped;
 mod engine;
 mod late;
 mod netzero;
@@ -404,6 +405,7 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             let engines = Arc::new(Watched::new(
                 WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?,
             ));
+            watch::watch_adds("engine", engines.inner().watching());
             watch::step("engine");
             engine::run(engines.clone(), &context, report).await?;
             if engines.local() {
@@ -415,6 +417,8 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             windows::run(engines.clone(), &context, report).await?;
             watch::step("late-refusal");
             late::refusal(engines.clone(), &context, report).await?;
+            watch::step("dropped-add");
+            dropped::run(engines.clone(), &context, report).await?;
             let local = engines.local();
             Arc::try_unwrap(engines)
                 .expect("the engine cases have dropped their engines")

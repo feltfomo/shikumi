@@ -440,6 +440,11 @@ impl Pool {
         self.limit
     }
 
+    /// how many operations slots no operation holds now.
+    pub(crate) fn free_slots(&self) -> usize {
+        self.slots.available_permits()
+    }
+
     /// how many connections are open and waiting for an operation now.
     pub(crate) fn idle(&self) -> usize {
         self.idle

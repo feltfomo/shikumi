@@ -1,12 +1,13 @@
 //! NAR readers: of a valid path's NAR, shared by both transports, one that opens its source on the
 //! first read and one that holds the source to the size and hash the daemon recorded; and, for a
 //! NAR serialized as it's sent, one that reads what a producer writes on the blocking pool, which
-//! starts on the first read, with no more producers running at once than the process has cores
+//! starts on the first read, with no more producers producing at once than the process has cores
 //! for its CPU-bound work.
 
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 
@@ -267,17 +268,53 @@ const CHUNK: usize = 64 << 10;
 type Produce = Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + Send>;
 
 /// the producers that may run at once, across the process: as many as its data-parallel pool
-/// has threads, since each one reads files and serializes, which is work for a core.
+/// has threads, since each one reads files and serializes, which is work for a core. a producer
+/// holds its place only while it produces: one waiting for its reader to take a chunk gives its
+/// place back, or a reader read next could wait for ever behind producers nobody reads, as an
+/// add's sources primed ahead of the one it sends are.
 fn producers() -> &'static Arc<Semaphore> {
     static PRODUCERS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     PRODUCERS.get_or_init(|| Arc::new(Semaphore::new(shikumi_parallel::threads())))
+}
+
+/// readers of [`produced`] NARs read for the first time and waiting for a producer to be free.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+/// producers waiting for their readers to take a chunk, each channel full.
+static BLOCKED: AtomicUsize = AtomicUsize::new(0);
+
+/// how the process's [`produced`] NARs stand, for a report of a stream that stopped: whether a
+/// reader waits for a producer while every producer waits for a reader nobody reads. it reports
+/// and decides nothing; a reader pays a relaxed atomic add and subtract when it waits for a
+/// producer, and a producer the same only when its channel is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProducersNow {
+    /// how many producers may run at once.
+    pub bound: usize,
+    /// how many more could start now.
+    pub free: usize,
+    /// readers waiting for one to be free.
+    pub waiting: usize,
+    /// producers whose channel is full, waiting for their readers.
+    pub blocked: usize,
+}
+
+/// the process's [`produced`] NARs as they stand.
+pub fn producers_now() -> ProducersNow {
+    ProducersNow {
+        bound: shikumi_parallel::threads(),
+        free: producers().available_permits(),
+        waiting: WAITING.load(Ordering::Relaxed),
+        blocked: BLOCKED.load(Ordering::Relaxed),
+    }
 }
 
 /// a NAR read as `produce` writes it, on Tokio's blocking pool, so a NAR serialized from disk
 /// streams to the daemon without ever being whole in memory: at most a few chunks wait between
 /// the two. nothing starts until the first read, as for every NAR reader, and then only once one
 /// of the process's [`producers`] is free, so a batch of thousands holds no file open and no
-/// thread until its turn, in whatever order its readers are read. an error `produce` returns
+/// thread until its turn, in whatever order its readers are read. the bound counts producers
+/// producing: one waiting for its reader to take a chunk holds its thread but not its place, and
+/// takes a place again before it produces more. an error `produce` returns
 /// reaches the reader in the NAR's place. once the reader is dropped, the producer's next write
 /// fails and it ends there, so it never outlives its reader by more than one chunk's work.
 pub fn produced(
@@ -287,6 +324,7 @@ pub fn produced(
         state: Producing::Waiting {
             produce: Some(Box::new(produce)),
             permit: Box::pin(producers().clone().acquire_owned()),
+            counted: false,
         },
         current: Vec::new(),
         at: 0,
@@ -297,17 +335,43 @@ pub fn produced(
 struct Chunks {
     sender: tokio::sync::mpsc::Sender<io::Result<Vec<u8>>>,
     chunk: Vec<u8>,
+    /// the producer's place among [`producers`], while it produces.
+    place: Option<OwnedSemaphorePermit>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl Chunks {
-    fn send(&mut self) -> io::Result<()> {
+    /// sends the chunk gathered so far; with `more`, the producer goes on producing after it.
+    fn send(&mut self, more: bool) -> io::Result<()> {
         if self.chunk.is_empty() {
             return Ok(());
         }
         let chunk = std::mem::replace(&mut self.chunk, Vec::with_capacity(CHUNK));
-        self.sender
-            .blocking_send(Ok(chunk))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the NAR's reader is gone"))
+        let gone = || io::Error::new(io::ErrorKind::BrokenPipe, "the NAR's reader is gone");
+        match self.sender.try_send(Ok(chunk)) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(gone()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(chunk)) => {
+                // waiting for the reader isn't producing, so the place goes back meanwhile: every
+                // place is then held by a producer that's producing, which needs no reader to
+                // finish its chunk, so a reader waiting for a place always gets one.
+                drop(self.place.take());
+                BLOCKED.fetch_add(1, Ordering::Relaxed);
+                let sent = self.sender.blocking_send(chunk);
+                BLOCKED.fetch_sub(1, Ordering::Relaxed);
+                sent.map_err(|_| gone())?;
+                if more {
+                    // a producer runs only on the blocking pool, never on one of the runtime's
+                    // workers, so it may block on the runtime's handle as it blocks on its channel.
+                    let place = self
+                        .runtime
+                        .block_on(producers().clone().acquire_owned())
+                        .expect("the producers' semaphore is never closed");
+                    self.place = Some(place);
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -316,7 +380,7 @@ impl io::Write for Chunks {
         let taken = bytes.len().min(CHUNK - self.chunk.len());
         self.chunk.extend_from_slice(&bytes[..taken]);
         if self.chunk.len() == CHUNK {
-            self.send()?;
+            self.send(true)?;
         }
         Ok(taken)
     }
@@ -341,28 +405,41 @@ enum Producing {
     Waiting {
         produce: Option<Produce>,
         permit: Permit,
+        /// whether the reader counts among [`WAITING`].
+        counted: bool,
     },
     Reading(tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>),
 }
 
 impl Producing {
-    /// the producer, started on the blocking pool with the permit it holds until it ends.
-    fn start(produce: Produce, permit: OwnedSemaphorePermit) -> Self {
+    /// the producer, started on the blocking pool with the place it holds while it produces.
+    fn start(produce: Produce, place: OwnedSemaphorePermit) -> Self {
         let (sender, chunks) = tokio::sync::mpsc::channel(CHUNKS);
+        let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let mut writer = Chunks {
                 sender,
                 chunk: Vec::with_capacity(CHUNK),
+                place: Some(place),
+                runtime,
             };
-            let ended = produce(&mut writer).and_then(|()| writer.send());
+            let ended = produce(&mut writer).and_then(|()| writer.send(false));
             if let Err(error) = ended {
+                // telling the reader isn't producing either.
+                drop(writer.place.take());
                 // a reader that's gone has nothing left to tell.
                 let _ = writer.sender.blocking_send(Err(error));
             }
-            drop(writer);
-            drop(permit);
         });
         Self::Reading(chunks)
+    }
+}
+
+impl Drop for Produced {
+    fn drop(&mut self) {
+        if let Producing::Waiting { counted: true, .. } = self.state {
+            WAITING.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -373,9 +450,21 @@ impl AsyncRead for Produced {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Producing::Waiting { produce, permit } = &mut this.state {
-            let permit =
-                ready!(permit.as_mut().poll(cx)).expect("the producers' semaphore is never closed");
+        if let Producing::Waiting {
+            produce,
+            permit,
+            counted,
+        } = &mut this.state
+        {
+            let polled = permit.as_mut().poll(cx);
+            if polled.is_pending() && !*counted {
+                *counted = true;
+                WAITING.fetch_add(1, Ordering::Relaxed);
+            }
+            let permit = ready!(polled).expect("the producers' semaphore is never closed");
+            if std::mem::take(counted) {
+                WAITING.fetch_sub(1, Ordering::Relaxed);
+            }
             let produce = produce
                 .take()
                 .expect("a waiting reader starts its producer once");
@@ -624,9 +713,10 @@ mod tests {
     }
 
     // a batch of produced NARs far larger than the process's producers runs no producer before
-    // it's read, and never more at once than the bound, however its readers are read: here all
-    // of them side by side, each producer writing more than its channel holds, so a producer runs
-    // until its reader has taken nearly all of it.
+    // it's read, and never has more producing at once than the bound, however its readers are
+    // read: here all of them side by side, each producer writing more than its channel holds, so
+    // a producer waits for its reader part way. what each makes before a write is its producing;
+    // a write that waits for the reader isn't.
     #[test]
     fn producers_start_when_read_and_no_more_than_the_bound_run_at_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -642,11 +732,23 @@ mod tests {
                     let (running, most, started) = (running.clone(), most.clone(), started.clone());
                     produced(move |out| {
                         started.fetch_add(1, Ordering::SeqCst);
-                        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
-                        most.fetch_max(now, Ordering::SeqCst);
-                        let wrote = (0..4 * CHUNKS).try_for_each(|_| out.write_all(&[1; CHUNK]));
-                        running.fetch_sub(1, Ordering::SeqCst);
-                        wrote
+                        (0..4 * CHUNKS).try_for_each(|at| {
+                            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                            most.fetch_max(now, Ordering::SeqCst);
+                            // a producer's first section lingers, a little, for one more producer
+                            // than the bound to join it, which only a broken bound lets happen.
+                            let lingering = std::time::Instant::now();
+                            while at == 0
+                                && running.load(Ordering::SeqCst) <= bound
+                                && lingering.elapsed() < std::time::Duration::from_millis(20)
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                                most.fetch_max(running.load(Ordering::SeqCst), Ordering::SeqCst);
+                            }
+                            let chunk = std::hint::black_box([1; CHUNK]);
+                            running.fetch_sub(1, Ordering::SeqCst);
+                            out.write_all(&chunk)
+                        })
                     })
                 })
                 .collect();
@@ -674,8 +776,119 @@ mod tests {
         let most = most.load(Ordering::SeqCst);
         assert!(
             (1..=bound).contains(&most),
-            "{most} producers ran at once, beyond the bound of {bound}"
+            "{most} producers produced at once, beyond the bound of {bound}"
         );
+    }
+
+    /// waits, a few seconds at most, for `holds` of the producers as they stand.
+    fn until(holds: impl Fn(ProducersNow) -> bool) -> ProducersNow {
+        for _ in 0..1000 {
+            let now = producers_now();
+            if holds(now) {
+                return now;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        producers_now()
+    }
+
+    // the counts say what a stream that stopped would need said: a reader read while every place
+    // is held by a producer still producing waits, and is counted until it gets one or goes; a
+    // producer whose reader takes nothing is counted blocked, its place given back.
+    #[test]
+    fn producers_and_readers_are_counted_where_they_wait() {
+        let bound = shikumi_parallel::threads();
+        let before = producers_now();
+        assert_eq!((before.waiting, before.blocked, before.free), (0, 0, bound));
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        runtime().block_on(async {
+            // producers that hold their places until they're let go, writing nothing meanwhile.
+            let (go, gate) = std::sync::mpsc::channel::<()>();
+            let gate = Arc::new(std::sync::Mutex::new(gate));
+            let mut producing: Vec<NarReader> = (0..bound)
+                .map(|_| {
+                    let gate = gate.clone();
+                    produced(move |out| {
+                        let _ = gate.lock().unwrap().recv();
+                        out.write_all(&[1])
+                    })
+                })
+                .collect();
+            for reader in &mut producing {
+                let mut byte = [0; 1];
+                let polled = std::pin::pin!(reader.read(&mut byte)).poll(&mut context);
+                assert!(polled.is_pending(), "a held producer wrote");
+            }
+            let held = until(|now| now.free == 0);
+            assert_eq!(held.free, 0, "{held:?}");
+            let mut next = produced(|out| out.write_all(&[1]));
+            let mut byte = [0; 1];
+            let polled = std::pin::pin!(next.read(&mut byte)).poll(&mut context);
+            assert!(
+                polled.is_pending(),
+                "a reader read past every producer's bound"
+            );
+            assert_eq!(producers_now().waiting, 1);
+            drop(next);
+            assert_eq!(
+                producers_now().waiting,
+                0,
+                "a dropped reader still counts as waiting"
+            );
+            for _ in 0..bound {
+                go.send(()).unwrap();
+            }
+            drop(producing);
+            until(|now| now.free == bound);
+            // producers whose readers take nothing past their first byte fill their channels.
+            let big =
+                || produced(|out| (0..4 * CHUNKS).try_for_each(|_| out.write_all(&[1; CHUNK])));
+            let mut opened: Vec<NarReader> = (0..bound).map(|_| big()).collect();
+            for reader in &mut opened {
+                let mut first = [0; 1];
+                reader.read_exact(&mut first).await.unwrap();
+            }
+            let stuck = until(|now| now.blocked == bound && now.free == bound);
+            assert_eq!((stuck.blocked, stuck.free), (bound, bound), "{stuck:?}");
+            drop(opened);
+        });
+        let after = until(|now| now.free == bound && now.blocked == 0);
+        assert_eq!(
+            (after.waiting, after.blocked, after.free),
+            (0, 0, bound),
+            "{after:?}"
+        );
+    }
+
+    // a producer waiting for its reader to take a chunk holds no producer's place, so a reader read
+    // while producers nobody reads have filled every place still gets its whole NAR. a one-core
+    // machine has one place, and a source primed ahead in an add's stream took it there, so the
+    // source being sent waited for ever.
+    #[test]
+    fn a_reader_reads_to_its_end_while_producers_nobody_reads_wait() {
+        let bound = shikumi_parallel::threads();
+        let big = || produced(|out| (0..4 * CHUNKS).try_for_each(|_| out.write_all(&[1; CHUNK])));
+        let (done, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            runtime().block_on(async move {
+                let mut opened: Vec<NarReader> = (0..bound).map(|_| big()).collect();
+                for reader in &mut opened {
+                    let mut first = [0; 1];
+                    reader.read_exact(&mut first).await.unwrap();
+                }
+                until(|now| now.blocked == bound);
+                let mut next = big();
+                let mut read = Vec::new();
+                next.read_to_end(&mut read).await.unwrap();
+                let _ = done.send(read.len());
+                drop(opened);
+            });
+        });
+        let read = told
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a reader never ended while producers nobody reads waited for theirs");
+        assert_eq!(read, 4 * CHUNKS * CHUNK);
     }
 
     // a reader that's dropped part way leaves the producer to fail its next write and end, rather

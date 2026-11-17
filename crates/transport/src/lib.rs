@@ -39,10 +39,10 @@ pub use links::{is_temporary, make_links};
 pub use local::LocalRoots;
 #[cfg(feature = "memory")]
 pub use memory::{MemoryHold, MemoryStore, Operation, Pause, Unheard};
-pub use nar::produced;
+pub use nar::{ProducersNow, produced, producers_now};
 pub use options::{ClientOptions, Told};
 pub use shikumi_contract::Trust;
-pub use worker::{Endpoint, LOCAL_SOCKET, WorkerHold, WorkerStore};
+pub use worker::{AddsNow, Endpoint, LOCAL_SOCKET, Watching, WorkerHold, WorkerStore};
 
 /// some outputs of a derivation already in the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
