@@ -1049,6 +1049,37 @@ pub struct Executable<'a> {
     pub file: &'a str,
 }
 
+/// the builder's [`shikumi_rust_builder::TOOL_RAN`] line as the engine's tool run, each of the
+/// builder's steps as the trace part it is.
+fn tool_run(line: &str) -> Option<shikumi_engine::ToolRun> {
+    use shikumi_rust_builder::BuilderStep;
+    use shikumi_trace::SetupPart;
+    let read = shikumi_rust_builder::tool_ran(line)?;
+    let part = |step: BuilderStep| match step {
+        BuilderStep::Start => SetupPart::ProgramStart,
+        BuilderStep::WorkDirs => SetupPart::WorkDirs,
+        BuilderStep::SourceLink => SetupPart::SourceLink,
+        BuilderStep::Reach => SetupPart::Reach,
+        BuilderStep::LibraryLinks => SetupPart::LibraryLinks,
+        BuilderStep::Command => SetupPart::Command,
+        BuilderStep::Token => SetupPart::Token,
+        BuilderStep::MoveOutputs => SetupPart::MoveOutputs,
+        BuilderStep::Reads => SetupPart::Reads,
+        BuilderStep::WorkRemoval => SetupPart::WorkRemoval,
+        BuilderStep::EnvReads => SetupPart::EnvReads,
+        BuilderStep::NamedLink => SetupPart::NamedLink,
+    };
+    Some(shikumi_engine::ToolRun {
+        start_ns: read.start_ns,
+        end_ns: read.end_ns,
+        steps: read
+            .steps
+            .into_iter()
+            .map(|(step, at)| (part(step), at))
+            .collect(),
+    })
+}
+
 impl Plan for RustPlan {
     fn units(&self) -> &[Unit] {
         &self.units
@@ -1106,8 +1137,12 @@ impl Plan for RustPlan {
         })
     }
 
-    fn tool_ran(&self, line: &str) -> Option<(u64, u64)> {
-        shikumi_rust_builder::tool_ran(line)
+    fn tool_ran(&self, line: &str) -> Option<shikumi_engine::ToolRun> {
+        tool_run(line)
+    }
+
+    fn takes_tokens(&self) -> bool {
+        true
     }
 
     // a session's reads name the source's store path when the crate read CARGO_MANIFEST_DIR, and
@@ -1871,6 +1906,27 @@ fn reach_node(
 
 #[cfg(test)]
 mod tests {
+    // every step the builder names on its line comes back as a part of its own, so no step of the
+    // builder's is missing from a trace or folded into another's.
+    #[test]
+    fn every_builder_step_is_a_part_of_its_own() {
+        use shikumi_rust_builder::{BuilderStep, TOOL_RAN};
+        let steps: String = BuilderStep::ALL
+            .iter()
+            .enumerate()
+            .map(|(at, step)| format!(" {}={}", step.name(), at + 10))
+            .collect();
+        let run = super::tool_run(&format!("{TOOL_RAN} 1 2{steps}")).expect("the line reads back");
+        let parts: std::collections::BTreeSet<_> =
+            run.steps.iter().map(|(part, _)| *part).collect();
+        assert_eq!(run.steps.len(), BuilderStep::ALL.len());
+        assert_eq!(
+            parts.len(),
+            BuilderStep::ALL.len(),
+            "two steps share a part"
+        );
+    }
+
     use super::*;
 
     /// a store of its own, in `root`, holding the real toolchain's builder and a stand-in tar

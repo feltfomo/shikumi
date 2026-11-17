@@ -18,6 +18,9 @@
 //!   the directives it printed.
 //! - `wait` runs a program that isn't Shikumi's, such as GNU tar unpacking a registry crate, and
 //!   exits as it did; [`shikumi_rust_builder::Command::Wait`] says why.
+//!
+//! under the owned sandbox each of those programs runs on a token the builder takes from the
+//! engine's jobserver just before it starts and gives back once it exits ([`token`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
@@ -30,10 +33,10 @@ use std::process::{Command, ExitCode, Stdio};
 use shikumi_rust_builder::Command as Builder;
 
 use shikumi_rust_builder::{
-    AS_RUSTC, Compile, DIRECTIVES, Directive, Kind, LinkTarget, Node, OUT_DIR, OUT_TOKEN, RELEASED,
-    RunBuildScript, SEPARATOR, SOURCE, SOURCE_READS, Stage, TOOL_RAN, canonicalize_file,
-    compile_env, envify, last_string, monotonic_ns, parse, place_output, record_env_reads,
-    recorded, relative_within, render, session_dir, source_reads,
+    AS_RUSTC, BuilderStep, Compile, DIRECTIVES, Directive, Kind, LinkTarget, Node, OUT_DIR,
+    OUT_TOKEN, RELEASED, RunBuildScript, SEPARATOR, SOURCE, SOURCE_READS, Stage, TOOL_RAN,
+    canonicalize_file, compile_env, envify, last_string, monotonic_ns, parse, place_output,
+    record_env_reads, recorded, relative_within, render, session_dir, source_reads,
 };
 
 /// where rustc writes, named the same for every build of a unit: rustc 1.99.0 hashes its
@@ -101,10 +104,12 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
 /// runs `program` with the builder's own streams and gives its exit code, or a failure naming
 /// the signal that killed it.
 fn wait(program: &Path, args: &[OsString]) -> Result<ExitCode, String> {
+    let token = token(std::env::var_os("CARGO_MAKEFLAGS"))?;
     let status = Command::new(program)
         .args(args)
         .status()
         .map_err(|e| format!("running {}: {e}", program.display()))?;
+    drop(token);
     match (status.code(), status.signal()) {
         (Some(code), _) => Ok(ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX))),
         (None, Some(signal)) => Err(format!(
@@ -132,6 +137,36 @@ fn applies(compile: &Compile, target: &LinkTarget) -> bool {
     }
 }
 
+/// rustc's run and the builder's own steps around it, each by when it ended, told on one
+/// [`TOOL_RAN`] line as `compile` returns, however it returns. only a compile that started rustc
+/// tells one.
+#[derive(Debug, Default)]
+struct Steps {
+    ran: Option<(u64, u64)>,
+    ends: Vec<(BuilderStep, u64)>,
+}
+
+impl Steps {
+    fn end(&mut self, step: BuilderStep) {
+        self.ends.push((step, monotonic_ns()));
+    }
+}
+
+impl Drop for Steps {
+    fn drop(&mut self) {
+        let Some((started, ended)) = self.ran else {
+            return;
+        };
+        let mut line = format!("{TOOL_RAN} {started} {ended}");
+        for (step, at) in &self.ends {
+            line.push_str(&format!(" {}={at}", step.name()));
+        }
+        line.push('\n');
+        // one write, so nothing else the builder prints lands inside the line.
+        let _ = io::stderr().write_all(line.as_bytes());
+    }
+}
+
 /// compiles into the output `out`, from the run's working directory `cwd`.
 fn compile(
     compile: &Compile,
@@ -140,15 +175,20 @@ fn compile(
     program: &Path,
     args: &[OsString],
 ) -> Result<ExitCode, String> {
+    let mut steps = Steps::default();
+    steps.end(BuilderStep::Start);
     let incremental = session_dir(out, compile.incremental.as_deref());
     let incremental = incremental.as_deref();
     let (named, work) = work_dirs(out, cwd, compile.stage, incremental)?;
+    steps.end(BuilderStep::WorkDirs);
     if let Some(source) = &compile.source {
         let link = cwd.join(SOURCE);
         std::os::unix::fs::symlink(source, &link)
             .map_err(|e| format!("linking {}: {e}", link.display()))?;
     }
+    steps.end(BuilderStep::SourceLink);
     let reached = reach(compile)?;
+    steps.end(BuilderStep::Reach);
     // a daemon's builder gets each library only at its store path, in a store directory of its
     // own build that its group may write, so the builder links each where rustc reads it; the
     // owned sandbox has bound it there already, and rustc hashes nothing of where it read one
@@ -163,6 +203,7 @@ fn compile(
             Err(error) => return Err(format!("{path}: {error}")),
         }
     }
+    steps.end(BuilderStep::LibraryLinks);
     let mut command = Command::new(program);
     command.args(args);
     // by the path each is named at, which is its unit's name, so an edit leaves the order rustc
@@ -225,6 +266,9 @@ fn compile(
         .stdin(Stdio::null())
         .stderr(Stdio::piped());
     jobserver(&mut command)?;
+    steps.end(BuilderStep::Command);
+    let token = token(std::env::var_os("CARGO_MAKEFLAGS"))?;
+    steps.end(BuilderStep::Token);
     let started = monotonic_ns();
     let mut child = command
         .spawn()
@@ -273,8 +317,9 @@ fn compile(
     let status = child
         .wait()
         .map_err(|e| format!("waiting for rustc: {e}"))?;
-    // one write, so nothing else the builder prints lands inside the line.
-    let _ = io::stderr().write_all(format!("{TOOL_RAN} {started} {}\n", monotonic_ns()).as_bytes());
+    let ended = monotonic_ns();
+    drop(token);
+    steps.ran = Some((started, ended));
     if compile.stage == Stage::Metadata {
         fs::remove_file(&named).map_err(|e| format!("removing {}: {e}", named.display()))?;
         return if released {
@@ -288,6 +333,7 @@ fn compile(
         return Ok(exit_code(status));
     }
     move_outputs(&work, out, released)?;
+    steps.end(BuilderStep::MoveOutputs);
     if !released {
         write_reads(compile, cwd, &work, out)?;
     }
@@ -296,12 +342,16 @@ fn compile(
         Some(_) => Some(dep_info(&work)?),
         None => None,
     };
+    steps.end(BuilderStep::Reads);
     remove_work(&work)?;
+    steps.end(BuilderStep::WorkRemoval);
     if let (Some(dir), Some(read)) = (incremental, &read) {
         record_env_reads(Path::new(dir), read)
             .map_err(|e| format!("recording what the session read in {dir}: {e}"))?;
     }
+    steps.end(BuilderStep::EnvReads);
     fs::remove_file(&named).map_err(|e| format!("removing {}: {e}", named.display()))?;
+    steps.end(BuilderStep::NamedLink);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -507,9 +557,11 @@ fn run_build_script(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     jobserver(&mut command)?;
+    let token = token(std::env::var_os("CARGO_MAKEFLAGS"))?;
     let output = command
         .output()
         .map_err(|e| format!("running {}: {e}", program.display()))?;
+    drop(token);
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         eprintln!("the build script failed; it printed:\n{stdout}");
@@ -544,6 +596,58 @@ fn run_build_script(
     let recorded = render(&directives).replace(path, OUT_TOKEN);
     fs::write(out.join(DIRECTIVES), recorded).map_err(|e| e.to_string())?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// a token from the jobserver the owned sandbox names in `CARGO_MAKEFLAGS`, held while the tool
+/// it was taken for runs and written back when it's dropped, as a make job takes one for each
+/// child it starts. the engine starts the builder without one, so the slot's setup and the
+/// builder's own work before and after the tool hold no core. under a daemon there's no such pool,
+/// and the builder runs on the core its build was given, as [`jobserver`] says.
+#[derive(Debug)]
+struct Token {
+    pool: fs::File,
+    byte: u8,
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        // the pool has room for every token it handed out, so this doesn't wait; a write that
+        // fails anyway costs the engine a core until the pool goes, as a killed builder's does.
+        let _ = self.pool.write_all(&[self.byte]);
+    }
+}
+
+/// waits for a token from the pool `flags`, the value of `CARGO_MAKEFLAGS`, names in GNU make's
+/// `fifo:` form, the one the owned sandbox gives (`Jobserver::makeflags` in shikumi-engine), or
+/// takes none where it names no such pool.
+fn token(flags: Option<OsString>) -> Result<Option<Token>, String> {
+    let Some(flags) = flags else {
+        return Ok(None);
+    };
+    let Some(path) = flags
+        .to_str()
+        .and_then(|flags| {
+            flags
+                .split_ascii_whitespace()
+                .find_map(|flag| flag.strip_prefix("--jobserver-auth=fifo:"))
+        })
+        .map(PathBuf::from)
+    else {
+        return Ok(None);
+    };
+    // read and write both, so opening never waits for the other end, which the engine holds.
+    let mut pool = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("opening the jobserver {}: {e}", path.display()))?;
+    let mut byte = [0u8; 1];
+    io::Read::read_exact(&mut pool, &mut byte)
+        .map_err(|e| format!("taking a token from {}: {e}", path.display()))?;
+    Ok(Some(Token {
+        pool,
+        byte: byte[0],
+    }))
 }
 
 /// gives `command` a jobserver of its own unless it inherits one: a pipe holding a token for each
@@ -953,5 +1057,49 @@ while :; do :; done
         let missing = directory.path().join("gone-node");
         let refused = reach(&reading(&[], &[&missing], &[])).expect_err("read a missing node");
         assert!(refused.contains("gone-node"), "{refused}");
+    }
+
+    // under the owned sandbox's pool the builder waits for a token while every one is out, takes
+    // one once it's back, and writes it back when it's done with it; any other jobserver, or none,
+    // costs it no token.
+    #[test]
+    fn a_tool_s_token_comes_from_the_pool_and_goes_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("jobs");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo reads the null-terminated path, which lives for the call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        // the engine's end: holding the pool open both ways, as the engine does.
+        let mut engine = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let flags = OsString::from(format!("-j --jobserver-auth=fifo:{}", path.display()));
+        let (took, taken) = std::sync::mpsc::channel();
+        let taker = std::thread::spawn(move || {
+            let token = token(Some(flags))
+                .unwrap()
+                .expect("the pool's flags give a token");
+            took.send(()).unwrap();
+            drop(token);
+        });
+        assert!(
+            taken
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "a token came out of an empty pool"
+        );
+        engine.write_all(b"+").unwrap();
+        taken
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the token put in the pool never came out");
+        taker.join().unwrap();
+        let mut back = [0u8; 1];
+        io::Read::read_exact(&mut engine, &mut back).unwrap();
+        assert_eq!(&back, b"+", "the token wasn't given back as it was taken");
+        assert!(token(None).unwrap().is_none());
+        let fds = OsString::from("-j --jobserver-fds=3,4 --jobserver-auth=3,4");
+        assert!(token(Some(fds)).unwrap().is_none());
     }
 }

@@ -931,6 +931,7 @@ fn plan(
         })
         .collect::<Result<_, _>>()?;
     let run = Run {
+        stamps: Default::default(),
         mode,
         unmounts,
         stale_files,
@@ -1350,6 +1351,7 @@ impl Slot {
     ) -> Result<Ran, SandboxError> {
         let prepare_ns = now_ns();
         let mut live = self.live(spec.uid, spec.gid).await?;
+        let live_ns = now_ns();
         let asked = Asked {
             root: self.root.clone(),
             view: Target::new(self.view.target.clone())?,
@@ -1358,6 +1360,7 @@ impl Slot {
             mode,
             watch,
             prepare_ns,
+            live_ns,
         };
         let Done { ran, next } = live.run(asked).await?;
         match next {
@@ -1382,6 +1385,7 @@ struct Asked {
     mode: Mode,
     watch: Option<Watch>,
     prepare_ns: u64,
+    live_ns: u64,
 }
 
 /// a run that reached its end: how it went, and what the slot is after it.
@@ -1411,6 +1415,7 @@ impl Live {
             mode,
             watch,
             prepare_ns,
+            live_ns,
         } = asked;
         let joined = |e: tokio::task::JoinError| SandboxError::Run(io::Error::other(e));
         // what the previous run left goes before this one is worked out, on the blocking pool.
@@ -1450,6 +1455,7 @@ impl Live {
             lasting,
             written,
         } = planned?;
+        let planned_ns = now_ns();
         let (log_read, log_write) = pipe().map_err(SandboxError::Run)?;
         let run = Arc::new(run);
         *self
@@ -1503,8 +1509,13 @@ impl Live {
                 exit,
                 times: Times {
                     prepare_ns,
+                    live_ns,
+                    planned_ns,
                     spawn_ns,
                     setup_start_ns,
+                    setup_steps: std::array::from_fn(|step| {
+                        run.stamps[step].load(std::sync::atomic::Ordering::Relaxed)
+                    }),
                     setup_end_ns,
                     exit_ns,
                 },

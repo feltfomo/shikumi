@@ -27,8 +27,8 @@ pub use step::Step;
 contract_version!(
     /// the trace contract's version.
     TraceVersion,
-    4,
-    3
+    5,
+    0
 );
 
 /// where the trace's schema is tracked, from the repository's root.
@@ -278,6 +278,62 @@ pub struct UnitLine {
     /// additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<Interval>,
+    /// the parts of the unit's setup and of its program's own work around its tool, each where its
+    /// executor or its program timed it, in the order they were recorded. a part sits inside one of
+    /// the unit's sandbox-setup, process-start or compile spans, so no bucket counts it twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
+}
+
+/// one part of a unit's setup or of its program's work around its tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Part {
+    pub part: SetupPart,
+    pub start_ns: u64,
+    pub end_ns: u64,
+}
+
+shikumi_contract::closed_set! {
+    /// the parts a unit's setup and its program's work around its tool are timed in: the engine's
+    /// steps before the build slot, the sandbox's either side of the process's start, and the
+    /// Rust builder's before and after rustc.
+    SetupPart {
+        Closure = "closure": "walking the unit's input closure",
+        RunDirectory = "run-directory": "making the run's directory in the build's staging",
+        SlotChoice = "slot-choice": "choosing the free slot nearest the unit's closure",
+        OutputDirectory = "output-directory": "making the output's directory on disk",
+        SessionLend = "session-lend": "lending the unit's session into its output",
+        Entries = "entries": "working out the view's entries against the slot's last run",
+        SlotProcess = "slot-process": "the slot's process being there for the run, started if new",
+        Plan = "plan": "working out the run's binds against the last run's",
+        Send = "send": "sending the run to the slot's process",
+        ProcessStart = "process-start": "the slot's process taking the run",
+        Unmounts = "unmounts": "taking down what the last run had bound",
+        StaleFiles = "stale-files": "removing files the last run had and this one doesn't",
+        Files = "files": "writing the run's files",
+        Binds = "binds": "binding the run's entries",
+        Output = "output": "binding the output",
+        Scratch = "scratch": "mounting the run's scratch",
+        ViewCopy = "view-copy": "copying the view into the scratch",
+        ScratchBinds = "scratch-binds": "binding into the scratch",
+        Links = "links": "making the links that stand for inputs that are links",
+        Watch = "watch": "watching the binds a program could reach",
+        FirstProcess = "first-process": "starting the program's process in the run namespaces",
+        ProgramStart = "program-start": "the program's start, from its exec to its first own step",
+        WorkDirs = "work-dirs": "the builder making rustc's work directory and its name",
+        SourceLink = "source-link": "the builder linking the package's source",
+        Reach = "reach": "the builder reading the nodes the compile reaches",
+        LibraryLinks = "library-links": "the builder linking each library at its named path",
+        Command = "command": "the builder writing rustc's command line",
+        Token = "token": "the builder waiting for a jobserver token",
+        MoveOutputs = "move-outputs": "the builder moving rustc's outputs into place",
+        Reads = "reads": "the builder writing what rustc read",
+        WorkRemoval = "work-removal": "the builder removing rustc's work",
+        EnvReads = "env-reads": "the builder recording the environment the session read",
+        NamedLink = "named-link": "the builder removing the name rustc wrote at",
+        ProgramExit = "program-exit": "the program's exit after its last own step, as its executor saw it",
+    }
 }
 
 /// a stretch of a trace's time, in nanoseconds from the trace's start, as a span's are.
@@ -527,6 +583,8 @@ struct Recorded {
     units: Vec<(UnitName, Outcome)>,
     /// when each unit's tool ran, as its program said, its times already offsets.
     tools: Vec<(UnitName, Interval)>,
+    /// each unit's setup parts, its times already offsets.
+    parts: Vec<(UnitName, Part)>,
     build: Option<BuildLine>,
     failed: bool,
     added: std::collections::BTreeSet<String>,
@@ -742,6 +800,25 @@ impl Trace {
         self.recorded().tools.push((unit.clone(), interval));
     }
 
+    /// records a part of `unit`'s setup or its program's work around its tool, between two
+    /// monotonic-clock readings; one from before the trace's start is left out, as a tool's is.
+    pub fn part(&self, unit: &UnitName, part: SetupPart, start_ns: u64, end_ns: u64) {
+        let (Some(start), Some(end)) = (
+            start_ns.checked_sub(self.start_ns),
+            end_ns.max(start_ns).checked_sub(self.start_ns),
+        ) else {
+            return;
+        };
+        self.recorded().parts.push((
+            unit.clone(),
+            Part {
+                part,
+                start_ns: start,
+                end_ns: end,
+            },
+        ));
+    }
+
     /// records what happened to each of many units, taking the trace's lock once.
     pub fn units(&self, units: impl IntoIterator<Item = (UnitName, Outcome)>) {
         self.recorded().units.extend(units);
@@ -791,6 +868,11 @@ impl Trace {
             .into_iter()
             .map(|(unit, interval)| (text(unit), interval))
             .collect();
+        let mut parts: std::collections::HashMap<Text, Vec<Part>> =
+            std::collections::HashMap::new();
+        for (unit, part) in recorded.parts {
+            parts.entry(text(unit)).or_default().push(part);
+        }
         Ok(Finished {
             header: Header {
                 schema_version: TraceVersion,
@@ -804,6 +886,7 @@ impl Trace {
                     let unit = text(unit);
                     UnitLine {
                         tool: tools.remove(&unit),
+                        parts: parts.remove(&unit).unwrap_or_default(),
                         unit,
                         outcome,
                     }
@@ -939,6 +1022,11 @@ mod tests {
                     start_ns: 1,
                     end_ns: 2,
                 }),
+                parts: vec![Part {
+                    part: SetupPart::Binds,
+                    start_ns: 1,
+                    end_ns: 2,
+                }],
             }),
             Line::Build(BuildLine {
                 source_bytes_sent: 1,
@@ -1107,7 +1195,7 @@ mod tests {
     #[test]
     fn a_trace_that_breaks_a_rule_is_refused() {
         let header =
-            r#"{"kind":"header","schema_version":{"major":4,"minor":3},"started_at_unix_ms":1}"#;
+            r#"{"kind":"header","schema_version":{"major":5,"minor":0},"started_at_unix_ms":1}"#;
         let build = concat!(
             r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"#,
             r#""reused":null,"added":[]}"#
@@ -1248,7 +1336,7 @@ mod tests {
     #[test]
     fn a_part_way_release_has_to_fall_inside_its_units_step() {
         let header =
-            r#"{"kind":"header","schema_version":{"major":4,"minor":3},"started_at_unix_ms":1}"#;
+            r#"{"kind":"header","schema_version":{"major":5,"minor":0},"started_at_unix_ms":1}"#;
         let span = |step: &str, unit: &str, start: u64, end: u64, released: &str| {
             format!(
                 concat!(
@@ -1362,6 +1450,17 @@ mod tests {
                 trace(
                     4,
                     1,
+                    "compile",
+                    r#"{"executor":"owned-sandbox","fused":false,"seeded":true}"#,
+                ),
+            ),
+            // a 4.x unit says nothing of its setup's parts, so a 4.3 trace is refused rather than
+            // read as units whose setup had none.
+            (
+                "4.3",
+                trace(
+                    4,
+                    3,
                     "compile",
                     r#"{"executor":"owned-sandbox","fused":false,"seeded":true}"#,
                 ),

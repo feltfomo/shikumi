@@ -650,7 +650,8 @@ Two executors run the same actions, and a language backend never knows which one
   unit runs the two apart, and a trace says which units ran fused.
 - **Jobserver.** Every program the owned sandbox runs holds a token of one pool its command
   shares, a token per core, and rustc takes one more for each codegen thread beyond its own, so
-  programs side by side don't oversubscribe the machine. A derivation the local daemon builds is
+  programs side by side don't oversubscribe the machine. The Rust builder holds one only while
+  rustc or a build script runs, taking it just before that starts. A derivation the local daemon builds is
   told its share of the machine's cores, at least one, never through anything its hash covers, and
   one confirming an output beside the owned sandbox holds that many of the pool's tokens. So
   whatever one command runs side by side stays within the machine's cores, even on a daemon whose

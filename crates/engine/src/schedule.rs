@@ -827,10 +827,7 @@ where
         warm_left: Mutex::new(Vec::new()),
         warming: Mutex::new(JoinSet::new()),
         warnings: Mutex::new(settled),
-        leftovers: match &core.owned {
-            Some(owned) => crate::warm::Leftovers::new(&owned.warm),
-            None => crate::warm::Leftovers::none(),
-        },
+        leftovers: crate::warm::Leftovers::new(),
         counts: crate::warm::Counts::default(),
         plan,
         names,
@@ -2591,6 +2588,8 @@ where
                         running.env.clone(),
                     );
                     crate::blocking(move || {
+                        // a program that reads its nodes from one file links what they name itself,
+                        // so nothing is bound at a named path.
                         let named = reached(action.named_inputs(), &direct);
                         let wanted =
                             plan.warm(unit, &inputs, &action, &env, &|path| on_disk.of(path));

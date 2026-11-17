@@ -172,9 +172,13 @@ impl Plan for Shells {
         &self.units
     }
 
-    fn tool_ran(&self, line: &str) -> Option<(u64, u64)> {
+    fn tool_ran(&self, line: &str) -> Option<shikumi_engine::ToolRun> {
         let now = shikumi_trace::monotonic_ns();
-        (line == TOOL_RAN).then(|| (now - 1_000_000, now))
+        (line == TOOL_RAN).then(|| shikumi_engine::ToolRun {
+            start_ns: now - 1_000_000,
+            end_ns: now,
+            steps: Vec::new(),
+        })
     }
 
     fn pairs(&self) -> &[Pair] {
@@ -402,6 +406,108 @@ fn a_program_s_tool_line_goes_to_the_trace_not_to_what_it_printed() {
             .expect("the unit has its line");
         let tool = unit.tool.expect("the unit's line says when its tool ran");
         assert_eq!(tool.end_ns - tool.start_ns, 1_000_000);
+    });
+}
+
+/// a plan of shell units whose programs take their tools' tokens from the jobserver themselves.
+struct TakesTokens(Shells);
+
+impl Plan for TakesTokens {
+    fn units(&self) -> &[Unit] {
+        self.0.units()
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        self.0.action(unit, inputs)
+    }
+
+    fn takes_tokens(&self) -> bool {
+        true
+    }
+}
+
+// a program whose plan says it takes its tool's token itself starts holding none, so every token
+// of the engine's pool is in the pool while it runs; any other program starts on one the engine
+// took for it. the script drains the pool for a second, counts what it got and puts it back.
+#[test]
+fn a_program_that_takes_its_own_token_starts_without_one() {
+    let world = World::new();
+    let script = "{bb} timeout 1 {bb} cat /.shikumi-jobserver > tokens; \
+                  {bb} cat tokens > /.shikumi-jobserver; {bb} wc -c < tokens > $out";
+    let pool = std::thread::available_parallelism().unwrap().get();
+    let counted = |built: &shikumi_engine::Built<_>| -> usize {
+        std::fs::read_to_string(world.store.dir().display(&built.units[0].output) + "/out")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let taken_for_it = Arc::new(world.shells(&[("a", &[], script)]));
+        let built = engine
+            .build(taken_for_it, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert_eq!(counted(&built), pool - 1, "the engine took no token for a");
+        let its_own = Arc::new(TakesTokens(world.shells(&[("b", &[], script)])));
+        let built = engine
+            .build(its_own, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert_eq!(
+            counted(&built),
+            pool,
+            "b takes its own token, and the engine took one for it anyway"
+        );
+    });
+}
+
+// a unit run in the owned sandbox has every part of its setup the engine and the sandbox time on
+// its line in the trace, each a stretch that doesn't run backwards. the parts only a program's
+// tool line gives, the Rust builder's, aren't asked of a shell's.
+#[test]
+fn a_ran_unit_s_line_carries_every_part_of_its_setup() {
+    use shikumi_trace::SetupPart;
+    let world = World::new();
+    let plan = Arc::new(world.shells(&[("a", &[], "echo a > $out")]));
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let unit = lines(trace)
+            .into_iter()
+            .find_map(|line| match line {
+                Line::Unit(unit) if unit.unit.as_str() == "a" => Some(unit),
+                _ => None,
+            })
+            .expect("the unit has its line");
+        let program = [
+            SetupPart::ProgramStart,
+            SetupPart::WorkDirs,
+            SetupPart::SourceLink,
+            SetupPart::Reach,
+            SetupPart::LibraryLinks,
+            SetupPart::Command,
+            SetupPart::Token,
+            SetupPart::MoveOutputs,
+            SetupPart::Reads,
+            SetupPart::WorkRemoval,
+            SetupPart::EnvReads,
+            SetupPart::NamedLink,
+            SetupPart::ProgramExit,
+        ];
+        let had: BTreeSet<SetupPart> = unit.parts.iter().map(|part| part.part).collect();
+        for part in SetupPart::ALL.iter().filter(|part| !program.contains(part)) {
+            assert!(had.contains(part), "the unit's line has no {part} part");
+        }
+        for part in &unit.parts {
+            assert!(part.start_ns <= part.end_ns, "{part:?} runs backwards");
+        }
     });
 }
 

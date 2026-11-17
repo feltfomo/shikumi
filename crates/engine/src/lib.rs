@@ -47,7 +47,7 @@ pub use aside::{has_set_aside, remove_set_aside};
 pub use ingest::{
     Discard, Discarded, Ingested, LateAdds, Owner, Running, running, wait as wait_for_owner,
 };
-pub use plan::{Input, Node, Pair, Plan, Tree, Unit, Warm};
+pub use plan::{Input, Node, Pair, Plan, ToolRun, Tree, Unit, Warm};
 pub use shikumi_state::Confirmation;
 pub use workdir::layout;
 

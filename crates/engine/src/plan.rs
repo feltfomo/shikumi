@@ -181,6 +181,15 @@ impl fmt::Debug for Input {
     }
 }
 
+/// a unit's tool's run as its program said it: the tool's start and exit, and when each of the
+/// program's own steps around it ended, in the order it took them, on the same clock.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolRun {
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub steps: Vec<(shikumi_trace::SetupPart, u64)>,
+}
+
 /// a backend's units and their actions.
 pub trait Plan: Send + Sync + 'static {
     fn units(&self) -> &[Unit];
@@ -221,13 +230,21 @@ pub trait Plan: Send + Sync + 'static {
         None
     }
 
-    /// when the tool a unit's program runs, such as a compiler, started and exited, as two
-    /// monotonic-clock readings in nanoseconds, if `line`, one its program printed, is the line it
-    /// says that in. the engine keeps that line out of what the program printed for the user and
-    /// puts the run in the build's trace, where it splits the program's step into the tool's time
-    /// and the program's own.
-    fn tool_ran(&self, _line: &str) -> Option<(u64, u64)> {
+    /// when the tool a unit's program runs, such as a compiler, started and exited, and when each
+    /// of the program's own steps around it ended, as monotonic-clock readings in nanoseconds, if
+    /// `line`, one its program printed, is the line it says that in. the engine keeps that line
+    /// out of what the program printed for the user and puts the run in the build's trace, where
+    /// it splits the program's step into the tool's time and the program's own parts.
+    fn tool_ran(&self, _line: &str) -> Option<ToolRun> {
         None
+    }
+
+    /// whether every unit's program takes a token from the owned sandbox's jobserver itself for
+    /// each tool it runs, just before the tool starts, and gives it back once the tool exits, as
+    /// a make job does for each child. the engine then starts the program without one, so the
+    /// slot's setup and the program's own work around its tool hold no core.
+    fn takes_tokens(&self) -> bool {
+        false
     }
 
     /// whether a warm directory whose run read `reads` suits work given `env`, and if not, why:

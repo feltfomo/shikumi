@@ -35,9 +35,11 @@ pub const AS_RUSTC: &str = "SHIKUMI_RUST_BUILDER_RUSTC";
 /// the whole line the builder writes, on its own, once a full compile's `.rmeta` is in its output.
 pub const RELEASED: &str = "shikumi-rust-builder: metadata released";
 
-/// what starts the line the builder writes once rustc has exited, followed by rustc's start and
-/// exit as two decimal readings of the monotonic clock in nanoseconds, separated by spaces: the
-/// clock every process on the machine shares, which the engine's trace reads too.
+/// what starts the line the builder writes as a compile ends, followed by rustc's start and exit
+/// as two decimal readings of the monotonic clock in nanoseconds, separated by spaces: the clock
+/// every process on the machine shares, which the engine's trace reads too. after them come the
+/// builder's own steps around rustc, each `name=<end>` on the same clock, which a measurement
+/// reads and the trace doesn't.
 pub const TOOL_RAN: &str = "shikumi-rust-builder: rustc ran";
 
 /// the monotonic clock's reading in nanoseconds, as [`TOOL_RAN`] carries it.
@@ -53,15 +55,72 @@ pub fn monotonic_ns() -> u64 {
     u64::try_from(now.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap_or(0)
 }
 
-/// rustc's start and exit from a line the builder wrote, if `line` is a [`TOOL_RAN`] line, as the
-/// builder writes it after rustc exits.
-pub fn tool_ran(line: &str) -> Option<(u64, u64)> {
+/// declares [`BuilderStep`] once: the enum, [`BuilderStep::ALL`] and [`BuilderStep::name`].
+macro_rules! builder_steps {
+    ($($(#[doc = $doc:literal])* $step:ident = $name:literal,)*) => {
+        /// a step of the builder's own work around rustc, by the name its [`TOOL_RAN`] line gives
+        /// it, in the order a compile takes them.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum BuilderStep {
+            $($(#[doc = $doc])* $step,)*
+        }
+
+        impl BuilderStep {
+            pub const ALL: &'static [BuilderStep] = &[$(BuilderStep::$step,)*];
+
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$step => $name,)*
+                }
+            }
+        }
+    };
+}
+
+builder_steps! {
+    /// from the builder's exec to its compile.
+    Start = "start",
+    WorkDirs = "work-dirs",
+    SourceLink = "source-link",
+    Reach = "reach",
+    LibraryLinks = "library-links",
+    Command = "command",
+    Token = "token",
+    MoveOutputs = "move-outputs",
+    Reads = "reads",
+    WorkRemoval = "work-removal",
+    EnvReads = "env-reads",
+    NamedLink = "named-link",
+}
+
+/// a [`TOOL_RAN`] line read back: rustc's start and exit, and when each of the builder's steps
+/// ended, in the order it took them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolLine {
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub steps: Vec<(BuilderStep, u64)>,
+}
+
+/// the line `line` says, if it's a [`TOOL_RAN`] line as the builder writes it as a compile ends.
+pub fn tool_ran(line: &str) -> Option<ToolLine> {
     let mut readings = line.strip_prefix(TOOL_RAN)?.split_ascii_whitespace();
-    let (start, end) = (
+    let (start_ns, end_ns) = (
         readings.next()?.parse().ok()?,
         readings.next()?.parse().ok()?,
     );
-    readings.next().is_none().then_some((start, end))
+    let steps = readings
+        .map(|step| {
+            let (name, at) = step.split_once('=')?;
+            let step = BuilderStep::ALL.iter().find(|step| step.name() == name)?;
+            Some((*step, at.parse().ok()?))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(ToolLine {
+        start_ns,
+        end_ns,
+        steps,
+    })
 }
 
 /// stands for a build script run's own output path in what it records. the path is the
@@ -178,12 +237,33 @@ mod tests {
         let (start, end) = (monotonic_ns(), monotonic_ns());
         assert_eq!(
             tool_ran(&format!("{TOOL_RAN} {start} {end}")),
-            Some((start, end))
+            Some(ToolLine {
+                start_ns: start,
+                end_ns: end,
+                steps: Vec::new()
+            })
+        );
+        // every step reads back by its name, whatever the builder took.
+        let every: String = BuilderStep::ALL
+            .iter()
+            .enumerate()
+            .map(|(at, step)| format!(" {}={at}", step.name()))
+            .collect();
+        let read = tool_ran(&format!("{TOOL_RAN} {start} {end}{every}")).unwrap();
+        assert_eq!(
+            read.steps,
+            BuilderStep::ALL
+                .iter()
+                .enumerate()
+                .map(|(at, step)| (*step, at as u64))
+                .collect::<Vec<_>>()
         );
         for line in [
             RELEASED.to_owned(),
             format!("{TOOL_RAN} {start}"),
             format!("{TOOL_RAN} {start} {end} 7"),
+            format!("{TOOL_RAN} {start} {end} reach="),
+            format!("{TOOL_RAN} {start} {end} unknown=7"),
             format!("{TOOL_RAN} start end"),
             "warning: unused".to_owned(),
         ] {

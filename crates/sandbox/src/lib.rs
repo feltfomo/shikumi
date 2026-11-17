@@ -135,11 +135,34 @@ impl fmt::Display for Exit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Times {
     pub prepare_ns: u64,
+    /// when the slot's process was there for the run, started if it had none.
+    pub live_ns: u64,
+    /// when the run's binds were worked out against the last run's, on the blocking pool.
+    pub planned_ns: u64,
     pub spawn_ns: u64,
     pub setup_start_ns: u64,
+    /// when each of [`SETUP_STEPS`] ended in the slot's process, in that order, between
+    /// `setup_start_ns` and `setup_end_ns`; the last stretch to `setup_end_ns` is the first
+    /// process's start.
+    pub setup_steps: [u64; SETUP_STEPS.len()],
     pub setup_end_ns: u64,
     pub exit_ns: u64,
 }
+
+/// the steps of a run's setup in the slot's process, in order, whose ends [`Times::setup_steps`]
+/// holds.
+pub const SETUP_STEPS: [&str; 10] = [
+    "unmounts",
+    "stale files",
+    "files",
+    "binds",
+    "output",
+    "scratch",
+    "view copy",
+    "scratch binds",
+    "links",
+    "watch",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ran {

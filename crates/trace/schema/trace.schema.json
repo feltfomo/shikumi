@@ -91,6 +91,13 @@
         "outcome": {
           "$ref": "#/$defs/Outcome"
         },
+        "parts": {
+          "description": "the parts of the unit's setup and of its program's own work around its tool, each where its\nexecutor or its program timed it, in the order they were recorded. a part sits inside one of\nthe unit's sandbox-setup, process-start or compile spans, so no bucket counts it twice.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Part"
+          }
+        },
         "tool": {
           "description": "when the tool the unit's program runs, such as the compiler the Rust builder starts, ran:\nfrom its start to its exit, as the program read the clock. absent for a unit whose program\nsaid nothing of it, and from every trace before a program could say it, which is why it's\nadditive.",
           "anyOf": [
@@ -110,6 +117,7 @@
       "required": [
         "kind",
         "outcome",
+        "parts",
         "tool",
         "unit"
       ]
@@ -302,6 +310,31 @@
             "executor"
           ]
         }
+      ]
+    },
+    "Part": {
+      "description": "one part of a unit's setup or of its program's work around its tool.",
+      "type": "object",
+      "properties": {
+        "end_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "part": {
+          "$ref": "#/$defs/SetupPart"
+        },
+        "start_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "part",
+        "start_ns",
+        "end_ns"
       ]
     },
     "Pending": {
@@ -513,6 +546,46 @@
         }
       ]
     },
+    "SetupPart": {
+      "description": "the parts a unit's setup and its program's work around its tool are timed in: the engine's\nsteps before the build slot, the sandbox's either side of the process's start, and the\nRust builder's before and after rustc.",
+      "type": "string",
+      "enum": [
+        "closure",
+        "run-directory",
+        "slot-choice",
+        "output-directory",
+        "session-lend",
+        "entries",
+        "slot-process",
+        "plan",
+        "send",
+        "process-start",
+        "unmounts",
+        "stale-files",
+        "files",
+        "binds",
+        "output",
+        "scratch",
+        "view-copy",
+        "scratch-binds",
+        "links",
+        "watch",
+        "first-process",
+        "program-start",
+        "work-dirs",
+        "source-link",
+        "reach",
+        "library-links",
+        "command",
+        "token",
+        "move-outputs",
+        "reads",
+        "work-removal",
+        "env-reads",
+        "named-link",
+        "program-exit"
+      ]
+    },
     "SpanId": {
       "description": "a span's place among a trace's spans, in the order they're written, which is the order they\nwere recorded: a span is recorded when it ends, so whatever released one was recorded first.",
       "type": "integer",
@@ -648,10 +721,10 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 4
+          "const": 5
         },
         "minor": {
-          "const": 3
+          "const": 0
         }
       },
       "additionalProperties": false,

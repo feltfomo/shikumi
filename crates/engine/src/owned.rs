@@ -22,7 +22,7 @@ use shikumi_derivation::{
     StorePath,
 };
 use shikumi_sandbox::{Bind, Entries, Entry, Full, Sandbox, Slot, Spec, View, Watch, WatchLimit};
-use shikumi_trace::{Chain, Resource, Step, Trace, UnitName, monotonic_ns};
+use shikumi_trace::{Chain, Resource, SetupPart, Step, Trace, UnitName, monotonic_ns};
 use shikumi_transport::StoreTransport;
 use tokio::sync::oneshot;
 
@@ -30,6 +30,39 @@ use crate::jobserver::{self, Jobserver};
 use crate::warm::{Loan, WarmDir, WarmStore};
 use crate::workdir::{Claim, WorkDir};
 use crate::{Core, EngineError, blocking};
+
+/// the trace's part for each of [`shikumi_sandbox::SETUP_STEPS`], in its order; the array's type
+/// holds the two to one length.
+const SANDBOX_PARTS: [SetupPart; shikumi_sandbox::SETUP_STEPS.len()] = [
+    SetupPart::Unmounts,
+    SetupPart::StaleFiles,
+    SetupPart::Files,
+    SetupPart::Binds,
+    SetupPart::Output,
+    SetupPart::Scratch,
+    SetupPart::ViewCopy,
+    SetupPart::ScratchBinds,
+    SetupPart::Links,
+    SetupPart::Watch,
+];
+
+/// records `run`'s parts around its tool in `trace`: from the program's exec at `exec` to its
+/// first step, each step from the one before, the steps after the tool from its exit, and the
+/// program's exit after its last step at `exit`.
+fn program_parts(trace: &Trace, unit: &UnitName, run: &crate::ToolRun, exec: u64, exit: u64) {
+    if run.steps.is_empty() {
+        return;
+    }
+    let mut from = exec;
+    for &(part, end) in &run.steps {
+        if end > run.start_ns && from < run.end_ns {
+            from = run.end_ns;
+        }
+        trace.part(unit, part, from, end);
+        from = end;
+    }
+    trace.part(unit, SetupPart::ProgramExit, from, exit);
+}
 
 /// the device nodes a builder gets.
 const DEVICES: [&str; 5] = ["null", "zero", "full", "random", "urandom"];
@@ -65,18 +98,25 @@ pub(crate) struct Running<'a> {
     pub(crate) out: String,
     /// the program's whole environment.
     pub(crate) env: std::collections::BTreeMap<String, String>,
-    /// the plan, for reading a line the program printed that says when its tool ran.
-    pub(crate) tool: &'a dyn ToolRan,
+    /// the plan, for what it says of its program's tool: the line that says when it ran, and
+    /// whether the program takes the tool's token itself.
+    pub(crate) tool: &'a dyn Tool,
 }
 
-/// [`crate::Plan::tool_ran`], for a run that holds its plan without knowing its type.
-pub(crate) trait ToolRan: Sync {
-    fn tool_ran(&self, line: &str) -> Option<(u64, u64)>;
+/// [`crate::Plan::tool_ran`] and [`crate::Plan::takes_tokens`], for a run that holds its plan
+/// without knowing its type.
+pub(crate) trait Tool: Sync {
+    fn tool_ran(&self, line: &str) -> Option<crate::ToolRun>;
+    fn takes_tokens(&self) -> bool;
 }
 
-impl<P: crate::Plan> ToolRan for P {
-    fn tool_ran(&self, line: &str) -> Option<(u64, u64)> {
+impl<P: crate::Plan> Tool for P {
+    fn tool_ran(&self, line: &str) -> Option<crate::ToolRun> {
         crate::Plan::tool_ran(self, line)
+    }
+
+    fn takes_tokens(&self) -> bool {
+        crate::Plan::takes_tokens(self)
     }
 }
 
@@ -127,15 +167,15 @@ impl Owned {
     pub(crate) fn new(
         sandbox: Sandbox,
         work: PathBuf,
-        warm: WarmStore,
+        mut warm: WarmStore,
         tokens: usize,
     ) -> std::io::Result<Self> {
         // a run killed while its session was lent to its output left the session in an ended
-        // engine's run directory, which claiming the work directory removes, so ended runs give
-        // their sessions back first.
-        warm.sweep_ended()?;
+        // engine's run directory, which claiming the work directory removes, so it's taken home
+        // to its slot first.
+        let work = WorkDir::claim_in(&work, crate::warm::recover_lent)?;
+        warm.work_in(work.own("warm"));
         warm.make_dirs()?;
-        let work = WorkDir::claim_in(&work)?;
         Ok(Self {
             sandbox,
             work,
@@ -958,6 +998,12 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         // working out the run, its closure, run directory, slot and binds, is the first of its
         // sandbox's setup; a query the closure makes is a step inside it.
         let setting_up = monotonic_ns();
+        let mut at = setting_up;
+        let mut step = |part: SetupPart| {
+            let now = monotonic_ns();
+            trace.part(unit, part, at, now);
+            at = now;
+        };
         let closure = self
             .closures
             .of(
@@ -968,6 +1014,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 &mut chain.clone(),
             )
             .await?;
+        step(SetupPart::Closure);
         let number = owned.next.fetch_add(1, Ordering::Relaxed);
         let run_dir = staging.run_dir(number);
         staging.begin(number, run_dir.clone());
@@ -977,7 +1024,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 path: run_dir.clone(),
                 source,
             })?;
+        step(SetupPart::RunDirectory);
         let mut lent = slots.take(owned, dir.as_str(), &closure).await;
+        step(SetupPart::SlotChoice);
         // the program writes its output into this directory on disk, bound at its output path in
         // the slot's view for the run.
         let written = run_dir.join(path.base_name());
@@ -987,6 +1036,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 source,
             });
         }
+        step(SetupPart::OutputDirectory);
         // the session goes inside the output for the run, so the program's work in it and its
         // moves into the output are on the output's one mount, as they'd be in one directory.
         if let Some(warm) = warm {
@@ -999,6 +1049,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 });
             }
         }
+        step(SetupPart::SessionLend);
         let (sources, lease) = staging.lease(closure.iter(), dir);
         // the difference from the slot's last run grows with the closure and the named inputs,
         // so it's worked out off the runtime's thread.
@@ -1015,6 +1066,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             .await
         };
         lent.handed = handed;
+        step(SetupPart::Entries);
         let mut binds = Vec::with_capacity(owned.devices.len() + 1);
         binds.extend(owned.devices.iter().cloned());
         binds.push(Bind {
@@ -1051,16 +1103,23 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             monotonic_ns(),
         );
         // the build slot is the process's alone: everything before this and after its exit works
-        // outside it, so nothing that waits on a disk or the daemon holds a core meant for a
-        // compiler. the program holds a token for as long as it runs, as each of its extra
-        // threads does, taken after the slot, in the one order everything that takes both keeps.
+        // outside it, so nothing that waits on a disk or the daemon holds a slot meant for a
+        // compiler. a program whose plan says it takes its tool's token itself holds one only
+        // while its tool runs, so the slot's setup and its own work around the tool hold no core;
+        // any other holds one for as long as it runs. either way it's taken after the slot, in
+        // the one order everything that takes both keeps.
         let build_slot = build_slot.take(Resource::BuildSlot, chain).await;
-        let asked = monotonic_ns();
-        let token = jobserver.take().await.map_err(|source| EngineError::Io {
-            path: jobserver.path().to_owned(),
-            source,
-        })?;
-        chain.queued(Resource::Core, asked, monotonic_ns());
+        let token = if tool.takes_tokens() {
+            None
+        } else {
+            let asked = monotonic_ns();
+            let token = jobserver.take().await.map_err(|source| EngineError::Io {
+                path: jobserver.path().to_owned(),
+                source,
+            })?;
+            chain.queued(Resource::Core, asked, monotonic_ns());
+            Some(token)
+        };
         let mut handed_span = None;
         // the line a pair's program says to release its metadata unit, and the one it says its
         // tool ran in, are the engine's, not something it printed for the user: they leave the
@@ -1075,8 +1134,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 if said_line.as_deref() == Some(bare) {
                     continue;
                 }
-                if let Some((start, end)) = tool.tool_ran(bare) {
-                    trace.tool(unit, start, end);
+                if let Some(run) = tool.tool_ran(bare) {
+                    trace.tool(unit, run.start_ns, run.end_ns);
+                    program_parts(trace, unit, &run, ran.times.setup_end_ns, ran.times.exit_ns);
                     continue;
                 }
                 kept.push_str(line);
@@ -1198,6 +1258,16 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                     // the slot's setup on this side, working out the binds and emptying its view,
                     // and then in its process, either side of the process taking the run.
                     let of = Some(unit);
+                    trace.part(unit, SetupPart::SlotProcess, t.prepare_ns, t.live_ns);
+                    trace.part(unit, SetupPart::Plan, t.live_ns, t.planned_ns);
+                    trace.part(unit, SetupPart::Send, t.planned_ns, t.spawn_ns);
+                    trace.part(unit, SetupPart::ProcessStart, t.spawn_ns, t.setup_start_ns);
+                    let mut from = t.setup_start_ns;
+                    for (part, end) in SANDBOX_PARTS.into_iter().zip(t.setup_steps) {
+                        trace.part(unit, part, from, end);
+                        from = end;
+                    }
+                    trace.part(unit, SetupPart::FirstProcess, from, t.setup_end_ns);
                     trace.step(chain, Step::SandboxSetup, of, t.prepare_ns, t.spawn_ns);
                     trace.step(chain, Step::ProcessStart, of, t.spawn_ns, t.setup_start_ns);
                     let setup = (t.setup_start_ns, t.setup_end_ns);
@@ -1647,6 +1717,55 @@ fn stage(staging: &Staging, number: u64, mut staged: Staged) -> Staged {
 
 #[cfg(test)]
 mod tests {
+    // a program's own steps go on its line as parts that tile its run: from its exec to its first
+    // step, each from the one before, the first after its tool from the tool's exit, and its exit
+    // from its last step, so nothing of the program's own time is left out or counted twice.
+    #[test]
+    fn a_program_s_steps_tile_its_run_around_its_tool() {
+        use shikumi_trace::{Line, SetupPart};
+        let trace = Trace::starting_at(0);
+        let unit = shikumi_trace::UnitName::new("a").unwrap();
+        trace.unit(&unit, shikumi_trace::Outcome::Reused);
+        let run = crate::ToolRun {
+            start_ns: 40,
+            end_ns: 90,
+            steps: vec![
+                (SetupPart::ProgramStart, 15),
+                (SetupPart::Reach, 30),
+                (SetupPart::Token, 40),
+                (SetupPart::MoveOutputs, 95),
+                (SetupPart::NamedLink, 99),
+            ],
+        };
+        super::program_parts(&trace, &unit, &run, 10, 120);
+        let mut written = Vec::new();
+        trace.finish().unwrap().write(&mut written).unwrap();
+        let text = String::from_utf8(written).unwrap();
+        let parts = shikumi_trace::read(&text)
+            .unwrap()
+            .into_iter()
+            .find_map(|line| match line {
+                Line::Unit(unit) => Some(unit.parts),
+                _ => None,
+            })
+            .unwrap();
+        let tiles: Vec<(SetupPart, u64, u64)> = parts
+            .iter()
+            .map(|part| (part.part, part.start_ns, part.end_ns))
+            .collect();
+        assert_eq!(
+            tiles,
+            [
+                (SetupPart::ProgramStart, 10, 15),
+                (SetupPart::Reach, 15, 30),
+                (SetupPart::Token, 30, 40),
+                (SetupPart::MoveOutputs, 90, 95),
+                (SetupPart::NamedLink, 95, 99),
+                (SetupPart::ProgramExit, 99, 120),
+            ]
+        );
+    }
+
     use super::*;
 
     fn path(name: &str) -> StorePath {
@@ -1885,7 +2004,7 @@ mod tests {
             .path()
             .join("work")
             .join(crate::workdir::layout::ENGINES);
-        let work = WorkDir::claim_in(&directory.path().join("work")).unwrap();
+        let work = WorkDir::claim_in(&directory.path().join("work"), |_| {}).unwrap();
         let view = View {
             target: PathBuf::from("/view"),
             size: std::num::NonZeroU64::new(64 << 20).unwrap(),

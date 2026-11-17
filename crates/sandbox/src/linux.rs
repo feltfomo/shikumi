@@ -475,6 +475,9 @@ struct Run {
     program: CString,
     argv: Strings,
     envp: Strings,
+    /// when each of [`crate::SETUP_STEPS`] ended, written by the slot's process, which shares
+    /// this memory, with a store each: no allocation and no lock.
+    stamps: [std::sync::atomic::AtomicU64; crate::SETUP_STEPS.len()],
 }
 
 /// where a run's scratch shows the slot's view: its target, as the control namespace has it, and
@@ -1079,6 +1082,8 @@ fn bind(p: &Prepared, mount: &Mount) {
 /// down, then its end reported. a step that fails ends the slot, whose state is then unknown.
 fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd) {
     let start = now_ns();
+    let stamp =
+        |step: usize| run.stamps[step].store(now_ns(), std::sync::atomic::Ordering::Relaxed);
     for unmount in &run.unmounts {
         if !sys::umount2(&unmount.target, libc::MNT_DETACH) {
             fail(p, Setup::Unmount);
@@ -1094,11 +1099,13 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
             fail(p, Setup::Unmount);
         }
     }
+    stamp(0);
     for file in &run.stale_files {
         if !sys::unlink(file) && sys::errno() != libc::ENOENT {
             fail(p, Setup::File);
         }
     }
+    stamp(1);
     make_dirs(p, &run.file_dirs);
     for (path, contents) in &run.files {
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC;
@@ -1106,9 +1113,11 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
             fail(p, Setup::File);
         }
     }
+    stamp(2);
     for mount in &run.mounts {
         bind(p, mount);
     }
+    stamp(3);
     if let Some(output) = &run.output {
         // the view's own mount, so it lands in the view, and in its copy in a scratch with it.
         if !sys::mkdir(&output.target, 0o755) && sys::errno() != libc::EEXIST {
@@ -1124,6 +1133,7 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
             fail(p, Setup::Bind);
         }
     }
+    stamp(4);
     for (ancestors, dir) in run.scratch.iter().filter(|_| run.fresh_scratch) {
         make_dirs(p, ancestors);
         if !sys::mkdir(dir, 0o755) && sys::errno() != libc::EEXIST {
@@ -1134,6 +1144,7 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
             fail(p, Setup::Scratch);
         }
     }
+    stamp(5);
     // a view in a scratch directory is hidden by the scratch made fresh for the run, so the run
     // gets a copy of it, entries and all, in the scratch, which goes with the scratch.
     if let Some(InScratch { ancestors, target }) =
@@ -1152,9 +1163,11 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
         }
         sys::close(copy);
     }
+    stamp(6);
     for mount in &run.scratch_mounts {
         bind(p, mount);
     }
+    stamp(7);
     for (ancestors, target, text) in &run.links {
         make_dirs(p, ancestors);
         if !sys::unlink(target) && sys::errno() != libc::ENOENT {
@@ -1164,7 +1177,9 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
             fail(p, Setup::Link);
         }
     }
+    stamp(8);
     changes.follow(&run.reach, p.leaks);
+    stamp(9);
     let first = First {
         p,
         run,

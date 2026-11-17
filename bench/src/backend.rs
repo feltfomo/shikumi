@@ -144,6 +144,9 @@ pub(crate) struct Job<'a> {
     /// whether the build's calls are counted, which slows them, so its record's times are no
     /// measurement.
     pub(crate) counted: bool,
+    /// a back-to-back row's first build's trace, whose worktree owner may still be adding when
+    /// this build hands its paths over, and add them too.
+    pub(crate) lead: Option<&'a Path>,
 }
 
 /// which units' outputs, in one worktree's builds so far, a run that started from an earlier
@@ -234,7 +237,7 @@ pub(crate) async fn row(
     let built = crates_built(job.crates, &ran);
     let sent = build_line(&lines).ok_or("the build's trace doesn't say what it sent")?;
     let mut added = sent.added.clone();
-    let owned = owner_added(job.trace).await?;
+    let owned = owners_for(job.trace, job.lead, sent, nar_sizes).await?;
     added.extend(owned.added);
     let (entries, families) = tokio::task::spawn_blocking({
         let state = job.state.to_owned();
@@ -396,6 +399,7 @@ pub async fn measure(
             crates: &crates,
             iteration,
             counted: false,
+            lead: None,
         };
         let row = row(
             &backend.shikumi,
@@ -829,6 +833,71 @@ async fn owner_added(trace: &Path) -> Result<Owned, String> {
     Ok(owned)
 }
 
+/// what the owners of the build whose trace is `trace`, with its line `line`, added and sent for
+/// it: its own owner's, and, after a back-to-back row's first build at `lead`, what that build's
+/// owner added of this build's pending paths, by their NAR sizes from `sizes`. an owner adds every
+/// pending path of its worktree, so a first build's owner still at work when this build hands over
+/// adds this build's paths too, and this build's own owner then finds them added.
+async fn owners_for<S, F>(
+    trace: &Path,
+    lead: Option<&Path>,
+    line: &shikumi_trace::BuildLine,
+    sizes: S,
+) -> Result<Owned, String>
+where
+    S: FnOnce(Vec<String>) -> F,
+    F: std::future::Future<Output = Result<u64, String>>,
+{
+    let mut owned = owner_added(trace).await?;
+    let (Some(lead), Some(pending)) = (lead, &line.pending) else {
+        return Ok(owned);
+    };
+    let first: std::collections::HashSet<String> =
+        owner_added(lead).await?.added.into_iter().collect();
+    let handed_on: Vec<String> = pending
+        .paths()
+        .iter()
+        .filter(|path| first.contains(*path))
+        .cloned()
+        .collect();
+    owned.output_bytes += sizes(handed_on).await?;
+    Ok(owned)
+}
+
+/// the NAR sizes of `paths` together, as the store recorded them.
+async fn nar_sizes(paths: Vec<String>) -> Result<u64, String> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let output = tokio::process::Command::new("nix")
+        .args(["path-info", "--json"])
+        .args(&paths)
+        .output()
+        .await
+        .map_err(|e| format!("running nix path-info: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "nix path-info: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let infos: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("reading nix path-info's JSON: {e}"))?;
+    // a map by path from Nix 2.19 and Lix, a list of objects before.
+    let each: Vec<&serde_json::Value> = match &infos {
+        serde_json::Value::Object(map) => map.values().collect(),
+        serde_json::Value::Array(list) => list.iter().collect(),
+        _ => Vec::new(),
+    };
+    each.iter()
+        .map(|info| {
+            info.get("narSize")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| format!("nix path-info gave no NAR size in {info}"))
+        })
+        .sum()
+}
+
 /// what a build's ingest owner added and sent.
 #[derive(Debug, Default)]
 struct Owned {
@@ -1035,6 +1104,63 @@ fn shifted(release: &shikumi_trace::Release, shift: u64) -> shikumi_trace::Relea
 mod tests {
     use super::*;
 
+    /// a trace of one build line that sent `output_bytes`, added `added` and handed `pending` over.
+    fn trace_with(output_bytes: u64, added: &[&str], pending: &[&str]) -> String {
+        let list = |paths: &[&str]| serde_json::to_string(paths).unwrap();
+        let pending = if pending.is_empty() {
+            "null".to_owned()
+        } else {
+            list(pending)
+        };
+        format!(
+            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":5,\"minor\":0}},\"started_at_unix_ms\":0}}\n\
+             {{\"kind\":\"build\",\"source_bytes_sent\":0,\"output_bytes_sent\":{output_bytes},\"reused\":null,\"added\":{},\"pending\":{pending}}}\n",
+            list(added)
+        )
+    }
+
+    // a back-to-back row's first build's owner, still adding when the timed build hands its paths
+    // over, adds them too, and the timed build's own owner finds nothing left: the timed row
+    // counts what the first owner sent of its paths, by their NAR sizes, and no more of what that
+    // owner sent, so a fresh build's bytes aren't read as a warm store's zero.
+    #[test]
+    fn a_first_build_s_owner_adding_the_timed_build_s_paths_counts_for_the_timed_row() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| format!("/nix/store/{}-{name}", "a".repeat(32));
+        let (lead_own, timed_handed, timed_own) = (path("lead"), path("handed"), path("own"));
+        let lead = directory.path().join("lead.jsonl");
+        let timed = directory.path().join("timed.jsonl");
+        std::fs::write(&lead, trace_with(0, &[], &[&lead_own])).unwrap();
+        std::fs::write(
+            shikumi_rust::OwnerTrace::Started.of(&lead),
+            trace_with(3_000, &[&lead_own, &timed_handed], &[]),
+        )
+        .unwrap();
+        std::fs::write(&timed, trace_with(0, &[], &[&timed_handed, &timed_own])).unwrap();
+        std::fs::write(
+            shikumi_rust::OwnerTrace::Started.of(&timed),
+            trace_with(500, &[&timed_own], &[]),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&timed).unwrap();
+        let lines = shikumi_trace::read(&text).unwrap();
+        let line = build_line(&lines).unwrap();
+        let sizes = |paths: Vec<String>| {
+            let handed = timed_handed.clone();
+            async move {
+                assert_eq!(paths, [handed], "sized other paths than the ones handed on");
+                Ok(2_000)
+            }
+        };
+        let owned = shikumi_testing::runtime()
+            .block_on(owners_for(&timed, Some(&lead), line, sizes))
+            .unwrap();
+        assert_eq!(
+            owned.output_bytes, 2_500,
+            "the timed row doesn't count what the first build's owner sent of its paths"
+        );
+    }
+
     // outputs two builds both recorded are named, each once, whatever else either holds; builds
     // that share nothing pass.
     #[test]
@@ -1082,7 +1208,7 @@ mod tests {
 
     fn lines(started_at_unix_ms: u64, run: &str) -> Vec<Line> {
         let text = format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":4,\"minor\":3}},\
+            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":5,\"minor\":0}},\
              \"started_at_unix_ms\":{started_at_unix_ms}}}\n\
              {{\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
              \"released\":[{{\"kind\":\"start\"}}]}}\n\
@@ -1159,7 +1285,7 @@ mod tests {
     #[test]
     fn a_release_part_way_through_a_compile_survives_the_placing() {
         let lines = shikumi_trace::read(
-            "{\"kind\":\"header\",\"schema_version\":{\"major\":4,\"minor\":3},\
+            "{\"kind\":\"header\",\"schema_version\":{\"major\":5,\"minor\":0},\
              \"started_at_unix_ms\":1000}\n\
              {\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
              \"released\":[{\"kind\":\"start\"}]}\n\
@@ -1235,6 +1361,7 @@ mod tests {
                     provenance: shikumi_trace::Provenance::Asserted,
                 },
                 tool: None,
+                parts: Vec::new(),
             })
         };
         let incremental = [family("rust-dev"), family("rust-dev-incremental")];
@@ -1301,6 +1428,7 @@ mod tests {
                 unit: Text::new(name).unwrap(),
                 outcome,
                 tool: None,
+                parts: Vec::new(),
             })
         };
         let ran = |seeded| UnitOutcome::Ran {

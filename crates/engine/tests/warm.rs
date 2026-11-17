@@ -1011,10 +1011,22 @@ fn a_sibling_s_failure_leaves_every_seeded_unit_its_session() {
     });
 }
 
+/// how many files named `name` are anywhere under `dir`.
+fn files_named(dir: &std::path::Path, name: &str) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .map(|entry| match entry.file_type().unwrap().is_dir() {
+            true => files_named(&entry.path(), name),
+            false => usize::from(entry.file_name() == name),
+        })
+        .sum()
+}
+
 // while any of a build's compilers runs, Shikumi writes nothing of its own beside it: with one
 // unit held open, the others have run, and none of their outputs is in the store, no snapshot is
-// recorded, no session is kept in its slot, no run directory has gone and every run still has the
-// pointer to where its session was lent, which goes with the run.
+// recorded, no session's stats are kept in its slot, no run directory has gone and every run
+// still has the record of where its session was lent, which goes with the run.
 #[test]
 fn nothing_of_shikumi_s_own_is_written_while_a_unit_still_runs() {
     let world = World::new();
@@ -1055,18 +1067,13 @@ fn nothing_of_shikumi_s_own_is_written_while_a_unit_still_runs() {
             assert!(
                 !sessions
                     .join(Sha256::from_bytes([key; 32]).to_hex())
+                    .join("stats.json")
                     .exists(),
                 "a session was kept while a unit ran"
             );
         }
-        let lent = std::fs::read_dir(sessions.join(".runs"))
-            .unwrap()
-            .filter(|entry| {
-                let name = entry.as_ref().unwrap().file_name();
-                name.to_string_lossy().ends_with(".lent")
-            })
-            .count();
-        assert_eq!(lent, 3, "a run's lent pointer was removed while a unit ran");
+        let lent = files_named(world.directory.path(), shikumi_engine::layout::SESSION_LENT);
+        assert_eq!(lent, 3, "a run's lent record was removed while a unit ran");
     });
     shikumi_testing::assert_all_gone(&marker);
 }

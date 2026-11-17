@@ -735,10 +735,12 @@ codegen driver.
   key names each input by its unit rather than its store path, so an edit doesn't move it; the
   environment reads are recorded with a session and checked against the build's own before it's
   seeded.
-- **Lifecycle.** Each build seeds into its own scratch directory and never writes into a snapshot.
-  A worktree keeps its own latest session per key, under its per-worktree root directory and a lock
-  per key, and seeds from that first; the next build takes it by rename, so no copy sits on the
-  waiting path. The store snapshot is the fallback when the worktree has none: a first build, or a
+- **Lifecycle.** A build never writes into a snapshot. A worktree keeps its own latest session per
+  key, in a slot of the key's own under its per-worktree root directory, with a lock per key, and
+  seeds from that first: a run takes the key's lock and works in the slot until its session is
+  kept there or given back, so no copy sits on the waiting path and no session moves through a
+  directory other keys share. A run whose key another run holds, a copy's and a build without a
+  worktree work in a directory of their own and keep nothing. The store snapshot is the fallback when the worktree has none: a first build, or a
   build whose own session didn't check out. A build that didn't start from its worktree's own
   session publishes the one it leaves as a store snapshot: it's added to the store, which is
   atomic, and then recorded in [the state database](#caches-and-roots) inside a transaction, off
@@ -759,10 +761,11 @@ codegen driver.
   inode with the session would change the kept session's file when the output's directory goes
   after its add. rustc's incremental directory is untracked and a session is found by crate name
   inside it, so the move costs no reuse. Once the program has ended, however it ended, the engine
-  renames the session back before anything reads or adds the output. The rename is recorded
-  beside the run's warm directory and on the run's staging first, so a dropped build's run
-  directories take it home before they're removed, and a run killed with it lent is brought home
-  by the next engine's sweep before that engine claims its working directory. A derivation's
+  renames the session back to its slot before anything reads or adds the output. The rename is
+  recorded first in the run's directory beside the output, and on the run's staging and its slot's
+  claim, so a dropped build's run directories, or its leftovers, take it home before either is
+  removed, and a run killed with it lent is brought home by the next engine before that engine
+  removes the killed one's directory. A derivation's
   build has nothing lent, and keeps its session at the fixed path its action names, which goes
   with the build.
 - **What a run replaces.** Shikumi removes no session rustc replaced: rustc 1.99.0 collects its
@@ -773,9 +776,10 @@ codegen driver.
   rustc left, so a removed session's links into the kept one, whose ctime the removal moves, never
   read as a change since the keep. The kept session is whatever rustc left, two sessions of a
   crate at most, as under Cargo.
-- **What a keep leaves to remove.** The slot a keep replaces, a run given back that rustc had
-  finished a session in, and a slot that's unusable or past its bound are renamed whole into the
-  worktree's sessions directory's set-aside, which shares no inode with a kept session. The
+- **What a keep leaves to remove.** A keep records the session where it is and removes nothing.
+  A slot given back that rustc had finished a session in, a session a seed was refused for, and a
+  slot that's unusable or past its bound are renamed whole into the worktree's sessions
+  directory's set-aside, which shares no inode with a kept session. The
   worktree's ingest owner removes it once it has let the ingest lock go, with the run directories
   builds set aside in the engine's work directory, as [Execution](#execution) says, so no build
   waits for either and a wait for the owner waits for all of it; a build that hands the owner
@@ -793,14 +797,15 @@ codegen driver.
   with the reads file the builder removed as the run started put back from a link the run kept,
   and its stats recorded as it goes back, at once, when the build ends, or at the next build. One
   in which rustc finished a session of its own isn't the seed any more, and goes instead. Each run
-  owns its scratch through a lock held as long as it runs, which the kernel releases when its
-  process ends; a run is taken back only once its lock is free, whatever pid namespace its process
-  was in. A build joins its warm work before it returns, failed or not. Warm state is a cache:
+  owns its slot through its key's lock, held until the session is kept or given back, which the
+  kernel releases when its process ends; a killed run's slot is given back by the next run that
+  takes the key's lock, whatever pid namespace either process was in, and a slot another run holds
+  is passed over, by a seed and by the bound alike. A build joins its warm work before it returns, failed or not. Warm state is a cache:
   anything that goes wrong with it, a slot that doesn't check out included, is a warning, and the
   unit runs unseeded.
 - **Bounds.** A worktree's sessions go with its root directory, and only the latest per key is
   kept, which holds what rustc left: a crate's newest session and the one before it, two sessions
-  of disk a crate, whose files share the work products the newer reused. After each build that ran a unit, a slot nothing took, copied or kept in seven days goes,
+  of disk a crate, whose files share the work products the newer reused. After each build that ran a unit, a slot nothing took, copied or kept in seven days goes, unless a run holds it,
   and past 8192 slots the ones used longest ago go too; no one build's size sets the bound, so
   selections of different sizes keep each other's sessions. A build that ran nothing kept no
   slot, so it leaves the bound, and its stat of every slot, to the next build that runs one.
@@ -1168,7 +1173,10 @@ and its batch's other outputs go without it. A node is staged and added the same
 nowhere, since no action made it. An output is hashed and scanned for references as it streams
 from its run directory through a buffer, and streamed from there again to the store, so no output is
 ever whole in memory. A large output's read runs ahead of its hash. Every build can record a
-[trace](#contracts) of where its time went.
+[trace](#contracts) of where its time went. An owned unit's line in it holds the parts its setup
+took, from the engine's own steps through the sandbox's either side of the process's start, and
+the parts its program's own work around its tool took, as the program stamped them, each inside
+the unit's setup and compile spans.
 
 A build that roots in a worktree doesn't wait for its adds, whatever their size: the daemon
 runs at whatever priority its host gives it, and a build's end can't depend on that. Once its
@@ -1225,7 +1233,7 @@ adds the rest, and the build returns:
   the named set. Last, it forgets the records of worktrees whose generations are gone, with their
   staged copies, and removes each build's directory that no record names and no running build
   holds, which a lock in it shows. With the ingest lock let go, it removes what builds set aside:
-  the slots keeping the worktree's sessions replaced, and the run directories of every build that
+  the worktree's sessions set aside, and the run directories of every build that
   returned. It's the one owner of late adds, never a task the command
   leaves behind. Every owner holds `running.lock` beside the generations shared until it has
   written down what it did, and `shikumi ingest --wait` takes it whole first, so a wait returns
@@ -1290,13 +1298,13 @@ twice the slots, and the leased inputs of the units running.
 
 **No file work beside a compiler.** While any of a build's compilers runs, Shikumi does no file
 work of its own beyond what a unit's process needs to start, making its run directory, seeding
-its session, lending it into the output, emptying the slot's view of the last run's mountpoints,
+its session in its key's slot, lending it into the output, emptying the slot's view of the last run's mountpoints,
 which is a tmpfs of the slot's own, and binding its inputs, and what handing its output back
 needs, taking the session back out, which dependents mustn't see, reclaiming the output, copying
 out a released metadata file, addressing it and staging it. What a unit's start would otherwise
 make each time is made before the first: the engine makes the directory run directories go in
 when it starts, and the state database opens every connection its reads use when it opens. The
-pointer saying where a run's session was lent stays until the run is finished, with the keep. Any filesystem's locks slow a
+record saying where a run's session was lent stays in its run directory, which goes with the build. Any filesystem's locks slow a
 compiler that shares them with a writer, as btrfs's tree locks and rename mutex were measured
 slowing rustc, while Cargo writes nothing of its own beside a running rustc. So the store's adds,
 the state database's records and commits, the warm finish's publish and keep, and removals all
@@ -1367,7 +1375,11 @@ per unit always runs the two apart, and an asserted metadata output is confirmed
 
 **One jobserver.** The owned sandbox's programs and their threads share one pool of tokens, a token
 per core, as Cargo and its rustc processes share theirs. Each program takes a token before it starts
-and rustc takes one for each codegen thread beyond its own. The pool is a named FIFO, GNU make's
+and rustc takes one for each codegen thread beyond its own. A program whose backend says it takes its
+tool's token itself, as the Rust builder does, starts without one: it takes one from the pool just
+before rustc, a build script or any program it runs starts, and gives it back when that exits, as a
+make job does for each child. So the slot's setup and the builder's own work around its tool hold a
+build slot but no core. The pool is a named FIFO, GNU make's
 `fifo:` jobserver, bound into every run and named in `CARGO_MAKEFLAGS`. It's the engine's: builds
 and confirmations running on it at once share one pool, which goes once none of them holds it, so a
 token a killed program took with it is lost only to the work that ran beside that program.
@@ -1633,7 +1645,7 @@ Its lifetime rules, each with a test that drives it:
 | Serialized declarations `shikumi.declarations` | JSON with a schema, `declarations.schema.json` version 1.0 | declaration layer | the checker |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 4.3 | core | benchmarks, profiling tools |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 5.0 | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
 | Benchmark record | JSON lines with a schema, `record.schema.json` version 7.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work |

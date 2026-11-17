@@ -707,6 +707,7 @@ async fn measure_round(
                     crates: &round.prefixes,
                     iteration: number,
                     counted,
+                    lead: lead.as_deref(),
                 };
                 let reference_state = trees.dir.join(format!("reference-state-{at}-{name}"));
                 let reference = match known[at] {
