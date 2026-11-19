@@ -19,10 +19,12 @@ mod derive;
 mod ingest;
 mod inputs;
 mod jobserver;
+mod lane;
 mod owned;
 mod plan;
 mod queue;
 mod schedule;
+mod upkeep;
 mod warm;
 mod workdir;
 
@@ -47,8 +49,10 @@ pub use aside::{has_set_aside, remove_set_aside};
 pub use ingest::{
     Discard, Discarded, Ingested, LateAdds, Owner, Running, running, wait as wait_for_owner,
 };
+pub use owned::NO_SPACE;
 pub use plan::{Input, Node, Pair, Plan, ToolRun, Tree, Unit, Warm};
 pub use shikumi_state::Confirmation;
+pub use upkeep::upkeep;
 pub use workdir::layout;
 
 use crate::closure::Closures;
@@ -81,7 +85,7 @@ impl Choice {
 pub struct Config {
     pub dir: StoreDir,
     /// a directory of the engine's own, for the owned sandbox's root and its runs' outputs.
-    pub work_dir: PathBuf,
+    pub work_dir: WorkPlace,
     /// how many units' processes run at once.
     pub slots: NonZeroUsize,
     pub choice: Choice,
@@ -260,8 +264,63 @@ pub struct Rooting {
 /// how a build hands its late adds over.
 #[derive(Debug, Clone)]
 pub struct Late {
-    /// where it moves the paths it hands over: the state directory's place for them.
-    pub pending: PathBuf,
+    /// where it moves the paths it hands over: the state directory's place for them, beside the
+    /// engine's work directory, each on the filesystem of the runs that wrote them, since an
+    /// output moves there by a rename.
+    pub pending: WorkPlace,
+}
+
+/// a directory a build works in and, for one in memory, the same on disk, where the build's work
+/// goes on once the memory filesystem is full. what fills it, and how a run that failed for want
+/// of room runs again on disk, is in docs/explanation/architecture.md, under The memory root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkPlace<T = PathBuf> {
+    pub dir: T,
+    pub disk: Option<T>,
+}
+
+impl<T> WorkPlace<T> {
+    /// a directory on disk, with nothing beside it.
+    pub fn on_disk(dir: T) -> Self {
+        Self { dir, disk: None }
+    }
+
+    /// the directory `placement` names. a work directory with none beside it is on disk itself.
+    pub(crate) fn at(&self, placement: owned::Placement) -> &T {
+        match (placement, &self.disk) {
+            (owned::Placement::Disk, Some(disk)) => disk,
+            (owned::Placement::Work, _) | (owned::Placement::Disk, None) => &self.dir,
+        }
+    }
+
+    pub(crate) fn map<U>(&self, mut f: impl FnMut(&T) -> U) -> WorkPlace<U> {
+        WorkPlace {
+            dir: f(&self.dir),
+            disk: self.disk.as_ref().map(f),
+        }
+    }
+
+    pub(crate) fn try_map<U, E>(
+        &self,
+        mut f: impl FnMut(&T) -> Result<U, E>,
+    ) -> Result<WorkPlace<U>, E> {
+        Ok(WorkPlace {
+            dir: f(&self.dir)?,
+            disk: self.disk.as_ref().map(f).transpose()?,
+        })
+    }
+
+    /// the directory, then the one on disk, if there is one.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        std::iter::once(&self.dir).chain(&self.disk)
+    }
+}
+
+impl WorkPlace {
+    /// each directory's `name`.
+    pub fn join(&self, name: impl AsRef<std::path::Path>) -> Self {
+        self.map(|dir| dir.join(name.as_ref()))
+    }
 }
 
 /// how a build learned what it could reuse.
@@ -294,6 +353,9 @@ pub struct Built<H> {
     pub pending: std::collections::BTreeMap<StorePath, PathBuf>,
     /// what the build's runs were seeded from.
     pub seeds: Seeds,
+    /// whether the memory filesystem the build's work directory is on filled, which sent the
+    /// runs that started after to disk.
+    pub filled: bool,
     /// how many work products the runs' finished sessions kept from their seeds rather than made
     /// again, which is what shows a seed was used, not only given.
     pub reused: usize,
@@ -434,7 +496,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
         database: Database,
         config: Config,
     ) -> Result<(Self, Option<Fallback>), EngineError> {
-        let root = config.work_dir.join("root");
+        let root = config.work_dir.dir.join("root");
         tokio::fs::create_dir_all(&root)
             .await
             .map_err(|source| EngineError::Io {
@@ -448,16 +510,17 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
                 let sandbox = Sandbox::new(root);
                 match sandbox.probe().await {
                     Availability::Available => {
-                        let work = config.work_dir.clone();
                         let warm =
-                            warm::WarmStore::new(config.sessions, config.work_dir.join("warm"));
+                            warm::WarmStore::new(config.sessions, config.work_dir.dir.join("warm"));
                         // the sweep of ended engines' leftovers is blocking file work.
                         let made = {
-                            let into = work.clone();
-                            blocking(move || Owned::new(sandbox, into, warm, available)).await
+                            let into = config.work_dir.clone();
+                            blocking(move || Owned::new(sandbox, &into, warm, available)).await
                         };
-                        let owned =
-                            made.map_err(|source| EngineError::Io { path: work, source })?;
+                        let owned = made.map_err(|source| EngineError::Io {
+                            path: config.work_dir.dir,
+                            source,
+                        })?;
                         (Some(owned), None)
                     }
                     Availability::Unavailable(cause) => (None, Some(Fallback(cause))),

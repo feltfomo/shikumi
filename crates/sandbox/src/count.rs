@@ -781,10 +781,11 @@ mod linux {
         // mount it's matched to is the one its bytes land on.
         #[test]
         fn a_call_through_a_link_is_recorded_where_it_lands() {
-            let other = std::path::Path::new("/dev/shm");
+            let other = std::path::Path::new(shikumi_testing::MEMORY);
             assert!(
                 other.is_dir(),
-                "the test needs /dev/shm, a tmpfs, to link into"
+                "the test needs {}, a tmpfs, to link into",
+                other.display()
             );
             let (here, there) = (
                 tempfile::tempdir().unwrap(),

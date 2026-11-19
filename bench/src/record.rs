@@ -22,7 +22,7 @@ use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 use crate::steps::{Bucket, Step};
 
-contract_version!(RecordVersion, 8, 0);
+contract_version!(RecordVersion, 9, 0);
 
 /// one measured build whose buckets, outcome and fixture agree with each other. it holds the
 /// record as written, checked, so writing it out never regenerates or re-checks anything.
@@ -54,6 +54,7 @@ pub struct RecordParts {
     pub covered_ns: u64,
     pub outcome: Outcome,
     pub store_valid_paths: Option<u64>,
+    pub peak_memory_bytes: Option<u64>,
 }
 
 /// the record as written. it owns the published schema and its field descriptions; [`Record`]
@@ -119,6 +120,11 @@ struct RawRecord {
     /// how many valid paths the store held when the build started; null when it wasn't read.
     #[serde(deserialize_with = "Option::deserialize")]
     store_valid_paths: Option<u64>,
+    /// the most memory the measuring process's cgroup held at once over the build, the build's
+    /// own processes and the page cache and memory filesystem pages they made, in bytes; null
+    /// where the cgroup's `memory.peak` can't be read and reset.
+    #[serde(deserialize_with = "Option::deserialize")]
+    peak_memory_bytes: Option<u64>,
     /// the shikumi package, toolchain and builder the measured checkout builds, and its tree's
     /// diff, which the bench refused any other binary or toolchain against. the package builds
     /// with the flake's release profile. absent from a record of a run that measured no
@@ -1499,6 +1505,7 @@ impl Record {
             covered_ns,
             outcome,
             store_valid_paths,
+            peak_memory_bytes,
         } = parts;
         let model = fixture.model()?;
         let raw = RawRecord {
@@ -1524,6 +1531,7 @@ impl Record {
             covered_ns,
             outcome,
             store_valid_paths,
+            peak_memory_bytes,
             built,
             placement,
         };
@@ -1685,7 +1693,7 @@ pub(crate) mod tests {
     pub(crate) fn valid() -> Value {
         let digest = workspace().render().digest().to_string();
         json!({
-            "schema_version": { "major": 8, "minor": 0 },
+            "schema_version": { "major": 9, "minor": 0 },
             "started_at_unix_ms": 1_790_000_000_000u64,
             "machine": {
                 "name": "bench-host",
@@ -1735,7 +1743,8 @@ pub(crate) mod tests {
                 "critical_path": null,
                 "owner_wait_ns": null
             },
-            "store_valid_paths": null
+            "store_valid_paths": null,
+            "peak_memory_bytes": null
         })
     }
 
@@ -1969,17 +1978,18 @@ pub(crate) mod tests {
         rejects(|v| v["schema_version"] = json!(4), "is a bare number");
         // a version 4 record held executor rows to a model of rebuilds the product left behind,
         // a 5.0 record's sized overhead outputs were zeros, which no 6.0 fixture makes, a 6.0
-        // Cargo row has no machine CPU to show its load by, and a 7.0 critical path counts a wait
-        // for a full resource whole, without its holders, so the one reader is 8.0's.
-        for major in [4, 5, 6, 7] {
+        // Cargo row has no machine CPU to show its load by, a 7.0 critical path counts a wait for
+        // a full resource whole, without its holders, and an 8.0 reader refuses a wait for the
+        // memory root's upkeep, so the one reader is 9.0's.
+        for major in [4, 5, 6, 7, 8] {
             rejects(
                 |v| v["schema_version"] = json!({ "major": major, "minor": 0 }),
-                "not the supported version 8.0",
+                "not the supported version 9.0",
             );
         }
         rejects(
-            |v| v["schema_version"] = json!({ "major": 8, "minor": 1 }),
-            "not the supported version 8.0",
+            |v| v["schema_version"] = json!({ "major": 9, "minor": 1 }),
+            "not the supported version 9.0",
         );
     }
 
@@ -2053,7 +2063,7 @@ pub(crate) mod tests {
         rejects(|v| v["wall_time_s"] = json!(1.5), "unknown field");
         rejects(
             |v| v["schema_version"] = json!(1),
-            r#"written {"major": 8, "minor": 0}"#,
+            r#"written {"major": 9, "minor": 0}"#,
         );
         rejects(|v| v["scenario"] = json!("warm"), "unknown variant");
         rejects(
@@ -2782,7 +2792,13 @@ pub(crate) mod tests {
             .collect();
         let properties = schema["properties"].as_object().unwrap();
         assert_eq!(required.len(), properties.len());
-        for name in ["nix", "transport", "incremental", "store_valid_paths"] {
+        for name in [
+            "nix",
+            "transport",
+            "incremental",
+            "store_valid_paths",
+            "peak_memory_bytes",
+        ] {
             assert!(required.contains(&name), "{name} is not required");
             let types = &properties[name];
             assert!(

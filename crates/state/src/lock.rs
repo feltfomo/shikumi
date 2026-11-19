@@ -1,22 +1,31 @@
-//! a lock file's lock, the one way the generations, the worktree's ingest owner and the paths it
-//! adds are serialized. the lock is the open file's, so it goes when that file
-//! closes, a holder that dies included, and a second open of the same file in one process
-//! conflicts with the first as another process's would.
+//! a lock file's lock, the one way Shikumi serializes across processes: the generations, a
+//! worktree's ingest owner and the paths it adds, a slot's keep, the memory root's records and
+//! upkeep, and the two locks [`crate::turns`] holds. the lock is the open file's, so it goes when
+//! that file closes, a holder that dies included, and a second open of the same file in one
+//! process conflicts with the first as another process's would.
 
 use std::fs::File;
 use std::io;
 use std::path::Path;
 
-/// the lock file at `path`, made with its directory if it isn't there.
-fn open(path: &Path) -> io::Result<File> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+/// the lock file at `path`, made if it isn't there, with its directory if that isn't either.
+pub fn open(path: &Path) -> io::Result<File> {
+    let opened = || {
+        File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+    };
+    match opened() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            opened()
+        }
+        opened => opened,
     }
-    File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
 }
 
 /// the lock at `path` if it's free now, without waiting.

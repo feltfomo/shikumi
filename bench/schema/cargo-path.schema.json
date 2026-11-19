@@ -151,7 +151,7 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 1
+          "const": 2
         },
         "minor": {
           "const": 0
@@ -654,9 +654,14 @@
           "const": "session-lock"
         },
         {
-          "description": "the worktree's ingest owner, adding what an earlier build in it returned before its adds\nlanded, which a build waits for before it reads the worktree's generations.",
+          "description": "the worktree's ingest owner, adding what an earlier build in it returned before its adds\nlanded, which a build waits for before it reads the worktree's generations, and for one\nchunk of its adds before its units start.",
           "type": "string",
           "const": "ingest"
+        },
+        {
+          "description": "the user's memory root's upkeep, which a build waits for one chunk of before it places its\nwork.",
+          "type": "string",
+          "const": "memory-upkeep"
         }
       ]
     },

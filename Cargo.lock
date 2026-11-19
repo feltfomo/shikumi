@@ -719,6 +719,7 @@ dependencies = [
  "shikumi-rust",
  "shikumi-rust-builder",
  "shikumi-state",
+ "shikumi-testing",
  "shikumi-trace",
  "shikumi-transport",
  "shikumi-tree",
@@ -870,6 +871,7 @@ name = "shikumi-rust-builder"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "shikumi-testing",
  "tempfile",
 ]
 
@@ -911,8 +913,11 @@ name = "shikumi-state"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "rustix",
  "shikumi-contract",
  "shikumi-derivation",
+ "shikumi-testing",
+ "shikumi-tree",
  "tempfile",
  "tokio",
 ]
@@ -922,6 +927,8 @@ name = "shikumi-testing"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustix",
+ "shikumi-state",
  "tokio",
 ]
 

@@ -454,6 +454,7 @@ pub async fn collect(
                 kept_named,
             },
             store_valid_paths: Some(store_valid_paths),
+            peak_memory_bytes: None,
         })
         .map_err(|e| e.to_string())?;
         write(&record)?;

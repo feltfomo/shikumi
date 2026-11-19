@@ -15,11 +15,14 @@ mod commit;
 mod database;
 mod durability;
 mod error;
+pub mod lock;
+pub mod memory;
 mod pending;
 mod provenance;
 mod reads;
 mod schema;
 mod snapshots;
+pub mod turns;
 mod warm;
 
 use std::path::{Path, PathBuf};
@@ -97,6 +100,14 @@ impl StateDir {
     pub fn pending(&self) -> PathBuf {
         self.0.join("pending")
     }
+}
+
+/// `path` with `suffix` after its last component, beside it: how the state's locks, records and
+/// moves name the file or directory that goes with another.
+pub fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 #[cfg(test)]

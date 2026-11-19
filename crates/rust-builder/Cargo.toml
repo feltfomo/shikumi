@@ -12,6 +12,7 @@ repository.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+shikumi-testing.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -588,6 +588,8 @@ shikumi.lock/toolchain/nixpkgs.jsonl
 | One jobserver for the owned sandbox's programs and their threads    | Current         |
 | Seeding a Rust unit's incremental state in the owned sandbox        | Current, Linux  |
 | Every step's wait named in the build's trace, and a late one found  | Current         |
+| Working in the user's memory root, within its bound, on disk when it's short or full | Current, Linux; verified on NixOS only |
+| A worktree's owner adding only while none of its compilers runs     | Current         |
 | Every unit as a derivation on macOS                                 | Current, unverified on macOS |
 
 Two executors run the same actions, and a language backend never knows which one ran a unit.
@@ -608,12 +610,34 @@ Two executors run the same actions, and a language backend never knows which one
   its own unsaved work, and never leaves a record of an output the store doesn't have.
 - **Nothing written beside a compiler.** While a build's compilers run, Shikumi writes nothing of
   its own beyond starting each unit and handing its output back: its store adds, state records,
-  kept sessions and removals wait until its units are done.
+  kept sessions and removals wait until its units are done. A worktree's ingest owner adds what an
+  earlier build handed it, and sweeps what builds left, in bounded chunks, each only while none
+  of the worktree's compilers runs. A build that starts meanwhile waits for one step of the
+  sweep or one chunk of the adds, and never more than the engine's `PATIENCE`: past that, a call the filesystem
+  stalls finishes beside the build's start, and the owner does nothing more until the build is
+  done.
+- **The memory root.** On Linux a build works in `/dev/shm/shikumi-<uid>`, a directory of the
+  user's own on the memory filesystem: its run directories, the copies it hands its owner, and the
+  worktree's incremental sessions, which keep their path in the worktree as a link. A worktree
+  goes there when it first builds if 2 GiB are free on the memory filesystem and available on the
+  machine, the reserve, and leaves as a build starts under the reserve with no other build of the
+  user running, its sessions lost as a restart loses them. The user's worktrees' sessions there stay
+  within a bound, a quarter of the memory filesystem and an eighth of the machine's memory,
+  whichever is less: past it the least recently built go to disk, and a worktree comes back once it
+  fits. That moving, measuring and sweeping is the worktree's owner's last work. It runs beside
+  builds, checking each file it copies before and after, and holds them off only to make a move's
+  target and to land it, a short step each. A run whose output doesn't fit in memory, which its own
+  words or the free space left say, runs again on disk, once, and the build's later runs go there
+  too. A build's trace says where its work was, and why, in its build line's `memory`, and a unit
+  that ran again on disk says why in its `ran_out`. The memory filesystem's presence, size and limits
+  are verified on NixOS only; where `/dev/shm` isn't one, or is too small, builds work on disk. How
+  it all fits is in [the architecture](../explanation/architecture.md#the-memory-root).
 - **No wait without a reason.** A build's steps start as soon as the data they need exists, and
   wait otherwise only for a resource that's full: every core busy, every pooled connection in use,
   the state database's write lock, a build slot, the room for unit work around a process, the
-  build's room for the outputs it holds, a session's lock, or the build's quiet, which work held
-  until the last compiler ends queues for. Each step in a build's trace names what released it,
+  build's room for the outputs it holds, a session's lock, the build's quiet, which work held
+  until the last compiler ends queues for, one step or chunk of the worktree's owner's work, or
+  one short step of the memory root's upkeep. Each step in a build's trace names what released it,
   and `shikumi-bench waits` names every step that started later than that allows.
 - **The owned sandbox.** Shikumi runs the unit's program itself and adds its output to the store by
   content. A unit sees only its declared inputs and their closure, read-only, and the program sees
@@ -625,11 +649,12 @@ Two executors run the same actions, and a language backend never knows which one
   run's mounts follow what changed and the rest of what it reads costs a lookup each. Nothing a run
   leaves, in the filesystem, the mount table, its inputs' binds, a process, an IPC object or a
   keyring, reaches the next run in its slot, and an output is taken whatever permissions its
-  program left on it. An owned run's output is a directory the engine makes on disk before the
-  program starts; an action that writes a file as its output is built as a derivation, and the
-  build says so. What a program writes in the store directory beside its output is kept in memory,
-  at most 64 MiB and an inode per KiB of that, and a program past either fails naming the bound it
-  reached. A build keeps the outputs it wrote on disk until it returns, then sets them aside for
+  program left on it. An owned run's output is a directory the engine makes in its run directory,
+  in the memory root or on disk, before the program starts; an action that writes a file as its
+  output is built as a derivation, and the build says so. What a program writes in the store
+  directory beside its output is kept in its slot's view, at most 64 MiB and an inode per KiB of
+  that, and a program past either fails naming the bound it reached. A build keeps the outputs it
+  wrote until it returns, then sets them aside for
   its worktree's ingest owner to remove, so no removal runs beside a unit's compile; what they
   take is bounded by the build's room, 256 MiB by default, past which the build adds its oldest
   outputs and removes their directories as it goes, as
@@ -1089,12 +1114,13 @@ Every candidate's and every backend's speed claims are measured with the same fi
   never reads, whose rebuilt output is byte-identical. It runs with incremental compilation on and
   off, and builds
   the target selection it's given with the Cargo command `shikumi build` plans that selection from.
-- **The result record.** One JSON line per measured build, in a published schema at version 8.0, so
+- **The result record.** One JSON line per measured build, in a published schema at version 9.0, so
   comparing a candidate with the baseline is a join on the record's fields. Each record names the
   commit that measured it, which run of its campaign it came from and, for a candidate with build
   slots, how many; one without them is refused. A Rust build names its target selection, and rows
   compare only within one. It carries its wall and CPU time, the whole machine's CPU over the same
-  window when its own counts only its process tree, so the load it ran under shows, a bucket per
+  window when its own counts only its process tree, so the load it ran under shows, the most
+  memory the bench's cgroup held at once over the build, from its `memory.peak`, a bucket per
   kind of step the build paid for, and the outcome its scenario claims: units built and skipped
   against the fixture's model, bytes sent, what its outputs are held to, and every step of its
   trace that started later than its recorded reasons allow. An executor's outputs
@@ -1164,7 +1190,7 @@ Every candidate's and every backend's speed claims are measured with the same fi
   no critical path, since Cargo writes no per-unit timing unless it's asked to, which changes the
   command the bar times. With `--cargo-paths`, each timed round builds Cargo's side again, untimed
   and with `--timings`, in a copy of its own that follows the timed one's, and appends Cargo's
-  critical path for each build in a published schema at version 1.0: rustc's runs, waits for a job
+  critical path for each build in a published schema at version 2.0: rustc's runs, waits for a job
   slot while every job ran a rustc, and what Cargo's report doesn't name, to its 10 ms resolution,
   beside the timed walls and never in them. A row whose path crosses a compile that didn't say when its compiler ran isn't
   measured. Each Shikumi build a run timed has rows of its own, named by its package's and

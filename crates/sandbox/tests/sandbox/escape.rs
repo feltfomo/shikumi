@@ -323,20 +323,8 @@ fn a_mount_below_a_read_only_input_is_read_only_too() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("input");
     std::fs::create_dir_all(input.join("below")).unwrap();
-    // SAFETY: geteuid takes no arguments and touches no memory.
-    let uid = unsafe { libc::geteuid() };
-    // SAFETY: as geteuid.
-    let gid = unsafe { libc::getegid() };
-    let uid_map = format!("0 {uid} 1\n").into_bytes();
-    let gid_map = format!("0 {gid} 1\n").into_bytes();
-    let paths = [
-        CString::new("/proc/self/setgroups").unwrap(),
-        CString::new("/proc/self/uid_map").unwrap(),
-        CString::new("/proc/self/gid_map").unwrap(),
-    ];
     for given in Given::BOTH {
         let at = given.path();
-        let (uid_map, gid_map, paths) = (uid_map.clone(), gid_map.clone(), paths.clone());
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -347,27 +335,7 @@ fn a_mount_below_a_read_only_input_is_read_only_too() {
             ])
             .env(SUBMOUNT_INPUT, &input)
             .env(SUBMOUNT_AT, &at);
-        let hook = move || {
-            // SAFETY: unshare takes no memory.
-            if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let contents: [&[u8]; 3] = [b"deny\n", &uid_map, &gid_map];
-            for (path, bytes) in paths.iter().zip(contents) {
-                // SAFETY: the path is NUL-terminated.
-                let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
-                // SAFETY: the buffer is valid for its length.
-                if fd < 0 || unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) } < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                // SAFETY: fd was just opened, and is closed once.
-                unsafe { libc::close(fd) };
-            }
-            Ok(())
-        };
-        // SAFETY: the hook makes only system calls on buffers built before the fork, as a child may
-        // between the fork and the exec.
-        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, hook) };
+        shikumi_testing::in_namespace(&mut command, None);
         let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(

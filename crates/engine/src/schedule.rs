@@ -779,6 +779,17 @@ where
             )
             .await?
     };
+    // held from the run's setup until its units are done, so the worktree's owner adds nothing
+    // beside them: past one chunk of its adds, if it's adding, which the run's setup waited for.
+    let compiling = match rooting {
+        Some(rooting) => {
+            let asked = monotonic_ns();
+            let held = crate::ingest::compiling(&rooting.generations).await?;
+            chain.queued(Resource::Ingest, asked, monotonic_ns());
+            Some(held)
+        }
+        None => None,
+    };
     // the reused records' refresh and the lost ones' forgetting are bookkeeping no unit reads, so
     // they're written beside the run.
     let bookkeeping = refresh(core, trace, &chain, refreshed, gone);
@@ -836,7 +847,11 @@ where
         names,
         trace: trace.clone(),
         hold,
-        staging: Staging::new(core.owned.as_ref(), Arc::clone(&on_disk)),
+        staging: Staging::new(
+            core.owned.as_ref(),
+            Arc::clone(&on_disk),
+            u64::from(core.queued),
+        ),
         slots: crate::owned::Slots::default(),
         room: Arc::new(Semaphore::new(core.queued as usize)),
         jobserver,
@@ -926,6 +941,8 @@ where
                 .map_err(|error| failing(3)(Halt::Failed(error)))
         },
     );
+    drop(compiling);
+    let filled = shared.staging.filled();
     // a build asked to stop saved what its units finished: the adder added it, and the warm
     // work below keeps what their runs left, before the build says it was interrupted.
     let built = match (ran, added, placed, booked) {
@@ -1205,6 +1222,7 @@ where
             .map(|handing| handing.recorded())
             .unwrap_or_default(),
         warnings,
+        filled,
         seeds: Seeds {
             own: counts.own.into_inner(),
             own_copy: counts.own_copy.into_inner(),
@@ -1243,7 +1261,10 @@ where
         .filter(|(_, claim)| claim.input.is_none())
         .map(|(path, _)| path.clone())
         .collect();
-    let handed = shared.staging.handable(&outputs, handing.dir());
+    if shared.staging.any_on_disk(&outputs) {
+        handing.begin_on_disk().await?;
+    }
+    let handed = shared.staging.handable(&outputs, handing.dirs());
     let claims: HashMap<&StorePath, &Unlanded> =
         unlanded.iter().map(|(path, claim)| (path, claim)).collect();
     let pending = |path: StorePath, claim: &Unlanded, staged| shikumi_state::Pending {
@@ -1359,6 +1380,7 @@ where
         generation: Some(generation),
         pending: BTreeMap::new(),
         seeds: Seeds::default(),
+        filled: false,
         reused: 0,
         warnings,
         unwatched: None,
@@ -2199,6 +2221,18 @@ where
     T: StoreTransport + Send + Sync + 'static,
     P: Plan,
 {
+    /// whether `error`, unit `name`'s in memory, failed for want of room there, as
+    /// [`Staging::ran_out`] reads it: if so, every run that starts from now goes to disk, and the
+    /// unit's trace line says it ran out.
+    fn ran_out(&self, error: &EngineError, name: &UnitName) -> bool {
+        let Some(why) = self.staging.ran_out(error) else {
+            return false;
+        };
+        self.staging.fill();
+        self.trace.ran_out(name, why);
+        true
+    }
+
     /// one unit: its action and derivation, then the output a lookup finds for it if the store
     /// still has it, and otherwise a run in the build's executor. `walked` is the walk's lookup
     /// of the unit from these same inputs, if it made one, and `rests` says whether an input rests
@@ -2401,12 +2435,18 @@ where
                     }
                     Ok(Handoff::Alone) => {}
                     Ok(Handoff::Failed(why)) => {
-                        return Err(EngineError::Unit {
+                        let failed = EngineError::Unit {
                             unit: name.to_string(),
                             detail: format!(
                                 "the process it shares with its codegen unit released nothing: {why}"
                             ),
-                        });
+                        };
+                        // a process that failed in memory for want of room there released
+                        // nothing; the metadata unit runs alone, on disk, as its codegen unit
+                        // runs again there.
+                        if !self.ran_out(&failed, name) {
+                            return Err(failed);
+                        }
                     }
                     Err(_) => {
                         return Err(EngineError::Unit {
@@ -2624,91 +2664,25 @@ where
         match core.owned.as_ref().filter(|_| sandboxed) {
             Some(owned) => {
                 let fused = release.is_some();
-                let mut running = self.running(unit, action, drv);
-                // the backend may read the inputs to say what its warm state is, and the run binds
-                // them, each staged one from its run directory.
-                let on_disk = self.staging.located(inputs, &core.dir);
-                // what the program sees at named paths, through every node it reaches, is worked
-                // out beside its warm state, off the runtime's thread.
-                let direct = self.direct_nodes(action);
-                let (wanted, named) = {
-                    let (plan, inputs, action, env) = (
-                        self.plan.clone(),
-                        inputs.to_vec(),
-                        action.clone(),
-                        running.env.clone(),
-                    );
-                    crate::blocking(move || {
-                        // a program that reads its nodes from one file links what they name itself,
-                        // so nothing is bound at a named path.
-                        let named = reached(action.named_inputs(), &direct);
-                        let wanted =
-                            plan.warm(unit, &inputs, &action, &env, &|path| on_disk.of(path));
-                        (wanted, named)
-                    })
-                    .await
-                };
-                running.named = match named {
-                    Ok(named) => named,
-                    Err(error) => return Err(error),
-                };
-                // seeding reads no input the build adds, so it runs while they're added.
-                let warm = match wanted {
-                    Some(warm) => {
-                        let context = self.warm_context(owned, name);
-                        core.seed(&context, warm, !self.metadata[unit], chain).await
-                    }
-                    None => None,
-                };
-                running.warm = warm.as_ref();
-                let seeded = warm
-                    .as_ref()
-                    .is_some_and(|warm| warm.seed != crate::warm::Seed::Empty);
-                let ran = match self.placed(action, chain).await {
-                    Ok(()) => {
-                        core.run_owned(
-                            owned,
-                            crate::owned::Lending {
-                                staging: &self.staging,
-                                slots: &self.slots,
-                                jobserver: self
-                                    .jobserver
-                                    .as_ref()
-                                    .expect("a build in the owned sandbox has its pool"),
-                                build_slot,
-                            },
-                            running,
-                            release,
-                            &self.trace,
-                            chain,
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                };
-                let ran = ran.map(|(staged, printed)| {
-                    let printed = String::from_utf8_lossy(&printed);
-                    if !printed.trim().is_empty() {
-                        self.printed
-                            .lock()
-                            .expect("no panic holds what the build's programs printed")
-                            .push((unit, printed.into_owned()));
-                    }
-                    staged
-                });
-                let staged = match (ran, warm) {
-                    (Ok(staged), Some(warm)) => {
-                        self.warm_later(unit, warm, action.name().clone(), chain.clone());
-                        staged
-                    }
-                    (Ok(staged), None) => staged,
-                    (Err(error), warm) => {
-                        // a compile that failed finished no session, so the one it took is
-                        // still the worktree's latest.
-                        if let Some(warm) = warm {
-                            core.give_back(&self.warm_context(owned, name), warm).await;
-                        }
-                        return Err(error);
+                let mut release = release;
+                let (staged, seeded) = loop {
+                    let placement = self.staging.placement();
+                    let build_slot = crate::queue::Claim {
+                        queue: &core.slots,
+                        priority: build_slot.priority,
+                    };
+                    let claimed = (release.take(), build_slot);
+                    let attempt = self
+                        .owned_run(owned, made, inputs, claimed, placement, chain)
+                        .await;
+                    match attempt {
+                        // a run in memory that failed for want of room there runs again on disk,
+                        // once: every run that starts after it goes to disk too, so the run again
+                        // is on disk.
+                        Err(error)
+                            if placement == crate::owned::Placement::Work
+                                && self.ran_out(&error, name) => {}
+                        attempt => break attempt?,
                     }
                 };
                 let path = staged.address.path().clone();
@@ -2840,6 +2814,114 @@ where
             .iter()
             .filter_map(|input| nodes.get(input).cloned())
             .collect()
+    }
+
+    /// one run of an owned unit, seeded for and placed where `placement` says, with a fused
+    /// pair's `release` and its claim on a build slot: what it staged and whether it was seeded.
+    /// a run that fails gives back the session it took, which is still the worktree's latest.
+    async fn owned_run(
+        self: &Arc<Self>,
+        owned: &crate::owned::Owned,
+        made: Made<'_>,
+        inputs: &[StorePath],
+        (release, build_slot): (Option<Release>, crate::queue::Claim<'_>),
+        placement: crate::owned::Placement,
+        chain: &mut Chain,
+    ) -> Result<(crate::owned::Staged, bool), EngineError> {
+        let Made {
+            unit, action, drv, ..
+        } = made;
+        let core = &self.core;
+        let name = &self.names[unit];
+        let mut running = self.running(unit, action, drv);
+        // the backend may read the inputs to say what its warm state is, and the run binds
+        // them, each staged one from its run directory.
+        let on_disk = self.staging.located(inputs, &core.dir);
+        // what the program sees at named paths, through every node it reaches, is worked
+        // out beside its warm state, off the runtime's thread.
+        let direct = self.direct_nodes(action);
+        let (wanted, named) = {
+            let (plan, inputs, action, env) = (
+                self.plan.clone(),
+                inputs.to_vec(),
+                action.clone(),
+                running.env.clone(),
+            );
+            crate::blocking(move || {
+                // a program that reads its nodes from one file links what they name itself,
+                // so nothing is bound at a named path.
+                let named = reached(action.named_inputs(), &direct);
+                let wanted = plan.warm(unit, &inputs, &action, &env, &|path| on_disk.of(path));
+                (wanted, named)
+            })
+            .await
+        };
+        running.named = match named {
+            Ok(named) => named,
+            Err(error) => return Err(error),
+        };
+        // seeding reads no input the build adds, so it runs while they're added.
+        let warm = match wanted {
+            Some(warm) => {
+                let context = self.warm_context(owned, name);
+                core.seed(&context, warm, (!self.metadata[unit], placement), chain)
+                    .await
+            }
+            None => None,
+        };
+        running.warm = warm.as_ref();
+        let seeded = warm
+            .as_ref()
+            .is_some_and(|warm| warm.seed != crate::warm::Seed::Empty);
+        let ran = match self.placed(action, chain).await {
+            Ok(()) => {
+                core.run_owned(
+                    owned,
+                    crate::owned::Lending {
+                        staging: &self.staging,
+                        placement,
+                        slots: &self.slots,
+                        jobserver: self
+                            .jobserver
+                            .as_ref()
+                            .expect("a build in the owned sandbox has its pool"),
+                        build_slot,
+                    },
+                    running,
+                    release,
+                    &self.trace,
+                    chain,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        let ran = ran.map(|(staged, printed)| {
+            let printed = String::from_utf8_lossy(&printed);
+            if !printed.trim().is_empty() {
+                self.printed
+                    .lock()
+                    .expect("no panic holds what the build's programs printed")
+                    .push((unit, printed.into_owned()));
+            }
+            staged
+        });
+        let staged = match (ran, warm) {
+            (Ok(staged), Some(warm)) => {
+                self.warm_later(unit, warm, action.name().clone(), chain.clone());
+                staged
+            }
+            (Ok(staged), None) => staged,
+            (Err(error), warm) => {
+                // a compile that failed finished no session, so the one it took is
+                // still the worktree's latest.
+                if let Some(warm) = warm {
+                    core.give_back(&self.warm_context(owned, name), warm).await;
+                }
+                return Err(error);
+            }
+        };
+        Ok((staged, seeded))
     }
 
     /// what the owned sandbox's warm state works with for `unit` in this build.

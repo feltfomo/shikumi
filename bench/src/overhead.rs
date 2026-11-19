@@ -426,7 +426,7 @@ async fn command(
         database,
         Config {
             dir: dir.clone(),
-            work_dir: work.join("engine"),
+            work_dir: shikumi_engine::WorkPlace::on_disk(work.join("engine")),
             slots: overhead.slots,
             choice: setup.choice,
             queued: shikumi_engine::QUEUED,
@@ -467,6 +467,7 @@ async fn command(
         .map_err(|e| format!("reading the build's roots: {e}"))?;
     trace.added(roots);
     trace.build(BuildLine {
+        memory: None,
         source_bytes_sent: built.source_bytes,
         output_bytes_sent: built.units.iter().map(|unit| unit.sent).sum(),
         reused: None,
@@ -618,6 +619,7 @@ pub async fn measure(
                 owner_wait_ns: None,
             },
             store_valid_paths: None,
+            peak_memory_bytes: None,
         })
         .map_err(|e| e.to_string())?;
         write(&record)?;

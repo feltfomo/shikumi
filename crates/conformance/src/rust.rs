@@ -136,7 +136,7 @@ async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
         database,
         Config {
             dir: shikumi_derivation::StoreDir::default(),
-            work_dir: work.join("work"),
+            work_dir: shikumi_engine::WorkPlace::on_disk(work.join("work")),
             slots: std::num::NonZeroUsize::new(4).expect("four isn't zero"),
             choice,
             queued: shikumi_engine::QUEUED,

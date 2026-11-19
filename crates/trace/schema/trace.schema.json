@@ -112,6 +112,17 @@
             "$ref": "#/$defs/Part"
           }
         },
+        "ran_out": {
+          "description": "why the unit ran again on disk after its run in the memory root failed, absent for a unit\nthat ran once: the build's memory filled, and the unit's spans before its last run are\nthat failed run's.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RanOut"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "tool": {
           "description": "when the tool the unit's program runs, such as the compiler the Rust builder starts, ran:\nfrom its start to its exit, as the program read the clock. absent for a unit whose program\nsaid nothing of it, and from every trace before a program could say it, which is why it's\nadditive.",
           "anyOf": [
@@ -133,6 +144,7 @@
         "kind",
         "outcome",
         "parts",
+        "ran_out",
         "tool",
         "unit"
       ]
@@ -151,6 +163,17 @@
         "kind": {
           "type": "string",
           "const": "build"
+        },
+        "memory": {
+          "description": "where the build's work was, and why; null for a build that placed no work of its own, such\nas one without a worktree.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Memory"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "output_bytes_sent": {
           "description": "NAR bytes of unit outputs sent to the store, by re-addressing or adding them.",
@@ -190,6 +213,7 @@
       "required": [
         "added",
         "kind",
+        "memory",
         "output_bytes_sent",
         "reused",
         "source_bytes_sent"
@@ -287,6 +311,17 @@
       "required": [
         "start_ns",
         "end_ns"
+      ]
+    },
+    "Memory": {
+      "description": "where a build's run directories, pending copies and sessions were, and why.",
+      "type": "string",
+      "enum": [
+        "used",
+        "filled",
+        "short",
+        "bound",
+        "no-filesystem"
       ]
     },
     "Outcome": {
@@ -408,6 +443,14 @@
           "type": "string",
           "const": "asserted"
         }
+      ]
+    },
+    "RanOut": {
+      "description": "what said a unit's run in the memory root failed for want of room there, which sends it to\nrun again on disk, once.",
+      "type": "string",
+      "enum": [
+        "no-space",
+        "free-space"
       ]
     },
     "Release": {
@@ -549,9 +592,14 @@
           "const": "session-lock"
         },
         {
-          "description": "the worktree's ingest owner, adding what an earlier build in it returned before its adds\nlanded, which a build waits for before it reads the worktree's generations.",
+          "description": "the worktree's ingest owner, adding what an earlier build in it returned before its adds\nlanded, which a build waits for before it reads the worktree's generations, and for one\nchunk of its adds before its units start.",
           "type": "string",
           "const": "ingest"
+        },
+        {
+          "description": "the user's memory root's upkeep, which a build waits for one chunk of before it places its\nwork.",
+          "type": "string",
+          "const": "memory-upkeep"
         }
       ]
     },
@@ -781,7 +829,7 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 5
+          "const": 6
         },
         "minor": {
           "const": 0

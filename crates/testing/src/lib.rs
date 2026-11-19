@@ -1,7 +1,8 @@
 //! what Shikumi's tests share, and only its tests: the static program that sandboxed units run, a
 //! runtime to drive async code with, a way to tell that every process a test started is gone,
-//! bounded waits, a test binary run again as one of its own ignored tests and what it printed, the
-//! process's peak memory, and a file's mtime set by hand.
+//! bounded waits, a test binary run again as one of its own ignored tests and what it printed, a
+//! command run with a memory filesystem of its own size, the process's peak memory, and a file's
+//! mtime set by hand.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -142,6 +143,114 @@ pub fn rerun(name: &str) -> std::process::Command {
     );
     command.args(only_ignored(name));
     command
+}
+
+/// where Linux mounts the memory filesystem a Shikumi memory root is made on, as Shikumi names it.
+pub use shikumi_state::memory::MOUNT as MEMORY;
+
+/// has `command` run in a user and mount namespace of its own, where the user is root and a
+/// memory filesystem of `bytes` is mounted over [`MEMORY`], so a test gives Shikumi's memory root
+/// a size of its choosing without touching the machine's. root there is the user outside it, so
+/// what the user owns stays theirs, and root can [`resize_memory`] later; a non-root uid would
+/// lose the namespace's capabilities at its exec, and with them the mount.
+pub fn with_memory(command: &mut std::process::Command, bytes: u64) {
+    in_namespace(command, Some(bytes));
+}
+
+/// has `command` run in a user and mount namespace of its own, where the user is root, as
+/// [`with_memory`] says, with a memory filesystem of `memory` bytes mounted over [`MEMORY`] if
+/// it's given: the namespace a test that mounts or unshares as root starts from.
+pub fn in_namespace(command: &mut std::process::Command, memory: Option<u64>) {
+    use rustix::mount::{MountFlags, MountPropagationFlags};
+    use std::os::unix::process::CommandExt;
+    let uid = rustix::process::getuid().as_raw();
+    let gid = rustix::process::getgid().as_raw();
+    // made before the fork, so the hook between fork and exec allocates nothing.
+    let uid_map = format!("0 {uid} 1");
+    let gid_map = format!("0 {gid} 1");
+    let mount_point = std::ffi::CString::new(MEMORY).expect("the mount point holds no NUL");
+    let size = memory.map(|bytes| {
+        std::ffi::CString::new(format!("size={bytes},mode=1777")).expect("a size holds no NUL")
+    });
+    let hook = move || {
+        let namespaces =
+            rustix::thread::UnshareFlags::NEWUSER | rustix::thread::UnshareFlags::NEWNS;
+        // SAFETY: the flags don't unshare the file table, which is all unshare_unsafe asks of
+        // its caller, and the child is single-threaded, as a new user namespace needs.
+        unsafe { rustix::thread::unshare_unsafe(namespaces) }?;
+        write_proc(c"/proc/self/uid_map", uid_map.as_bytes())?;
+        write_proc(c"/proc/self/setgroups", b"deny")?;
+        write_proc(c"/proc/self/gid_map", gid_map.as_bytes())?;
+        // private, so a mount here never reaches the parent's namespace.
+        rustix::mount::mount_change(
+            c"/",
+            MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
+        )?;
+        if let Some(size) = &size {
+            rustix::mount::mount(
+                c"tmpfs",
+                mount_point.as_c_str(),
+                c"tmpfs",
+                MountFlags::empty(),
+                size.as_c_str(),
+            )?;
+        }
+        Ok(())
+    };
+    // SAFETY: the hook runs between fork and exec and makes only system calls, unshare, open,
+    // write, close and mount, which are async-signal-safe, on data made before the fork, passed
+    // as C strings so none is copied.
+    unsafe { command.pre_exec(hook) };
+}
+
+/// this test binary, set to run only its ignored test `name`, in the namespace [`with_memory`]
+/// makes.
+pub fn rerun_with_memory(name: &str, bytes: u64) -> std::process::Command {
+    let mut command = rerun(name);
+    with_memory(&mut command, bytes);
+    command
+}
+
+/// runs this test binary's ignored test `test` as [`rerun_with_memory`] does, and fails with what
+/// it printed if it fails, or if it didn't run, as a name that matches no test wouldn't.
+pub fn passes_with_memory(test: &str, bytes: u64) {
+    let ran = rerun_with_memory(test, bytes)
+        .output()
+        .unwrap_or_else(|error| panic!("{test} couldn't start in a namespace of its own: {error}"));
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr),
+    );
+    assert!(
+        ran.status.success() && stdout.contains("1 passed"),
+        "{test} failed in its namespace, {}:\n{stdout}\n{stderr}",
+        ran.status
+    );
+    // what the test reports, as its own output would be shown.
+    print!("{stdout}");
+}
+
+/// mounts the memory filesystem [`with_memory`] made again at `bytes`, from inside its namespace,
+/// as a machine whose memory ran short would have it; it can't go below what's in it.
+pub fn resize_memory(bytes: u64) -> std::io::Result<()> {
+    rustix::mount::mount_remount(
+        MEMORY,
+        rustix::mount::MountFlags::empty(),
+        format!("size={bytes}"),
+    )?;
+    Ok(())
+}
+
+/// writes `bytes` to the file at `path` with the system calls alone, for a hook between fork and
+/// exec.
+fn write_proc(path: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let file = rustix::fs::open(path, OFlags::WRONLY | OFlags::CLOEXEC, Mode::empty())?;
+    // a short write fails without allocating its error, as the hook has to.
+    if rustix::io::write(&file, bytes)? != bytes.len() {
+        return Err(std::io::ErrorKind::WriteZero.into());
+    }
+    Ok(())
 }
 
 /// set in a test binary's environment once it has execed itself; see [`exec_again`].

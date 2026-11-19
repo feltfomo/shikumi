@@ -5,7 +5,7 @@
 //! build that returned. a rename is one entry changed where a removal is one per file, so setting
 //! a tree aside costs a build what renaming it does, and the files go where no compile waits.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,12 +57,7 @@ pub fn remove_set_aside(parent: &Path) -> io::Result<usize> {
     if !aside.exists() {
         return Ok(0);
     }
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(parent.join(SET_ASIDE_LOCK))?;
-    lock.lock()?;
+    let lock = shikumi_state::lock::take(&parent.join(SET_ASIDE_LOCK), || {})?;
     let entries = match fs::read_dir(&aside) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),

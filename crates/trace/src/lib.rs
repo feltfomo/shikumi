@@ -28,7 +28,7 @@ pub use step::Step;
 contract_version!(
     /// the trace contract's version.
     TraceVersion,
-    5,
+    6,
     0
 );
 
@@ -292,6 +292,31 @@ pub struct UnitLine {
     /// given back: what a step queued for the resource waited behind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holds: Vec<Hold>,
+    /// why the unit ran again on disk after its run in the memory root failed, absent for a unit
+    /// that ran once: the build's memory filled, and the unit's spans before its last run are
+    /// that failed run's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_out: Option<RanOut>,
+}
+
+shikumi_contract::closed_set! {
+    /// what said a unit's run in the memory root failed for want of room there, which sends it to
+    /// run again on disk, once.
+    RanOut {
+        NoSpace = "no-space": "the run's own error named the filesystem as full",
+        FreeSpace = "free-space": "the memory filesystem had less free than the build's room for its outputs when the run failed",
+    }
+}
+
+shikumi_contract::closed_set! {
+    /// where a build's run directories, pending copies and sessions were, and why.
+    Memory {
+        Used = "used": "in the user's memory root, the whole build",
+        Filled = "filled": "in the user's memory root until it filled, then on disk",
+        Short = "short": "on disk: the memory filesystem or the machine was under its reserve when the worktree's sessions were placed",
+        Bound = "bound": "on disk: the worktree's sessions were taken out of memory to keep the user's worktrees within their bound",
+        NoFilesystem = "no-filesystem": "on disk: there's no memory filesystem of the user's own",
+    }
 }
 
 /// one stretch a unit held a bounded resource for.
@@ -392,6 +417,10 @@ pub struct BuildLine {
     /// any over.
     #[serde(default)]
     pub pending: Option<Pending>,
+    /// where the build's work was, and why; null for a build that placed no work of its own, such
+    /// as one without a worktree.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub memory: Option<Memory>,
 }
 
 /// the paths a build returned before their adds landed: at least one, as absolute paths in sorted
@@ -611,6 +640,8 @@ struct Recorded {
     parts: Vec<(UnitName, Part)>,
     /// each unit's holds of a bounded resource, its times already offsets.
     holds: Vec<(UnitName, Hold)>,
+    /// each unit that ran again on disk once the memory root filled, and what said so.
+    ran_out: Vec<(UnitName, RanOut)>,
     build: Option<BuildLine>,
     failed: bool,
     added: std::collections::BTreeSet<String>,
@@ -868,6 +899,12 @@ impl Trace {
         ));
     }
 
+    /// records that `unit` runs again on disk, for its unit's line, since its run in the memory
+    /// root failed for want of room, as `why` says.
+    pub fn ran_out(&self, unit: &UnitName, why: RanOut) {
+        self.recorded().ran_out.push((unit.clone(), why));
+    }
+
     /// records what happened to each of many units, taking the trace's lock once.
     pub fn units(&self, units: impl IntoIterator<Item = (UnitName, Outcome)>) {
         self.recorded().units.extend(units);
@@ -927,6 +964,11 @@ impl Trace {
         for (unit, hold) in recorded.holds {
             holds.entry(text(unit)).or_default().push(hold);
         }
+        let mut ran_out: std::collections::HashMap<Text, RanOut> = recorded
+            .ran_out
+            .into_iter()
+            .map(|(unit, why)| (text(unit), why))
+            .collect();
         Ok(Finished {
             header: Header {
                 schema_version: TraceVersion,
@@ -943,6 +985,7 @@ impl Trace {
                         tool: tools.remove(&unit),
                         parts: parts.remove(&unit).unwrap_or_default(),
                         holds: holds.remove(&unit).unwrap_or_default(),
+                        ran_out: ran_out.remove(&unit),
                         unit,
                         outcome,
                     }
@@ -1073,6 +1116,7 @@ mod tests {
                 .unwrap(),
             ),
             Line::Unit(UnitLine {
+                ran_out: None,
                 unit,
                 outcome: Outcome::Reused,
                 tool: Some(Interval {
@@ -1092,6 +1136,7 @@ mod tests {
                 }],
             }),
             Line::Build(BuildLine {
+                memory: None,
                 source_bytes_sent: 1,
                 output_bytes_sent: 2,
                 reused: Some(3),
@@ -1236,6 +1281,7 @@ mod tests {
         // a build's line comes after its units, whatever was recorded first.
         let trace = Trace::start();
         let line = BuildLine {
+            memory: None,
             source_bytes_sent: 5,
             output_bytes_sent: 0,
             reused: None,
@@ -1257,10 +1303,10 @@ mod tests {
 
     #[test]
     fn a_trace_that_breaks_a_rule_is_refused() {
-        let header = r#"{"kind":"header","schema_version":{"major":5,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
+        let header = r#"{"kind":"header","schema_version":{"major":6,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
         let build = concat!(
             r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"#,
-            r#""reused":null,"added":[]}"#
+            r#""reused":null,"added":[],"memory":"used"}"#
         );
         let failed = r#"{"kind":"failed","added":[]}"#;
         let released = |start: u64, end: u64, released: &str| {
@@ -1299,6 +1345,11 @@ mod tests {
             format!(
                 "{header}\n{}",
                 r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"added":[]}"#
+            ),
+            // where a build's work was is said, null where it placed none, never left out.
+            format!(
+                "{header}\n{}",
+                r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"reused":null,"added":[]}"#
             ),
             format!(
                 "{header}\n{}",
@@ -1371,6 +1422,7 @@ mod tests {
         let trace = Trace::start();
         trace.added(["/nix/store/b".to_owned(), "/nix/store/a".to_owned()]);
         trace.build(BuildLine {
+            memory: None,
             source_bytes_sent: 1,
             output_bytes_sent: 0,
             reused: None,
@@ -1397,7 +1449,7 @@ mod tests {
     // or after its own start is refused, and one inside its unit's span is read.
     #[test]
     fn a_part_way_release_has_to_fall_inside_its_units_step() {
-        let header = r#"{"kind":"header","schema_version":{"major":5,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
+        let header = r#"{"kind":"header","schema_version":{"major":6,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
         let span = |step: &str, unit: &str, start: u64, end: u64, released: &str| {
             format!(
                 concat!(
@@ -1522,6 +1574,17 @@ mod tests {
                 trace(
                     4,
                     3,
+                    "compile",
+                    r#"{"executor":"owned-sandbox","fused":false,"seeded":true}"#,
+                ),
+            ),
+            // a 5.x build says nothing of where its work was, so a 5.0 trace is refused rather
+            // than read as a build that placed none.
+            (
+                "5.0",
+                trace(
+                    5,
+                    0,
                     "compile",
                     r#"{"executor":"owned-sandbox","fused":false,"seeded":true}"#,
                 ),

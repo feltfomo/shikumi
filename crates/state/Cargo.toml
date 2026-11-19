@@ -10,11 +10,14 @@ repository.workspace = true
 
 [dependencies]
 rusqlite.workspace = true
+rustix.workspace = true
 shikumi-contract.workspace = true
 shikumi-derivation.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+shikumi-testing.workspace = true
+shikumi-tree.workspace = true
 tempfile.workspace = true
 
 [lints]

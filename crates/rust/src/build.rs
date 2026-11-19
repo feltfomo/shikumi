@@ -1,8 +1,9 @@
 //! a workspace built from start to finish, which `shikumi build` runs: planned, then built by the
 //! engine, which roots the outputs in the workspace's next root generation before the build's
 //! hold goes, so nothing the build made is collectable in between. what the command does while it
-//! connects, when it connects at all, and how it hands its last adds to the worktree's ingest
-//! owner are in docs/explanation/architecture.md, under Language backends and Execution.
+//! connects, when it connects at all, how it hands its last adds to the worktree's ingest owner,
+//! and where its work is placed are in docs/explanation/architecture.md, under Language backends,
+//! Execution and The memory root.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
@@ -14,7 +15,7 @@ use shikumi_derivation::{StoreDir, StorePath};
 use shikumi_engine::{Choice, Config, Engine, Executor, Fallback, Plan, Rooting};
 use shikumi_outputs::{Generation, Generations};
 use shikumi_state::{Database, StateDir};
-use shikumi_trace::{BuildLine, Chain, Outcome, Release, Step, Trace};
+use shikumi_trace::{BuildLine, Chain, Outcome, Release, Resource, Step, Trace};
 use shikumi_transport::{Endpoint, StoreTransport, WorkerStore};
 
 use crate::{Planned, RustError, Selection, Toolchain};
@@ -277,26 +278,48 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     if let Some(connected) = &connected {
         made.join(connected);
     }
-    let (engine, fallback) = trace
-        .time_step(
-            &mut made,
-            Step::SandboxSetup,
-            None,
-            Engine::new(
-                store.clone(),
-                database.clone(),
-                Config {
-                    dir: dir.clone(),
-                    work_dir: state.engine(),
-                    slots: request.slots,
-                    choice: request.choice,
-                    queued: shikumi_engine::QUEUED,
-                    sessions: Some(sessions_dir(plan.root())),
-                },
-            ),
+    // the user's build lock comes first, past a chunk of the memory root's upkeep if one holds
+    // it, which is a wait of its own.
+    let asked = shikumi_trace::monotonic_ns();
+    let building = tokio::task::spawn_blocking(|| {
+        shikumi_state::memory::Root::find()
+            .map(|root| root.building().map(|building| (root, building)))
+            .transpose()
+    })
+    .await
+    .expect("taking the user's build lock doesn't panic")
+    .map_err(|source| {
+        RustError::State(shikumi_state::StateError::Io {
+            path: PathBuf::from(shikumi_state::memory::MOUNT),
+            source,
+        })
+    })?;
+    if building.is_some() {
+        made.queued(Resource::MemoryUpkeep, asked, shikumi_trace::monotonic_ns());
+    }
+    let sessions = sessions_dir(plan.root());
+    let placing = async {
+        let placed = place(building, state, sessions.clone()).await?;
+        let engine = Engine::new(
+            store.clone(),
+            database.clone(),
+            Config {
+                dir: dir.clone(),
+                work_dir: work_place(&placed.work, |dirs| &dirs.engine),
+                slots: request.slots,
+                choice: request.choice,
+                queued: shikumi_engine::QUEUED,
+                sessions: Some(sessions.clone()),
+            },
         )
         .await
         .map_err(RustError::Engine)?;
+        Ok::<_, RustError>((placed, engine))
+    };
+    // the build holds `placed`, and with it the user's build lock, until it returns.
+    let (placed, (engine, fallback)) = trace
+        .time_step(&mut made, Step::SandboxSetup, None, placing)
+        .await?;
     // a project model names output paths for an editor to read once the build has returned, so a
     // build asked for one waits for its adds rather than reporting a path that isn't present.
     let late = request
@@ -304,7 +327,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         .as_ref()
         .filter(|_| request.rust_project.is_none())
         .map(|_| shikumi_engine::Late {
-            pending: state.pending(),
+            pending: work_place(&placed.work, |dirs| &dirs.pending),
         });
     let rooting = Rooting {
         generations: Generations::for_worktree(plan.root(), request.keep),
@@ -332,6 +355,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         Seeding::Supported
     };
     trace.build(BuildLine {
+        memory: Some(memory_of(&placed.work, built.filled)),
         source_bytes_sent: built.source_bytes,
         output_bytes_sent: output_bytes,
         reused: (seeding == Seeding::Supported)
@@ -625,12 +649,16 @@ async fn hand_to_owner(
         }
     }
     let state = StateDir::for_user().map_err(RustError::State)?;
+    let pending = shikumi_state::memory::every_work(&state)
+        .into_iter()
+        .map(|work| work.pending)
+        .collect();
     let owner = shikumi_engine::Owner::hold(
         handing.store.clone(),
         handing.database.clone(),
         StoreDir::default(),
         handing.generations.dir(),
-        state.pending(),
+        pending,
     )
     .await
     .map_err(RustError::Engine)?;
@@ -721,14 +749,61 @@ async fn remove_here(root: &Path) -> Option<String> {
 }
 
 /// every directory a build of the worktree at `root` sets trees aside in for a remover: its
-/// sessions directory, where a keep sets aside the slot it replaces, and the engine's work
-/// directory under the user's state, where a build that returned sets its run directories aside.
+/// sessions directory, where a keep sets aside the slot it replaces, and each engine work
+/// directory under the user's state, on disk and in memory, where a build that returned sets its
+/// run directories aside.
 pub(crate) fn set_aside_in(root: &Path) -> Vec<PathBuf> {
     let mut parents = vec![sessions_dir(root)];
     if let Ok(state) = StateDir::for_user() {
-        parents.push(state.engine());
+        parents.extend(
+            shikumi_state::memory::every_work(&state)
+                .into_iter()
+                .map(|work| work.engine),
+        );
     }
     parents
+}
+
+/// places a build of the worktree whose sessions directory is `sessions`, under `state`, holding
+/// the user's build lock `building` where there's a memory root.
+async fn place(
+    building: Option<(shikumi_state::memory::Root, shikumi_state::memory::Building)>,
+    state: StateDir,
+    sessions: PathBuf,
+) -> Result<shikumi_state::memory::Placed, RustError> {
+    let at = sessions.clone();
+    tokio::task::spawn_blocking(move || {
+        let (root, building) = building.unzip();
+        shikumi_state::memory::place(root.as_ref().zip(building), &state, &sessions)
+    })
+    .await
+    .expect("placing a build doesn't panic")
+    .map_err(|source| RustError::State(shikumi_state::StateError::Io { path: at, source }))
+}
+
+/// one of a build's work directories, `which`, where it starts and on disk beside it.
+fn work_place(
+    work: &shikumi_state::memory::Work,
+    which: impl Fn(&shikumi_state::memory::Dirs) -> &PathBuf,
+) -> shikumi_engine::WorkPlace {
+    shikumi_engine::WorkPlace {
+        dir: which(work.dirs()).clone(),
+        disk: work.disk().map(|disk| which(disk).clone()),
+    }
+}
+
+/// where a build's work was, and why, for its trace: where its worktree's sessions are, and
+/// whether the memory filesystem filled during it.
+fn memory_of(work: &shikumi_state::memory::Work, filled: bool) -> shikumi_trace::Memory {
+    use shikumi_state::memory::{Left, Work};
+    use shikumi_trace::Memory;
+    match work {
+        Work::InMemory { .. } if filled => Memory::Filled,
+        Work::InMemory { .. } => Memory::Used,
+        Work::OnDisk(_, Left::Short) => Memory::Short,
+        Work::OnDisk(_, Left::Bound) => Memory::Bound,
+        Work::NoRoot(_) => Memory::NoFilesystem,
+    }
 }
 
 /// where spawned owners write what they say, in the worktree's roots, appended, so an owner still

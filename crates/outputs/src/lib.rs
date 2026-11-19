@@ -5,7 +5,6 @@
 //! rooted for every worktree through the warm manifest, which is eviction.
 
 mod guards;
-pub mod lock;
 mod pending;
 mod readdress;
 mod roots;

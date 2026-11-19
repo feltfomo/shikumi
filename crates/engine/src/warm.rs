@@ -18,9 +18,10 @@
 //! knows the holder is gone, whichever pid namespace either is in. a holder that took the
 //! worktree's session keeps what giving it back needs in one file in the slot, [`SEED`], until
 //! its run is kept or given back, so the next holder finds one a killed run left and gives it
-//! back first. a run that keeps no session, a copy's, one whose key another run holds, and every
-//! run of a build without a sessions directory, works in a directory of its own in its engine's
-//! directory, which goes with the engine however it ends.
+//! back first. a run that keeps no session, a copy's, one whose key another run holds, one that
+//! went to disk once the memory filesystem filled, whose slot is in memory where a rename can't
+//! reach it, and every run of a build without a sessions directory, works in a directory of its
+//! own in its engine's directory, which goes with the engine however it ends.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -42,14 +43,14 @@ use crate::plan::{Plan, Warm};
 use crate::{Core, EngineError, blocking};
 
 /// in a slot or a run's own directory, the session itself.
-const SESSION: &str = "session";
+pub(crate) const SESSION: &str = "session";
 /// in a slot, the stats of `session`'s files, recorded when it was kept.
-const STATS: &str = "stats.json";
+pub(crate) const STATS: &str = "stats.json";
 /// in a slot, a [`SeedRecord`]: what giving its session back needs that the run can change,
 /// written once as the session is taken, so taking it costs one file.
-const SEED: &str = "seed";
+pub(crate) const SEED: &str = "seed";
 /// in a slot or a run's own directory, the session's NAR while it's streamed to the store.
-const NAR: &str = "nar";
+pub(crate) const NAR: &str = "nar";
 /// in a run's directory in the engine's staging, beside its output, where its session was lent
 /// from and to, so the next engine takes home a session a killed one left lent.
 const LENT: &str = crate::workdir::layout::SESSION_LENT;
@@ -86,8 +87,8 @@ pub(crate) struct WarmStore {
     /// the worktree's sessions directory, when the build has a worktree.
     sessions: Option<PathBuf>,
     /// where a run that keeps no session makes a directory of its own: in its engine's directory,
-    /// which goes with the engine.
-    own: PathBuf,
+    /// which goes with the engine, and on disk for a run that goes there.
+    own: crate::WorkPlace,
     /// publishes in flight at once: each streams a session through a file, so this bounds the
     /// disk and the threads publishing takes, not memory.
     publishing: Semaphore,
@@ -620,14 +621,14 @@ impl WarmStore {
         let slots = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         Self {
             sessions,
-            own,
+            own: crate::WorkPlace::on_disk(own),
             publishing: Semaphore::new(slots),
             clock: std::sync::OnceLock::new(),
         }
     }
 
-    /// has runs that keep no session work in `own`, a directory of the engine's own.
-    pub(crate) fn work_in(&mut self, own: PathBuf) {
+    /// has runs that keep no session work in `own`, directories of the engine's own.
+    pub(crate) fn work_in(&mut self, own: crate::WorkPlace) {
         self.own = own;
     }
 
@@ -641,16 +642,18 @@ impl WarmStore {
 
     /// makes the directories runs work in, once, before any unit starts.
     pub(crate) fn make_dirs(&self) -> io::Result<()> {
-        fs::create_dir_all(&self.own)?;
+        for own in self.own.iter() {
+            fs::create_dir_all(own)?;
+        }
         match &self.sessions {
             Some(sessions) => fs::create_dir_all(sessions),
             None => Ok(()),
         }
     }
 
-    /// a new directory of a run's own, not yet made.
-    fn own_dir(&self) -> PathBuf {
-        self.own.join(next_name())
+    /// a new directory of a run's own where `placement` puts runs, not yet made.
+    fn own_dir(&self, placement: crate::owned::Placement) -> PathBuf {
+        self.own.at(placement).join(next_name())
     }
 
     /// the sessions directory kept on the blocking pool after a build: what an older engine's
@@ -695,7 +698,7 @@ pub(crate) fn bound(
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_slot(&name) {
             continue;
         }
         let used = fs::metadata(entry.path().join(STATS))
@@ -724,24 +727,20 @@ pub(crate) fn bound(
     Ok(removed)
 }
 
+/// whether `name`, in a sessions directory, is a key's slot, which is named by its key's hex.
+pub(crate) fn is_slot(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// the lock over one key's slot, if no one holds it now, held until dropped. nothing takes two
 /// keys' locks at once. a lock file removed with its slot while this opened it is no longer the
 /// key's, so it opens the file at the path again until the one it holds is the one there.
 fn try_lock(sessions: &Path, key: &str) -> io::Result<Option<File>> {
     let path = sessions.join(format!("{key}{LOCK}"));
     loop {
-        let lock = in_dir(sessions, || {
-            File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&path)
-        })?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        }
+        let Some(lock) = shikumi_state::lock::try_take(&path)? else {
+            return Ok(None);
+        };
         let held = lock.metadata()?.ino();
         match fs::metadata(&path) {
             Ok(there) if there.ino() == held => return Ok(Some(lock)),
@@ -754,7 +753,7 @@ fn try_lock(sessions: &Path, key: &str) -> io::Result<Option<File>> {
 
 /// every file and link under `dir`, relative to it, with the stat the walk took of it: what a
 /// session's stats are recorded for.
-fn files(dir: &Path) -> io::Result<Vec<(String, shikumi_stat::Stat)>> {
+pub(crate) fn files(dir: &Path) -> io::Result<Vec<(String, shikumi_stat::Stat)>> {
     let mut entries = Vec::new();
     walk(dir, Path::new(""), &mut entries)?;
     let mut files: Vec<(String, shikumi_stat::Stat)> = entries
@@ -771,18 +770,28 @@ fn files(dir: &Path) -> io::Result<Vec<(String, shikumi_stat::Stat)>> {
 }
 
 /// the stats a kept session is checked against, in the slot `kept`.
-fn stats(kept: &Path) -> shikumi_stat::StatCache<shikumi_stat::Nothing> {
+pub(crate) fn stats(kept: &Path) -> shikumi_stat::StatCache<shikumi_stat::Nothing> {
     shikumi_stat::StatCache::read(kept.join(STATS), SESSION)
 }
 
 /// records the stats of the session in `kept`, once `clock` has passed the last change to any of
 /// its files, so none is recorded in the tick it changed in and needs hashing to be trusted.
-fn record(
+pub(crate) fn record(
     kept: &Path,
     clock: &shikumi_stat::Clock,
 ) -> io::Result<Vec<(String, shikumi_stat::Stat)>> {
-    let session = kept.join(SESSION);
-    let files = files(&session)?;
+    let files = files(&kept.join(SESSION))?;
+    record_listed(kept, clock, &files)?;
+    Ok(files)
+}
+
+/// records `files`, the session in `kept` as its caller listed it with a stat of each, as
+/// [`record`] does once it has listed them.
+pub(crate) fn record_listed(
+    kept: &Path,
+    clock: &shikumi_stat::Clock,
+    files: &[(String, shikumi_stat::Stat)],
+) -> io::Result<()> {
     let latest = files
         .iter()
         .map(|(_, stat)| stat.changed())
@@ -794,13 +803,12 @@ fn record(
         clock,
         latest,
     );
-    cache.record(&session, &files)?;
-    cache.write()?;
-    Ok(files)
+    cache.record(&kept.join(SESSION), files)?;
+    cache.write()
 }
 
 /// where a clock is read from in the sessions directory `sessions`.
-fn clock_in(sessions: &Path) -> io::Result<shikumi_stat::Clock> {
+pub(crate) fn clock_in(sessions: &Path) -> io::Result<shikumi_stat::Clock> {
     shikumi_stat::Clock::open(&sessions.join(CLOCK))
 }
 
@@ -1058,19 +1066,25 @@ fn place(
 
 impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     /// a run's warm directory for `warm`, seeded from the best source that checks out and suits
-    /// the work's environment. `keeps` says whether the run can leave a session to keep in place of
-    /// what it took; one that can't seeds from a copy, so the worktree's session stays. it never
-    /// fails: when warm state can't be had at all, the unit runs without a warm directory and the
-    /// build is told why. seeding is a step of `chain`'s sequence.
+    /// the work's environment, where `placement` puts the run. `keeps` says whether the run can
+    /// leave a session to keep in place of what it took; one that can't, or that goes to disk while
+    /// its slot is in memory, where its session can't move by a rename, seeds from a copy, so the
+    /// worktree's session stays. it never fails: when warm state can't be had at all, the unit
+    /// runs without a warm directory and the build is told why. seeding is a step of `chain`'s
+    /// sequence.
     pub(crate) async fn seed<P: Plan>(
         &self,
         context: &Context<'_, P, T::Hold>,
         warm: Warm,
-        keeps: bool,
+        (keeps, placement): (bool, crate::owned::Placement),
         chain: &mut Chain,
     ) -> Option<WarmDir> {
         let start = monotonic_ns();
-        let (sessions, own) = (context.store.sessions.clone(), context.store.own_dir());
+        let keeps = keeps && placement == crate::owned::Placement::Work;
+        let (sessions, own) = (
+            context.store.sessions.clone(),
+            context.store.own_dir(placement),
+        );
         let (key, reads) = (warm.key.to_hex(), warm.reads.clone());
         let placed = blocking(move || place((&sessions, own), &key, &reads, keeps)).await;
         let (place, found) = match placed {
@@ -1112,8 +1126,17 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 self.clear(&dir, context).await;
             }
         }
-        if dir.seed == Seed::Empty && self.restore(&dir, context, chain).await {
-            dir.seed = Seed::Snapshot;
+        let mut start = start;
+        if dir.seed == Seed::Empty {
+            let (restored, settled) = self.restore(&dir, context, chain).await;
+            // a pending snapshot's add is steps of its own on the chain, which release what
+            // seeding does after them, so the seeding recorded here starts where they ended.
+            if let Some(settled) = settled {
+                start = settled;
+            }
+            if restored {
+                dir.seed = Seed::Snapshot;
+            }
         }
         if dir.seed == Seed::Empty {
             let session = dir.session();
@@ -1169,22 +1192,34 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     /// suits the work's environment and is still in the store. the NAR comes through the
     /// transport's reader, held to the hash the store recorded. a snapshot that's gone, or whose
     /// bytes or shape are wrong, is forgotten; any other failure leaves it recorded. either way the
-    /// unit goes on unseeded and the build says why.
+    /// unit goes on unseeded and the build says why. beside whether it restored one, it says when
+    /// a pending snapshot's add was over, if looking the snapshot up made one.
     async fn restore<P: Plan>(
         &self,
         dir: &WarmDir,
         context: &Context<'_, P, T::Hold>,
         chain: &mut Chain,
-    ) -> bool {
+    ) -> (bool, Option<u64>) {
         let key = dir.warm.key;
-        let snapshot = match self.snapshot(key, context, chain).await {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) => return false,
+        let (snapshot, settled) = match self.snapshot(key, context, chain).await {
+            Ok((Some(snapshot), settled)) => (snapshot, settled),
+            Ok((None, settled)) => return (false, settled),
             Err(error) => {
                 context.warn(format!("looking up its snapshot: {error}"));
-                return false;
+                // a settle that failed part way may have recorded steps, which ended by now.
+                return (false, Some(monotonic_ns()));
             }
         };
+        (self.restore_held(dir, context, snapshot).await, settled)
+    }
+
+    /// restores `snapshot`, recorded for the directory's key, into it.
+    async fn restore_held<P: Plan>(
+        &self,
+        dir: &WarmDir,
+        context: &Context<'_, P, T::Hold>,
+        snapshot: Snapshot,
+    ) -> bool {
         if let Err(why) = context.plan.suits(&dir.warm.env, &snapshot.reads) {
             context.warn(format!("its snapshot wasn't seeded: {why}"));
             return false;
@@ -1231,17 +1266,17 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         key: Sha256,
         context: &Context<'_, P, T::Hold>,
         chain: &mut Chain,
-    ) -> Result<Option<Snapshot>, EngineError> {
+    ) -> Result<(Option<Snapshot>, Option<u64>), EngineError> {
         let recorded = self
             .database
             .read_blocking(move |read| read.snapshot(&key))
             .await?;
         let Some(generations) = context.pending.filter(|_| recorded.is_none()) else {
-            return Ok(recorded);
+            return Ok((recorded, None));
         };
         let Some(path) = crate::ingest::pending_snapshot(&self.database, generations, key).await?
         else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let added = crate::ingest::settle(
             &*self.store,
@@ -1252,13 +1287,15 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             (context.trace, chain),
         )
         .await?;
+        let settled = monotonic_ns();
         for discard in added.discarded {
             context.warn(discard.to_string());
         }
-        Ok(self
+        let recorded = self
             .database
             .read_blocking(move |read| read.snapshot(&key))
-            .await?)
+            .await?;
+        Ok((recorded, Some(settled)))
     }
 
     async fn restore_nar(&self, dir: &WarmDir, snapshot: &Snapshot) -> io::Result<()> {
@@ -1994,7 +2031,8 @@ mod tests {
             WarmStore::new(Some(sessions.clone()), directory.path().join("a")),
             WarmStore::new(Some(sessions), directory.path().join("a")),
         );
-        assert_ne!(a.own_dir(), b.own_dir());
+        let work = crate::owned::Placement::Work;
+        assert_ne!(a.own_dir(work), b.own_dir(work));
     }
 
     // every seed publishes and keeps by one rule each.

@@ -600,7 +600,8 @@ impl Generations {
             let root = &generations.dir;
             std::fs::create_dir_all(root).map_err(TransportError::io(root))?;
             let path = root.join(LOCK);
-            let lock = crate::lock::take(&path, on_wait).map_err(TransportError::io(&path))?;
+            let lock =
+                shikumi_state::lock::take(&path, on_wait).map_err(TransportError::io(&path))?;
             let Scan {
                 generations: found,
                 stale,

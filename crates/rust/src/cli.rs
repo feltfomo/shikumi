@@ -1,7 +1,8 @@
 //! `shikumi build`, which builds a Cargo workspace's units and roots them in the workspace. by
 //! default it builds what `cargo build` builds; `--tests` and `--all-targets` select as Cargo's
 //! flags of those names do. `shikumi ingest`, hidden, is the worktree's ingest owner a build
-//! starts to add what it returned before the store had it, and with `--wait` what waits for that.
+//! starts to add what it returned before the store had it, and with `--wait` what waits for that;
+//! its last work is the user's memory root's upkeep.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -183,6 +184,7 @@ pub fn ingest(
             .block_on(shikumi_engine::running(&generations))
             .map_err(RustError::Engine)?;
         remove_set_aside(&set_aside, err)?;
+        keep_memory(&args.worktree, err)?;
         drop(running);
         return Ok(());
     }
@@ -205,12 +207,15 @@ pub fn ingest(
     ));
     let state = shikumi_state::StateDir::for_user().map_err(RustError::State)?;
     let database = shikumi_state::Database::open(&state.database()).map_err(RustError::State)?;
+    let pending = shikumi_state::memory::every_work(&state)
+        .into_iter()
+        .map(|work| work.pending)
+        .collect();
     let trace = std::sync::Arc::new(Trace::start());
     let ingested = runtime.block_on(async {
-        let owner =
-            shikumi_engine::Owner::hold(store, database, dir, generations.dir(), state.pending())
-                .await
-                .map_err(RustError::Engine)?;
+        let owner = shikumi_engine::Owner::hold(store, database, dir, generations.dir(), pending)
+            .await
+            .map_err(RustError::Engine)?;
         if !args.wait {
             writeln!(out, "{HELD}").map_err(RustError::Print)?;
             out.flush().map_err(RustError::Print)?;
@@ -227,6 +232,7 @@ pub fn ingest(
     // written while the owner still has the worktree's lock, which `ingested` keeps.
     if let Some(path) = &args.trace {
         trace.build(BuildLine {
+            memory: None,
             source_bytes_sent: ingested.added.source_bytes,
             output_bytes_sent: ingested.added.output_bytes,
             reused: None,
@@ -238,7 +244,18 @@ pub fn ingest(
     }
     let running = ingested.into_running();
     remove_set_aside(&set_aside, err)?;
+    keep_memory(&args.worktree, err)?;
     drop(running);
+    Ok(())
+}
+
+/// keeps the user's memory root for the worktree at `worktree`, as its owner's last work, while it
+/// still holds the worktree's running lock, so a wait for the worktree's owners waits for it too;
+/// what went wrong goes to `err` and fails nothing.
+fn keep_memory(worktree: &std::path::Path, err: &mut impl Write) -> Result<(), RustError> {
+    for warning in shikumi_engine::upkeep(&crate::build::sessions_dir(worktree)) {
+        writeln!(err, "{warning}").map_err(RustError::Print)?;
+    }
     Ok(())
 }
 

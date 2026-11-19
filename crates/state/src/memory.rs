@@ -1,0 +1,1057 @@
+//! the user's memory root: the one place that decides whether a worktree's sessions and a build's
+//! run directories and pending copies are in memory or on the user's disk, makes them there, and
+//! keeps the record of every worktree that builds, which the root's upkeep reads. what the root
+//! is, what it may hold, and how it's placed in, bounded, swept and moved between is in
+//! docs/explanation/architecture.md, under The memory root.
+//!
+//! every directory under the root has its record beside it, its name with [`RECORD`] after it:
+//! for a worktree's sessions, where they are, when a build of it last started and what its owner
+//! last measured; for run directories or pending copies, the state directory they work beside.
+//! a worktree whose sessions are on disk keeps its record in the root too, alone, so its owner
+//! can move it back. a record is replaced whole by a rename, so a reader never sees half of one.
+
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+use shikumi_derivation::Sha256;
+
+use crate::turns::{Shared, Turns};
+use crate::{StateDir, beside};
+
+/// the memory filesystem every Linux distribution mounts for POSIX shared memory.
+pub const MOUNT: &str = "/dev/shm";
+/// what the memory filesystem has to have free, and the machine available, for a worktree's
+/// sessions to be put in memory and to stay there as a build starts: room for the compilers'
+/// own memory beside what the root holds.
+pub const RESERVE: u64 = 2 << 30;
+
+/// in the root, the file whose lock covers making a directory with its record, changing a record,
+/// and taking a directory that's no one's out of use.
+const LOCK: &str = ".lock";
+/// in the root, the lock every build of the user holds shared from its placement to its return,
+/// and the upkeep takes whole only for a step a build could see half made.
+const BUILDING: &str = ".building";
+/// in the root, the lock one upkeep at a time holds for all of its work, so two owners never move
+/// one worktree's sessions at once.
+const UPKEEP: &str = ".upkeep";
+/// beside a directory under the root, or alone for a worktree on disk, the suffix of the file
+/// that says what it's for.
+const RECORD: &str = ".for";
+/// beside a record, the suffix of the file its next version is written in before it replaces it.
+const NEW: &str = ".new";
+/// the name of a directory under the root that's no one's and on its way out starts with this.
+pub const GOING: &str = ".going-";
+/// beside a worktree's sessions on disk, the suffix of their copy from memory until it lands.
+const COMING: &str = ".coming";
+/// beside a worktree's sessions on disk, the suffix they're renamed to as their copy in memory
+/// takes their place, until they're removed.
+pub const LEFT: &str = ".left";
+/// a record's first line, which a record of another shape doesn't start with.
+const RECORD_FORMAT: &str = "shikumi-memory 1";
+
+/// the user's memory root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    dir: PathBuf,
+}
+
+/// what the memory filesystem and the machine had free when they were read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// bytes free on the memory filesystem.
+    pub free: u64,
+    /// the memory filesystem's size in bytes.
+    pub size: u64,
+    /// `MemAvailable`, in bytes.
+    pub available: u64,
+    /// `MemTotal`, in bytes.
+    pub total: u64,
+}
+
+impl Room {
+    /// how much the user's worktrees' sessions may hold in memory together: a quarter of the
+    /// memory filesystem, which every user of it shares, and an eighth of the machine's memory,
+    /// which the compilers need. it's read from the machine each time, so nothing configures it.
+    /// several users on one machine each have their own; the reserve is what protects the
+    /// machine.
+    pub fn bound(&self) -> u64 {
+        (self.size / 4).min(self.total / 8)
+    }
+
+    /// whether both the memory filesystem and the machine have [`RESERVE`] left.
+    pub fn holds_reserve(&self) -> bool {
+        self.lands(0, 0)
+    }
+
+    /// whether the reserve still holds with `moving_in` more bytes in memory, once `freed` bytes
+    /// have gone from it. the machine's memory only grows as bytes go, so it's read as it is.
+    pub fn lands(&self, freed: u64, moving_in: u64) -> bool {
+        self.available >= RESERVE
+            && self.free.saturating_add(freed) >= moving_in.saturating_add(RESERVE)
+    }
+}
+
+/// a build's two work directories: the engine's, for its run directories, and the one it moves
+/// what it hands the worktree's ingest owner into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dirs {
+    pub engine: PathBuf,
+    pub pending: PathBuf,
+}
+
+/// where a build of a worktree works.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Work {
+    /// on disk, since there's no memory root.
+    NoRoot(Dirs),
+    /// on disk beside the worktree's sessions there, for the reason given.
+    OnDisk(Dirs, Left),
+    /// in memory beside the worktree's sessions there, with the same pair on disk, where the
+    /// build's runs go on once the memory filesystem is full.
+    InMemory { memory: Dirs, disk: Dirs },
+}
+
+impl Work {
+    /// where the build starts its work.
+    pub fn dirs(&self) -> &Dirs {
+        match self {
+            Self::NoRoot(dirs) | Self::OnDisk(dirs, _) => dirs,
+            Self::InMemory { memory, .. } => memory,
+        }
+    }
+
+    /// where the build goes on once the memory filesystem is full, for a build in memory.
+    pub fn disk(&self) -> Option<&Dirs> {
+        match self {
+            Self::NoRoot(_) | Self::OnDisk(..) => None,
+            Self::InMemory { disk, .. } => Some(disk),
+        }
+    }
+}
+
+/// a build's place: where it works, and the user's build lock, held shared until it's dropped.
+#[derive(Debug)]
+pub struct Placed {
+    pub work: Work,
+    _building: Option<Building>,
+}
+
+/// the user's build lock, held shared, which every build of the user holds from its placement to
+/// its return.
+#[derive(Debug)]
+pub struct Building(Shared);
+
+/// where a worktree's sessions are, as its record says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// in the memory root, behind the link at the sessions directory's path.
+    Memory,
+    /// on disk, at the sessions directory's path, for the reason given.
+    Disk(Left),
+}
+
+/// why a worktree's sessions are on disk while there's a memory root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    /// the reserve didn't hold when they were placed.
+    Short,
+    /// they were taken out to keep the user's worktrees within the bound.
+    Bound,
+}
+
+/// which way a worktree's sessions move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// from disk into memory.
+    In,
+    /// from memory out to disk.
+    Out,
+}
+
+/// what a record is for, by the word it's written as: one definition for writing and reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Word {
+    Memory,
+    DiskShort,
+    DiskBound,
+    Beside,
+}
+
+impl Word {
+    const ALL: [Self; 4] = [Self::Memory, Self::DiskShort, Self::DiskBound, Self::Beside];
+
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::DiskShort => "disk-short",
+            Self::DiskBound => "disk-bound",
+            Self::Beside => "beside",
+        }
+    }
+
+    fn read(word: &[u8]) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.word().as_bytes() == word)
+    }
+
+    fn of(kind: Kind) -> Self {
+        match kind {
+            Kind::Memory => Self::Memory,
+            Kind::Disk(Left::Short) => Self::DiskShort,
+            Kind::Disk(Left::Bound) => Self::DiskBound,
+        }
+    }
+}
+
+/// what the root knows of one worktree that builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// the worktree's sessions directory, at its path on disk.
+    pub sessions: PathBuf,
+    pub kind: Kind,
+    /// when a build of the worktree last started, in nanoseconds since the Unix epoch.
+    pub built: u64,
+    /// the bytes its sessions took when its owner last measured them.
+    pub size: u64,
+}
+
+impl Root {
+    /// the user's memory root, made if it isn't there. none where [`MOUNT`] isn't a memory
+    /// filesystem, or where the root's name is someone else's or a link, since the memory
+    /// filesystem is writable by every user.
+    pub fn find() -> Option<Self> {
+        if !filesystem(Path::new(MOUNT))?.memory {
+            return None;
+        }
+        let uid = rustix::process::getuid().as_raw();
+        let dir = Path::new(MOUNT).join(format!("shikumi-{uid}"));
+        make(&dir).ok()?;
+        let meta = std::fs::symlink_metadata(&dir).ok()?;
+        (meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0).then_some(Self { dir })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// what's free now. none where the filesystem or the machine can't be read.
+    pub fn room(&self) -> Option<Room> {
+        room_at(&self.dir)
+    }
+
+    fn lock(&self) -> io::Result<File> {
+        crate::lock::take(&self.dir.join(LOCK), || {})
+    }
+
+    /// the user's build lock, which builds share and the upkeep takes whole only for a step a
+    /// build could see half made.
+    pub fn building_turns(&self) -> Turns {
+        Turns::at(&self.dir.join(BUILDING))
+    }
+
+    /// the user's build lock, shared, past the upkeep's step that holds it, if one does: what a
+    /// build takes before it's placed. it blocks.
+    pub fn building(&self) -> io::Result<Building> {
+        self.building_turns().share().map(Building)
+    }
+
+    /// the root's upkeep lock, if no other upkeep holds it now: an owner that finds it held
+    /// leaves the work to the one that holds it.
+    pub fn upkeep(&self) -> io::Result<Option<File>> {
+        crate::lock::try_take(&self.dir.join(UPKEEP))
+    }
+
+    /// every record in the root, in no order. one that doesn't read is skipped: the next build
+    /// of its worktree writes it again.
+    pub fn records(&self) -> io::Result<Vec<Record>> {
+        let _lock = self.lock()?;
+        let mut records = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if !entry.file_name().as_bytes().ends_with(RECORD.as_bytes()) {
+                continue;
+            }
+            if let Some(Recorded::Sessions(record)) = read_record(&entry.path())? {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+
+    /// writes the size the worktree whose sessions are at `sessions` takes, as its owner measured
+    /// it, keeping the rest of its record.
+    pub fn set_size(&self, sessions: &Path, size: u64) -> io::Result<()> {
+        let _lock = self.lock()?;
+        let at = self.record_of(sessions);
+        if let Some(Recorded::Sessions(mut record)) = read_record(&at)? {
+            record.size = size;
+            write_record(&at, &Recorded::Sessions(record))?;
+        }
+        Ok(())
+    }
+
+    /// where the worktree whose sessions directory is `sessions` has its directory in memory.
+    pub fn home_of(&self, sessions: &Path) -> PathBuf {
+        self.dir.join(name(sessions))
+    }
+
+    fn record_of(&self, sessions: &Path) -> PathBuf {
+        beside(&self.home_of(sessions), RECORD)
+    }
+
+    /// where a move `direction` of the worktree whose sessions directory is `sessions` copies
+    /// from, and where its copy is made until it lands.
+    pub fn move_ends(&self, sessions: &Path, direction: Direction) -> (PathBuf, PathBuf) {
+        match direction {
+            Direction::In => (sessions.to_owned(), self.home_of(sessions)),
+            Direction::Out => (self.home_of(sessions), beside(sessions, COMING)),
+        }
+    }
+
+    /// puts the copy a move `direction` made in place of the worktree's sessions at `sessions`,
+    /// if they're where the move took them from and no build of the worktree started since
+    /// `since`, and returns where the sessions it replaced went, for the caller to remove. the
+    /// caller holds the user's build lock whole.
+    pub fn land(
+        &self,
+        sessions: &Path,
+        direction: Direction,
+        since: u64,
+    ) -> io::Result<Option<PathBuf>> {
+        let _lock = self.lock()?;
+        let at = self.record_of(sessions);
+        let Some(Recorded::Sessions(mut record)) = read_record(&at)? else {
+            return Ok(None);
+        };
+        let from = match direction {
+            Direction::In => matches!(record.kind, Kind::Disk(_)),
+            Direction::Out => record.kind == Kind::Memory,
+        };
+        if record.built != since || !from {
+            return Ok(None);
+        }
+        let (_, copy) = self.move_ends(sessions, direction);
+        let (kind, replaced) = match direction {
+            Direction::In => {
+                let aside = beside(sessions, LEFT);
+                std::fs::rename(sessions, &aside)?;
+                std::os::unix::fs::symlink(&copy, sessions)?;
+                (Kind::Memory, aside)
+            }
+            Direction::Out => {
+                std::fs::remove_file(sessions)?;
+                std::fs::rename(&copy, sessions)?;
+                (
+                    Kind::Disk(Left::Bound),
+                    self.going(&self.home_of(sessions))?,
+                )
+            }
+        };
+        record.kind = kind;
+        write_record(&at, &Recorded::Sessions(record))?;
+        Ok(Some(replaced))
+    }
+
+    /// renames `dir`, under the root, aside as no one's, for a sweep to remove.
+    fn going(&self, dir: &Path) -> io::Result<PathBuf> {
+        let name = dir.file_name().unwrap_or_else(|| OsStr::new("directory"));
+        let mut to = OsStr::new(GOING).to_owned();
+        to.push(name);
+        let to = self.dir.join(to);
+        match std::fs::rename(dir, &to) {
+            Ok(()) => Ok(to),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(to),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// takes every directory under the root that serves nothing any more out of use, and returns
+    /// every directory on its way out for the caller to remove: one whose worktree's link on disk
+    /// is gone or leads elsewhere, as a deleted worktree's sessions, one whose state directory on
+    /// disk is gone, as a deleted state directory's run directories, and one an earlier sweep took
+    /// out and didn't live to remove. a record of a worktree on disk whose directory is gone goes
+    /// too. nothing else frees memory a worktree left before the machine restarts.
+    pub fn orphans(&self) -> io::Result<Vec<PathBuf>> {
+        let _lock = self.lock()?;
+        let mut going = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let file_name = entry.file_name();
+            let bytes = file_name.as_bytes();
+            if bytes.starts_with(GOING.as_bytes()) {
+                going.push(entry.path());
+                continue;
+            }
+            let Some(dir_name) = bytes.strip_suffix(RECORD.as_bytes()) else {
+                continue;
+            };
+            let dir = self.dir.join(OsStr::from_bytes(dir_name));
+            let served = match read_record(&entry.path())? {
+                Some(Recorded::Sessions(record)) => match record.kind {
+                    Kind::Memory => {
+                        std::fs::read_link(&record.sessions).is_ok_and(|target| target == dir)
+                    }
+                    Kind::Disk(_) => record.sessions.is_dir(),
+                },
+                Some(Recorded::Beside(state)) => state.is_dir(),
+                // a record of another shape, or torn: what it's for can't be known, so the
+                // directory goes with it.
+                None => false,
+            };
+            if served {
+                continue;
+            }
+            if dir.exists() {
+                going.push(self.going(&dir)?);
+            }
+            std::fs::remove_file(entry.path())?;
+        }
+        Ok(going)
+    }
+}
+
+/// places a build of the worktree whose sessions directory is `sessions`, under the state
+/// directory `state`, and holds the user's build lock for it. a worktree's sessions go in memory
+/// when it first builds if the reserve holds; a worktree in memory is taken out as a build starts
+/// under the reserve, if no other build of the user is running, its sessions lost as a restart
+/// loses them; and anything already on disk stays there until the upkeep moves it. a build that
+/// can't use memory works on disk, and says why.
+/// `root` comes with the root's build lock, which the build took first, since its wait for the
+/// upkeep is the build's to time.
+pub fn place(
+    root: Option<(&Root, Building)>,
+    state: &StateDir,
+    sessions: &Path,
+) -> io::Result<Placed> {
+    let room = root.as_ref().and_then(|(root, _)| root.room());
+    place_in(root, room, state, sessions)
+}
+
+/// [`place`] with what's free given.
+fn place_in(
+    root: Option<(&Root, Building)>,
+    room: Option<Room>,
+    state: &StateDir,
+    sessions: &Path,
+) -> io::Result<Placed> {
+    let on_disk = Dirs {
+        engine: state.engine(),
+        pending: state.pending(),
+    };
+    let Some((root, building)) = root else {
+        home_on_disk(sessions)?;
+        return Ok(Placed {
+            work: Work::NoRoot(on_disk),
+            _building: None,
+        });
+    };
+    let roomy = room.is_some_and(|room| room.holds_reserve());
+    let in_memory = std::fs::read_link(sessions).is_ok_and(|target| target.starts_with(&root.dir));
+    let mut left = false;
+    if in_memory && !roomy {
+        // the user's other builds may use memory now; only a build that runs alone can take its
+        // worktree out, and one that can't goes on in memory, where a full filesystem sends its
+        // units to disk.
+        left = building.0.alone(|| leave(root, sessions))?.unwrap_or(false);
+    }
+    let _lock = root.lock()?;
+    let work = match record_build(root, sessions, roomy && !left)? {
+        Kind::Disk(why) => Work::OnDisk(on_disk, why),
+        Kind::Memory => {
+            let memory = in_root(root, state);
+            for dir in [&memory.engine, &memory.pending] {
+                let record = beside(dir, RECORD);
+                if !record.exists() {
+                    make(dir)?;
+                    write_record(&record, &Recorded::Beside(state.root().to_owned()))?;
+                }
+            }
+            Work::InMemory {
+                memory,
+                disk: on_disk,
+            }
+        }
+    };
+    Ok(Placed {
+        work,
+        _building: Some(building),
+    })
+}
+
+/// the work directories a state directory's builds have in the memory root.
+fn in_root(root: &Root, state: &StateDir) -> Dirs {
+    Dirs {
+        engine: root.dir.join(name(&state.engine())),
+        pending: root.dir.join(name(&state.pending())),
+    }
+}
+
+/// the work directories a state directory's builds may work in: on disk, and in the user's
+/// memory root when there is one, whether or not any build made them yet.
+pub fn every_work(state: &StateDir) -> Vec<Dirs> {
+    let on_disk = Dirs {
+        engine: state.engine(),
+        pending: state.pending(),
+    };
+    std::iter::once(on_disk)
+        .chain(Root::find().map(|root| in_root(&root, state)))
+        .collect()
+}
+
+/// makes `sessions` a directory on disk where it isn't one, for a build with no memory root: a
+/// link left from when there was one leads nowhere now.
+fn home_on_disk(sessions: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(sessions).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        std::fs::remove_file(sessions)?;
+    }
+    std::fs::create_dir_all(sessions)
+}
+
+/// takes the worktree whose sessions are at `sessions` out of memory: the path becomes an empty
+/// directory on disk, and its directory in memory is taken out of use for a sweep. the caller
+/// holds the user's build lock whole, so no build uses them meanwhile.
+fn leave(root: &Root, sessions: &Path) -> io::Result<bool> {
+    let _lock = root.lock()?;
+    let Ok(target) = std::fs::read_link(sessions) else {
+        return Ok(false);
+    };
+    std::fs::remove_file(sessions)?;
+    std::fs::create_dir(sessions)?;
+    root.going(&target)?;
+    let at = root.record_of(sessions);
+    if let Some(Recorded::Sessions(mut record)) = read_record(&at)? {
+        record.kind = Kind::Disk(Left::Short);
+        record.size = 0;
+        write_record(&at, &Recorded::Sessions(record))?;
+    }
+    Ok(true)
+}
+
+/// records that a build of the worktree whose sessions are at `sessions` starts now, homing its
+/// sessions in memory if they're nowhere yet and `roomy` says there's room, and gives where they
+/// are. the caller holds the root's lock.
+fn record_build(root: &Root, sessions: &Path, roomy: bool) -> io::Result<Kind> {
+    let at = root.record_of(sessions);
+    let home = root.home_of(sessions);
+    let earlier = match read_record(&at)? {
+        Some(Recorded::Sessions(record)) => Some(record),
+        _ => None,
+    };
+    let kind = match std::fs::symlink_metadata(sessions) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if std::fs::read_link(sessions)? == home {
+                // a reboot empties the root and leaves the link: the directory is made again,
+                // empty, and seeding starts from the store.
+                make(&home)?;
+                Kind::Memory
+            } else {
+                // a link that isn't the root's, or a root that moved: the sessions start again on
+                // disk.
+                std::fs::remove_file(sessions)?;
+                std::fs::create_dir_all(sessions)?;
+                Kind::Disk(Left::Short)
+            }
+        }
+        Ok(_) => Kind::Disk(
+            earlier
+                .as_ref()
+                .and_then(|record| match record.kind {
+                    Kind::Disk(why) => Some(why),
+                    Kind::Memory => None,
+                })
+                .unwrap_or(Left::Short),
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = sessions.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if roomy {
+                make(&home)?;
+                std::os::unix::fs::symlink(&home, sessions)?;
+                Kind::Memory
+            } else {
+                std::fs::create_dir(sessions)?;
+                Kind::Disk(Left::Short)
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    let record = Record {
+        sessions: sessions.to_owned(),
+        kind,
+        built: unix_ns(),
+        size: earlier.map_or(0, |record| record.size),
+    };
+    write_record(&at, &Recorded::Sessions(record))?;
+    Ok(kind)
+}
+
+/// what a record describes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Recorded {
+    /// a worktree's sessions.
+    Sessions(Record),
+    /// run directories or pending copies that work beside the state directory at this path.
+    Beside(PathBuf),
+}
+
+/// the record's lines: [`RECORD_FORMAT`], what it's for, then for a worktree when it last built
+/// and its size, and last the path, which may hold anything but a newline isn't needed to end
+/// it, so it's the rest of the file.
+fn write_record(at: &Path, recorded: &Recorded) -> io::Result<()> {
+    let mut text = format!("{RECORD_FORMAT}\n").into_bytes();
+    let path = match recorded {
+        Recorded::Sessions(record) => {
+            let word = Word::of(record.kind).word();
+            text.extend_from_slice(
+                format!("{word}\n{}\n{}\n", record.built, record.size).as_bytes(),
+            );
+            &record.sessions
+        }
+        Recorded::Beside(state) => {
+            text.extend_from_slice(format!("{}\n", Word::Beside.word()).as_bytes());
+            state
+        }
+    };
+    text.extend_from_slice(path.as_os_str().as_bytes());
+    let writing = beside(at, NEW);
+    std::fs::write(&writing, text)?;
+    std::fs::rename(&writing, at)
+}
+
+/// the record at `at`, none where it's gone or isn't one this version wrote.
+fn read_record(at: &Path) -> io::Result<Option<Recorded>> {
+    let text = match std::fs::read(at) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut lines = text.splitn(2, |byte| *byte == b'\n');
+    if lines.next() != Some(RECORD_FORMAT.as_bytes()) {
+        return Ok(None);
+    }
+    let Some(rest) = lines.next() else {
+        return Ok(None);
+    };
+    let mut fields = rest.splitn(4, |byte| *byte == b'\n');
+    let kind = match Word::read(fields.next().unwrap_or_default()) {
+        None => return Ok(None),
+        Some(Word::Beside) => {
+            let path = rest
+                .splitn(2, |byte| *byte == b'\n')
+                .nth(1)
+                .unwrap_or_default();
+            return Ok(Some(Recorded::Beside(PathBuf::from(OsStr::from_bytes(
+                path,
+            )))));
+        }
+        Some(Word::Memory) => Kind::Memory,
+        Some(Word::DiskShort) => Kind::Disk(Left::Short),
+        Some(Word::DiskBound) => Kind::Disk(Left::Bound),
+    };
+    let number =
+        |field: Option<&[u8]>| -> Option<u64> { std::str::from_utf8(field?).ok()?.parse().ok() };
+    let (Some(built), Some(size), Some(path)) =
+        (number(fields.next()), number(fields.next()), fields.next())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Recorded::Sessions(Record {
+        sessions: PathBuf::from(OsStr::from_bytes(path)),
+        kind,
+        built,
+        size,
+    })))
+}
+
+/// a directory's name under the root: its path's hash, so two state directories or worktrees
+/// never share one, and what it's called, for whoever lists the root.
+fn name(disk: &Path) -> String {
+    let hash = Sha256::digest(disk.as_os_str().as_bytes()).to_hex();
+    let called = disk.file_name().map_or_else(
+        || "directory".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    format!("{}-{called}", &hash[..32])
+}
+
+/// makes the directory `target`, closed to everyone else, if it isn't there: every directory
+/// under the root, and a move's copy on disk, since a worktree's sessions are the user's alone.
+pub fn make(target: &Path) -> io::Result<()> {
+    match std::fs::DirBuilder::new().mode(0o700).create(target) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        made => made,
+    }
+}
+
+fn unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+        })
+}
+
+struct Filesystem {
+    /// whether it's a memory filesystem, which only Linux's tmpfs is here.
+    memory: bool,
+    free: u64,
+    size: u64,
+}
+
+/// tmpfs's magic number, as Linux's `include/uapi/linux/magic.h` defines it, which `statfs`
+/// reports for a memory filesystem.
+#[cfg(target_os = "linux")]
+const TMPFS_MAGIC: rustix::fs::FsWord = 0x0102_1994;
+
+#[cfg(target_os = "linux")]
+fn in_memory(stat: &rustix::fs::StatFs) -> bool {
+    stat.f_type == TMPFS_MAGIC
+}
+
+#[cfg(not(target_os = "linux"))]
+fn in_memory(_: &rustix::fs::StatFs) -> bool {
+    false
+}
+
+fn filesystem(path: &Path) -> Option<Filesystem> {
+    let stat = rustix::fs::statfs(path).ok()?;
+    let block = u64::try_from(stat.f_bsize).ok()?;
+    Some(Filesystem {
+        memory: in_memory(&stat),
+        free: stat.f_bavail.saturating_mul(block),
+        size: stat.f_blocks.saturating_mul(block),
+    })
+}
+
+/// what the filesystem `path` is on and the machine have free, as a root reads its own; none where
+/// either can't be read.
+pub fn room_at(path: &Path) -> Option<Room> {
+    let fs = filesystem(path)?;
+    let (available, total) = machine_memory()?;
+    Some(Room {
+        free: fs.free,
+        size: fs.size,
+        available,
+        total,
+    })
+}
+
+/// bytes free on the filesystem `path` is on, none where it can't be read: what a build checks a
+/// memory filesystem against before a unit's run directory goes there.
+pub fn free_on(path: &Path) -> Option<u64> {
+    filesystem(path).map(|fs| fs.free)
+}
+
+/// `MemAvailable` and `MemTotal` in `/proc/meminfo`, in bytes.
+fn machine_memory() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let field = |name: &str| -> Option<u64> {
+        let line = text.lines().find_map(|line| line.strip_prefix(name))?;
+        let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+        Some(kib << 10)
+    };
+    Some((field("MemAvailable:")?, field("MemTotal:")?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    fn roomy() -> Room {
+        Room {
+            free: 8 * GIB,
+            size: 16 * GIB,
+            available: 24 * GIB,
+            total: 32 * GIB,
+        }
+    }
+
+    fn short() -> Room {
+        Room {
+            free: GIB,
+            ..roomy()
+        }
+    }
+
+    /// a root in a directory of the test's own, which needn't be a memory filesystem, a state
+    /// directory, and a worktree's sessions directory, none of them made.
+    fn setup(directory: &Path) -> (Root, StateDir, PathBuf) {
+        let root = Root {
+            dir: directory.join("root"),
+        };
+        make(&root.dir).unwrap();
+        let state = StateDir::new(directory.join("state"));
+        std::fs::create_dir_all(state.root()).unwrap();
+        let sessions = directory.join("worktree/.shikumi/roots/sessions");
+        (root, state, sessions)
+    }
+
+    /// a build placed in `root` with `room` free, its build lock taken first.
+    fn place_at(
+        root: &Root,
+        room: Option<Room>,
+        state: &StateDir,
+        sessions: &Path,
+    ) -> io::Result<Placed> {
+        place_in(Some((root, root.building()?)), room, state, sessions)
+    }
+
+    fn record(root: &Root, sessions: &Path) -> Record {
+        match read_record(&root.record_of(sessions)).unwrap() {
+            Some(Recorded::Sessions(record)) => record,
+            other => panic!("the worktree's record reads {other:?}"),
+        }
+    }
+
+    fn on_disk(state: &StateDir) -> Dirs {
+        Dirs {
+            engine: state.engine(),
+            pending: state.pending(),
+        }
+    }
+
+    // the bound is a quarter of the memory filesystem and an eighth of the machine, whichever is
+    // less, and the reserve has to hold on both.
+    #[test]
+    fn the_bound_is_the_lesser_share_and_the_reserve_holds_on_both() {
+        assert_eq!(roomy().bound(), 4 * GIB);
+        let small_machine = Room {
+            total: 16 * GIB,
+            ..roomy()
+        };
+        assert_eq!(small_machine.bound(), 2 * GIB);
+        assert!(roomy().holds_reserve());
+        assert!(!short().holds_reserve());
+        let machine_short = Room {
+            available: GIB,
+            ..roomy()
+        };
+        assert!(!machine_short.holds_reserve());
+    }
+
+    // a worktree's first build with room puts its sessions in memory behind a link at their path,
+    // and works beside them there, with the disk's directories to go on in once memory fills.
+    #[test]
+    fn a_first_build_with_room_homes_its_sessions_in_memory_and_works_beside_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, state, sessions) = setup(directory.path());
+        let placed = place_at(&root, Some(roomy()), &state, &sessions).unwrap();
+        let Work::InMemory { memory, disk } = &placed.work else {
+            panic!("a first build with room worked at {:?}", placed.work);
+        };
+        assert_eq!(
+            std::fs::read_link(&sessions).unwrap(),
+            root.home_of(&sessions)
+        );
+        assert!(root.home_of(&sessions).is_dir());
+        assert!(memory.engine.starts_with(&root.dir) && memory.engine.is_dir());
+        assert!(memory.pending.starts_with(&root.dir) && memory.pending.is_dir());
+        assert_eq!(disk, &on_disk(&state));
+        let recorded = record(&root, &sessions);
+        assert_eq!(recorded.kind, Kind::Memory);
+        assert!(recorded.built > 0);
+    }
+
+    // a worktree first built under the reserve works on disk, and says that's why.
+    #[test]
+    fn a_first_build_under_the_reserve_works_on_disk_and_says_why() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, state, sessions) = setup(directory.path());
+        let placed = place_at(&root, Some(short()), &state, &sessions).unwrap();
+        assert_eq!(placed.work, Work::OnDisk(on_disk(&state), Left::Short));
+        assert!(
+            !std::fs::symlink_metadata(&sessions)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(record(&root, &sessions).kind, Kind::Disk(Left::Short));
+    }
+
+    // a build that starts under the reserve, with no other build of the user running, takes its
+    // worktree's sessions out of memory first: an empty directory on disk from then on, and the
+    // memory directory taken out of use for the sweep.
+    #[test]
+    fn a_build_under_the_reserve_alone_takes_its_worktree_out_of_memory() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, state, sessions) = setup(directory.path());
+        drop(place_at(&root, Some(roomy()), &state, &sessions).unwrap());
+        std::fs::write(sessions.join("kept"), "x").unwrap();
+        let placed = place_at(&root, Some(short()), &state, &sessions).unwrap();
+        assert_eq!(placed.work, Work::OnDisk(on_disk(&state), Left::Short));
+        let meta = std::fs::symlink_metadata(&sessions).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
+        assert!(!root.home_of(&sessions).exists());
+        drop(placed);
+        let going = root.orphans().unwrap();
+        assert_eq!(going.len(), 1, "{going:?}");
+        assert!(going[0].join("kept").exists());
+    }
+
+    // while another build of the user runs, a build under the reserve can't take its worktree out
+    // of memory, since that build may use it: it goes on in memory.
+    #[test]
+    fn a_build_under_the_reserve_beside_another_stays_in_memory() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, state, sessions) = setup(directory.path());
+        let other = directory.path().join("other/.shikumi/roots/sessions");
+        let running = place_at(&root, Some(roomy()), &state, &other).unwrap();
+        drop(place_at(&root, Some(roomy()), &state, &sessions).unwrap());
+        let placed = place_at(&root, Some(short()), &state, &sessions).unwrap();
+        assert!(matches!(placed.work, Work::InMemory { .. }));
+        assert!(std::fs::read_link(&sessions).is_ok());
+        drop(running);
+    }
+
+    // a restart empties the root and leaves the link: the next build makes the directory again,
+    // empty, and goes on in memory.
+    #[test]
+    fn a_link_whose_directory_went_with_a_restart_gets_an_empty_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, state, sessions) = setup(directory.path());
+        drop(place_at(&root, Some(roomy()), &state, &sessions).unwrap());
+        std::fs::remove_dir(root.home_of(&sessions)).unwrap();
+        let placed = place_at(&root, Some(roomy()), &state, &sessions).unwrap();
+        assert!(matches!(placed.work, Work::InMemory { .. }));
+        assert!(sessions.is_dir());
+        assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
+    }
+
+    // without a memory root a build works on disk, and a link left from when there was one is
+    // replaced by a directory.
+    #[test]
+    fn without_a_root_a_build_works_on_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, state, sessions) = setup(directory.path());
+        std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(directory.path().join("gone"), &sessions).unwrap();
+        let placed = place_in(None, None, &state, &sessions).unwrap();
+        assert_eq!(placed.work, Work::NoRoot(on_disk(&state)));
+        assert!(
+            !std::fs::symlink_metadata(&sessions)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    // the sweep takes out what serves nothing: a deleted worktree's sessions, a link that leads
+    // elsewhere now, a deleted state directory's run directories and a worktree on disk that's
+    // gone. what a live worktree or state directory uses stays, and so does its record.
+    #[test]
+    fn the_sweep_takes_only_what_serves_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, state, live) = setup(directory.path());
+        let deleted = directory.path().join("deleted/.shikumi/roots/sessions");
+        let moved = directory.path().join("moved/.shikumi/roots/sessions");
+        let on_disk = directory.path().join("on-disk/.shikumi/roots/sessions");
+        for sessions in [&live, &deleted, &moved] {
+            drop(place_at(&root, Some(roomy()), &state, sessions).unwrap());
+        }
+        drop(place_at(&root, Some(short()), &state, &on_disk).unwrap());
+        let gone_state = StateDir::new(directory.path().join("gone-state"));
+        std::fs::create_dir_all(gone_state.root()).unwrap();
+        drop(place_at(&root, Some(roomy()), &gone_state, &live).unwrap());
+        shikumi_tree::remove_tree(&directory.path().join("deleted")).unwrap();
+        std::fs::remove_file(&moved).unwrap();
+        std::os::unix::fs::symlink(directory.path(), &moved).unwrap();
+        shikumi_tree::remove_tree(&directory.path().join("on-disk")).unwrap();
+        shikumi_tree::remove_tree(gone_state.root()).unwrap();
+        let going = root.orphans().unwrap();
+        let named: Vec<String> = going
+            .iter()
+            .map(|dir| dir.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(going.len(), 4, "{named:?}");
+        assert!(root.home_of(&live).is_dir());
+        let mut kept: Vec<PathBuf> = root
+            .records()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.sessions)
+            .collect();
+        kept.sort();
+        assert_eq!(kept, vec![live.clone()]);
+        assert!(state.root().is_dir());
+        assert!(
+            in_root(&root, &state).engine.is_dir(),
+            "the live state directory's run directories went"
+        );
+        // what the sweep took out is returned again until it's removed.
+        assert_eq!(root.orphans().unwrap().len(), 4);
+    }
+
+    // a worktree's sessions copied into memory take the disk's place only if no build of it
+    // started since the copy began, and the same holds the other way.
+    #[test]
+    fn a_move_lands_only_if_no_build_started_since_it_began() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, state, sessions) = setup(directory.path());
+        drop(place_at(&root, Some(short()), &state, &sessions).unwrap());
+        std::fs::write(sessions.join("on-disk"), "x").unwrap();
+        let since = record(&root, &sessions).built;
+        let (_, home) = root.move_ends(&sessions, Direction::In);
+        make(&home).unwrap();
+        std::fs::write(home.join("copied"), "x").unwrap();
+        // a build started meanwhile.
+        drop(place_at(&root, Some(short()), &state, &sessions).unwrap());
+        assert_eq!(root.land(&sessions, Direction::In, since).unwrap(), None);
+        let since = record(&root, &sessions).built;
+        let aside = root
+            .land(&sessions, Direction::In, since)
+            .unwrap()
+            .expect("nothing built");
+        assert!(aside.join("on-disk").exists());
+        assert!(sessions.join("copied").exists());
+        assert_eq!(record(&root, &sessions).kind, Kind::Memory);
+        // a move in once it's in lands nothing.
+        let since = record(&root, &sessions).built;
+        assert_eq!(root.land(&sessions, Direction::In, since).unwrap(), None);
+        let (_, copied) = root.move_ends(&sessions, Direction::Out);
+        make(&copied).unwrap();
+        std::fs::write(copied.join("back"), "x").unwrap();
+        let going = root
+            .land(&sessions, Direction::Out, since)
+            .unwrap()
+            .expect("nothing built");
+        assert!(going.join("copied").exists());
+        assert!(sessions.join("back").exists());
+        assert!(
+            !std::fs::symlink_metadata(&sessions)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(record(&root, &sessions).kind, Kind::Disk(Left::Bound));
+        // a worktree the bound took out stays out as it builds, until it's moved back.
+        let placed = place_at(&root, Some(roomy()), &state, &sessions).unwrap();
+        assert_eq!(placed.work, Work::OnDisk(on_disk(&state), Left::Bound));
+    }
+
+    // a record keeps its build time when its owner writes its size, and reads back whole,
+    // whatever its path holds.
+    #[test]
+    fn a_size_keeps_the_rest_of_the_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, state, _) = setup(directory.path());
+        let sessions = directory.path().join("a\nb/.shikumi/roots/sessions");
+        drop(place_at(&root, Some(roomy()), &state, &sessions).unwrap());
+        let before = record(&root, &sessions);
+        root.set_size(&sessions, 591 << 20).unwrap();
+        let after = record(&root, &sessions);
+        assert_eq!(after.size, 591 << 20);
+        assert_eq!(
+            (after.built, after.kind, &after.sessions),
+            (before.built, before.kind, &sessions)
+        );
+    }
+}

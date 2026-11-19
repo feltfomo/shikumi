@@ -389,6 +389,7 @@ impl Measured {
             wall_time_ns,
             process_tree,
             machine: machine_cpu,
+            peak_memory_bytes,
         } = measurement;
         let trace = Trace::starting_at(start_ns);
         trace.record(
@@ -433,6 +434,7 @@ impl Measured {
                 owner_wait_ns: None,
             },
             store_valid_paths: None,
+            peak_memory_bytes,
         })
         .map_err(|e| invalid(e.to_string()))
     }

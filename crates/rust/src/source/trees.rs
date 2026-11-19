@@ -79,14 +79,6 @@ pub(super) fn keep(
         fs::create_dir_all(dir).map_err(failed(dir))?;
     }
     let at = caches.join(LOCK);
-    let open = || {
-        File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&at)
-            .map_err(failed(&at))
-    };
     let placed: Vec<Site> = sources
         .iter()
         .map(|(laid, address)| Site {
@@ -103,8 +95,8 @@ pub(super) fn keep(
     // another handle would wait for it; a tree another build's sweep removed in between is made
     // again under the shared lock, which no sweep runs beside.
     let shared = loop {
-        let alone = open()?;
-        if alone.try_lock().is_ok() {
+        let alone = shikumi_state::lock::try_take(&at).map_err(failed(&at))?;
+        if alone.is_some() {
             // nothing else holds the lock, so whatever is being made was left by a build that
             // ended part way, or a tree that failed, and may have left a file no tree links.
             if !stamped(&stamp, boot.as_deref()) {
@@ -118,8 +110,7 @@ pub(super) fn keep(
             cache.sweep(&placed, &workspace, crashed)?;
         }
         drop(alone);
-        let shared = open()?;
-        shared.lock_shared().map_err(failed(&at))?;
+        let shared = shikumi_state::lock::share(&at).map_err(failed(&at))?;
         // whoever held the lock alone has discarded an earlier boot's cache, unless it failed
         // first, which leaves it to this build. with no boot to tell by, every build that holds
         // the lock alone discards it.

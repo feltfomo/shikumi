@@ -1,5 +1,6 @@
 //! the clocks a measurement reads: the monotonic clock steps are timed on, CPU time of a child
-//! process tree or of the whole machine, and a description of the machine itself.
+//! process tree or of the whole machine, the most memory a build held at once, and a description
+//! of the machine itself.
 
 use std::io;
 use std::process::{Command, Output};
@@ -20,6 +21,58 @@ pub struct Measurement {
     pub process_tree: CpuTime,
     /// the whole machine's over the same window, from [`machine_cpu`].
     pub machine: CpuTime,
+    /// the most memory the measuring process's cgroup held at once over the build, from
+    /// [`PeakMemory`]; none where it can't be read.
+    pub peak_memory_bytes: Option<u64>,
+}
+
+/// the most memory the cgroup this process is in held at once, from its `memory.peak`, which
+/// the kernel keeps as a high-water mark, so no peak falls between two readings. a write resets
+/// the mark for the file it was opened as, which Linux allows from 6.12 (`memory_peak_write` in
+/// `mm/memcontrol.c`, documented under `memory.peak` in
+/// `Documentation/admin-guide/cgroup-v2.rst`), so a measurement opens it as a build starts and
+/// reads it once the build has exited. it counts every process
+/// in the cgroup, the build's own descendants among them, and the page cache and memory
+/// filesystem pages they made; a daemon's work for the build is in the daemon's cgroup, not
+/// here. run alone in a cgroup of its own, as a queued measurement is, it's the build's.
+#[derive(Debug)]
+pub struct PeakMemory(std::fs::File);
+
+impl PeakMemory {
+    /// the mark, reset now; none where this process's cgroup has no `memory.peak` that a write
+    /// resets.
+    pub fn start() -> Option<Self> {
+        use std::io::Write;
+        let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let path = Self::file(&cgroups)?;
+        let mut file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(path)
+            .ok()?;
+        file.write_all(b"reset\n").ok()?;
+        Some(Self(file))
+    }
+
+    /// the most bytes the cgroup held since the mark was reset.
+    pub fn read(mut self) -> Option<u64> {
+        use std::io::{Read, Seek};
+        self.0.seek(io::SeekFrom::Start(0)).ok()?;
+        let mut text = String::new();
+        self.0.read_to_string(&mut text).ok()?;
+        text.trim().parse().ok()
+    }
+
+    /// the `memory.peak` of the unified hierarchy's cgroup `/proc/self/cgroup` names, whose
+    /// line is `0::` and the cgroup's path.
+    fn file(cgroups: &str) -> Option<std::path::PathBuf> {
+        let path = cgroups.lines().find_map(|line| line.strip_prefix("0::"))?;
+        Some(
+            std::path::Path::new("/sys/fs/cgroup")
+                .join(path.trim_start_matches('/'))
+                .join("memory.peak"),
+        )
+    }
 }
 
 /// user and system CPU time summed over every CPU of the machine, from `/proc/stat`. it's the
@@ -64,6 +117,7 @@ pub fn run_measured(
 ) -> io::Result<(Measurement, Output, Option<Counts>)> {
     let tree = children_rusage()?;
     let machine = machine_cpu()?;
+    let peak = PeakMemory::start();
     let started_at_unix_ms = unix_ms();
     let start_ns = monotonic_ns();
     let (output, counts) = match counted {
@@ -80,6 +134,7 @@ pub fn run_measured(
         wall_time_ns,
         process_tree: children_rusage()?.since(tree),
         machine: machine_cpu()?.since(machine),
+        peak_memory_bytes: peak.and_then(PeakMemory::read),
     };
     Ok((measurement, output, counts))
 }
@@ -161,6 +216,20 @@ pub async fn flush() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // the peak is read from the unified hierarchy's line alone, whatever the v1 controllers say,
+    // and a process with no unified cgroup has none.
+    #[test]
+    fn the_peak_is_the_unified_cgroup_s() {
+        let cgroups = "12:memory:/legacy\n0::/user.slice/app.slice/gate.scope\n";
+        assert_eq!(
+            PeakMemory::file(cgroups),
+            Some(std::path::PathBuf::from(
+                "/sys/fs/cgroup/user.slice/app.slice/gate.scope/memory.peak"
+            ))
+        );
+        assert_eq!(PeakMemory::file("12:memory:/legacy\n"), None);
+    }
 
     #[test]
     fn counts_cpu_time_of_the_child() {

@@ -1,8 +1,9 @@
 //! late adds: what a build hands its worktree when it returns before its last paths are in the
 //! store, the worktree's ingest owner that adds them, and the settling by which a later build adds
 //! the ones it reads first. what a build promises when it returns, the owner's lifetime and what
-//! survives a crash, and the locks that keep one adder per path and one generation writer at a
-//! time, are in docs/explanation/architecture.md, under Execution.
+//! survives a crash, the locks that keep one adder per path and one generation writer at a time,
+//! and the compiling lock that keeps the owner's adds off the worktree's compilers, are in
+//! docs/explanation/architecture.md, under Execution.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -13,17 +14,67 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use shikumi_derivation::{References, StoreDir, StoreName, StorePath};
-use shikumi_outputs::{Generation, Generations, Rooted, lock};
+use shikumi_outputs::{Generation, Generations, Rooted};
+use shikumi_state::lock;
+use shikumi_state::turns::Turns;
 use shikumi_state::{Database, Pending, Staged};
 use shikumi_trace::{Chain, Resource, Step, Trace, monotonic_ns};
 use shikumi_transport::{SourceNar, StoreTransport};
 
+use crate::lane::Lane;
 use crate::{EngineError, blocking};
 
 /// beside a worktree's generations, the lock that serializes writing its named generation.
 const LOCK: &str = "ingest.lock";
 /// beside a worktree's generations, the directory of each pending path's lock.
 const ADDING: &str = "adding";
+/// beside a worktree's generations, the lock a build holds shared from its run's setup until its
+/// units are done, and its owner takes as a [`Lane`] for each chunk it adds and each piece of
+/// its sweep: the owner's adds, the daemon's work for them among it, wait for the worktree's
+/// compilers rather than run beside them.
+const COMPILING: &str = "compiling.lock";
+/// the most paths an owner adds in one chunk, which bounds how long a build waits for it.
+const YIELDING_CHUNK: usize = 32;
+/// how long a build waits for its worktree's compiling lock before it goes on beside the owner's
+/// step in progress: a step the filesystem stalls costs a build this much at most, and an
+/// ordinary one ends well inside it.
+const PATIENCE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// the compiling lock of the worktree whose generations are in `roots`.
+fn compiling_turns(roots: &Path) -> Turns {
+    Turns::at(&roots.join(COMPILING))
+}
+
+/// the compiling lane of the worktree whose generations are in `roots`, which its owner takes a
+/// chunk at a time, giving way between steps to a build that waits.
+fn compiling_lane(roots: &Path) -> Lane {
+    Lane::new(compiling_turns(roots))
+}
+
+/// holds the worktree's compiling lock shared, for a build whose units are about to run, until
+/// it's dropped: past the owner's step in progress, if one is, or, if that step is still running
+/// after [`PATIENCE`], beside it, with no other piece of the owner's starting until it's dropped.
+pub(crate) async fn compiling(
+    generations: &Generations,
+) -> Result<shikumi_state::turns::Shared, EngineError> {
+    let turns = compiling_turns(generations.dir());
+    blocking(move || turns.share_within(PATIENCE))
+        .await
+        .map_err(|source| EngineError::Io {
+            path: generations.dir().join(COMPILING),
+            source,
+        })
+}
+
+/// who's adding, which says whether each chunk waits for the worktree's compilers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Adder {
+    /// the worktree's owner, which takes the compiling lane for each chunk.
+    Owner,
+    /// a build adding what it reads, which holds that lane shared itself, or is about to.
+    Build,
+}
+
 /// the most paths an adder locks and adds at once: each lock is an open file, so it's half the
 /// descriptors the process may open, read when the adder starts, which leaves the rest for its
 /// connections and files whatever a handover's size.
@@ -118,9 +169,13 @@ impl LateAdds {
 /// generations, and the worktree's ingest lock, held from the first record to the last.
 #[derive(Debug)]
 pub(crate) struct Handing {
-    dir: PathBuf,
+    /// the directory, and the same under the state directory's pending one on disk, for outputs
+    /// that ran on disk once the memory filesystem the first is on filled, made and kept by its
+    /// lock from their first.
+    dir: crate::WorkPlace,
     generations: Generations,
     begun: tokio::sync::OnceCell<HandingLocks>,
+    begun_on_disk: tokio::sync::OnceCell<File>,
     /// the NAR bytes handed over so far, within [`LATE`].
     bytes: AtomicU64,
     /// every path recorded pending, with where its bytes are.
@@ -138,13 +193,12 @@ impl Handing {
     /// a build's handing for the worktree whose generations are `generations`, under `pending`,
     /// the state directory's place for pending paths.
     pub(crate) fn new(late: &crate::Late, generations: Generations) -> Self {
-        let dir = late
-            .pending
-            .join(format!("{}-{}", std::process::id(), monotonic_ns()));
+        let name = format!("{}-{}", std::process::id(), monotonic_ns());
         Self {
-            dir,
+            dir: late.pending.join(&name),
             generations,
             begun: tokio::sync::OnceCell::new(),
+            begun_on_disk: tokio::sync::OnceCell::new(),
             bytes: AtomicU64::new(0),
             recorded: std::sync::Mutex::default(),
         }
@@ -152,7 +206,32 @@ impl Handing {
 
     /// the build's directory for what it hands over.
     pub(crate) fn dir(&self) -> &Path {
+        &self.dir.dir
+    }
+
+    /// the build's directories for what it hands over, on each run directory's filesystem.
+    pub(crate) fn dirs(&self) -> &crate::WorkPlace {
         &self.dir
+    }
+
+    /// makes the build's directory on disk and takes its lock, once, before any output there is
+    /// recorded. [`Handing::begin`] comes first.
+    pub(crate) async fn begin_on_disk(&self) -> Result<(), EngineError> {
+        let Some(disk) = self.dir.disk.clone() else {
+            return Ok(());
+        };
+        self.begun_on_disk
+            .get_or_try_init(|| async {
+                let at = disk.clone();
+                blocking(move || {
+                    std::fs::create_dir_all(&at)?;
+                    lock::take(&at.join(LIVE), || {})
+                })
+                .await
+                .map_err(|source| EngineError::Io { path: disk, source })
+            })
+            .await
+            .map(drop)
     }
 
     /// takes `bytes` of the handover's room, if they fit.
@@ -193,7 +272,7 @@ impl Handing {
     pub(crate) async fn begin(&self) -> Result<(), EngineError> {
         self.begun
             .get_or_try_init(|| async {
-                let (generations, dir) = (self.generations.clone(), self.dir.clone());
+                let (generations, dir) = (self.generations.clone(), self.dir.dir.clone());
                 blocking(move || {
                     let ingest = lock::take(&generations.dir().join(LOCK), || {})?;
                     generations.begin_pending()?;
@@ -336,9 +415,9 @@ pub struct Owner<T: StoreTransport> {
     database: Database,
     dir: StoreDir,
     generations: Generations,
-    /// the state directory's place for pending paths, which the owner sweeps of what nothing
-    /// names.
-    pending: PathBuf,
+    /// the state directory's places for pending paths, in memory and on disk, which the owner
+    /// sweeps of what nothing names.
+    pending: Vec<PathBuf>,
     hold: T::Hold,
     /// what the pending rows refer to outside them that the store had when the owner held it.
     valid: BTreeSet<StorePath>,
@@ -411,7 +490,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
         database: Database,
         dir: StoreDir,
         roots: &Path,
-        pending: PathBuf,
+        pending: Vec<PathBuf>,
     ) -> Result<Self, EngineError> {
         let generations = generations_at(roots).await?;
         let running = {
@@ -466,6 +545,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
                 roots: &roots,
                 hold: &self.hold,
                 gone_trees: &self.trees.gone,
+                adder: Adder::Owner,
             };
             added.extend(adding.add(rows, trace, chain).await?);
         };
@@ -506,7 +586,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
                 path: roots.clone(),
                 source,
             })?;
-        added.extend(sweep(&self.database, &self.pending).await?);
+        added.extend(sweep_in_lane(&roots, &self.database, &self.pending).await?);
         Ok(Ingested {
             added,
             generation,
@@ -590,6 +670,7 @@ struct Adding<'a, T: StoreTransport> {
     roots: &'a Path,
     hold: &'a T::Hold,
     gone_trees: &'a BTreeSet<PathBuf>,
+    adder: Adder,
 }
 
 impl<T: StoreTransport + Send + Sync + 'static> Adding<'_, T> {
@@ -617,12 +698,29 @@ impl<T: StoreTransport + Send + Sync + 'static> Adding<'_, T> {
             .unzip();
         // a path discarded or refused takes every row above it with it, which comes after it.
         let mut refused: HashSet<StorePath> = why.keys().cloned().collect();
-        let lockable = lockable();
+        let lockable = match self.adder {
+            Adder::Owner => lockable().min(YIELDING_CHUNK),
+            Adder::Build => lockable(),
+        };
+        let lane = compiling_lane(self.roots);
         let mut order = dropping
             .into_iter()
             .chain(levels(kept).into_iter().flatten())
             .peekable();
         while order.peek().is_some() {
+            let _chunk =
+                match self.adder {
+                    Adder::Owner => {
+                        let lane = lane.clone();
+                        Some(blocking(move || lane.hold()).await.map_err(|source| {
+                            EngineError::Io {
+                                path: self.roots.join(COMPILING),
+                                source,
+                            }
+                        })?)
+                    }
+                    Adder::Build => None,
+                };
             let chunk: Vec<Pending> = order.by_ref().take(lockable).collect();
             let mut paths: Vec<StorePath> = chunk.iter().map(|row| row.path.clone()).collect();
             paths.sort();
@@ -951,6 +1049,7 @@ pub(crate) async fn settle<T: StoreTransport + Send + Sync + 'static>(
             roots: &roots,
             hold,
             gone_trees: &trees.gone,
+            adder: Adder::Build,
         };
         adding.add(needed, trace, chain).await?
     };
@@ -1103,10 +1202,26 @@ fn remove_staged(staged: &[PathBuf]) -> Result<(), (PathBuf, io::Error)> {
     Ok(())
 }
 
-/// sweeps the state directory's place for pending paths, `pending`: forgets the rows of every
+/// sweeps the state directory's places for pending paths, `pending`: forgets the rows of every
 /// worktree whose generations are gone, with their staged copies, and removes every build's
-/// directory whose build has ended and no row names. what it discards is said.
-async fn sweep(database: &Database, pending: &Path) -> Result<LateAdds, EngineError> {
+/// directory whose build has ended and no row names. what it discards is said. the database's
+/// reads and writes are outside the compiling lane of the worktree whose generations are in
+/// `roots`, which each piece of a removal takes, so a build of it waits for one piece at most.
+async fn sweep_in_lane(
+    roots: &Path,
+    database: &Database,
+    pending: &[PathBuf],
+) -> Result<LateAdds, EngineError> {
+    let lane = compiling_lane(roots);
+    let remove = |paths: Vec<PathBuf>| {
+        let lane = lane.clone();
+        blocking(move || {
+            for path in paths {
+                lane.remove(&path).map_err(|error| (path, error))?;
+            }
+            Ok(())
+        })
+    };
     let mut swept = LateAdds::default();
     let worktrees = database
         .read_blocking(|read| read.pending_worktrees())
@@ -1128,7 +1243,7 @@ async fn sweep(database: &Database, pending: &Path) -> Result<LateAdds, EngineEr
         database
             .write_blocking(move |write| write.forget_pending(&forget, &paths))
             .await?;
-        blocking(move || remove_staged(&staged))
+        remove(staged)
             .await
             .map_err(|(path, source)| EngineError::Io { path, source })?;
         swept.discarded.extend(rows.into_iter().map(|row| Discard {
@@ -1137,38 +1252,164 @@ async fn sweep(database: &Database, pending: &Path) -> Result<LateAdds, EngineEr
         }));
     }
     let pending = pending.to_owned();
-    blocking(move || {
-        let Ok(entries) = std::fs::read_dir(&pending) else {
-            return Ok(());
-        };
+    let ended = blocking(move || {
+        let mut ended = Vec::new();
+        let entries = pending
+            .iter()
+            .filter_map(|pending| std::fs::read_dir(pending).ok())
+            .flatten();
         for entry in entries.flatten() {
             let dir = entry.path();
             if named.contains(&dir) {
                 continue;
             }
-            // a build that's still running holds its directory's lock.
+            // a build that's still running holds its directory's lock; one that ended never
+            // takes it again, since its directory's name is its own.
             let live = lock::try_take(&dir.join(LIVE)).map_err(|error| (dir.clone(), error))?;
-            if live.is_none() {
-                continue;
-            }
-            drop(live);
-            match shikumi_tree::remove_tree(&dir) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err((dir, error));
-                }
-                _ => {}
+            if live.is_some() {
+                ended.push(dir);
             }
         }
-        Ok(())
+        Ok(ended)
     })
     .await
     .map_err(|(path, source): (PathBuf, io::Error)| EngineError::Io { path, source })?;
+    remove(ended)
+        .await
+        .map_err(|(path, source)| EngineError::Io { path, source })?;
     Ok(swept)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // a build doesn't wait on an owner's step the filesystem stalls: one that holds the compiling
+    // lane for two seconds lets a starting build get in or go on before it ends, and no further
+    // piece of the owner's starts until that build lets the lane go.
+    #[test]
+    fn a_build_goes_on_past_a_stalled_step_and_no_piece_starts_beside_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let directory = tempfile::tempdir().unwrap();
+        let generations = Generations::new(directory.path(), std::num::NonZeroUsize::MIN);
+        let lane = compiling_lane(generations.dir());
+        let wait = std::time::Duration::from_secs(30);
+        let [holding, released, asking_next, build_done] =
+            std::array::from_fn(|_| AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let owner = scope.spawn(|| {
+                // the stalled step: it holds the lane until the test lets it go.
+                let chunk = lane.hold().unwrap();
+                holding.store(true, Ordering::SeqCst);
+                assert!(
+                    shikumi_testing::within(wait, || released.load(Ordering::SeqCst)),
+                    "the test never let the stalled step go"
+                );
+                drop(chunk);
+                // the owner's next piece.
+                asking_next.store(true, Ordering::SeqCst);
+                let next = lane.hold().unwrap();
+                let build_was_done = build_done.load(Ordering::SeqCst);
+                drop(next);
+                build_was_done
+            });
+            assert!(
+                shikumi_testing::within(wait, || holding.load(Ordering::SeqCst)),
+                "the owner never took the lane"
+            );
+            let building = scope.spawn(|| {
+                shikumi_testing::runtime()
+                    .block_on(compiling(&generations))
+                    .unwrap()
+            });
+            let went_on = shikumi_testing::within(wait, || building.is_finished());
+            released.store(true, Ordering::SeqCst);
+            let building = building.join().unwrap();
+            assert!(went_on, "a build waited for the whole of a stalled step");
+            // the owner asks for its next piece while the build holds on: it may not have it.
+            assert!(
+                shikumi_testing::within(wait, || asking_next.load(Ordering::SeqCst)),
+                "the owner never asked for its next piece"
+            );
+            let started_beside =
+                shikumi_testing::within(std::time::Duration::from_millis(100), || {
+                    owner.is_finished()
+                });
+            build_done.store(true, Ordering::SeqCst);
+            drop(building);
+            assert!(
+                !started_beside && owner.join().unwrap(),
+                "the owner started a piece while a build that went on was still in"
+            );
+        });
+    }
+
+    // a build that starts while the owner sweeps a large build directory nothing names waits for
+    // the piece of the sweep in progress, never for the whole of it. the directory holds only
+    // directories, forty, so listing it to count what's left is cheap; one chunk takes at most
+    // two of them, at 255 files each.
+    #[test]
+    fn a_build_waits_for_one_chunk_of_the_owner_s_sweep_at_most() {
+        const DIRECTORIES: u64 = 40;
+        let directory = tempfile::tempdir().unwrap();
+        let roots = directory.path().join("roots");
+        std::fs::create_dir(&roots).unwrap();
+        let pending = directory.path().join("pending");
+        let left = pending.join("left");
+        for d in 0..DIRECTORIES {
+            let dir = left.join(format!("d{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in 0..255 {
+                std::fs::write(dir.join(format!("f{f}")), "x").unwrap();
+            }
+        }
+        let remaining = || std::fs::read_dir(&left).map_or(0, |entries| entries.count());
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let lane = roots.join(COMPILING);
+        let held = || {
+            let file = std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lane)
+                .unwrap();
+            matches!(
+                file.try_lock_shared(),
+                Err(std::fs::TryLockError::WouldBlock)
+            )
+        };
+        std::thread::scope(|scope| {
+            let sweeping = scope.spawn(|| {
+                shikumi_testing::runtime()
+                    .block_on(sweep_in_lane(
+                        &roots,
+                        &database,
+                        std::slice::from_ref(&pending),
+                    ))
+                    .unwrap()
+            });
+            assert!(
+                shikumi_testing::within(std::time::Duration::from_secs(30), || held()
+                    || sweeping.is_finished()),
+                "the sweep never took the lane"
+            );
+            let before = remaining();
+            let shared = shikumi_state::turns::Turns::at(&lane).share().unwrap();
+            let after = remaining();
+            drop(shared);
+            sweeping.join().unwrap();
+            assert!(
+                before - after <= 2,
+                "a build waited while the sweep took {} of {before} directories, past one chunk",
+                before - after
+            );
+            assert!(
+                after > 0,
+                "the sweep ended before the build asked, so nothing was held"
+            );
+            assert_eq!(remaining(), 0, "the sweep left what nothing names");
+        });
+    }
 
     fn path(name: &str) -> StorePath {
         StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).unwrap()
@@ -1229,7 +1470,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let generations = Generations::new(directory.path(), std::num::NonZeroUsize::MIN);
         let late = crate::Late {
-            pending: directory.path().to_owned(),
+            pending: crate::WorkPlace::on_disk(directory.path().to_owned()),
         };
         let handing = Handing::new(&late, generations);
         assert!(handing.reserve(LATE - 1));

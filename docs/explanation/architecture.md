@@ -736,11 +736,13 @@ codegen driver.
   environment reads are recorded with a session and checked against the build's own before it's
   seeded.
 - **Lifecycle.** A build never writes into a snapshot. A worktree keeps its own latest session per
-  key, in a slot of the key's own under its per-worktree root directory, with a lock per key, and
+  key, in a slot of the key's own in its sessions directory beside its root generations, which is
+  in [the memory root](#the-memory-root) when the worktree is, with a lock per key, and
   seeds from that first: a run takes the key's lock and works in the slot until its session is
   kept there or given back, so no copy sits on the waiting path and no session moves through a
-  directory other keys share. A run whose key another run holds, a copy's and a build without a
-  worktree work in a directory of their own and keep nothing. The store snapshot is the fallback when the worktree has none: a first build, or a
+  directory other keys share. A run whose key another run holds, a copy's, a run that went to disk
+  once the memory filesystem filled, and a build without a worktree work in a directory of their
+  own, seeded from a copy where there's a session to copy, and keep nothing. The store snapshot is the fallback when the worktree has none: a first build, or a
   build whose own session didn't check out. A build that didn't start from its worktree's own
   session publishes the one it leaves as a store snapshot: it's added to the store, which is
   atomic, and then recorded in [the state database](#caches-and-roots) inside a transaction, off
@@ -1062,8 +1064,9 @@ action index keys on.
   name in turn; listing the store shows only those. Its `/build` is a fresh tmpfs, the slot's root
   is read-only to it, and what it left in the view beside its output, the view's mode, times,
   attributes and flags included, is put back before the next run. Its output is a directory the
-  engine makes in a run directory on disk and binds at the output's path in the view for the run,
-  so the program writes it straight to disk; after the run the slot checks it's still that bind,
+  engine makes in a run directory, in [the memory root](#the-memory-root) or on disk, and binds at
+  the output's path in the view for the run, so the program writes it straight there, never into
+  the view; after the run the slot checks it's still that bind,
   takes it down, and the output is read there, whatever permissions it left on it, as a daemon
   reads a builder's. Descriptors it would inherit are closed at its exec, and its PID namespace
   dies with it, so nothing it forked outlives it.
@@ -1230,9 +1233,28 @@ adds the rest, and the build returns:
   does its work.
 - **The owner.** It adds every pending path of the worktree, its build's and any a later build
   records meanwhile, as one adder adds them; then it writes
-  the named set. Last, it forgets the records of worktrees whose generations are gone, with their
-  staged copies, and removes each build's directory that no record names and no running build
-  holds, which a lock in it shows. With the ingest lock let go, it removes what builds set aside:
+  the named set. It adds in chunks of at most `YIELDING_CHUNK` paths, each with `compiling.lock`
+  beside the generations held whole, which a build of the worktree holds shared from its run's
+  setup until its units are done: the owner's adds, the daemon's work for them among it, wait for
+  the worktree's compilers rather than run beside them. The lock is taken in turns, as
+  [the memory root's](#the-memory-root) build lock is. Last, it sweeps: it forgets the records of
+  worktrees whose generations are gone, with their staged copies, and removes each build's
+  directory that no record names and no running build holds, which a lock in it shows. The
+  records are read and written outside the lock; each removal takes it a piece of at most
+  `CHUNK_ENTRIES` entries at a time, and looks before each step for a build waiting, letting the
+  lock go at the next step if one is. A piece goes on where the last stopped: `shikumi-tree`'s
+  `Removal` keeps each directory on its way down open between pieces and reads it once, so a
+  piece's work is its bound however wide a directory is, and a removal in pieces is linear in the
+  tree.
+
+  A build that starts meanwhile waits for one step of the sweep, or one chunk of the adds, or
+  `PATIENCE`, in the engine's `ingest` module, whichever is shorter; its trace shows that
+  wait for the `ingest` resource. A step or a chunk can stall in the kernel for as long as the
+  filesystem takes, under another program's sync for one, so past `PATIENCE` the build goes on
+  holding the lock's queue instead of the lock. The stalled call in progress finishes beside the
+  build's start, and the owner starts nothing more until the build is done.
+
+  With the ingest lock let go, it removes what builds set aside:
   the worktree's sessions set aside, and the run directories of every build that
   returned. It's the one owner of late adds, never a task the command
   leaves behind. Every owner holds `running.lock` beside the generations shared until it has
@@ -1337,8 +1359,9 @@ can take, one that was killed among them.
 **No wait without a reason.** A step starts as soon as the data it needs exists. It may wait for
 only two kinds of reason: data it needs from another step, or a bounded resource that's full, such
 as every core busy, every pooled connection in use, the state database's write lock, a build slot,
-the room for unit work, the build's room for the outputs it holds, a session's lock, or the build's
-quiet, which work that waits for the last compiler to end queues for. A step that takes two
+the room for unit work, the build's room for the outputs it holds, a session's lock, the build's
+quiet, which work that waits for the last compiler to end queues for, or one chunk of the
+worktree's owner's adds or of [the memory root's](#the-memory-root) upkeep. A step that takes two
 resources in turn, as a run takes its slot and then a token, asks for the second once the first is
 granted. Independent work runs at
 the same time, I/O on the runtime and CPU work on the data-parallel pool: a build reads its options,
@@ -1424,6 +1447,130 @@ The choice rests on the overhead fixture's numbers. The owned sandbox adds 0.64 
 1.2 to 1.8 ms per graph level, against 33 to 75 ms per level for one derivation per unit. The rest of
 the gap on an edit to a crate many others depend on is pipelining, which fused pairs give: a crate's
 dependents start on its metadata while its codegen runs.
+
+### The memory root
+
+The file work around a compiler, a run's directory, its session's lend and keep, a handover's
+moves, lands on whatever filesystem those directories are on, and a compiler beside it shares that
+filesystem's locks. So on Linux a build works in the user's memory root when it can:
+`/dev/shm/shikumi-<uid>`, a directory of the user's own, closed to everyone else, on the memory
+filesystem the kernel mounts there. `shikumi-state`'s `memory` module owns where things go and the
+root's records; the engine's `upkeep` module keeps the root within its bound.
+
+| What | In memory | On disk |
+| --- | --- | --- |
+| A worktree's sessions | a directory of its own under the root, the worktree's sessions path a link to it | at the sessions path itself |
+| A build's run directories | the state directory's engine directory under the root | the state directory's `engine/` |
+| Pending copies a build hands over | the state directory's pending directory under the root | the state directory's `pending/` |
+
+A worktree's run directories and pending copies are in memory exactly when its sessions are, since
+a session moves into its run's output, and an output into the handover's directory, by a rename.
+
+**What memory may hold.** It goes with the machine's power, so only what's scratch or redone from
+the store goes there. A run directory is scratch. A pending copy that's gone is discarded with its
+record, as any copy whose bytes aren't there is, and its unit runs again. A session that's gone is
+seeded from its store snapshot, or from an empty start. A restart empties the root and leaves each
+worktree's link: the next build makes the directory again, empty.
+
+**Placement.** Every build of the user holds the root's build lock, `.building`, shared from its
+placement to its return; taking it is a wait of its own in the build's trace, for the
+`memory-upkeep` resource, since only the upkeep below takes it whole, a chunk at a time. The lock
+is taken in turns, so a build waits for the chunk in progress and never for the ones after it,
+however soon the upkeep asks again; why a bare lock can't promise that, and how a queue lock
+beside it does, is in `shikumi-state`'s `turns` module. The engine's `lane` module is the one
+shape for working a chunk at a time under such a lock, which the upkeep and the ingest owner both
+use. The build then reads what's free. The reserve is 2 GiB, free on the memory filesystem and in
+the machine's `MemAvailable`
+both. A worktree's first build puts its sessions in memory if the reserve holds, and on disk
+otherwise. A worktree in memory whose build starts under the reserve is taken out first, if no
+other build of the user is running: its sessions path becomes an empty directory on disk, and what
+it held is lost as a restart loses it. Beside other builds it stays, since they may be using it,
+and a full filesystem sends its units to disk. Each build writes when it started into its
+worktree's record in the root. The build's trace says where its work was in its build line's
+`memory`: `used`, `filled`, `short`, `bound` or `no-filesystem`, as the trace's schema defines them.
+
+**The bound.** The user's worktrees' sessions in memory together stay within a quarter of the
+memory filesystem's size and an eighth of `MemTotal`, whichever is less, read from the machine each
+time, so nothing configures it. A worktree's owner measures its sessions after each handover and
+writes the size into its record. Run directories and pending copies aren't in the bound: a build's
+are bounded by its room and its handover's 1 GiB, and go once its owner is done. Each user has a
+bound of their own; several users on one machine aren't capped together, and the reserve is what
+protects the machine.
+
+**A filesystem that fills.** Before each run's directory is made, the build reads the memory
+filesystem's free space: below the build's room, a run's directory goes to the engine's directory
+on disk, which the engine claimed beside the memory one when it started. A run in memory that fails
+runs again on disk, once, when its own error says `No space left on device`, or the memory
+filesystem has less free than the build's room as it fails. That text is the C library's in the C
+locale, which every program in the owned sandbox runs in: its environment names no locale, and its
+view holds no locale data. A compile error the run would have hit anyway, caught by the free-space
+reading, costs one run on disk that fails the same way, with its own diagnostics; the failed run in
+memory leaves no record, and its directory goes with the build's. Either reading fills the build's
+memory: every run that starts after it goes to disk, and its handover moves those outputs into a
+pending directory on disk. The next build decides afresh. A run on disk can't take its session from
+its slot in memory by a rename, so it seeds from a copy, as a run that keeps no session does. The
+unit's trace line says it ran again, and which reading said so, in `ran_out`. A fused pair whose
+process failed that way releases nothing, and its metadata unit runs alone, on disk.
+
+**The upkeep.** A worktree's ingest owner keeps the root as its last work, while it still holds
+`running.lock`, so a wait for the owners waits for it too. One upkeep runs at a time, under the
+root's `.upkeep` lock; an owner that finds it held leaves the work to that one. It holds the
+user's build lock whole only for what a build could see half made: the sweep taking what serves
+nothing out of use, a move's target made, and a move's land, each one short step, so a build that
+starts meanwhile waits for one of those at most. Each build holds the lock for its whole run, and
+the kernel gives a waiting whole lock no turn before new shared ones, so builds that overlap leave
+no gap at all: the upkeep looks for one for `GAP`, in the engine's `upkeep` module, each time it
+needs the lock, and past that says so and leaves the rest to a later owner, a move it began
+dropped. Everything else runs beside builds: the measure's reads, a move's copy, and the removal
+of every tree no build can reach. In order:
+
+1. **The sweep.** A directory under the root whose worktree's link is gone or leads elsewhere, or
+   whose state directory is gone, is renamed aside and removed, with its record; so is a record of a
+   worktree on disk that's gone. One a sweep renamed and didn't live to remove goes with the next.
+2. **The measure.** The owner's worktree's sessions, wherever they are, by the bytes they take.
+3. **The bound.** It counts the worktrees in memory and the owner's own, wherever that is. A
+   worktree on disk claims no share until its own owner runs. They're kept most recently built
+   first, each while the sizes kept so far and its own fit. What's in memory past the bound on its
+   own goes out to disk, least recently built first, as after the bound shrank. The owner's own
+   worktree, on disk, claims its place by recency too, and moves in once it fits and the reserve
+   still holds with it in. What would go out only to make it room goes only if that move in would
+   then pass the reserve's check, counting the room the evictions free: nothing is evicted for a
+   move in that won't land.
+
+A move copies each slot to the other filesystem beside builds. Each source file is checked against
+the stats the slot was kept with before it's copied, and its stat is taken again after: a stat
+holds the file's size, times to the nanosecond, inode, device and mode, and any write moves its
+ctime, so a write before the copy fails the first check and a write during it the second, while a
+write after it leaves a copy of the version that was kept. The copy's own stat is taken once it's
+written. Once the slot's last file is copied and none was added or lost, it records the stats of
+the copy, since a stat names its file's inode and device, which a move between filesystems
+changes. A slot that doesn't check out, or that a run left lent, isn't copied, and costs its key a
+seed from the store. The copy takes the old one's place, under the build lock, only if no build of
+the worktree started since the move began, which its record says; otherwise it's dropped, and the
+next owner tries again. What's removed after, the sessions the copy replaced or the copy that
+didn't land, no build can reach: the land swapped them out holding the build lock whole, so every
+build placed on them had returned, and a build that places itself now finds the copy.
+
+**What it never touches.** The root is found only if it's a directory the user owns, closed to
+everyone else, so nothing of another user's is read or removed. A move lands only if no build of
+its worktree started, and a slot lands only if every file of it read as it was kept, before and
+after its copy.
+
+**With no file work beside a compiler.** [The rule](#execution) counts the file work a unit's start
+and its output's return need, wherever it lands: making a run's directory in memory or on disk,
+seeding its session, a copy for a run on disk among them, and handing its output back. The memory
+root changes which filesystem that work is on, not what it is. Placement and the owner's adds and
+sweep are outside the rule's window: placement comes before any unit starts, and the owner's work
+waits for the worktree's compilers. The one overlap there is a call of the owner's the filesystem
+stalls past `PATIENCE`: it finishes beside a build's start, and nothing of the owner's follows it
+until the build is done. The upkeep's copy and its removals of what no build can reach do run
+beside builds, the user's other worktrees' among them: a build waiting for them would wait on the
+filesystem, which can hold one write for as long as a commit takes.
+
+**Where it runs.** The memory filesystem at `/dev/shm`, its size and its limits are verified on
+NixOS only. Elsewhere, such as another distribution, a container whose `/dev/shm` is small, or
+macOS, which has none, the root fails its check or the reserve, and builds work on disk. That's
+unverified: a run on another distribution and in a container would verify it.
 
 ### Store transport
 
@@ -1663,11 +1810,11 @@ Its lifetime rules, each with a test that drives it:
 | Serialized declarations `shikumi.declarations` | JSON with a schema, `declarations.schema.json` version 1.0 | declaration layer | the checker |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 5.0 | core | benchmarks, profiling tools |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 6.0 | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 8.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 9.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work |
-| Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 1.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's |
+| Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 2.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement |
 
 A contract changes only through a reviewed design change, by a version bump its schema records. Eight

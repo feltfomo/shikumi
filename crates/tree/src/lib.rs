@@ -1,17 +1,18 @@
-//! what's done to a tree a program left or Shikumi made: removing it, emptying a directory of it
-//! but for what the caller keeps, giving its owner back the permissions a program took off it,
-//! making it read-only as a store path is, and copying a file out of it. a program owns the tree,
-//! so it can take any permission off anything in it, and while it still runs it can swap any
-//! directory for a link to anywhere its user can write. so every walk here goes by descriptor:
-//! each entry is opened or acted on relative to its parent's descriptor, never following a link,
-//! and a directory's owner permissions are put back through its own descriptor, so nothing here
-//! ever reaches outside the tree.
+//! what's done to a tree a program left or Shikumi made: removing it, whole or a bounded part at a
+//! time, emptying a directory of it but for what the caller keeps, giving its owner back the
+//! permissions a program took off it, making it read-only as a store path is, and copying a file
+//! out of it. a program owns the tree, so it can take any permission off anything in it, and
+//! while it still runs it can swap any directory for a link to anywhere its user can write. so
+//! every walk here goes by descriptor: each entry is opened or acted on relative to its parent's
+//! descriptor, never following a link, and a directory's owner permissions are put back through
+//! its own descriptor, so nothing here ever reaches outside the tree.
 //!
 //! Shikumi removes every tree through [`remove_tree`], which the gate's `lint-removal` check holds;
 //! its rule, in `tools/repo-check/src/removal.rs`, names the one exception. std's remover walks by
 //! descriptor and follows no link too, but it never gives the owner back a permission, so a
 //! directory a program made read-only stops it, and it holds a descriptor per level, so a tree
-//! deeper than the process's descriptor limit stops it as well. a walk here holds two at once.
+//! deeper than the process's descriptor limit stops it as well. a walk here holds two at once, and
+//! a removal at most `KEPT_LISTINGS` listings and the top's parent.
 
 use std::ffi::{CStr, CString, OsStr};
 use std::io;
@@ -250,14 +251,8 @@ fn walk<'f>(
                 }
                 Leaving::Remove(name) => Some(name),
             };
-            let parent = open_at(current.as_fd(), c"..", OFlags::RDONLY | OFlags::DIRECTORY)?;
             let back = frames.last().expect("a directory left has a parent frame");
-            if !same(&rustix::fs::fstat(&parent)?, &back.stat) {
-                return Err(io::Error::other(
-                    "a directory moved out from under its parent while its tree was walked",
-                ));
-            }
-            current = parent;
+            current = up(current.as_fd(), &back.stat)?;
             relative.truncate(back.depth);
             if let Some(name) = gone {
                 unlink_at(current.as_fd(), &name, AtFlags::REMOVEDIR)?;
@@ -322,21 +317,251 @@ fn walk<'f>(
 /// directories above `path` are the caller's, and followed. a tree that's already gone, or whose
 /// parent is, is removed.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
+    let mut removal = Removal::new(path);
+    while !removal.step()? {}
+    Ok(())
+}
+
+/// the directory above `child`, through its `..`, which has to be `expected`, the one the walk came
+/// down from: a program can move a directory while its tree is walked.
+fn up(child: BorrowedFd<'_>, expected: &Stat) -> io::Result<OwnedFd> {
+    let parent = open_at(child, c"..", OFlags::RDONLY | OFlags::DIRECTORY)?;
+    if !same(&rustix::fs::fstat(&parent)?, expected) {
+        return Err(moved());
+    }
+    Ok(parent)
+}
+
+fn moved() -> io::Error {
+    io::Error::other("a directory moved out from under its parent while its tree was walked")
+}
+
+/// the most directories a [`Removal`] keeps its listing of open between steps, from the top down.
+/// a deeper level's listing is let go as the removal goes below it and read again from its start
+/// as the removal comes back up to it, which costs only a tree deeper than this, and keeps the
+/// descriptors a removal holds bounded whatever the depth.
+const KEPT_LISTINGS: usize = 32;
+
+/// the removal of the tree at a path, or the file, one entry a step, which keeps where it is
+/// between steps: each directory on its way down is read once, by the listing it keeps open, so a
+/// step reads one name whatever a directory's width, and the whole removal is linear in the tree.
+/// each file or link goes before the directory it's in; each directory is opened by descriptor,
+/// following no link, and taken away by its name in its parent only while that name is still the
+/// directory it emptied. a step that fails lets go of what it held, and the next starts again
+/// from the path.
+#[derive(Debug)]
+pub struct Removal {
+    path: std::path::PathBuf,
+    removing: Removing,
+    /// the names read from listings so far, for the test that bounds what a step reads.
+    #[cfg(test)]
+    listed: usize,
+}
+
+/// what one step of a removal did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// it read one name from a listing, and acted on it.
+    Read,
+    /// it took away a directory it had emptied, below the top.
+    Climbed,
+    /// it took away the top: the tree is gone.
+    Gone,
+}
+
+#[derive(Debug)]
+enum Removing {
+    Unstarted,
+    /// the top's parent, and each directory from the top down to the one being read.
+    Walking {
+        parent: OwnedFd,
+        levels: Vec<Level>,
+    },
+    Gone,
+}
+
+/// a directory a removal is in.
+#[derive(Debug)]
+struct Level {
+    /// its listing, read as the removal goes; none for one above the deepest whose listing was let
+    /// go, past [`KEPT_LISTINGS`].
+    listing: Option<Dir>,
+    stat: Stat,
+    /// its name in the directory above, the top's in its parent.
+    name: CString,
+}
+
+impl Removal {
+    /// the removal of the tree at `path`, which opens nothing until its first step. the
+    /// directories above `path` are the caller's, and followed.
+    pub fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            removing: Removing::Unstarted,
+            #[cfg(test)]
+            listed: 0,
+        }
+    }
+
+    /// removes or reads one entry of the tree, and says whether it's gone. a tree that's already
+    /// gone, or whose parent is, is gone.
+    pub fn step(&mut self) -> io::Result<bool> {
+        if matches!(self.removing, Removing::Unstarted) {
+            self.removing = start(&self.path)?;
+        }
+        let Removing::Walking { parent, levels } = &mut self.removing else {
+            return Ok(true);
+        };
+        match one(parent, levels) {
+            Ok(Step::Gone) => {
+                self.removing = Removing::Gone;
+                Ok(true)
+            }
+            #[cfg(test)]
+            Ok(Step::Read) => {
+                self.listed += 1;
+                Ok(false)
+            }
+            #[cfg(not(test))]
+            Ok(Step::Read) => Ok(false),
+            Ok(Step::Climbed) => Ok(false),
+            Err(error) => {
+                self.removing = Removing::Unstarted;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// one step of a removal walking `levels`, the deepest of which it reads.
+fn one(parent: &OwnedFd, levels: &mut Vec<Level>) -> io::Result<Step> {
+    let level = levels
+        .last_mut()
+        .expect("a removal walking is in a directory: the step that empties it ends the walk");
+    let listing = level
+        .listing
+        .as_mut()
+        .expect("the directory a removal reads keeps its listing");
+    let Some(entry) = listing.read() else {
+        return Ok(if climb(parent, levels)? {
+            Step::Gone
+        } else {
+            Step::Climbed
+        });
+    };
+    let entry = entry?;
+    let name = entry.file_name();
+    if name == c"." || name == c".." {
+        return Ok(Step::Read);
+    }
+    let at = listing.fd()?;
+    // what the listing says isn't a directory goes at once; one that became a directory since
+    // it was listed refuses (EISDIR, or EPERM where unlink(2) says so of a directory) and is
+    // looked at, as is anything the listing can't name.
+    let gone = match entry.file_type() {
+        FileType::Directory | FileType::Unknown => false,
+        _ => match rustix::fs::unlinkat(at, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => true,
+            Err(Errno::ISDIR | Errno::PERM) => false,
+            Err(error) => return Err(error.into()),
+        },
+    };
+    if gone {
+        return Ok(Step::Read);
+    }
+    let Some(stat) = stat_at(at, name)? else {
+        return Ok(Step::Read);
+    };
+    if kind(&stat) != FileType::Directory {
+        unlink_at(at, name, AtFlags::empty())?;
+        return Ok(Step::Read);
+    }
+    // a directory that turned into something else since it was looked at goes as that.
+    let Some((child, child_stat)) = open_dir(at, name)? else {
+        unlink_at(at, name, AtFlags::empty())?;
+        return Ok(Step::Read);
+    };
+    let below = Level {
+        listing: Some(Dir::new(child)?),
+        stat: child_stat,
+        name: name.to_owned(),
+    };
+    if levels.len() >= KEPT_LISTINGS {
+        levels.last_mut().expect("the level just read").listing = None;
+    }
+    levels.push(below);
+    Ok(Step::Read)
+}
+
+/// the first look at the tree at `path`: what's there goes at once unless it's a directory, which
+/// is walked.
+fn start(path: &Path) -> io::Result<Removing> {
     let (parent, name) = match open_parent(path) {
         Ok(opened) => opened,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Removing::Gone),
         Err(error) => return Err(error),
     };
     let Some(stat) = stat_at(parent.as_fd(), &name)? else {
-        return Ok(());
+        return Ok(Removing::Gone);
     };
     if kind(&stat) != FileType::Directory {
-        return unlink_at(parent.as_fd(), &name, AtFlags::empty());
+        unlink_at(parent.as_fd(), &name, AtFlags::empty())?;
+        return Ok(Removing::Gone);
     }
-    if let Some((top, stat)) = open_dir(parent.as_fd(), &name)? {
-        walk(top, &stat, None, &mut |_, _| Act::Remove)?;
+    let Some((top, stat)) = open_dir(parent.as_fd(), &name)? else {
+        unlink_at(parent.as_fd(), &name, AtFlags::empty())?;
+        return Ok(Removing::Gone);
+    };
+    Ok(Removing::Walking {
+        parent,
+        levels: vec![Level {
+            listing: Some(Dir::new(top)?),
+            stat,
+            name,
+        }],
+    })
+}
+
+/// takes away the deepest of `levels`, read to its end, from the directory above it, the top
+/// from `parent`, and says whether that was the top. one a name was added to meanwhile is read
+/// again from its start instead.
+fn climb(parent: &OwnedFd, levels: &mut Vec<Level>) -> io::Result<bool> {
+    let mut done = levels
+        .pop()
+        .expect("a removal is in a directory until it's gone");
+    let listing = done
+        .listing
+        .as_mut()
+        .expect("the directory a removal reads keeps its listing");
+    let top = levels.is_empty();
+    if let Some(above) = levels.last_mut()
+        && above.listing.is_none()
+    {
+        // its listing was let go below the kept depth: it's found again through `..`.
+        above.listing = Some(Dir::new(up(listing.fd()?, &above.stat)?)?);
     }
-    unlink_at(parent.as_fd(), &name, AtFlags::REMOVEDIR)
+    let at = match levels.last() {
+        Some(above) => above
+            .listing
+            .as_ref()
+            .expect("the directory above was just given its listing")
+            .fd()?,
+        None => parent.as_fd(),
+    };
+    match stat_at(at, &done.name)? {
+        None => return Ok(top),
+        Some(stat) if !same(&stat, &done.stat) => return Err(moved()),
+        Some(_) => {}
+    }
+    match rustix::fs::unlinkat(at, &done.name, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(Errno::NOENT) => Ok(top),
+        Err(Errno::NOTEMPTY) => {
+            listing.rewind();
+            levels.push(done);
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// what emptying a directory does with an entry, which `keep` says once for each, by its path
@@ -559,6 +784,128 @@ mod tests {
         mode(&tree, 0o500);
         remove_tree(&tree).unwrap();
         assert!(!tree.exists());
+    }
+
+    // a step of a removal reads at most one name, however wide a directory is, and the removal
+    // goes whole: two thousand files beside a directory of three.
+    #[test]
+    fn a_removal_s_step_reads_at_most_one_name_however_wide_the_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let tree = directory.path().join("tree");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        for f in 0..2_000 {
+            std::fs::write(tree.join(format!("f{f}")), "").unwrap();
+        }
+        for f in 0..3 {
+            std::fs::write(tree.join(format!("sub/f{f}")), "").unwrap();
+        }
+        let mut removal = Removal::new(&tree);
+        let (mut steps, mut most) = (0, 0);
+        loop {
+            steps += 1;
+            assert!(steps < 10_000, "the removal never ended");
+            let before = removal.listed;
+            let gone = removal.step().unwrap();
+            most = most.max(removal.listed - before);
+            if gone {
+                break;
+            }
+        }
+        assert!(!tree.exists(), "the removal left the tree");
+        assert!(most <= 1, "a step read {most} names");
+    }
+
+    // a removal in small steps takes a locked tree deeper than the listings it keeps open, every
+    // level holding files, and follows no link: a link to a directory outside the tree goes, and
+    // what it names stays.
+    #[test]
+    fn a_removal_in_steps_takes_a_deep_locked_tree_and_follows_no_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let tree = directory.path().join("tree");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "x").unwrap();
+        let mut at = tree.clone();
+        for level in 0..KEPT_LISTINGS * 3 {
+            std::fs::create_dir_all(&at).unwrap();
+            for f in 0..3 {
+                std::fs::write(at.join(format!("f{f}")), "x").unwrap();
+            }
+            if level % 7 == 0 {
+                std::os::unix::fs::symlink(&outside, at.join("out")).unwrap();
+            }
+            at.push("d");
+        }
+        let mut locked = at.clone();
+        while locked != tree {
+            locked.pop();
+            mode(&locked, 0o500);
+        }
+        let mut removal = Removal::new(&tree);
+        let mut steps = 0;
+        while !removal.step().unwrap() {
+            steps += 1;
+            assert!(steps < 10_000, "the removal never ended");
+        }
+        assert!(!tree.exists(), "the removal left the tree");
+        assert!(
+            outside.join("kept").exists(),
+            "the removal followed a link out of the tree"
+        );
+    }
+
+    // a removal takes at most one entry a step, a locked directory included, and the tree is gone
+    // once it says so.
+    #[test]
+    fn a_removal_takes_at_most_one_entry_a_step_until_the_tree_is_gone() {
+        let directory = tempfile::tempdir().unwrap();
+        let tree = directory.path().join("tree");
+        let count = |tree: &Path| -> usize {
+            fn walk(dir: &Path) -> usize {
+                std::fs::read_dir(dir).map_or(0, |entries| {
+                    entries
+                        .map(|entry| {
+                            let path = entry.unwrap().path();
+                            1 + if path.is_dir() { walk(&path) } else { 0 }
+                        })
+                        .sum()
+                })
+            }
+            walk(tree)
+        };
+        for a in 0..4 {
+            for b in 0..5 {
+                let dir = tree.join(format!("a{a}/b{b}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                for f in 0..3 {
+                    std::fs::write(dir.join(format!("f{f}")), "x").unwrap();
+                }
+            }
+        }
+        mode(&tree.join("a1/b2"), 0o500);
+        let mut before = count(&tree);
+        assert_eq!(before, 4 + 4 * 5 + 4 * 5 * 3);
+        let mut steps = 0;
+        let mut removal = Removal::new(&tree);
+        while !removal.step().unwrap() {
+            let after = count(&tree);
+            assert!(
+                before - after <= 1,
+                "one step removed {} entries",
+                before - after
+            );
+            before = after;
+            steps += 1;
+            assert!(steps < 1000, "the removal never ended");
+        }
+        assert!(
+            !tree.exists(),
+            "the tree stayed once its removal said it was gone"
+        );
+        assert!(
+            Removal::new(&tree).step().unwrap(),
+            "a tree that's gone is gone"
+        );
     }
 
     // a store copy is a tree of read-only directories as deep as the source it copies, so its

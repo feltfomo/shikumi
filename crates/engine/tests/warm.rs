@@ -215,7 +215,7 @@ impl World {
             self.database.clone(),
             Config {
                 dir: self.store.dir().clone(),
-                work_dir: work,
+                work_dir: shikumi_engine::WorkPlace::on_disk(work),
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice: Choice::Edit,
                 queued: shikumi_engine::QUEUED,
@@ -1360,7 +1360,8 @@ fn a_no_op_after_a_build_that_published_roots_what_that_build_rooted() {
 }
 
 // a build that seeds from a snapshot an earlier build in the worktree handed its owner, and the
-// owner hasn't added yet, adds it first and seeds from it, rather than starting empty.
+// owner hasn't added yet, adds it first and seeds from it, rather than starting empty; the
+// seeding starts where that add ended, which its trace has to say for the trace to be read back.
 #[test]
 fn a_build_seeding_from_a_pending_snapshot_waits_for_it() {
     let world = World::new();
@@ -1372,7 +1373,9 @@ fn a_build_seeding_from_a_pending_snapshot_waits_for_it() {
         let rooting = |late: Option<PathBuf>| Rooting {
             generations: generations.clone(),
             cached: false,
-            late: late.map(|pending| shikumi_engine::Late { pending }),
+            late: late.map(|pending| shikumi_engine::Late {
+                pending: shikumi_engine::WorkPlace::on_disk(pending),
+            }),
             interrupt: None,
         };
         let engine = world.engine(Some(world.sessions("a"))).await;
@@ -1399,15 +1402,26 @@ fn a_build_seeding_from_a_pending_snapshot_waits_for_it() {
         drop(first);
         // another worktree's sessions, so the build seeds from the snapshot or from nothing.
         let other = world.engine(Some(world.sessions("b"))).await;
+        let trace = Arc::new(Trace::start());
         let second = other
             .build_rooted(
                 Arc::new(Warmed::new(&world.store, "second", 1, true)),
-                &Arc::new(Trace::start()),
+                &trace,
                 shikumi_trace::Chain::start(),
                 &rooting(None),
             )
             .await
             .unwrap();
+        let mut written = Vec::new();
+        Arc::try_unwrap(trace)
+            .unwrap()
+            .finish()
+            .expect("the seeding build's trace finishes")
+            .write(&mut written)
+            .unwrap();
+        if let Err(error) = shikumi_trace::read(&String::from_utf8_lossy(&written)) {
+            panic!("the seeding build's trace breaks its contract: {error}");
+        }
         let text = String::from_utf8_lossy(&world.nar(&second.units[0].output).await).into_owned();
         assert_eq!(seeded_with(&text), "first");
         let valid = world

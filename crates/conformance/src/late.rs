@@ -106,7 +106,7 @@ pub(crate) async fn refusal<T: StoreTransport + Send + Sync + 'static>(
         database,
         context.dir.clone(),
         &roots,
-        work.join("handing"),
+        vec![work.join("handing")],
     )
     .await
     .map_err(engine_error)?;

@@ -194,7 +194,7 @@ const ENVIRONMENT: &str = "{ {bb} env | {bb} grep -v -e '^NIX_BUILD_CORES=' -e '
 
 /// the crate the opt-level 0 case compiles, from a small Rust workspace fixture: the first crate,
 /// which depends on no other, added to the store as a content-addressed source.
-async fn fixture_crate<T: StoreTransport>(
+pub(crate) async fn fixture_crate<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
     salt: &Salt,
@@ -310,6 +310,27 @@ pub(crate) fn fresh(salt: &Salt, system: &str, tools: &Tools, tag: &str) -> impl
     }
 }
 
+/// the fixture crate alone at opt-level 0, named for `salt` and `tag`, as rustc compiles it.
+pub(crate) fn one_crate(
+    salt: &Salt,
+    system: &str,
+    tools: &Tools,
+    krate: (String, StorePath),
+    tag: &str,
+) -> impl Plan + use<> {
+    let (krate, source) = krate;
+    Cases {
+        units: vec![Unit {
+            name: format!("crate-{tag}-{}", salt.as_str()),
+            inputs: vec![],
+        }],
+        kinds: vec![Kind::Rustc { krate, source }],
+        family: opt0(),
+        system: system.to_owned(),
+        tools: tools.clone(),
+    }
+}
+
 /// the name the chain case reads its input by.
 const NAMED: &str = "first";
 
@@ -329,7 +350,7 @@ pub(crate) async fn engine<T: StoreTransport + Send + Sync + 'static>(
         database,
         Config {
             dir: StoreDir::default(),
-            work_dir: work.join("work"),
+            work_dir: shikumi_engine::WorkPlace::on_disk(work.join("work")),
             slots: NonZeroUsize::new(4).expect("four isn't zero"),
             choice,
             queued: shikumi_engine::QUEUED,
@@ -646,6 +667,8 @@ pub(crate) enum Child {
     InterruptOwned,
     /// the same build as one derivation per unit.
     InterruptDerivations,
+    /// the memory root's cases, in a namespace whose memory filesystem the run sizes.
+    Memory,
 }
 
 impl Child {
@@ -667,7 +690,7 @@ impl Child {
     fn case(self) -> String {
         match self {
             Self::Fallback => "sandbox-fallback".to_owned(),
-            Self::InterruptOwned | Self::InterruptDerivations => self.name(),
+            Self::InterruptOwned | Self::InterruptDerivations | Self::Memory => self.name(),
         }
     }
 }
@@ -675,7 +698,14 @@ impl Child {
 /// what a child says, one JSON line each, for the run that started it to read.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
-enum Said {
+pub(crate) enum Said {
+    /// one check a child made, for the run that started it to report.
+    Checked {
+        case: String,
+        check: String,
+        expected: String,
+        observed: String,
+    },
     /// the executor its engine runs units with, and why it isn't the owned sandbox, if it isn't.
     Engine {
         executor: Executor,
@@ -698,14 +728,30 @@ enum Said {
 }
 
 impl Said {
-    fn say(&self) {
+    pub(crate) fn say(&self) {
         println!(
             "{}",
             serde_json::to_string(self).expect("what a child says always serializes")
         );
     }
 
-    fn read(text: &str) -> Result<Vec<Self>, HarnessError> {
+    /// a check, said.
+    pub(crate) fn checked(
+        case: &str,
+        check: &str,
+        expected: impl Into<String>,
+        observed: impl Into<String>,
+    ) {
+        Self::Checked {
+            case: case.to_owned(),
+            check: check.to_owned(),
+            expected: expected.into(),
+            observed: observed.into(),
+        }
+        .say();
+    }
+
+    pub(crate) fn read(text: &str) -> Result<Vec<Self>, HarnessError> {
         text.lines()
             .map(|line| {
                 serde_json::from_str(line)
@@ -784,7 +830,7 @@ async fn fallback_child<H>(
     Ok(())
 }
 
-fn child_command(
+pub(crate) fn child_command(
     mode: Child,
     salt: &Salt,
     work_dir: &Path,
@@ -802,9 +848,16 @@ fn child_command(
     Ok(command)
 }
 
-/// a child's run, as its [`Child`] mode says.
-pub(crate) async fn child<T: StoreTransport + Send + Sync + 'static>(
-    mode: Child,
+/// the work directory the run that started this child gave it.
+pub(crate) fn child_work() -> Result<PathBuf, HarnessError> {
+    std::env::var_os("SHIKUMI_CONFORMANCE_CHILD_WORK")
+        .map(PathBuf::from)
+        .ok_or_else(|| HarnessError::Usage("a child run needs its work directory".to_owned()))
+}
+
+/// the [`Child::Fallback`] child's run: the identity units through an engine that asked for the
+/// owned sandbox, saying which executor it got and what it built.
+pub(crate) async fn as_fallback_child<T: StoreTransport + Send + Sync + 'static>(
     store: Arc<T>,
     context: &Context<'_>,
 ) -> Result<(), HarnessError> {
@@ -815,41 +868,49 @@ pub(crate) async fn child<T: StoreTransport + Send + Sync + 'static>(
         tools,
         ..
     } = *context;
-    let work = PathBuf::from(
-        std::env::var_os("SHIKUMI_CONFORMANCE_CHILD_WORK").ok_or_else(|| {
-            HarnessError::Usage("a child run needs its work directory".to_owned())
-        })?,
-    );
-    let choice = match mode {
-        Child::Fallback => {
-            let (engine, fallback) = engine(&store, &work, Choice::Edit).await?;
-            Said::Engine {
-                executor: engine.executor(),
-                fallback: fallback.map(|fallback| fallback.to_string()),
-            }
-            .say();
-            let krate = fixture_crate(store.as_ref(), dir, salt).await?;
-            let plan = Arc::new(identity(salt, system, tools, krate));
-            let built = engine
-                .build(
-                    plan.clone(),
-                    &Arc::new(Trace::start()),
-                    shikumi_trace::Chain::start(),
-                )
-                .await
-                .map_err(engine_error)?;
-            for (unit, produced) in plan.units.iter().zip(&built.units) {
-                Said::Output {
-                    unit: unit.name.clone(),
-                    path: dir.display(&produced.output),
-                }
-                .say();
-            }
-            return Ok(());
+    let work = child_work()?;
+    let (engine, fallback) = engine(&store, &work, Choice::Edit).await?;
+    Said::Engine {
+        executor: engine.executor(),
+        fallback: fallback.map(|fallback| fallback.to_string()),
+    }
+    .say();
+    let krate = fixture_crate(store.as_ref(), dir, salt).await?;
+    let plan = Arc::new(identity(salt, system, tools, krate));
+    let built = engine
+        .build(
+            plan.clone(),
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
+        .await
+        .map_err(engine_error)?;
+    for (unit, produced) in plan.units.iter().zip(&built.units) {
+        Said::Output {
+            unit: unit.name.clone(),
+            path: dir.display(&produced.output),
         }
-        Child::InterruptOwned => Choice::Edit,
-        Child::InterruptDerivations => Choice::Derivations,
-    };
+        .say();
+    }
+    Ok(())
+}
+
+/// an interrupt child's run, its units run as `choice` says: a build that waits forever in a
+/// unit, until Ctrl-C.
+pub(crate) async fn as_interrupt_child<T: StoreTransport + Send + Sync + 'static>(
+    choice: Choice,
+    store: Arc<T>,
+    context: &Context<'_>,
+) -> Result<(), HarnessError> {
+    let Context {
+        dir,
+        system,
+        salt,
+        tools,
+        ..
+    } = *context;
+    let work = child_work()?;
+    let mode = Child::interrupting(choice);
     let (engine, _) = engine(&store, &work, choice).await?;
     let marker = interrupt_marker(mode, salt);
     let quick = Unit {

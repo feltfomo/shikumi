@@ -397,26 +397,42 @@ impl StatCache<Nothing> {
         files
             .par_iter()
             .with_min_len(shikumi_parallel::least(shikumi_parallel::STAT))
-            .map(|(file, stat)| {
-                let Some(entry) = self.cached.files.get(file) else {
-                    return Ok(false);
-                };
-                if *stat != entry.stat {
-                    return Ok(false);
-                }
-                if !entry.stat.racy(entry.hashed) {
-                    return Ok(true);
-                }
-                let Some(digest) = entry.digest else {
-                    return Ok(false);
-                };
-                match own_digest(&root.join(file), stat) {
-                    Ok(now) => Ok(now == digest),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-                    Err(error) => Err(error),
-                }
-            })
+            .map(|(file, stat)| self.holds_one(root, file, stat))
             .try_reduce(|| true, |all, held| Ok(all && held))
+    }
+
+    /// whether `file`, relative to `root`, with the stat its caller took of it, is recorded and is
+    /// as its entry says, as [`StatCache::holds`] checks each file: for a caller that checks a
+    /// tree a file at a time, and counts them against [`StatCache::len`] to know none was added
+    /// or removed.
+    pub fn holds_one(&self, root: &Path, file: &str, stat: &Stat) -> io::Result<bool> {
+        let Some(entry) = self.cached.files.get(file) else {
+            return Ok(false);
+        };
+        if *stat != entry.stat {
+            return Ok(false);
+        }
+        if !entry.stat.racy(entry.hashed) {
+            return Ok(true);
+        }
+        let Some(digest) = entry.digest else {
+            return Ok(false);
+        };
+        match own_digest(&root.join(file), stat) {
+            Ok(now) => Ok(now == digest),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// how many files the cache records.
+    pub fn len(&self) -> usize {
+        self.cached.files.len()
+    }
+
+    /// whether the cache records no file.
+    pub fn is_empty(&self) -> bool {
+        self.cached.files.is_empty()
     }
 
     /// writes what [`StatCache::record`] recorded, whole.

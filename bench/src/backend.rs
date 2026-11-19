@@ -76,6 +76,9 @@ pub(crate) struct Timed {
     /// the monotonic-clock reading at which the command's output last gave bytes, on either
     /// stream: the end of its report. none for a counted build, whose output isn't timed.
     said_ns: Option<u64>,
+    /// the most memory the bench's cgroup held at once from the command's start to its exit, its
+    /// owner's work in that time among it; none where it can't be read.
+    peak_memory_bytes: Option<u64>,
 }
 
 /// the store and the Nix every record of a measurement names, opened once for it.
@@ -357,6 +360,7 @@ pub(crate) async fn row(
             owner_wait_ns: timed.owner_wait_ns,
         },
         store_valid_paths: None,
+        peak_memory_bytes: timed.peak_memory_bytes,
     })
     .map_err(|e| e.to_string())?;
     Ok(Row {
@@ -661,6 +665,7 @@ async fn run(
     counted: bool,
 ) -> Result<Timed, String> {
     let mut command = command(backend, root, executor, state, trace)?;
+    let peak = crate::measure::PeakMemory::start();
     let started_at_unix_ms = unix_ms();
     let machine = machine_cpu().map_err(|e| e.to_string())?;
     let start_ns = monotonic_ns();
@@ -682,6 +687,7 @@ async fn run(
     };
     let wall_time_ns = monotonic_ns() - start_ns;
     let machine = machine_cpu().map_err(|e| e.to_string())?.since(machine);
+    let peak_memory_bytes = peak.and_then(crate::measure::PeakMemory::read);
     // what the build said beside its trace, outside the timer: its warnings and where its
     // incremental sessions came from, which no record carries.
     if let Some(trace) = trace {
@@ -714,6 +720,7 @@ async fn run(
         owner_wait_ns: None,
         counts,
         said_ns,
+        peak_memory_bytes,
     })
 }
 
@@ -1181,8 +1188,8 @@ mod tests {
             list(pending)
         };
         format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":5,\"minor\":0}},\"started_at_unix_ms\":0,\"started_at_monotonic_ns\":0}}\n\
-             {{\"kind\":\"build\",\"source_bytes_sent\":0,\"output_bytes_sent\":{output_bytes},\"reused\":null,\"added\":{},\"pending\":{pending}}}\n",
+            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":6,\"minor\":0}},\"started_at_unix_ms\":0,\"started_at_monotonic_ns\":0}}\n\
+             {{\"kind\":\"build\",\"source_bytes_sent\":0,\"output_bytes_sent\":{output_bytes},\"reused\":null,\"added\":{},\"pending\":{pending},\"memory\":null}}\n",
             list(added)
         )
     }
@@ -1279,7 +1286,7 @@ mod tests {
     fn lines(started_ms: u64, run: &str) -> Vec<Line> {
         let monotonic = started_ms * 1_000_000;
         let text = format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":5,\"minor\":0}},\
+            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":6,\"minor\":0}},\
              \"started_at_unix_ms\":{started_ms},\"started_at_monotonic_ns\":{monotonic}}}\n\
              {{\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
              \"released\":[{{\"kind\":\"start\"}}]}}\n\
@@ -1302,6 +1309,7 @@ mod tests {
             owner_wait_ns: None,
             counts: None,
             said_ns: None,
+            peak_memory_bytes: None,
         }
     }
 
@@ -1358,7 +1366,7 @@ mod tests {
     #[test]
     fn a_release_part_way_through_a_compile_survives_the_placing() {
         let lines = shikumi_trace::read(
-            "{\"kind\":\"header\",\"schema_version\":{\"major\":5,\"minor\":0},\
+            "{\"kind\":\"header\",\"schema_version\":{\"major\":6,\"minor\":0},\
              \"started_at_unix_ms\":1000,\"started_at_monotonic_ns\":1000000000}\n\
              {\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
              \"released\":[{\"kind\":\"start\"}]}\n\
@@ -1436,6 +1444,7 @@ mod tests {
                 tool: None,
                 parts: Vec::new(),
                 holds: Vec::new(),
+                ran_out: None,
             })
         };
         let incremental = [family("rust-dev"), family("rust-dev-incremental")];
@@ -1463,6 +1472,7 @@ mod tests {
             reused: None,
             added: Vec::new(),
             pending: None,
+            memory: None,
         };
         lines.push(Line::Build(keeps_none.clone()));
         assert_eq!(
@@ -1481,6 +1491,7 @@ mod tests {
             reused: Some(4),
             added: Vec::new(),
             pending: None,
+            memory: None,
         }));
         assert_eq!(
             warm_state(&lines, Executor::OwnedSandbox, &incremental, 5, 2),
@@ -1504,6 +1515,7 @@ mod tests {
                 tool: None,
                 parts: Vec::new(),
                 holds: Vec::new(),
+                ran_out: None,
             })
         };
         let ran = |seeded| UnitOutcome::Ran {

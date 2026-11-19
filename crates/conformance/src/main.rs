@@ -12,6 +12,7 @@ mod cutoff;
 mod dropped;
 mod engine;
 mod late;
+mod memory;
 mod netzero;
 mod probes;
 mod push;
@@ -31,6 +32,7 @@ use clap::{Parser, ValueEnum};
 use shikumi_derivation::{
     DerivationError, NarError, PathError, SelfReference, StoreDir, StoreName,
 };
+use shikumi_engine::Choice;
 use shikumi_outputs::{EvictionError, ReaddressError};
 use shikumi_push::PushError;
 use shikumi_state::{Database, StateError};
@@ -287,17 +289,48 @@ async fn run_child(args: Args, mode: engine::Child) -> Result<(), HarnessError> 
     match args.transport {
         Transport::Cli => {
             let store = Arc::new(CliStore::connect(dir.clone(), &args.work_dir).await?);
-            engine::child(mode, store, &context).await
+            as_child(mode, store, &context, &args, &dir, false).await
         }
         Transport::Socket | Transport::Ssh => {
-            let store = WorkerStore::connect(
-                Endpoint::Socket(args.socket.clone()),
-                dir.clone(),
-                NonZeroUsize::new(4).expect("four isn't zero"),
-            )
-            .await?;
-            engine::child(mode, Arc::new(store), &context).await
+            let store = Arc::new(
+                WorkerStore::connect(
+                    Endpoint::Socket(args.socket.clone()),
+                    dir.clone(),
+                    NonZeroUsize::new(4).expect("four isn't zero"),
+                )
+                .await?,
+            );
+            as_child(mode, store, &context, &args, &dir, true).await
         }
+    }
+}
+
+/// runs as the child `mode`, through `store`, which is the daemon's socket if `on_socket` says
+/// so: the memory child builds through the Rust backend, which talks to the socket itself.
+async fn as_child<T: StoreTransport + Send + Sync + 'static>(
+    mode: engine::Child,
+    store: Arc<T>,
+    context: &engine::Context<'_>,
+    args: &Args,
+    dir: &StoreDir,
+    on_socket: bool,
+) -> Result<(), HarnessError> {
+    match mode {
+        engine::Child::Fallback => engine::as_fallback_child(store, context).await,
+        engine::Child::InterruptOwned => {
+            engine::as_interrupt_child(Choice::Edit, store, context).await
+        }
+        engine::Child::InterruptDerivations => {
+            engine::as_interrupt_child(Choice::Derivations, store, context).await
+        }
+        engine::Child::Memory if on_socket => {
+            let toolchain = rust_toolchain(args, dir)?;
+            memory::child(store, context, &toolchain, &args.socket).await
+        }
+        engine::Child::Memory => Err(HarnessError::Usage(
+            "the memory child builds through the daemon's socket, so it runs on the socket"
+                .to_owned(),
+        )),
     }
 }
 
@@ -446,6 +479,8 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                     watch::step("late-unplaced");
                     let toolchain = rust_toolchain(&args, &dir)?;
                     late::unplaced(&context, &toolchain, &args.socket, report).await?;
+                    watch::step("memory");
+                    memory::run(&context, report).await?;
                 }
             }
             watch::step("trust");

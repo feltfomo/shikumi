@@ -303,13 +303,37 @@ impl World {
             .await
     }
 
+    /// an engine working in `work`, a memory filesystem, with the world's work directory on disk
+    /// to go on in once it's full, and a room of `queued` bytes.
+    async fn engine_in_memory(&self, work: &Path, queued: NonZeroUsize) -> Engine<MemoryStore> {
+        let (engine, fallback) = Engine::new(
+            self.store.shared(),
+            self.database.clone(),
+            Config {
+                dir: self.store.dir().clone(),
+                work_dir: shikumi_engine::WorkPlace {
+                    dir: work.to_owned(),
+                    disk: Some(self.work()),
+                },
+                slots: NonZeroUsize::new(2).unwrap(),
+                choice: Choice::Edit,
+                queued,
+                sessions: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback, None, "the owned sandbox can't start here");
+        engine
+    }
+
     async fn engine_with(&self, slots: NonZeroUsize, queued: NonZeroUsize) -> Engine<MemoryStore> {
         let (engine, fallback) = Engine::new(
             self.store.shared(),
             self.database.clone(),
             Config {
                 dir: self.store.dir().clone(),
-                work_dir: self.work(),
+                work_dir: shikumi_engine::WorkPlace::on_disk(self.work()),
                 slots,
                 choice: Choice::Edit,
                 queued,
@@ -1848,7 +1872,7 @@ fn unmountable_view() {
             world.database.clone(),
             Config {
                 dir: world.store.dir().clone(),
-                work_dir: world.work(),
+                work_dir: shikumi_engine::WorkPlace::on_disk(world.work()),
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice: Choice::Edit,
                 queued: shikumi_engine::QUEUED,
@@ -2552,7 +2576,7 @@ fn handing_rooting(world: &World) -> shikumi_engine::Rooting {
         ),
         cached: false,
         late: Some(shikumi_engine::Late {
-            pending: pending_dir(world),
+            pending: shikumi_engine::WorkPlace::on_disk(pending_dir(world)),
         }),
         interrupt: None,
     }
@@ -2613,7 +2637,7 @@ async fn owner(
         world.database.clone(),
         world.store.dir().clone(),
         rooting.generations.dir(),
-        pending_dir(world),
+        vec![pending_dir(world)],
     )
     .await
     .unwrap()
@@ -3517,4 +3541,167 @@ fn handing_over_lets_a_hold_in_progress_finish() {
             built.warnings
         );
     });
+}
+
+use shikumi_testing::MEMORY;
+use shikumi_testing::passes_with_memory as in_memory;
+
+/// the unit line of `name` in `lines`.
+fn unit_line<'a>(lines: &'a [Line], name: &str) -> &'a shikumi_trace::UnitLine {
+    lines
+        .iter()
+        .find_map(|line| match line {
+            Line::Unit(unit) if unit.unit.as_str() == name => Some(unit),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{name} has no unit line"))
+}
+
+// a unit whose output doesn't fit in the memory filesystem fails there with its own words for it,
+// runs again on disk, and the build goes on, its dependent reading the output from disk; the next
+// build decides afresh, and starts in memory again.
+#[test]
+fn a_run_that_fills_memory_runs_again_on_disk_and_the_next_build_starts_in_memory() {
+    in_memory("a_run_that_fills_memory_runs_again_on_disk_inside", 8 << 20);
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_run_that_fills_memory_runs_again_on_disk_and_the_next_build_starts_in_memory"]
+fn a_run_that_fills_memory_runs_again_on_disk_inside() {
+    let world = World::new();
+    let work = Path::new(MEMORY).join("work");
+    let plan = Arc::new(world.shells(&[
+        ("a", &[], "{bb} dd if=/dev/zero of=$out bs=1M count=16"),
+        ("b", &[0], "{bb} wc -c < {input} > $out"),
+    ]));
+    let room = NonZeroUsize::new(1 << 20).unwrap();
+    runtime().block_on(async {
+        let engine = world.engine_in_memory(&work, room).await;
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .expect("a build whose memory filled failed");
+        assert!(built.filled, "the build doesn't say its memory filled");
+        let lines = lines(trace);
+        assert_eq!(
+            unit_line(&lines, "a").ran_out,
+            Some(shikumi_trace::RanOut::NoSpace)
+        );
+        assert_eq!(unit_line(&lines, "b").ran_out, None);
+        let b = world.store.dir().display(&built.units[1].output);
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&b).join("out"))
+                .unwrap()
+                .trim(),
+            "16777216"
+        );
+        drop(built);
+        for dir in [&work, &world.work()] {
+            shikumi_engine::remove_set_aside(dir).unwrap();
+        }
+        let next = Arc::new(world.shells(&[("c", &[], "echo c > $out")]));
+        let built = engine
+            .build(
+                next,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .unwrap();
+        assert!(!built.filled, "the next build began with its memory full");
+    });
+}
+
+// a unit that fails the same way on disk as in memory runs twice, never more, and the build fails
+// with what its run on disk said.
+#[test]
+fn a_unit_runs_again_on_disk_at_most_once() {
+    in_memory("a_unit_runs_again_on_disk_at_most_once_inside", 8 << 20);
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_unit_runs_again_on_disk_at_most_once"]
+fn a_unit_runs_again_on_disk_at_most_once_inside() {
+    let world = World::new();
+    let work = Path::new(MEMORY).join("work");
+    let fails = format!("echo 'write: {}' >&2; exit 1", shikumi_engine::NO_SPACE);
+    let plan = Arc::new(world.shells(&[("a", &[], &fails)]));
+    runtime().block_on(async {
+        let engine = world
+            .engine_in_memory(&work, NonZeroUsize::new(1 << 20).unwrap())
+            .await;
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await;
+        assert!(built.is_err(), "a unit that always fails built");
+        let lines = lines(trace);
+        assert_eq!(
+            spans(&lines, Step::Compile, "a").len(),
+            2,
+            "the unit didn't run once in memory and once on disk"
+        );
+        assert_eq!(
+            unit_line(&lines, "a").ran_out,
+            Some(shikumi_trace::RanOut::NoSpace)
+        );
+    });
+}
+
+// a compile error while the memory filesystem is low costs one run on disk that fails the same
+// way: the build fails once, with what that run said, and leaves no run directory of either.
+#[test]
+fn a_genuine_error_while_memory_is_low_fails_once_with_its_own_words() {
+    in_memory(
+        "a_genuine_error_while_memory_is_low_fails_once_with_its_own_words_inside",
+        8 << 20,
+    );
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_genuine_error_while_memory_is_low_fails_once_with_its_own_words"]
+fn a_genuine_error_while_memory_is_low_fails_once_with_its_own_words_inside() {
+    let world = World::new();
+    let work = Path::new(MEMORY).join("work");
+    // 3 MiB taken leaves 5 MiB, above the room of 4 MiB as the unit starts; the 2 MiB it
+    // writes before its error leave 3 MiB, below it as it fails.
+    std::fs::write(Path::new(MEMORY).join("taken"), vec![1u8; 3 << 20]).unwrap();
+    let plan = Arc::new(world.shells(&[(
+        "a",
+        &[],
+        "{bb} dd if=/dev/zero of=$out bs=1M count=2; echo 'error[E0308]: mismatched types' >&2; exit 1",
+    )]));
+    runtime().block_on(async {
+        let engine = world
+            .engine_in_memory(&work, NonZeroUsize::new(4 << 20).unwrap())
+            .await;
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await;
+        let error = built
+            .expect_err("a unit with a compile error built")
+            .to_string();
+        assert_eq!(
+            error.matches("mismatched types").count(),
+            1,
+            "the build's error isn't its run on disk's own: {error}"
+        );
+        let lines = lines(trace);
+        assert_eq!(
+            unit_line(&lines, "a").ran_out,
+            Some(shikumi_trace::RanOut::FreeSpace)
+        );
+        assert_eq!(spans(&lines, Step::Compile, "a").len(), 2);
+    });
+    // a failed build's run directories go once it has ended, wherever they were.
+    assert!(
+        shikumi_testing::within(Duration::from_secs(10), || {
+            run_dirs(&work).is_empty() && run_dirs(&world.work()).is_empty()
+        }),
+        "a failed build left run directories: {:?} {:?}",
+        run_dirs(&work),
+        run_dirs(&world.work())
+    );
 }

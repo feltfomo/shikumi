@@ -92,6 +92,10 @@ let
         };
         services.openssh.enable = true;
         users.users.alice.isNormalUser = true;
+        # the memory root's case puts a build in memory only while the machine has 2 GiB
+        # available, the reserve, which a smaller VM never has. the case mounts a memory
+        # filesystem of its own, so the VM's /dev/shm doesn't matter to it.
+        virtualisation.memorySize = 4096;
         # each run ends by collecting garbage, and the test script's own programs are rooted only
         # by this.
         system.extraDependencies = [

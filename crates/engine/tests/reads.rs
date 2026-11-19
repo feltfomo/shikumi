@@ -151,7 +151,7 @@ impl World {
             database.clone(),
             Config {
                 dir: store.dir().clone(),
-                work_dir: directory.path().join("work"),
+                work_dir: shikumi_engine::WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice,
                 queued: shikumi_engine::QUEUED,

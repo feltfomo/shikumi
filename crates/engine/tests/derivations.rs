@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use shikumi_action::{Action, Family, Program, Work, Writes};
 use shikumi_derivation::{StoreDir, StoreName, StorePath};
-use shikumi_engine::{Choice, Config, Engine, Executor, Plan, Unit};
+use shikumi_engine::{Choice, Config, Engine, Executor, Plan, Unit, WorkPlace};
 use shikumi_state::Database;
 use shikumi_testing::runtime;
 use shikumi_trace::Trace;
@@ -74,7 +74,7 @@ fn cost(length: usize) -> (u64, usize) {
             database.clone(),
             Config {
                 dir: StoreDir::default(),
-                work_dir: directory.path().join("work"),
+                work_dir: WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::new(4).unwrap(),
                 choice: Choice::Derivations,
                 queued: shikumi_engine::QUEUED,
@@ -164,7 +164,7 @@ fn late_steps(blocked: Option<std::time::Duration>) -> Vec<shikumi_trace::Late> 
             database,
             Config {
                 dir: StoreDir::default(),
-                work_dir: directory.path().join("work"),
+                work_dir: WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::new(4).unwrap(),
                 choice: Choice::Derivations,
                 queued: shikumi_engine::QUEUED,
@@ -234,7 +234,7 @@ fn a_collection_between_a_unit_s_steps_takes_nothing_the_unit_needs() {
             database,
             Config {
                 dir: StoreDir::default(),
-                work_dir: directory.path().join("work"),
+                work_dir: WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::new(1).unwrap(),
                 choice: Choice::Derivations,
                 queued: shikumi_engine::QUEUED,
@@ -291,7 +291,7 @@ fn built_with(slots: usize, store: MemoryStore) -> (BTreeSet<StorePath>, BTreeSe
             database,
             Config {
                 dir: StoreDir::default(),
-                work_dir: directory.path().join("work"),
+                work_dir: WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::new(slots).unwrap(),
                 choice: Choice::Derivations,
                 queued: shikumi_engine::QUEUED,
@@ -374,7 +374,7 @@ fn confirmations_side_by_side_take_a_build_slot_each() {
             database,
             Config {
                 dir: StoreDir::default(),
-                work_dir: directory.path().join("work"),
+                work_dir: WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::MIN,
                 choice: Choice::Derivations,
                 queued: shikumi_engine::QUEUED,
@@ -427,7 +427,7 @@ fn added_by(store: &Arc<MemoryStore>) -> Vec<String> {
             database,
             Config {
                 dir: StoreDir::default(),
-                work_dir: directory.path().join("work"),
+                work_dir: WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice: Choice::Derivations,
                 queued: shikumi_engine::QUEUED,
@@ -446,6 +446,7 @@ fn added_by(store: &Arc<MemoryStore>) -> Vec<String> {
             .await
             .unwrap();
         trace.build(shikumi_trace::BuildLine {
+            memory: None,
             source_bytes_sent: 0,
             output_bytes_sent: 0,
             reused: None,

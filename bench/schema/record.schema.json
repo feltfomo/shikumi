@@ -77,6 +77,15 @@
     "outcome": {
       "$ref": "#/$defs/Outcome"
     },
+    "peak_memory_bytes": {
+      "description": "the most memory the measuring process's cgroup held at once over the build, the build's\nown processes and the page cache and memory filesystem pages they made, in bytes; null\nwhere the cgroup's `memory.peak` can't be read and reset.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
     "placement": {
       "description": "where a diagnostic run placed Shikumi's own directories, by the directory each was given;\nabsent for the layout Shikumi makes, which every campaign measures, and from every record\nwritten before it was recorded, which is why it's additive. the verdict shows a row of a\nplaced run only as a diagnostic.",
       "anyOf": [
@@ -174,6 +183,7 @@
     "machine",
     "nix",
     "outcome",
+    "peak_memory_bytes",
     "placement",
     "repetition",
     "scenario",
@@ -1301,7 +1311,7 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 8
+          "const": 9
         },
         "minor": {
           "const": 0
@@ -1357,9 +1367,14 @@
           "const": "session-lock"
         },
         {
-          "description": "the worktree's ingest owner, adding what an earlier build in it returned before its adds\nlanded, which a build waits for before it reads the worktree's generations.",
+          "description": "the worktree's ingest owner, adding what an earlier build in it returned before its adds\nlanded, which a build waits for before it reads the worktree's generations, and for one\nchunk of its adds before its units start.",
           "type": "string",
           "const": "ingest"
+        },
+        {
+          "description": "the user's memory root's upkeep, which a build waits for one chunk of before it places its\nwork.",
+          "type": "string",
+          "const": "memory-upkeep"
         }
       ]
     },

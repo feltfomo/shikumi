@@ -733,12 +733,6 @@ mod tests {
     #[test]
     fn rustc_s_work_moves_into_an_output_on_another_mount() {
         let directory = tempfile::tempdir().unwrap();
-        let (uid, gid) = ids();
-        let maps = [
-            (c"/proc/self/setgroups", b"deny".to_vec()),
-            (c"/proc/self/uid_map", format!("0 {uid} 1").into_bytes()),
-            (c"/proc/self/gid_map", format!("0 {gid} 1").into_bytes()),
-        ];
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -748,9 +742,7 @@ mod tests {
                 "--nocapture",
             ])
             .env(OTHER_MOUNT, directory.path());
-        // SAFETY: the hook runs in the child between fork and exec, and makes only system calls
-        // on memory prepared before the fork.
-        unsafe { command.pre_exec(move || own_namespaces(&maps)) };
+        shikumi_testing::in_namespace(&mut command, None);
         let output = command.output().unwrap();
         let printed = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -758,38 +750,6 @@ mod tests {
             "{printed}{}",
             String::from_utf8_lossy(&output.stderr)
         );
-    }
-
-    /// moves the calling process, a forked child about to exec, into a user and mount namespace
-    /// of its own, as root there, writing `maps`: system calls only, on prepared memory.
-    fn own_namespaces(maps: &[(&std::ffi::CStr, Vec<u8>)]) -> io::Result<()> {
-        // SAFETY: unshare takes plain values.
-        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for (path, bytes) in maps {
-            // SAFETY: the path is NUL-terminated and lives across the call.
-            let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: the buffer is valid for its length.
-            let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-            // SAFETY: the descriptor was just opened, and is closed once.
-            unsafe { libc::close(fd) };
-            if written < 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-
-    fn ids() -> (libc::uid_t, libc::gid_t) {
-        // SAFETY: getuid and getgid take nothing and can't fail.
-        let uid = unsafe { libc::getuid() };
-        // SAFETY: as above.
-        let gid = unsafe { libc::getgid() };
-        (uid, gid)
     }
 
     /// mounts a tmpfs at an output's place, then moves a file into it from a work directory

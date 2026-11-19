@@ -72,8 +72,12 @@ resources! {
     /// the lock on one key's warm session in the worktree.
     SessionLock = "session-lock",
     /// the worktree's ingest owner, adding what an earlier build in it returned before its adds
-    /// landed, which a build waits for before it reads the worktree's generations.
+    /// landed, which a build waits for before it reads the worktree's generations, and for one
+    /// chunk of its adds before its units start.
     Ingest = "ingest",
+    /// the user's memory root's upkeep, which a build waits for one chunk of before it places its
+    /// work.
+    MemoryUpkeep = "memory-upkeep",
 }
 
 /// one reason a step started when it did.
@@ -897,6 +901,7 @@ mod tests {
     /// a unit's line, with its tool's run and its holds, in milliseconds for the holds.
     fn line(name: &str, tool: Option<Interval>, holds: Vec<(Resource, u64, u64)>) -> UnitLine {
         UnitLine {
+            ran_out: None,
             unit: Text::new(name).unwrap(),
             outcome: crate::Outcome::Reused,
             tool,
@@ -1117,6 +1122,7 @@ mod tests {
             .unwrap(),
         ];
         let hold = |name: &str, tool| UnitLine {
+            ran_out: None,
             unit: Text::new(name).unwrap(),
             outcome: crate::Outcome::Reused,
             tool,

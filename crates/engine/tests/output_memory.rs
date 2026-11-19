@@ -118,7 +118,7 @@ fn an_output_is_addressed_and_added_without_being_held_whole() {
             database,
             Config {
                 dir,
-                work_dir: directory.path().join("work"),
+                work_dir: shikumi_engine::WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::MIN,
                 choice: Choice::Edit,
                 queued: shikumi_engine::QUEUED,

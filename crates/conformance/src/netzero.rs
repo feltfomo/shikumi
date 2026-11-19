@@ -70,6 +70,7 @@ async fn added<T: StoreTransport + Send + Sync + 'static>(
         reused: None,
         added: Vec::new(),
         pending: None,
+        memory: None,
     });
     let finished = Arc::into_inner(trace)
         .expect("the engine keeps no handle on a trace once its build returns")
