@@ -52,7 +52,7 @@ pub use ingest::{
 pub use owned::NO_SPACE;
 pub use plan::{Input, Node, Pair, Plan, ToolRun, Tree, Unit, Warm};
 pub use shikumi_state::Confirmation;
-pub use upkeep::upkeep;
+pub use upkeep::{sweep_memory, upkeep};
 pub use workdir::layout;
 
 use crate::closure::Closures;

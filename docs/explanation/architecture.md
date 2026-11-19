@@ -1539,7 +1539,9 @@ work, and the one step in progress as it starts is the only one beside its compi
    found outside the build lock, since no build reaches them. No move is under way while the
    upkeep's lock is held, so none of these serves anything, and the sweep is their one remover:
    the bound runs only after a sweep that finished. What a sweep took out and didn't finish
-   removing goes with the next.
+   removing goes with the next. The sweep also runs alone, under the same locks, where worktrees
+   are deleted with no owner due after them: the benchmark harness runs it as each job's trees
+   go.
 2. **The measure.** The owner's worktree's sessions, wherever they are, by the bytes they take. A
    measure that stops leaves the size the last one wrote.
 3. **The bound.** It counts the worktrees in memory and the owner's own, wherever that is. A

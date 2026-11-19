@@ -1,8 +1,9 @@
 //! the user's memory root kept: what serves nothing is removed, a worktree's sessions are
 //! measured, and the user's worktrees are kept within the root's bound, as a worktree's ingest
-//! owner's last work. what of it holds the user's build lock, why the rest runs only while none
-//! of the user's builds does, and what's left when it stops, is in
-//! docs/explanation/architecture.md, under The memory root.
+//! owner's last work, or the removal alone for a caller that deletes worktrees no owner follows.
+//! what of it holds the user's build lock, why the rest runs only while none of the user's
+//! builds does, and what's left when it stops, is in docs/explanation/architecture.md, under The
+//! memory root.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -83,11 +84,26 @@ impl Kept {
 /// speed and fails nothing. it blocks for [`GAP`] at most each time it needs the build lock
 /// whole. an upkeep another owner is running does the work instead.
 pub fn upkeep(sessions: &Path) -> Vec<String> {
-    keep(sessions, &Unwatched).lines()
+    keep(Whose::Owner(sessions), &Unwatched).lines()
 }
 
-/// [`upkeep`], its copy and removals seen by `watch`.
-fn keep(sessions: &Path, watch: &dyn Watch) -> Kept {
+/// removes from the user's memory root what serves nothing, as an owner's upkeep starts by
+/// doing, and returns what went wrong or was left: for whoever deleted worktrees or state
+/// directories and won't leave their memory to the next owner, such as a measured job's end.
+pub fn sweep_memory() -> Vec<String> {
+    keep(Whose::Sweep, &Unwatched).lines()
+}
+
+/// whose upkeep it is: a worktree's owner's, which keeps the whole root, or a sweep alone.
+#[derive(Debug, Clone, Copy)]
+enum Whose<'a> {
+    /// the owner of the worktree whose sessions directory this is.
+    Owner(&'a Path),
+    Sweep,
+}
+
+/// [`upkeep`] or [`sweep_memory`], its copy and removals seen by `watch`.
+fn keep(whose: Whose<'_>, watch: &dyn Watch) -> Kept {
     let mut kept = Kept::default();
     let Some(root) = Root::find() else {
         return kept;
@@ -116,7 +132,6 @@ fn keep(sessions: &Path, watch: &dyn Watch) -> Kept {
         lane: &lane,
         quiet: &quiet,
         watch,
-        sessions,
     };
     let mut swept = false;
     for part in Part::ALL {
@@ -125,7 +140,7 @@ fn keep(sessions: &Path, watch: &dyn Watch) -> Kept {
         if part == Part::Bound && !swept {
             break;
         }
-        match upkeep.run(part) {
+        match upkeep.run(part, whose) {
             Ok(()) => swept |= part == Part::Sweep,
             Err(Halt::Stopped(stop)) => {
                 kept.stopped = Some((part, stop));
@@ -137,7 +152,7 @@ fn keep(sessions: &Path, watch: &dyn Watch) -> Kept {
     kept
 }
 
-/// one owner's upkeep, under the root's upkeep lock it holds.
+/// one upkeep, under the root's upkeep lock it holds.
 struct Upkeep<'a> {
     root: &'a Root,
     held: &'a Upkeeping,
@@ -145,16 +160,16 @@ struct Upkeep<'a> {
     /// the user's build lock, looked at before each step that doesn't hold it.
     quiet: &'a Quiet,
     watch: &'a dyn Watch,
-    /// the owner's worktree's sessions directory.
-    sessions: &'a Path,
 }
 
 impl Upkeep<'_> {
-    fn run(&self, part: Part) -> Result<(), Halt> {
-        match part {
-            Part::Sweep => self.sweep(),
-            Part::Measure => self.measure(),
-            Part::Bound => self.bound(),
+    /// runs `part` for `whose` upkeep: a sweep alone measures and bounds no one's worktree.
+    fn run(&self, part: Part, whose: Whose<'_>) -> Result<(), Halt> {
+        match (part, whose) {
+            (Part::Sweep, _) => self.sweep(),
+            (Part::Measure, Whose::Owner(sessions)) => self.measure(sessions),
+            (Part::Bound, Whose::Owner(sessions)) => self.bound(sessions),
+            (Part::Measure | Part::Bound, Whose::Sweep) => Ok(()),
         }
     }
 
@@ -181,21 +196,23 @@ impl Upkeep<'_> {
         Ok(())
     }
 
-    /// writes the bytes the worktree's sessions take where they are into its record. a stop
-    /// leaves the size the last measure wrote.
-    fn measure(&self) -> Result<(), Halt> {
+    /// writes the bytes the worktree's sessions at `sessions` take where they are into its
+    /// record. a stop leaves the size the last measure wrote.
+    fn measure(&self, sessions: &Path) -> Result<(), Halt> {
         let mut size = 0;
-        for found in self.quiet.steps(Walk::new(&sessions_at(self.sessions))) {
+        for found in self.quiet.steps(Walk::new(&sessions_at(sessions))) {
             size += found??.1.blocks;
         }
-        Ok(self.root.set_size(self.sessions, size)?)
+        Ok(self.root.set_size(sessions, size)?)
     }
 
-    fn bound(&self) -> Result<(), Halt> {
+    /// keeps the user's worktrees within their bound, for the owner of the worktree whose
+    /// sessions directory is `sessions`.
+    fn bound(&self, sessions: &Path) -> Result<(), Halt> {
         let Some(room) = self.root.room() else {
             return Ok(());
         };
-        let bounded = kept_within(self.root.records()?, room.bound(), room, self.sessions);
+        let bounded = kept_within(self.root.records()?, room.bound(), room, sessions);
         for record in bounded.out {
             self.relocate(&record, Direction::Out)?;
         }
@@ -696,7 +713,10 @@ mod tests {
         let two = Two::new(files);
         let bound = two.root.room().unwrap().bound();
         two.root.set_size(&two.old, bound).unwrap();
-        assert_eq!(keep(&two.owner, watch).lines(), Vec::<String>::new());
+        assert_eq!(
+            keep(Whose::Owner(&two.owner), watch).lines(),
+            Vec::<String>::new()
+        );
         assert!(!in_memory(&two.old), "the oldest worktree didn't move out");
         two
     }
@@ -833,7 +853,7 @@ mod tests {
         let bound = two.root.room().unwrap().bound();
         two.root.set_size(&two.old, bound).unwrap();
         std::thread::scope(|scope| {
-            let running = scope.spawn(|| keep(&two.owner, &stalls));
+            let running = scope.spawn(|| keep(Whose::Owner(&two.owner), &stalls));
             assert!(
                 shikumi_testing::within(WAIT, || stalls.stalling.load(Ordering::SeqCst)),
                 "the copy never reached a file"
@@ -875,7 +895,7 @@ mod tests {
         two.root.set_size(&two.old, bound).unwrap();
         let building = two.root.building().unwrap();
         std::thread::scope(|scope| {
-            let running = scope.spawn(|| keep(&two.owner, &Unwatched));
+            let running = scope.spawn(|| keep(Whose::Owner(&two.owner), &Unwatched));
             let returned = shikumi_testing::within(WAIT, || running.is_finished());
             // let a blocked upkeep go, so the test ends either way.
             drop(building);
@@ -963,7 +983,7 @@ mod tests {
         let bound = two.root.room().unwrap().bound();
         two.root.set_size(&two.old, bound).unwrap();
         let starts = StartsABuild::new(At::Copying);
-        let kept = keep(&two.owner, &starts);
+        let kept = keep(Whose::Owner(&two.owner), &starts);
         let beside_build = starts.end();
         assert!(beside_build > 0, "nothing was copied: {kept:?}");
         assert!(
@@ -1010,7 +1030,7 @@ mod tests {
                 .count()
         };
         let starts = StartsABuild::new(At::Removing);
-        let kept = keep(&two.owner, &starts);
+        let kept = keep(Whose::Owner(&two.owner), &starts);
         let left = going();
         let beside_build = starts.end();
         assert!(beside_build > 0, "nothing was removed");

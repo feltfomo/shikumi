@@ -121,14 +121,26 @@ fn nix_store_delete(dir: &StoreDir, paths: &[StorePath]) -> Result<(), String> {
     delete_named(&names)
 }
 
-/// removes a job's tree, whose roots keep what its builds added live, then deletes everything
-/// they added, once the job's records are written.
+/// removes a job's tree, whose roots keep what its builds added live, and what its builds put in
+/// the user's memory root, then deletes everything they added, once the job's records are
+/// written. the memory goes here because the job's last owners have run, so no owner is due to
+/// sweep it, and a job that left it would leave it on the machine.
 pub(crate) async fn clean(tree: &Path, added: Vec<String>) -> Result<(), String> {
     let removed = tree.to_owned();
     tokio::task::spawn_blocking(move || shikumi_tree::remove_tree(&removed))
         .await
         .expect("removing a tree doesn't panic")
         .map_err(|e| format!("removing {}: {e}", tree.display()))?;
+    let left = tokio::task::spawn_blocking(shikumi_engine::sweep_memory)
+        .await
+        .expect("sweeping the memory root doesn't panic");
+    if !left.is_empty() {
+        return Err(format!(
+            "removing what {} left in the memory root: {}",
+            tree.display(),
+            left.join("; ")
+        ));
+    }
     delete_added(added).await
 }
 
@@ -727,6 +739,56 @@ mod tests {
         assert!(
             referrers.is_empty(),
             "the one-path candidate is referred to by {referrers:?}, so it isn't the same work everywhere"
+        );
+    }
+
+    // a job's clean leaves nothing of its tree in the user's memory root: the worktree and state
+    // directory its builds placed there serve nothing once the tree is gone, and no later owner
+    // is due to sweep them.
+    #[test]
+    fn a_cleaned_job_leaves_nothing_in_the_memory_root() {
+        shikumi_testing::passes_with_memory(
+            "store::tests::a_cleaned_job_leaves_nothing_in_the_memory_root_inside",
+            4 << 30,
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a namespace of its own by a_cleaned_job_leaves_nothing_in_the_memory_root"]
+    fn a_cleaned_job_leaves_nothing_in_the_memory_root_inside() {
+        use shikumi_state::memory::{Root, Work, place};
+        let directory = tempfile::tempdir().unwrap();
+        let job = directory.path().join("round-0");
+        let root = Root::find().expect("the namespace mounts a memory filesystem");
+        let state = shikumi_state::StateDir::in_state_home(&job.join("state"));
+        std::fs::create_dir_all(state.root()).unwrap();
+        let sessions = job.join("ws/.shikumi/roots/sessions");
+        let placed = place(Some((&root, root.building().unwrap())), &state, &sessions).unwrap();
+        assert!(
+            matches!(placed.work, Work::InMemory { .. }),
+            "the job's worktree wasn't put in memory"
+        );
+        std::fs::write(sessions.join("kept"), "x").unwrap();
+        drop(placed);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(clean(&job, Vec::new()))
+            .unwrap();
+        let left: Vec<String> = std::fs::read_dir(root.dir())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                entry.file_type().unwrap().is_dir() || name.ends_with(".for")
+            })
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            left,
+            Vec::<String>::new(),
+            "a cleaned job left its memory in the root"
         );
     }
 }

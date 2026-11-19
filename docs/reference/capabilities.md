@@ -1168,10 +1168,11 @@ Every candidate's and every backend's speed claims are measured with the same fi
   so its wall holds whatever it waits for of the first build's late adds. A Shikumi row records
   how long its worktree's owner was waited for after the build, outside its timer. Every row carries the
   machine's CPU over its window, and a round's records are written only once the round is measured
-  whole. Once they are, the round's trees go and everything its builds added to the store is
-  deleted in one `nix store delete --skip-live` call, outside every timer, so a bar ends with the
-  store as it began; a path something else roots stays. The cold runs and the overhead
-  measurements do the same for each iteration.
+  whole. Once they are, the round's trees go, so does what its builds put in the user's memory
+  root, and everything they added to the store is deleted in one `nix store delete --skip-live`
+  call, outside every timer, so a bar ends with the store and the memory root as they began; a
+  path something else roots stays. The cold runs and the overhead measurements do the same for
+  each iteration.
 - **The bar's verdict.** `shikumi-bench verdict` reads the bar's records and gives a row for the
   cold build and each edit: the medians and ranges of wall time for both candidates, both sides'
   CPU as the machine's, how many of the rounds Shikumi won, and the same row from the last
