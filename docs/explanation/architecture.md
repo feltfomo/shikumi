@@ -1547,9 +1547,10 @@ work, and the one step in progress as it starts is the only one beside its compi
    first, each while the sizes kept so far and its own fit. What's in memory past the bound on its
    own goes out to disk, least recently built first, as after the bound shrank. The owner's own
    worktree, on disk, claims its place by recency too, and moves in once it fits and the reserve
-   still holds with it in. What would go out only to make it room goes only if that move in would
-   then pass the reserve's check, counting the room the evictions free: nothing is evicted for a
-   move in that won't land.
+   still holds with it in, on the memory filesystem and in `MemAvailable` both, since a memory
+   filesystem's pages are memory the machine can't reclaim. What would go out only to make it room
+   goes only if that move in would then pass the reserve's check, counting the room the evictions
+   free: nothing is evicted for a move in that won't land.
 
 A move copies each slot to the other filesystem. Each source file is checked against the stats
 the slot was kept with before it's copied, and its stat is taken again after: a stat holds the
@@ -1567,8 +1568,8 @@ them had returned, and a build that places itself now finds the copy.
 
 A move that stops for a build, or finds no gap to land in, leaves its copy for the next sweep. A
 move in's copy left in memory holds no more than the move would have if it had landed: it started
-only once the reserve held with the whole worktree in, so the memory filesystem keeps the reserve
-free around it, and the next build's placement reads that free space as it reads any other. The
+only once the reserve held with the whole worktree in, so the memory filesystem and the machine
+keep the reserve around it, and the next build's placement reads them as it reads any other. The
 bound doesn't count it, and doesn't need to, since the next upkeep sweeps it before its bound
 runs, and no bound runs after a sweep that didn't finish, so no second copy is made beside it.
 

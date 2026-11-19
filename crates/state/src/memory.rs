@@ -88,10 +88,13 @@ impl Room {
     }
 
     /// whether the reserve still holds with `moving_in` more bytes in memory, once `freed` bytes
-    /// have gone from it. the machine's memory only grows as bytes go, so it's read as it is.
+    /// have gone from it, on the memory filesystem and on the machine both. `MemAvailable` counts
+    /// free pages and the file LRUs, and a tmpfs page sits on the anon LRU (Linux 6.18,
+    /// mm/show_mem.c `si_mem_available` and include/linux/mm_inline.h `folio_is_file_lru`), so
+    /// what goes in or out of the memory filesystem moves it by as much.
     pub fn lands(&self, freed: u64, moving_in: u64) -> bool {
-        self.available >= RESERVE
-            && self.free.saturating_add(freed) >= moving_in.saturating_add(RESERVE)
+        let needed = moving_in.saturating_add(RESERVE);
+        self.available.saturating_add(freed) >= needed && self.free.saturating_add(freed) >= needed
     }
 }
 
@@ -864,6 +867,24 @@ mod tests {
             free: GIB,
             ..roomy()
         }
+    }
+
+    // a move in leaves the reserve available on the machine as well as free on the memory
+    // filesystem, since what it copies there takes the machine's memory too: a machine just over
+    // the reserve holds it now, but not with a worktree moved in, until what goes out for it
+    // makes the room back.
+    #[test]
+    fn a_move_in_leaves_the_reserve_available_on_the_machine() {
+        let just_over = Room {
+            available: RESERVE + 100,
+            ..roomy()
+        };
+        assert!(just_over.holds_reserve());
+        assert!(
+            !just_over.lands(0, 1000),
+            "a move in was let take the machine under the reserve"
+        );
+        assert!(just_over.lands(1000, 1000));
     }
 
     /// a root in a directory of the test's own, which needn't be a memory filesystem, a state
