@@ -129,6 +129,9 @@ output for the current system:
   band number, a date, an effort, or changelog phrasing such as "as of" or "no longer".
 - `rust-toolchain`: the flake's `rust-toolchain` package builds, the Rust builder in it compiled by
   rustc from its own files and the crates its `Cargo.toml` names, as the benchmark harness builds it.
+- `rust-builder-lock`: nix-unit cases in `nix/rust-builder/tests.nix` that edit the parsed
+  `Cargo.lock` and check the Rust builder's derivation moves when libc's entry moves and stays when
+  any other entry does.
 
 The checks see only what Git tracks, so a new file needs `git add --intent-to-add` before the gate sees
 it. For quick passes while working, run the same tools inside `nix develop`: `cargo nextest run`,

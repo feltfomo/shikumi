@@ -82,47 +82,12 @@
           # SHIKUMI_TEST_BUSYBOX, which the shell, the nextest check and the conformance VMs set. the
           # sandbox exists on Linux only, and so does the variable.
           testBusybox = pkgs.pkgsStatic.busybox;
-          # Shikumi's Rust builder, the program every Rust unit runs. it's an input of every such
-          # unit, so it's built from its own two files and libc alone, never from the workspace:
-          # a change anywhere else in Shikumi leaves its store path, and every unit's identity, as
-          # they were. libc's own build script, `build.rs` in the libc crate the lock pins, only
-          # adds cfgs for other systems and old compilers, so it isn't run here.
-          rustBuilder =
-            let
-              # the crates the builder's manifest names, which this build has to give both of its
-              # files. it builds libc alone, so a manifest naming any other is refused here, at
-              # evaluation, rather than building a builder Cargo's build and this one disagree on.
-              manifest = ./crates/rust-builder/Cargo.toml;
-              dependencies = builtins.attrNames (builtins.fromTOML (builtins.readFile manifest)).dependencies;
-              checkedDependencies =
-                if dependencies == [ "libc" ] then
-                  dependencies
-                else
-                  throw "${toString manifest} names ${builtins.toJSON dependencies}; the flake builds the Rust builder with libc alone";
-              # rustc finds a crate's own dependencies by file name, `lib<name>.rlib`, so each is
-              # written under that name.
-              externs = lib.concatMapStringsSep " " (
-                name: "--extern ${name}=lib${name}.rlib"
-              ) checkedDependencies;
-              # the libc the workspace's lock pins, so a lock bump reaches this build too.
-              libcVersion =
-                (lib.findFirst (
-                  package: package.name == "libc"
-                ) (throw "Cargo.lock has no libc") (builtins.fromTOML (builtins.readFile ./Cargo.lock)).package)
-                .version;
-              libc = "${cargoDeps}/libc-${libcVersion}";
-              builder = ./crates/rust-builder/src;
-            in
-            pkgs.runCommandCC "shikumi-rust-builder" { nativeBuildInputs = [ pkgs.rustc ]; } ''
-              flags="-Copt-level=2 -Cdebuginfo=0 --cap-lints=allow"
-              rustc $flags --edition=2021 --crate-type=rlib --crate-name=libc ${libc}/src/lib.rs -o liblibc.rlib
-              rustc $flags --edition=2024 --crate-type=rlib --crate-name=shikumi_rust_builder \
-                ${builder}/lib.rs ${externs} -o libshikumi_rust_builder.rlib
-              mkdir -p $out/bin
-              rustc $flags --edition=2024 --crate-name=shikumi_rust_builder ${builder}/main.rs \
-                ${externs} --extern shikumi_rust_builder=libshikumi_rust_builder.rlib \
-                -L dependency=. -o $out/bin/shikumi-rust-builder
-            '';
+          rustBuilder = import ./nix/rust-builder {
+            inherit pkgs;
+            lock = builtins.fromTOML (builtins.readFile ./Cargo.lock);
+            manifest = ./crates/rust-builder/Cargo.toml;
+            source = ./crates/rust-builder/src;
+          };
 
           # what `shikumi build` and the Rust backend's tests build with: each tool linked by the
           # name `TOOLCHAIN_LINKS` and `LLD_LINK` in crates/rust give it, and the references of
@@ -397,6 +362,19 @@
               # the toolchain as the bench builds it: the builder is compiled here by rustc alone,
               # not by Cargo, so a builder Cargo builds can still fail here.
               rust-toolchain = rustToolchain;
+              # the builder's identity follows libc's entry in the lock and nothing else in it. the
+              # cases instantiate edited builders, so nix-unit gets a store of its own.
+              rust-builder-lock =
+                pkgs.runCommand "rust-builder-lock" { nativeBuildInputs = [ nix-unit.packages.${system}.default ]; }
+                  ''
+                    export XDG_CACHE_HOME="$TMPDIR/cache"
+                    nix-unit --eval-store "$TMPDIR/store" --option store "$TMPDIR/store" \
+                      ${sourceOf ./nix/rust-builder}/tests.nix --argstr nixpkgs ${nixpkgs} \
+                      --argstr system ${system} --argstr lock ${./Cargo.lock} \
+                      --argstr manifest ${./crates/rust-builder/Cargo.toml} \
+                      --argstr source ${./crates/rust-builder/src}
+                    touch $out
+                  '';
             };
 
           formatter = pkgs.nixfmt;

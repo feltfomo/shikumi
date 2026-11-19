@@ -466,7 +466,9 @@ The cut points each backend uses are on [the capability page](../reference/capab
 **Current:** the Rust backend, `shikumi-rust` in `crates/rust/`, and the program every Rust unit runs
 under either executor, `shikumi-rust-builder` in `crates/rust-builder/`. The builder is an input of
 every Rust unit, so it's built from its own files and libc alone, and a change elsewhere in Shikumi
-leaves every unit's identity as it was.
+leaves every unit's identity as it was. Its libc is fetched from libc's own entry in `Cargo.lock`,
+so an edit to any other line of the lock leaves it too; the gate's `rust-builder-lock` check holds
+that.
 
 - **Command.** `shikumi build` is `shikumi_rust::cli`: it limits the data-parallel pool before
   anything uses it, runs the process's one current-thread runtime, and plans, scans the sources
