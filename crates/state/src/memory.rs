@@ -172,6 +172,32 @@ pub enum Direction {
     Out,
 }
 
+/// the root's upkeep lock, held until it's dropped: what every move holds throughout, so a step
+/// that takes it is never beside a move part way.
+#[derive(Debug)]
+pub struct Upkeeping {
+    _held: File,
+}
+
+/// where a move of a worktree's sessions works.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ends {
+    /// the sessions it copies.
+    pub from: PathBuf,
+    /// where its copy is made, and stays until it lands.
+    pub copy: PathBuf,
+    replaced: Replaced,
+}
+
+/// where the sessions a move replaces go as it lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Replaced {
+    /// renamed aside beside them on disk, for the move to remove.
+    Aside(PathBuf),
+    /// taken out of use under the root, for the move to remove or a sweep after it.
+    TakenOut,
+}
+
 /// what a record is for, by the word it's written as: one definition for writing and reading it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Word {
@@ -262,8 +288,9 @@ impl Root {
 
     /// the root's upkeep lock, if no other upkeep holds it now: an owner that finds it held
     /// leaves the work to the one that holds it.
-    pub fn upkeep(&self) -> io::Result<Option<File>> {
+    pub fn upkeep(&self) -> io::Result<Option<Upkeeping>> {
         crate::lock::try_take(&self.dir.join(UPKEEP))
+            .map(|held| held.map(|held| Upkeeping { _held: held }))
     }
 
     /// every record in the root, in no order. one that doesn't read is skipped: the next build
@@ -304,13 +331,43 @@ impl Root {
         beside(&self.home_of(sessions), RECORD)
     }
 
-    /// where a move `direction` of the worktree whose sessions directory is `sessions` copies
-    /// from, and where its copy is made until it lands.
-    pub fn move_ends(&self, sessions: &Path, direction: Direction) -> (PathBuf, PathBuf) {
+    /// where a move `direction` of the worktree whose sessions directory is `sessions` works.
+    pub fn move_ends(&self, sessions: &Path, direction: Direction) -> Ends {
         match direction {
-            Direction::In => (sessions.to_owned(), self.home_of(sessions)),
-            Direction::Out => (self.home_of(sessions), beside(sessions, COMING)),
+            Direction::In => Ends {
+                from: sessions.to_owned(),
+                copy: self.home_of(sessions),
+                replaced: Replaced::Aside(beside(sessions, LEFT)),
+            },
+            Direction::Out => Ends {
+                from: self.home_of(sessions),
+                copy: beside(sessions, COMING),
+                replaced: Replaced::TakenOut,
+            },
         }
+    }
+
+    /// every place a move of `record`'s worktree, either way, makes and leaves for its upkeep to
+    /// remove: where its copy is made and where what it replaces is put aside, but where the
+    /// record says the sessions are now.
+    fn left_by_moves(&self, record: &Record) -> Vec<PathBuf> {
+        let at = match record.kind {
+            Kind::Memory => self.home_of(&record.sessions),
+            Kind::Disk(_) => record.sessions.clone(),
+        };
+        [Direction::In, Direction::Out]
+            .into_iter()
+            .flat_map(|direction| {
+                let ends = self.move_ends(&record.sessions, direction);
+                let aside = match ends.replaced {
+                    Replaced::Aside(aside) => Some(aside),
+                    Replaced::TakenOut => None,
+                };
+                [Some(ends.copy), aside]
+            })
+            .flatten()
+            .filter(|left| *left != at)
+            .collect()
     }
 
     /// puts the copy a move `direction` made in place of the worktree's sessions at `sessions`,
@@ -319,6 +376,7 @@ impl Root {
     /// caller holds the user's build lock whole.
     pub fn land(
         &self,
+        _upkeep: &Upkeeping,
         sessions: &Path,
         direction: Direction,
         since: u64,
@@ -335,17 +393,16 @@ impl Root {
         if record.built != since || !from {
             return Ok(None);
         }
-        let (_, copy) = self.move_ends(sessions, direction);
-        let (kind, replaced) = match direction {
-            Direction::In => {
-                let aside = beside(sessions, LEFT);
+        let ends = self.move_ends(sessions, direction);
+        let (kind, replaced) = match ends.replaced {
+            Replaced::Aside(aside) => {
                 std::fs::rename(sessions, &aside)?;
-                std::os::unix::fs::symlink(&copy, sessions)?;
+                std::os::unix::fs::symlink(&ends.copy, sessions)?;
                 (Kind::Memory, aside)
             }
-            Direction::Out => {
+            Replaced::TakenOut => {
                 std::fs::remove_file(sessions)?;
-                std::fs::rename(&copy, sessions)?;
+                std::fs::rename(&ends.copy, sessions)?;
                 (
                     Kind::Disk(Left::Bound),
                     self.going(&self.home_of(sessions))?,
@@ -375,8 +432,10 @@ impl Root {
     /// is gone or leads elsewhere, as a deleted worktree's sessions, one whose state directory on
     /// disk is gone, as a deleted state directory's run directories, and one an earlier sweep took
     /// out and didn't live to remove. a record of a worktree on disk whose directory is gone goes
-    /// too. nothing else frees memory a worktree left before the machine restarts.
-    pub fn orphans(&self) -> io::Result<Vec<PathBuf>> {
+    /// too. nothing else frees memory a worktree left before the machine restarts. so does what a
+    /// move that stopped part way left under the root, a copy into memory of sessions still on
+    /// disk, since a build placed on that worktree could make its directory there anew.
+    pub fn orphans(&self, _upkeep: &Upkeeping) -> io::Result<Vec<PathBuf>> {
         let _lock = self.lock()?;
         let mut going = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
@@ -391,7 +450,8 @@ impl Root {
                 continue;
             };
             let dir = self.dir.join(OsStr::from_bytes(dir_name));
-            let served = match read_record(&entry.path())? {
+            let recorded = read_record(&entry.path())?;
+            let serves = match &recorded {
                 Some(Recorded::Sessions(record)) => match record.kind {
                     Kind::Memory => {
                         std::fs::read_link(&record.sessions).is_ok_and(|target| target == dir)
@@ -403,15 +463,40 @@ impl Root {
                 // directory goes with it.
                 None => false,
             };
-            if served {
-                continue;
+            match (serves, recorded) {
+                (true, Some(Recorded::Sessions(record))) => {
+                    for left in self.left_by_moves(&record) {
+                        if left.starts_with(&self.dir) && left.exists() {
+                            going.push(self.going(&left)?);
+                        }
+                    }
+                }
+                (true, _) => {}
+                (false, _) => {
+                    if dir.exists() {
+                        going.push(self.going(&dir)?);
+                    }
+                    std::fs::remove_file(entry.path())?;
+                }
             }
-            if dir.exists() {
-                going.push(self.going(&dir)?);
-            }
-            std::fs::remove_file(entry.path())?;
         }
         Ok(going)
+    }
+
+    /// what moves that stopped part way left on disk beside the worktrees whose records the root
+    /// holds: a copy out of memory that didn't land, and sessions a move in replaced and didn't
+    /// remove. no build reaches them, so they're found with no build lock held, and no move is
+    /// under way while the upkeep lock is.
+    pub fn leftovers(&self, _upkeep: &Upkeeping) -> io::Result<Vec<PathBuf>> {
+        let mut left = Vec::new();
+        for record in self.records()? {
+            for at in self.left_by_moves(&record) {
+                if !at.starts_with(&self.dir) && std::fs::symlink_metadata(&at).is_ok() {
+                    left.push(at);
+                }
+            }
+        }
+        Ok(left)
     }
 }
 
@@ -892,7 +977,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
         assert!(!root.home_of(&sessions).exists());
         drop(placed);
-        let going = root.orphans().unwrap();
+        let going = root.orphans(&upkeeping(&root)).unwrap();
         assert_eq!(going.len(), 1, "{going:?}");
         assert!(going[0].join("kept").exists());
     }
@@ -966,7 +1051,8 @@ mod tests {
         std::os::unix::fs::symlink(directory.path(), &moved).unwrap();
         shikumi_tree::remove_tree(&directory.path().join("on-disk")).unwrap();
         shikumi_tree::remove_tree(gone_state.root()).unwrap();
-        let going = root.orphans().unwrap();
+        let upkeep = upkeeping(&root);
+        let going = root.orphans(&upkeep).unwrap();
         let named: Vec<String> = going
             .iter()
             .map(|dir| dir.file_name().unwrap().to_string_lossy().into_owned())
@@ -987,7 +1073,63 @@ mod tests {
             "the live state directory's run directories went"
         );
         // what the sweep took out is returned again until it's removed.
-        assert_eq!(root.orphans().unwrap().len(), 4);
+        assert_eq!(root.orphans(&upkeep).unwrap().len(), 4);
+        assert_eq!(root.leftovers(&upkeep).unwrap(), Vec::<PathBuf>::new());
+    }
+
+    /// the root's upkeep lock, which no other holder has in a test.
+    fn upkeeping(root: &Root) -> Upkeeping {
+        root.upkeep()
+            .unwrap()
+            .expect("nothing else holds a test root's upkeep")
+    }
+
+    // what moves that stopped part way left goes with the next sweep: a copy into memory of a
+    // worktree still on disk is taken out of use, and the sessions a move in replaced and a copy
+    // out of memory that didn't land are found where they are. the worktrees, their records and
+    // what's in memory for one stay.
+    #[test]
+    fn the_sweep_takes_what_a_stopped_move_left() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, state, in_memory) = setup(directory.path());
+        let on_disk = directory.path().join("on-disk/.shikumi/roots/sessions");
+        drop(place_at(&root, Some(roomy()), &state, &in_memory).unwrap());
+        drop(place_at(&root, Some(short()), &state, &on_disk).unwrap());
+        let copied_in = root.move_ends(&on_disk, Direction::In).copy;
+        let Replaced::Aside(left) = root.move_ends(&on_disk, Direction::In).replaced else {
+            unreachable!("a move in puts what it replaces aside");
+        };
+        let coming = root.move_ends(&in_memory, Direction::Out).copy;
+        for dir in [&copied_in, &left, &coming] {
+            std::fs::create_dir_all(dir.join("key/session")).unwrap();
+            std::fs::write(dir.join("key/session/f"), "x").unwrap();
+        }
+        let upkeep = upkeeping(&root);
+        assert_eq!(
+            root.orphans(&upkeep).unwrap(),
+            vec![root.going(&copied_in).unwrap()]
+        );
+        assert!(!copied_in.exists(), "the copy in memory stayed in use");
+        let mut left_on_disk = root.leftovers(&upkeep).unwrap();
+        left_on_disk.sort();
+        let mut expected = vec![left, coming];
+        expected.sort();
+        assert_eq!(left_on_disk, expected);
+        assert!(root.home_of(&in_memory).is_dir());
+        assert!(on_disk.is_dir());
+        let mut kept: Vec<PathBuf> = root
+            .records()
+            .unwrap()
+            .into_iter()
+            .map(|record| record.sessions)
+            .collect();
+        kept.sort();
+        let mut both = vec![in_memory, on_disk];
+        both.sort();
+        assert_eq!(
+            kept, both,
+            "a worktree's record went with what its move left"
+        );
     }
 
     // a worktree's sessions copied into memory take the disk's place only if no build of it
@@ -999,15 +1141,19 @@ mod tests {
         drop(place_at(&root, Some(short()), &state, &sessions).unwrap());
         std::fs::write(sessions.join("on-disk"), "x").unwrap();
         let since = record(&root, &sessions).built;
-        let (_, home) = root.move_ends(&sessions, Direction::In);
+        let upkeep = upkeeping(&root);
+        let home = root.move_ends(&sessions, Direction::In).copy;
         make(&home).unwrap();
         std::fs::write(home.join("copied"), "x").unwrap();
         // a build started meanwhile.
         drop(place_at(&root, Some(short()), &state, &sessions).unwrap());
-        assert_eq!(root.land(&sessions, Direction::In, since).unwrap(), None);
+        assert_eq!(
+            root.land(&upkeep, &sessions, Direction::In, since).unwrap(),
+            None
+        );
         let since = record(&root, &sessions).built;
         let aside = root
-            .land(&sessions, Direction::In, since)
+            .land(&upkeep, &sessions, Direction::In, since)
             .unwrap()
             .expect("nothing built");
         assert!(aside.join("on-disk").exists());
@@ -1015,12 +1161,15 @@ mod tests {
         assert_eq!(record(&root, &sessions).kind, Kind::Memory);
         // a move in once it's in lands nothing.
         let since = record(&root, &sessions).built;
-        assert_eq!(root.land(&sessions, Direction::In, since).unwrap(), None);
-        let (_, copied) = root.move_ends(&sessions, Direction::Out);
+        assert_eq!(
+            root.land(&upkeep, &sessions, Direction::In, since).unwrap(),
+            None
+        );
+        let copied = root.move_ends(&sessions, Direction::Out).copy;
         make(&copied).unwrap();
         std::fs::write(copied.join("back"), "x").unwrap();
         let going = root
-            .land(&sessions, Direction::Out, since)
+            .land(&upkeep, &sessions, Direction::Out, since)
             .unwrap()
             .expect("nothing built");
         assert!(going.join("copied").exists());

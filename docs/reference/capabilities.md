@@ -624,11 +624,12 @@ Two executors run the same actions, and a language backend never knows which one
   user running, its sessions lost as a restart loses them. The user's worktrees' sessions there stay
   within a bound, a quarter of the memory filesystem and an eighth of the machine's memory,
   whichever is less: past it the least recently built go to disk, and a worktree comes back once it
-  fits. That moving, measuring and sweeping is the worktree's owner's last work. It runs beside
-  builds, checking each file it copies before and after, and holds them off only to make a move's
-  target and to land it, a short step each. A run whose output doesn't fit in memory, which its own
-  words or the free space left say, runs again on disk, once, and the build's later runs go there
-  too. A build's trace says where its work was, and why, in its build line's `memory`, and a unit
+  fits. That moving, measuring and sweeping is the worktree's owner's last work. It runs only while
+  none of the user's builds does: it looks before each file it reads, copies or removes, and
+  stops for a later owner once a build starts. It checks each file it copies before and after,
+  and holds builds off only to make a move's target and to land it, a short step each. A run
+  whose output doesn't fit in memory, which its own words or the free space left say, runs again
+  on disk, once, and the build's later runs go there too. A build's trace says where its work was, and why, in its build line's `memory`, and a unit
   that ran again on disk says why in its `ran_out`. The memory filesystem's presence, size and limits
   are verified on NixOS only; where `/dev/shm` isn't one, or is too small, builds work on disk. How
   it all fits is in [the architecture](../explanation/architecture.md#the-memory-root).

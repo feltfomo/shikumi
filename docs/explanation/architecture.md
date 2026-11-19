@@ -1478,13 +1478,14 @@ placement to its return; taking it is a wait of its own in the build's trace, fo
 is taken in turns, so a build waits for the chunk in progress and never for the ones after it,
 however soon the upkeep asks again; why a bare lock can't promise that, and how a queue lock
 beside it does, is in `shikumi-state`'s `turns` module. The engine's `lane` module is the one
-shape for working a chunk at a time under such a lock, which the upkeep and the ingest owner both
-use. The build then reads what's free. The reserve is 2 GiB, free on the memory filesystem and in
-the machine's `MemAvailable`
-both. A worktree's first build puts its sessions in memory if the reserve holds, and on disk
-otherwise. A worktree in memory whose build starts under the reserve is taken out first, if no
-other build of the user is running: its sessions path becomes an empty directory on disk, and what
-it held is lost as a restart loses it. Beside other builds it stays, since they may be using it,
+shape for work beside such a lock's sharers, which the upkeep and the ingest owner both use: a
+chunk at a time with the lock held whole, or, for work that may not run beside a sharer at all, a
+step at a time with a look at the lock before each. The build then reads what's free. The reserve
+is 2 GiB, free on the memory filesystem and in the machine's `MemAvailable` both. A worktree's
+first build puts its sessions in memory if the reserve holds, and on disk otherwise. A worktree in
+memory whose build starts under the reserve is taken out first, if no other build of the user is
+running: its sessions path becomes an empty directory on disk, and what it held is lost as a
+restart loses it. Beside other builds it stays, since they may be using it,
 and a full filesystem sends its units to disk. Each build writes when it started into its
 worktree's record in the root. The build's trace says where its work was in its build line's
 `memory`: `used`, `filled`, `short`, `bound` or `no-filesystem`, as the trace's schema defines them.
@@ -1521,13 +1522,26 @@ starts meanwhile waits for one of those at most. Each build holds the lock for i
 the kernel gives a waiting whole lock no turn before new shared ones, so builds that overlap leave
 no gap at all: the upkeep looks for one for `GAP`, in the engine's `upkeep` module, each time it
 needs the lock, and past that says so and leaves the rest to a later owner, a move it began
-dropped. Everything else runs beside builds: the measure's reads, a move's copy, and the removal
-of every tree no build can reach. In order:
+dropped.
+
+Everything else, the measure's reads, a move's copy and the removal of every tree no build can
+reach, holds no lock and runs only while none of the user's builds does, in any worktree. Before
+each step, one file read, copied or removed, it looks at the build lock without waiting, as the
+`lane` module's quiet steps do; a build that went on past `PATIENCE` counts as running. The upkeep
+then stops, says where, and leaves the rest to a later owner. So a build never waits on that
+work, and the one step in progress as it starts is the only one beside its compilers. In order:
 
 1. **The sweep.** A directory under the root whose worktree's link is gone or leads elsewhere, or
-   whose state directory is gone, is renamed aside and removed, with its record; so is a record of a
-   worktree on disk that's gone. One a sweep renamed and didn't live to remove goes with the next.
-2. **The measure.** The owner's worktree's sessions, wherever they are, by the bytes they take.
+   whose state directory is gone, is taken out of use and removed, with its record; so is a record
+   of a worktree on disk that's gone. With them goes what a move that stopped part way left: a copy
+   in memory of a worktree still on disk, taken out of use with the rest, and beside a worktree's
+   sessions on disk a copy out of memory that didn't land or the sessions a move in replaced,
+   found outside the build lock, since no build reaches them. No move is under way while the
+   upkeep's lock is held, so none of these serves anything, and the sweep is their one remover:
+   the bound runs only after a sweep that finished. What a sweep took out and didn't finish
+   removing goes with the next.
+2. **The measure.** The owner's worktree's sessions, wherever they are, by the bytes they take. A
+   measure that stops leaves the size the last one wrote.
 3. **The bound.** It counts the worktrees in memory and the owner's own, wherever that is. A
    worktree on disk claims no share until its own owner runs. They're kept most recently built
    first, each while the sizes kept so far and its own fit. What's in memory past the bound on its
@@ -1537,19 +1551,26 @@ of every tree no build can reach. In order:
    then pass the reserve's check, counting the room the evictions free: nothing is evicted for a
    move in that won't land.
 
-A move copies each slot to the other filesystem beside builds. Each source file is checked against
-the stats the slot was kept with before it's copied, and its stat is taken again after: a stat
-holds the file's size, times to the nanosecond, inode, device and mode, and any write moves its
-ctime, so a write before the copy fails the first check and a write during it the second, while a
-write after it leaves a copy of the version that was kept. The copy's own stat is taken once it's
-written. Once the slot's last file is copied and none was added or lost, it records the stats of
-the copy, since a stat names its file's inode and device, which a move between filesystems
-changes. A slot that doesn't check out, or that a run left lent, isn't copied, and costs its key a
-seed from the store. The copy takes the old one's place, under the build lock, only if no build of
-the worktree started since the move began, which its record says; otherwise it's dropped, and the
-next owner tries again. What's removed after, the sessions the copy replaced or the copy that
-didn't land, no build can reach: the land swapped them out holding the build lock whole, so every
-build placed on them had returned, and a build that places itself now finds the copy.
+A move copies each slot to the other filesystem. Each source file is checked against the stats
+the slot was kept with before it's copied, and its stat is taken again after: a stat holds the
+file's size, times to the nanosecond, inode, device and mode, and any write moves its ctime, so a
+write before the copy fails the first check and a write during it the second, while a write after
+it leaves a copy of the version that was kept. The copy's own stat is taken once it's written.
+Once the slot's last file is copied and none was added or lost, it records the stats of the copy,
+since a stat names its file's inode and device, which a move between filesystems changes. A slot
+that doesn't check out, or that a run left lent, isn't copied, and costs its key a seed from the
+store. The copy takes the old one's place, under the build lock, only if no build of the worktree
+started since the move began, which its record says; otherwise it's dropped, and the next owner
+tries again. What's removed after, the sessions the copy replaced or the copy that didn't land, no
+build can reach: the land swapped them out holding the build lock whole, so every build placed on
+them had returned, and a build that places itself now finds the copy.
+
+A move that stops for a build, or finds no gap to land in, leaves its copy for the next sweep. A
+move in's copy left in memory holds no more than the move would have if it had landed: it started
+only once the reserve held with the whole worktree in, so the memory filesystem keeps the reserve
+free around it, and the next build's placement reads that free space as it reads any other. The
+bound doesn't count it, and doesn't need to, since the next upkeep sweeps it before its bound
+runs, and no bound runs after a sweep that didn't finish, so no second copy is made beside it.
 
 **What it never touches.** The root is found only if it's a directory the user owns, closed to
 everyone else, so nothing of another user's is read or removed. A move lands only if no build of
@@ -1563,9 +1584,12 @@ root changes which filesystem that work is on, not what it is. Placement and the
 sweep are outside the rule's window: placement comes before any unit starts, and the owner's work
 waits for the worktree's compilers. The one overlap there is a call of the owner's the filesystem
 stalls past `PATIENCE`: it finishes beside a build's start, and nothing of the owner's follows it
-until the build is done. The upkeep's copy and its removals of what no build can reach do run
-beside builds, the user's other worktrees' among them: a build waiting for them would wait on the
-filesystem, which can hold one write for as long as a commit takes.
+until the build is done. The upkeep keeps the rule for every build of the user's, other
+worktrees' included, without making any of them wait: its steps that hold the build lock are short
+and wait for a gap, and the rest stops at the first look that finds a build running. What overlaps
+a build's compilers is the one step in progress as it started, and that step finishes beside the
+build rather than in its wait, since the filesystem can hold one write for as long as a commit
+takes.
 
 **Where it runs.** The memory filesystem at `/dev/shm`, its size and its limits are verified on
 NixOS only. Elsewhere, such as another distribution, a container whose `/dev/shm` is small, or

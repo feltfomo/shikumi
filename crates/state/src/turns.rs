@@ -15,7 +15,9 @@
 //! which keeps the worker from starting another chunk until it lets go, while the stalled call
 //! finishes beside it. a worker that can stop between the steps of its chunk asks [`Whole::wanted`]
 //! before each. a worker that may not wait for sharers to leave a gap asks for the lock whole
-//! with a patience of its own, and goes without it past that.
+//! with a patience of its own, and goes without it past that. a worker whose steps may not run
+//! beside sharers at all holds no lock: it looks, with [`Look::idle`], before each step, and
+//! stops at the first look that finds a sharer.
 
 use std::fs::File;
 use std::io;
@@ -50,6 +52,14 @@ enum Held {
 pub struct Whole {
     _held: File,
     /// the queue, unlocked, to look at for a waiting sharer.
+    queue: File,
+}
+
+/// the lock and its queue held open, by a worker that steps beside the lock's sharers only while
+/// there are none, to look before each step.
+#[derive(Debug)]
+pub struct Look {
+    lock: File,
     queue: File,
 }
 
@@ -148,6 +158,34 @@ impl Turns {
             }
             std::thread::sleep(LOOK);
         }
+    }
+
+    /// the lock and its queue, opened for [`Look::idle`].
+    pub fn look(&self) -> io::Result<Look> {
+        Ok(Look {
+            lock: open(&self.lock)?,
+            queue: open(&self.queue)?,
+        })
+    }
+}
+
+impl Look {
+    /// whether no sharer holds the lock or waits for it now, a sharer that went on past its
+    /// patience among them. it never waits: it takes the lock whole for as long as two tries take
+    /// and lets it go, so a sharer that asks meanwhile waits for no more than that.
+    pub fn idle(&self) -> io::Result<bool> {
+        match self.lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        let queued = match self.queue.try_lock() {
+            Ok(()) => self.queue.unlock().map(|()| false),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        };
+        self.lock.unlock()?;
+        queued.map(|queued| !queued)
     }
 }
 
@@ -360,6 +398,35 @@ mod tests {
             .share_within(std::time::Duration::from_millis(10))
             .unwrap();
         assert!(matches!(shared.0, Held::Lock(_)));
+    }
+
+    // a look finds the lock idle only with no sharer in it or queued for it, a sharer that went
+    // on past its patience included, and holds nothing after: a sharer that comes next gets in.
+    #[test]
+    fn a_look_is_idle_only_without_a_sharer_and_holds_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let turns = Turns::at(&directory.path().join("lock"));
+        let look = turns.look().unwrap();
+        assert!(look.idle().unwrap());
+        let sharer = turns.share().unwrap();
+        assert!(!look.idle().unwrap(), "a look missed a sharer in the lock");
+        drop(sharer);
+        let worker = turns.whole().unwrap();
+        let went_on = turns
+            .share_within(std::time::Duration::from_millis(10))
+            .unwrap();
+        drop(worker);
+        assert!(
+            !look.idle().unwrap(),
+            "a look missed a sharer that went on past its patience"
+        );
+        drop(went_on);
+        assert!(look.idle().unwrap());
+        let shared = turns.share_within(std::time::Duration::ZERO).unwrap();
+        assert!(
+            matches!(shared.0, Held::Lock(_)),
+            "a look kept the lock after it looked"
+        );
     }
 
     // a sharer alone may take the lock whole for a moment and still holds it shared after; beside
