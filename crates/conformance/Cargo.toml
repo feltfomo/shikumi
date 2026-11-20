@@ -28,5 +28,8 @@ shikumi-transport = { workspace = true, features = ["trust-probes"] }
 shikumi-tree.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

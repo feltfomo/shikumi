@@ -23,6 +23,7 @@ mod watch;
 mod windows;
 
 use std::fmt;
+use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -148,6 +149,17 @@ pub(crate) enum HarnessError {
     State(StateError),
     Eviction(EvictionError),
     Push(PushError),
+    /// a write to `stream` failed, as one to a full disk does.
+    Output {
+        stream: &'static str,
+        error: std::io::Error,
+    },
+    /// the marker that says a run in this work directory hasn't finished couldn't be read, written
+    /// or removed.
+    Marker {
+        path: PathBuf,
+        error: std::io::Error,
+    },
 }
 
 impl fmt::Display for HarnessError {
@@ -163,6 +175,10 @@ impl fmt::Display for HarnessError {
             Self::State(error) => write!(f, "state database: {error}"),
             Self::Eviction(error) => write!(f, "eviction: {error}"),
             Self::Push(error) => write!(f, "pushing: {error}"),
+            Self::Output { stream, error } => write!(f, "writing {stream}: {error}"),
+            Self::Marker { path, error } => {
+                write!(f, "the unfinished-run marker {}: {error}", path.display())
+            }
         }
     }
 }
@@ -213,6 +229,58 @@ impl From<PushError> for HarnessError {
     fn from(error: PushError) -> Self {
         Self::Push(error)
     }
+}
+
+/// `text` on stdout, where the report goes. a write the disk refuses fails the run rather than
+/// panicking, as `print!` would, so the run's own error still reaches stderr.
+fn emit(text: &str) -> Result<(), HarnessError> {
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|error| HarnessError::Output {
+            stream: "stdout",
+            error,
+        })
+}
+
+/// `error` on stderr. a write refused there is left unsaid: stderr is where a failure is said, so
+/// there's nowhere left to say it, and the exit code still carries the run's failure.
+fn complain(error: &HarnessError) {
+    let _ = writeln!(std::io::stderr(), "shikumi-conformance: {error}");
+}
+
+/// the file in a run's work directory that says a run started there and hasn't finished, holding
+/// that run's transport. each transport's run in a conformance VM shares one work directory, so a
+/// run that stops early leaves it for the next run to find.
+const UNFINISHED: &str = "unfinished-run";
+
+/// looks for an earlier run's marker in `work_dir`, failing a check if it's there, and leaves this
+/// run's in its place.
+fn mark(work_dir: &Path, transport: Transport, report: &mut Report) -> Result<(), HarnessError> {
+    let path = work_dir.join(UNFINISHED);
+    let marker = |error| HarnessError::Marker {
+        path: path.clone(),
+        error,
+    };
+    let earlier = match std::fs::read_to_string(&path) {
+        Ok(earlier) => format!("ended early, before it finished ({} run)", earlier.trim()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "none".to_owned(),
+        Err(error) => return Err(marker(error)),
+    };
+    report.push(
+        "earlier-run",
+        "a run before this one in this work directory that never finished",
+        "none",
+        earlier,
+    );
+    std::fs::write(&path, transport.name()).map_err(marker)
+}
+
+/// removes this run's marker, once it has finished.
+fn unmark(work_dir: &Path) -> Result<(), HarnessError> {
+    let path = work_dir.join(UNFINISHED);
+    std::fs::remove_file(&path).map_err(|error| HarnessError::Marker { path, error })
 }
 
 /// the checks every transport runs.
@@ -335,6 +403,10 @@ async fn as_child<T: StoreTransport + Send + Sync + 'static>(
 }
 
 async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
+    // only a run that ends by collecting garbage leaves the store as the next run expects it.
+    if args.collect_garbage {
+        mark(&args.work_dir, args.transport, report)?;
+    }
     let dir = StoreDir::default();
     let salt = Salt(args.transport.name());
     let system = shikumi_derivation::system();
@@ -350,7 +422,7 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
     watch::step("connect");
     let cli = Watched::new(CliStore::connect(dir.clone(), &args.work_dir).await?);
     let found = cli.inner().implementation();
-    println!("implementation\t{}", found.banner);
+    emit(&format!("implementation\t{}\n", found.banner))?;
     if let Some(expected) = &args.expect {
         report.push(
             "implementation",
@@ -421,11 +493,11 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             let store = Watched::new(
                 WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?,
             );
-            println!(
-                "endpoint\t{endpoint}\tdaemon {}\tprotocol {}",
+            emit(&format!(
+                "endpoint\t{endpoint}\tdaemon {}\tprotocol {}\n",
                 store.inner().daemon_version(),
                 store.inner().protocol()
-            );
+            ))?;
             report.note(
                 "transport",
                 "daemon version",
@@ -540,6 +612,9 @@ fn finish(args: &Args, dir: &StoreDir, report: &mut Report) -> Result<(), Harnes
             "--perturb names '{case}', which no check in this run belongs to"
         )));
     }
+    if args.collect_garbage {
+        unmark(&args.work_dir)?;
+    }
     Ok(())
 }
 
@@ -587,13 +662,18 @@ fn main() -> ExitCode {
     }
     let mut report = Report::default();
     let result = runtime.block_on(run(args, &mut report));
-    print!("{}", report.render());
-    match result {
-        Err(error) => {
-            eprintln!("shikumi-conformance: {error}");
-            ExitCode::from(2)
-        }
-        Ok(()) if report.passed() => ExitCode::SUCCESS,
-        Ok(()) => ExitCode::FAILURE,
+    // the run's error goes first: a full disk that stopped the run can refuse the report too, and
+    // that refusal mustn't hide why the run stopped.
+    if let Err(error) = &result {
+        complain(error);
+    }
+    let printed = emit(&report.render());
+    if let Err(error) = &printed {
+        complain(error);
+    }
+    match (result, printed) {
+        (Err(_), _) | (_, Err(_)) => ExitCode::from(2),
+        (Ok(()), Ok(())) if report.passed() => ExitCode::SUCCESS,
+        (Ok(()), Ok(())) => ExitCode::FAILURE,
     }
 }

@@ -723,6 +723,7 @@ dependencies = [
  "shikumi-trace",
  "shikumi-transport",
  "shikumi-tree",
+ "tempfile",
  "tokio",
 ]
 

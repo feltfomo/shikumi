@@ -1078,6 +1078,10 @@ Shikumi makes the link and registers an indirect root instead, the same on every
 
 The harness exits non-zero when any value differs. `--perturb <case>` alters one case's computed
 values, and `--remove readdressing` or `--remove root` leaves that step out, to show the checks fail.
+A run that can't write its report, as on a full disk, exits 2 naming the stream and why, after its
+own error. The three runs in a VM share one work directory, where each run marks itself unfinished
+until it ends: a run that finds an earlier run's mark fails its `earlier-run` check, naming that
+run's transport, so a failure that run left behind reads as such.
 The checks need KVM, so they don't run on macOS. The Determinate Nix build leaves out its wasm
 builtins, Sentry and OpenTelemetry, none of which touch the store.
 
