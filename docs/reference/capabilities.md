@@ -1128,7 +1128,7 @@ Every candidate's and every backend's speed claims are measured with the same fi
   never reads, whose rebuilt output is byte-identical. It runs with incremental compilation on and
   off, and builds
   the target selection it's given with the Cargo command `shikumi build` plans that selection from.
-- **The result record.** One JSON line per measured build, in a published schema at version 10.0, so
+- **The result record.** One JSON line per measured build, in a published schema at version 11.0, so
   comparing a candidate with the baseline is a join on the record's fields. Each record names the
   commit that measured it, which run of its campaign it came from and, for a candidate with build
   slots, how many; one without them is refused. A Rust build names its target selection, and rows
@@ -1136,8 +1136,10 @@ Every candidate's and every backend's speed claims are measured with the same fi
   window when its own counts only its process tree, so the load it ran under shows, the most
   memory the bench's cgroup held at once over the build, from its `memory.peak`, a bucket per
   kind of step the build paid for, and the outcome its scenario claims: units built and skipped
-  against the fixture's model, bytes sent, what its outputs are held to, and every step of its
-  trace that started later than its recorded reasons allow. An executor's outputs
+  against the fixture's model, bytes sent, what its outputs are held to, every step of its
+  trace that started later than its recorded reasons allow, and which version that trace was:
+  the bench reads its own trace version and the older ones whose lines it still reads. An
+  executor's outputs
   equal a reference built from an empty start, unless a seeded run made one of them, in the build
   or in an earlier one it kept it from, which the record says rather than compare, since a seeded
   output differs from an empty start's by design; Cargo's have no reference. A row whose units

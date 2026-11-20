@@ -617,6 +617,8 @@ pub async fn measure(
                 )),
                 // the overhead fixture's engine roots nothing, so it hands nothing over.
                 owner_wait_ns: None,
+                // the trace is the harness's own, made in this process.
+                trace_version: Some(crate::traces::ReadVersion::CURRENT),
             },
             store_valid_paths: None,
             peak_memory_bytes: None,

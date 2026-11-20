@@ -22,7 +22,7 @@ use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 use crate::steps::{Bucket, Step};
 
-contract_version!(RecordVersion, 10, 0);
+contract_version!(RecordVersion, 11, 0);
 
 /// one measured build whose buckets, outcome and fixture agree with each other. it holds the
 /// record as written, checked, so writing it out never regenerates or re-checks anything.
@@ -1151,6 +1151,11 @@ pub enum Outcome {
         /// build no owner follows, as Cargo's and a derivation's, and absent as `late` can be.
         #[serde(default)]
         owner_wait_ns: Option<u64>,
+        /// the version of the build's trace the bench read the record from, which says what its
+        /// trace's lines meant, such as whose line counted the sessions' reuse. null for a build
+        /// that keeps no trace, as Cargo's: a record has this exactly when it has `late`.
+        #[serde(deserialize_with = "Option::deserialize")]
+        trace_version: Option<crate::traces::ReadVersion>,
     },
     Substitution {
         /// paths the store held after the substitution, out of those it was asked for.
@@ -1226,10 +1231,18 @@ impl Outcome {
                 warm,
                 // a late step fails its row, not the record: the build did what it claims, and its
                 // critical path is what its trace says.
-                late: _,
+                late,
                 critical_path: _,
                 owner_wait_ns: _,
+                trace_version,
             } => {
+                if late.is_some() != trace_version.is_some() {
+                    return fail(format!(
+                        "it reads {} trace's late steps but names {} trace version",
+                        if late.is_some() { "its" } else { "no" },
+                        if trace_version.is_some() { "its" } else { "no" },
+                    ));
+                }
                 let Some(expected) = scenario.expected_built(model) else {
                     return fail("its outcome is of another kind".to_owned());
                 };
@@ -1693,7 +1706,7 @@ pub(crate) mod tests {
     pub(crate) fn valid() -> Value {
         let digest = workspace().render().digest().to_string();
         json!({
-            "schema_version": { "major": 10, "minor": 0 },
+            "schema_version": { "major": 11, "minor": 0 },
             "started_at_unix_ms": 1_790_000_000_000u64,
             "machine": {
                 "name": "bench-host",
@@ -1741,7 +1754,8 @@ pub(crate) mod tests {
                 "warm": null,
                 "late": null,
                 "critical_path": null,
-                "owner_wait_ns": null
+                "owner_wait_ns": null,
+                "trace_version": null
             },
             "store_valid_paths": null,
             "peak_memory_bytes": null
@@ -1817,7 +1831,8 @@ pub(crate) mod tests {
             "warm": null,
             "late": null,
             "critical_path": null,
-            "owner_wait_ns": null
+            "owner_wait_ns": null,
+            "trace_version": null
         });
         value
     }
@@ -1980,17 +1995,17 @@ pub(crate) mod tests {
         // a 5.0 record's sized overhead outputs were zeros, which no 6.0 fixture makes, a 6.0
         // Cargo row has no machine CPU to show its load by, a 7.0 critical path counts a wait for
         // a full resource whole, without its holders, an 8.0 reader refuses a wait for the
-        // memory root's upkeep, and a 9.0 reader refuses a wait for admission, so the one reader
-        // is 10.0's.
-        for major in [4, 5, 6, 7, 8, 9] {
+        // memory root's upkeep, a 9.0 reader refuses a wait for admission, and a 10.0 record
+        // doesn't say which trace version its counts were read from, so the one reader is 11.0's.
+        for major in [4, 5, 6, 7, 8, 9, 10] {
             rejects(
                 |v| v["schema_version"] = json!({ "major": major, "minor": 0 }),
-                "not the supported version 10.0",
+                "not the supported version 11.0",
             );
         }
         rejects(
-            |v| v["schema_version"] = json!({ "major": 10, "minor": 1 }),
-            "not the supported version 10.0",
+            |v| v["schema_version"] = json!({ "major": 11, "minor": 1 }),
+            "not the supported version 11.0",
         );
     }
 
@@ -2064,7 +2079,7 @@ pub(crate) mod tests {
         rejects(|v| v["wall_time_s"] = json!(1.5), "unknown field");
         rejects(
             |v| v["schema_version"] = json!(1),
-            r#"written {"major": 10, "minor": 0}"#,
+            r#"written {"major": 11, "minor": 0}"#,
         );
         rejects(|v| v["scenario"] = json!("warm"), "unknown variant");
         rejects(
@@ -2303,7 +2318,8 @@ pub(crate) mod tests {
             "warm": null,
             "late": null,
             "critical_path": null,
-            "owner_wait_ns": null
+            "owner_wait_ns": null,
+            "trace_version": null
         });
         value
     }
@@ -2317,6 +2333,38 @@ pub(crate) mod tests {
 
     fn derivations_row() -> Value {
         backend_row("derivation-per-unit", &BACKEND_DERIVATIONS)
+    }
+
+    // a build that keeps a trace says which version the bench read it in, from the versions it
+    // reads, and one that keeps none names none.
+    #[test]
+    fn a_record_names_the_trace_version_it_read_exactly_when_it_kept_a_trace() {
+        for version in crate::traces::ReadVersion::ALL {
+            let mut traced = owned_row();
+            traced["outcome"]["late"] = json!([]);
+            traced["outcome"]["trace_version"] = json!(version.as_str());
+            let line = parse(&traced).unwrap().to_json_line();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                traced,
+                "a {version} trace's record round-trips"
+            );
+        }
+        rejects_from(
+            owned_row(),
+            |v| v["outcome"]["late"] = json!([]),
+            "it reads its trace's late steps but names no trace version",
+        );
+        rejects_from(
+            owned_row(),
+            |v| v["outcome"]["trace_version"] = json!("7.0"),
+            "it reads no trace's late steps but names its trace version",
+        );
+        rejects_from(
+            owned_row(),
+            |v| v["outcome"]["trace_version"] = json!("9.0"),
+            "unknown variant",
+        );
     }
 
     // a fixture unit is a crate, and the backend runs several units for one: a library's

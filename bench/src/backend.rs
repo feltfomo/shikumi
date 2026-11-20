@@ -348,6 +348,7 @@ pub(crate) async fn row(
             late: Some(late),
             critical_path: Some(critical_path),
             owner_wait_ns: timed.owner_wait_ns,
+            trace_version: Some(version),
         },
         store_valid_paths: None,
         peak_memory_bytes: timed.peak_memory_bytes,

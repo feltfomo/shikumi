@@ -432,6 +432,7 @@ impl Measured {
                 late: None,
                 critical_path: None,
                 owner_wait_ns: None,
+                trace_version: None,
             },
             store_valid_paths: None,
             peak_memory_bytes,

@@ -1929,7 +1929,7 @@ Its lifetime rules, each with a test that drives it:
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist |
 | Build trace | JSON lines with a schema, `trace.schema.json` version 8.0 | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 10.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 11.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work |
 | Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 3.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement |
@@ -1987,8 +1987,9 @@ claim in Shikumi is measured through it.
 A paired run can measure a build from before a trace bump against one after it, with the one
 bench. So the bench reads traces in a closed set of versions, the trace crate's own and older ones
 whose lines its types still read, and every version a commit released stays in the set. Where a
-line meant something else in an older version, the bench reads it as that version meant it. The
-trace crate's own reader still takes only its own version. [The capability page](../reference/capabilities.md#benchmark-fixtures)
+line meant something else in an older version, the bench reads it as that version meant it, and
+every record names the version it read. The trace crate's own reader still takes only its own
+version. [The capability page](../reference/capabilities.md#benchmark-fixtures)
 says what it provides today.
 
 ## Scale

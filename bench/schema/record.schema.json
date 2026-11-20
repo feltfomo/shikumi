@@ -1152,6 +1152,17 @@
               "format": "uint64",
               "minimum": 0
             },
+            "trace_version": {
+              "description": "the version of the build's trace the bench read the record from, which says what its\ntrace's lines meant, such as whose line counted the sessions' reuse. null for a build\nthat keeps no trace, as Cargo's: a record has this exactly when it has `late`.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReadVersion"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "warm": {
               "description": "what an executor's incremental units started from; null when its units compile\nwithout incremental state, and for Cargo, whose session is its own target directory.",
               "anyOf": [
@@ -1173,6 +1184,7 @@
             "output_bytes_sent",
             "skipped",
             "source_bytes_sent",
+            "trace_version",
             "warm"
           ]
         },
@@ -1307,11 +1319,20 @@
       },
       "additionalProperties": false
     },
+    "ReadVersion": {
+      "description": "a build trace's version, named `major.minor` as its header has it.",
+      "type": "string",
+      "enum": [
+        "6.0",
+        "7.0",
+        "8.0"
+      ]
+    },
     "RecordVersion": {
       "type": "object",
       "properties": {
         "major": {
-          "const": 10
+          "const": 11
         },
         "minor": {
           "const": 0
