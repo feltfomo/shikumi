@@ -281,46 +281,56 @@ pub async fn measure(
         let counted = round >= bar.rounds;
         let dir = bar.work_dir.join(format!("round-{round}"));
         let trees = Trees::new(&dir, shikumi.len(), bar.cargo_paths && !counted);
+        // a round's trees are its own once they're written, since writing refuses a directory
+        // that isn't empty: from there it's cleaned however it ends.
         let written = write_round(bar, &sessions, &trees, &mut measuring, round).await?;
-        // a round's records go out together once it's measured whole, so a round that stops
-        // partway leaves none, rather than a cold row with no edits after it.
-        let run = Run {
-            bar,
-            shikumi: &shikumi,
-            sessions: &sessions,
-            isolation: &isolation,
-            cargo: &cargo,
-        };
-        let (records, counts, paths, added) =
-            measure_round(&run, &written, round, &trees, counted).await?;
-        // a round counts only if no Shikumi build found another's outputs in the store.
-        backend::distinct_outputs(&trees.state).await?;
-        // a placed run's rounds count only if what was placed landed where it was placed.
-        bar.placement.check(
-            round,
-            &trees.shikumi[0].join(&written.workspace),
-            &trees.state[0],
-        )?;
-        // a counted round's builds were slowed by their counting, so only their counts are kept.
-        if !counted {
-            for record in &records {
-                write(record)?;
+        let mut ran = crate::store::Ran::default();
+        let measured = async {
+            // a round's records go out together once it's measured whole, so a round that stops
+            // partway leaves none, rather than a cold row with no edits after it.
+            let run = Run {
+                bar,
+                shikumi: &shikumi,
+                sessions: &sessions,
+                isolation: &isolation,
+                cargo: &cargo,
+            };
+            let (records, counts, paths) =
+                measure_round(&run, &written, round, &trees, counted, &mut ran).await?;
+            // a round counts only if no Shikumi build found another's outputs in the store.
+            backend::distinct_outputs(&trees.state).await?;
+            // a placed run's rounds count only if what was placed landed where it was placed.
+            bar.placement.check(
+                round,
+                &trees.shikumi[0].join(&written.workspace),
+                &trees.state[0],
+            )?;
+            // a counted round's builds were slowed by their counting, so only their counts are
+            // kept.
+            if !counted {
+                for record in &records {
+                    write(record)?;
+                }
             }
+            for counts in &counts {
+                count(counts)?;
+            }
+            for cargo_path in &paths {
+                path(cargo_path)?;
+            }
+            Ok::<_, String>(())
         }
-        for counts in &counts {
-            count(counts)?;
-        }
-        for cargo_path in &paths {
-            path(cargo_path)?;
-        }
-        // everything the round's builds added goes before the next round adds its own: a bar
-        // ends with the store as it began.
-        crate::store::clean(&dir, added).await?;
+        .await;
+        // everything the round's builds added goes before the next round adds its own, however
+        // the round went: a bar ends with the store as it began, or fails having left it so.
+        let ended = crate::store::end_job(&dir, measured, ran).await;
         let placement = bar.placement.clone();
-        tokio::task::spawn_blocking(move || placement.clean(round))
+        let placed = tokio::task::spawn_blocking(move || placement.clean(round))
             .await
             .expect("removing placed directories doesn't panic")
-            .map_err(|e| format!("removing round {round}'s placed directories: {e}"))?;
+            .map_err(|e| format!("removing round {round}'s placed directories: {e}"));
+        ended?;
+        placed?;
     }
     for session in sessions {
         session.close().await?;
@@ -547,13 +557,16 @@ struct Run<'a> {
     cargo: &'a Candidate,
 }
 
+/// measures round `number`, noting in `ran` each worktree and build as it starts them and what
+/// their builds added as it gathers it, so the round is cleaned however it ends.
 async fn measure_round(
     run: &Run<'_>,
     round: &Round,
     number: u32,
     trees: &Trees,
     counted: bool,
-) -> Result<(Vec<Record>, Vec<Counted>, Vec<CargoPath>, Vec<String>), String> {
+    ran: &mut crate::store::Ran,
+) -> Result<(Vec<Record>, Vec<Counted>, Vec<CargoPath>), String> {
     let Run {
         bar,
         shikumi,
@@ -563,20 +576,18 @@ async fn measure_round(
     } = *run;
     let model = round.fixture.model().map_err(|e| e.to_string())?;
     let mut shikumi_roots = Vec::new();
-    for tree in &trees.shikumi {
-        shikumi_roots.push(
-            tokio::fs::canonicalize(tree.join(&round.workspace))
-                .await
-                .map_err(|e| e.to_string())?,
-        );
-    }
     let mut reference_roots = Vec::new();
-    for tree in &trees.reference {
-        reference_roots.push(
-            tokio::fs::canonicalize(tree.join(&round.workspace))
+    for (trees, roots) in [
+        (&trees.shikumi, &mut shikumi_roots),
+        (&trees.reference, &mut reference_roots),
+    ] {
+        for tree in trees {
+            let root = tokio::fs::canonicalize(tree.join(&round.workspace))
                 .await
-                .map_err(|e| e.to_string())?,
-        );
+                .map_err(|e| e.to_string())?;
+            ran.worktrees.push(root.clone());
+            roots.push(root);
+        }
     }
     let cargo_root = trees.cargo.join(&round.workspace);
     {
@@ -593,7 +604,6 @@ async fn measure_round(
     let mut records = Vec::new();
     let mut counts = Vec::new();
     let mut paths = Vec::new();
-    let mut added = Vec::new();
     let mut lineages: Vec<backend::Lineage> = shikumi
         .iter()
         .map(|_| backend::Lineage::default())
@@ -656,6 +666,7 @@ async fn measure_round(
                     Side::Shikumi(at) => {
                         let name = crate::record::Scenario::name(scenario);
                         let trace = trees.dir.join(format!("trace-{at}-{name}-lead.jsonl"));
+                        ran.traces.push(trace.clone());
                         backend::lead(&shikumi[at], &shikumi_roots[at], &trees.state[at], &trace)
                             .await?;
                         Some(trace)
@@ -730,10 +741,12 @@ async fn measure_round(
             }
             Side::Shikumi(at) => {
                 let name = crate::record::Scenario::name(scenario);
+                let trace = trees.dir.join(format!("trace-{at}-{name}.jsonl"));
+                ran.traces.extend(backend::row_traces(&trace));
                 let job = Job {
                     root: &shikumi_roots[at],
                     state: &trees.state[at],
-                    trace: &trees.dir.join(format!("trace-{at}-{name}.jsonl")),
+                    trace: &trace,
                     executor: Executor::OwnedSandbox,
                     scenario,
                     fixture: &round.fixture,
@@ -774,12 +787,16 @@ async fn measure_round(
                     )
                     .await?;
                 }
-                let row = row?;
+                let row = match row {
+                    Ok(row) => row,
+                    Err(backend::RowError::Refused(why)) => return Err(kept(ran, trees, why)),
+                    Err(other) => return Err(other.into()),
+                };
                 known[at] = known[at].or(row.reference);
-                added.extend(row.added);
+                ran.added.extend(row.added);
                 // the timed build's wait outlasts the first build's owner too.
                 if let Some(lead) = &lead {
-                    added.extend(backend::added_by(lead).await?);
+                    ran.added.extend(backend::added_by(lead).await?);
                 }
                 (row.record, row.counts, &shikumi[at].run)
             }
@@ -797,7 +814,7 @@ async fn measure_round(
         }
         records.push(record);
     }
-    Ok((records, counts, paths, added))
+    Ok((records, counts, paths))
 }
 
 /// makes `tree` a Git repository with every file it holds committed, as a developer's checkout
@@ -918,6 +935,14 @@ impl Trees {
             .await
             .expect("writing a workspace's files doesn't panic")
     }
+}
+
+/// marks the round `trees` holds as one its job keeps, its candidates' states with it, as
+/// [`crate::store::end_job`] keeps a round that failed on what a build did, and gives back
+/// `error`.
+fn kept(ran: &mut crate::store::Ran, trees: &Trees, error: String) -> String {
+    ran.kept = Some(trees.state.clone());
+    error
 }
 
 /// the item a back-to-back row adds to `edit`'s file before its `which` build: a private function

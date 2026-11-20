@@ -392,12 +392,14 @@ impl Command {
 }
 
 /// runs one command building `plan`, with its state, roots and sandbox runs under `work`, which a
-/// later command can find again.
+/// later command can find again. a command that fails notes in `ran` what its trace says it
+/// added, since the trace goes with it.
 async fn command(
     overhead: &Overhead,
     setup: &Setup,
     plan: Arc<Units>,
     work: &Path,
+    ran: &mut crate::store::Ran,
 ) -> Result<Command, String> {
     let dir = &setup.dir;
     let database = Database::open(&work.join("state.sqlite")).map_err(|e| e.to_string())?;
@@ -406,95 +408,121 @@ async fn command(
     let machine = machine_cpu().map_err(|e| e.to_string())?;
     let start_ns = monotonic_ns();
     let trace = Arc::new(Trace::starting_at(start_ns));
-    let mut chain = Chain::start();
-    let store = trace
-        .time_step(
-            &mut chain,
-            Step::Connect,
-            None,
-            WorkerStore::connect(
-                Endpoint::Socket(overhead.socket.clone()),
-                dir.clone(),
-                overhead.slots,
-            ),
+    let parts = async {
+        let mut chain = Chain::start();
+        let store = trace
+            .time_step(
+                &mut chain,
+                Step::Connect,
+                None,
+                WorkerStore::connect(
+                    Endpoint::Socket(overhead.socket.clone()),
+                    dir.clone(),
+                    overhead.slots,
+                ),
+            )
+            .await
+            .map_err(|e| format!("connecting to {}: {e}", overhead.socket.display()))?;
+        let store = Arc::new(store);
+        let (engine, fallback) = Engine::new(
+            store.clone(),
+            database,
+            Config {
+                dir: dir.clone(),
+                work_dir: shikumi_engine::WorkPlace::on_disk(work.join("engine")),
+                slots: overhead.slots,
+                choice: setup.choice,
+                queued: shikumi_engine::QUEUED,
+                sessions: None,
+            },
         )
         .await
-        .map_err(|e| format!("connecting to {}: {e}", overhead.socket.display()))?;
-    let store = Arc::new(store);
-    let (engine, fallback) = Engine::new(
-        store.clone(),
-        database,
-        Config {
-            dir: dir.clone(),
-            work_dir: shikumi_engine::WorkPlace::on_disk(work.join("engine")),
-            slots: overhead.slots,
-            choice: setup.choice,
-            queued: shikumi_engine::QUEUED,
-            sessions: None,
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    if let Some(fallback) = fallback {
-        return Err(format!(
-            "the owned sandbox can't be measured here: {fallback}"
-        ));
+        .map_err(|e| e.to_string())?;
+        if let Some(fallback) = fallback {
+            return Err(format!(
+                "the owned sandbox can't be measured here: {fallback}"
+            ));
+        }
+        let built = engine
+            .build(plan, &trace, chain)
+            .await
+            .map_err(|e| e.to_string())?;
+        let outputs = built.outputs();
+        let mut chain = built.chain.clone();
+        trace
+            .time_step(
+                &mut chain,
+                Step::Rooting,
+                None,
+                generations.write(store.as_ref(), dir, outputs, &built.hold),
+            )
+            .await
+            .map_err(|e| format!("rooting the build: {e}"))?;
+        drop(built.hold);
+        let wall_time_ns = monotonic_ns() - start_ns;
+        let machine = machine_cpu().map_err(|e| e.to_string())?.since(machine);
+        // the bench writes the build's roots itself, in a directory of this command's own, so every
+        // path they link to is one it added; the engine recorded the rest.
+        let (roots, store_dir) = (work.join("roots"), dir.clone());
+        let roots = tokio::task::spawn_blocking(move || shikumi_engine::linked(&roots, &store_dir))
+            .await
+            .expect("reading links doesn't panic")
+            .map_err(|e| format!("reading the build's roots: {e}"))?;
+        trace.added(roots);
+        trace.build(BuildLine {
+            memory: None,
+            source_bytes_sent: built.source_bytes,
+            output_bytes_sent: built.units.iter().map(|unit| unit.sent).sum(),
+            reused: None,
+            added: Vec::new(),
+            pending: None,
+        });
+        let trust = store.trust().await.map_err(|e| e.to_string())?;
+        drop(engine);
+        let produced: Vec<StorePath> = built.units.iter().map(|unit| unit.output.clone()).collect();
+        let infos = store
+            .query_path_info(&produced)
+            .await
+            .map_err(|e| e.to_string())?;
+        Arc::try_unwrap(store)
+            .map_err(|_| "the engine kept the store open".to_owned())?
+            .close()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((wall_time_ns, machine, built.units, infos, trust))
     }
-    let built = engine
-        .build(plan, &trace, chain)
-        .await
-        .map_err(|e| e.to_string())?;
-    let outputs = built.outputs();
-    let mut chain = built.chain.clone();
-    trace
-        .time_step(
-            &mut chain,
-            Step::Rooting,
-            None,
-            generations.write(store.as_ref(), dir, outputs, &built.hold),
-        )
-        .await
-        .map_err(|e| format!("rooting the build: {e}"))?;
-    drop(built.hold);
-    let wall_time_ns = monotonic_ns() - start_ns;
-    let machine = machine_cpu().map_err(|e| e.to_string())?.since(machine);
-    // the bench writes the build's roots itself, in a directory of this command's own, so every
-    // path they link to is one it added; the engine recorded the rest.
-    let (roots, store_dir) = (work.join("roots"), dir.clone());
-    let roots = tokio::task::spawn_blocking(move || shikumi_engine::linked(&roots, &store_dir))
-        .await
-        .expect("reading links doesn't panic")
-        .map_err(|e| format!("reading the build's roots: {e}"))?;
-    trace.added(roots);
-    trace.build(BuildLine {
-        memory: None,
-        source_bytes_sent: built.source_bytes,
-        output_bytes_sent: built.units.iter().map(|unit| unit.sent).sum(),
-        reused: None,
-        added: Vec::new(),
-        pending: None,
-    });
-    let trust = store.trust().await.map_err(|e| e.to_string())?;
-    drop(engine);
-    let produced: Vec<StorePath> = built.units.iter().map(|unit| unit.output.clone()).collect();
-    let infos = store
-        .query_path_info(&produced)
-        .await
-        .map_err(|e| e.to_string())?;
-    Arc::try_unwrap(store)
-        .map_err(|_| "the engine kept the store open".to_owned())?
-        .close()
-        .await
-        .map_err(|e| e.to_string())?;
+    .await;
+    let (wall_time_ns, machine, units, infos, trust) = match parts {
+        Ok(parts) => parts,
+        Err(error) => return Err(left(&trace, error, ran)),
+    };
+    let trace = match Arc::try_unwrap(trace) {
+        Ok(trace) => trace,
+        Err(trace) => return Err(left(&trace, "the build kept its trace".to_owned(), ran)),
+    };
     Ok(Command {
         started_at_unix_ms,
         wall_time_ns,
         machine,
-        trace: Arc::try_unwrap(trace).map_err(|_| "the build kept its trace".to_owned())?,
-        units: built.units,
+        trace,
+        units,
         infos,
         trust,
     })
+}
+
+/// notes in `ran` what the command whose trace is `trace` added before it failed with `error`, and
+/// gives the error. the engine records each path as it adds it, so the trace's end says what a
+/// failed command left in the store, as a failed build's does.
+fn left(trace: &Trace, error: String, ran: &mut crate::store::Ran) -> String {
+    trace.failed();
+    match trace.finish() {
+        Ok(finished) => {
+            ran.added.extend(added(&finished));
+            error
+        }
+        Err(problem) => format!("{error}; and reading what it added from its trace: {problem}"),
+    }
 }
 
 /// the store paths a finished command's trace says it added.
@@ -543,89 +571,89 @@ pub async fn measure(
     for iteration in 0..overhead.iterations {
         let salt = salt(iteration);
         let plan = Arc::new(Units::new(&setup.graph, &salt, setup.busybox.clone()));
-        let ran = command(
-            overhead,
-            &setup,
-            plan.clone(),
-            &overhead.work_dir.join(&salt),
-        )
-        .await?;
-        let built = ran.ran();
-        let finished = ran.trace.finish().map_err(|e| e.to_string())?;
-        if let Some(traces) = traces {
-            write_trace(&finished, &trace_of(traces, iteration))?;
-        }
-        let steps = steps::of_finished(&finished);
-        let hashes: Vec<_> = ran.infos.iter().map(|info| info.nar_hash).collect();
-        let reference = vec![written; plan.names.len()];
-        let record = Record::new(RecordParts {
-            started_at_unix_ms: ran.started_at_unix_ms,
-            machine: overhead.machine.clone(),
-            nix: Some(crate::nix::implementation(
-                cli.implementation(),
-                overhead.environment,
-                settings,
-                ran.trust,
-            )?),
-            candidate: Candidate {
-                name: candidate.clone(),
-                version: Text::new(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?,
-                mechanism,
-            },
-            run: overhead.run.clone(),
-            transport: Some(Transport::DaemonSocket),
-            fixture: fixture.clone(),
-            scenario,
-            selection: None,
-            incremental: None,
-            iteration,
-            slots: Some(
-                NonZeroU32::new(u32::try_from(overhead.slots.get()).unwrap_or(u32::MAX))
-                    .expect("a slot count above zero fits"),
-            ),
-            wall_time_ns: ran.wall_time_ns,
-            cpu: Cpu::Machine {
-                machine: ran.machine,
-            },
-            buckets: steps.buckets,
-            covered_ns: steps.covered_ns,
-            outcome: Outcome::Build {
-                built: u32::try_from(built).map_err(|e| e.to_string())?,
-                skipped: u32::try_from(ran.units.len() - built).map_err(|e| e.to_string())?,
-                expected_built: overhead.units.get(),
-                source_bytes_sent: 0,
-                output_bytes_sent: ran.units.iter().map(|unit| unit.sent).sum(),
-                identity: Identity::Compared {
-                    outputs: identity(&plan.names, &hashes),
-                    reference: identity(&plan.names, &reference),
+        let work = overhead.work_dir.join(&salt);
+        let mut job = crate::store::Ran::default();
+        let measured = async {
+            let ran = command(overhead, &setup, plan.clone(), &work, &mut job).await?;
+            let built = ran.ran();
+            let finished = ran.trace.finish().map_err(|e| e.to_string())?;
+            if let Some(traces) = traces {
+                write_trace(&finished, &trace_of(traces, iteration))?;
+            }
+            let steps = steps::of_finished(&finished);
+            let hashes: Vec<_> = ran.infos.iter().map(|info| info.nar_hash).collect();
+            let reference = vec![written; plan.names.len()];
+            let record = Record::new(RecordParts {
+                started_at_unix_ms: ran.started_at_unix_ms,
+                machine: overhead.machine.clone(),
+                nix: Some(crate::nix::implementation(
+                    cli.implementation(),
+                    overhead.environment,
+                    settings,
+                    ran.trust,
+                )?),
+                candidate: Candidate {
+                    name: candidate.clone(),
+                    version: Text::new(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?,
+                    mechanism,
                 },
-                warm: None,
-                late: Some(
-                    shikumi_trace::late(&finished.spans)
-                        .iter()
-                        .map(crate::record::LateStep::of)
-                        .collect(),
+                run: overhead.run.clone(),
+                transport: Some(Transport::DaemonSocket),
+                fixture: fixture.clone(),
+                scenario,
+                selection: None,
+                incremental: None,
+                iteration,
+                slots: Some(
+                    NonZeroU32::new(u32::try_from(overhead.slots.get()).unwrap_or(u32::MAX))
+                        .expect("a slot count above zero fits"),
                 ),
-                // its trace starts with the timer.
-                critical_path: Some(crate::record::Stretch::path(
-                    &finished.spans,
-                    &finished.units,
-                    0,
-                    ran.wall_time_ns,
-                    // the engine runs in the harness's process, whose trace is never written.
-                    shikumi_trace::Tail::default(),
-                )),
-                // the overhead fixture's engine roots nothing, so it hands nothing over.
-                owner_wait_ns: None,
-                // the trace is the harness's own, made in this process.
-                trace_version: Some(crate::traces::ReadVersion::CURRENT),
-            },
-            store_valid_paths: None,
-            peak_memory_bytes: None,
-        })
-        .map_err(|e| e.to_string())?;
-        write(&record)?;
-        crate::store::clean(&overhead.work_dir.join(&salt), added(&finished)).await?;
+                wall_time_ns: ran.wall_time_ns,
+                cpu: Cpu::Machine {
+                    machine: ran.machine,
+                },
+                buckets: steps.buckets,
+                covered_ns: steps.covered_ns,
+                outcome: Outcome::Build {
+                    built: u32::try_from(built).map_err(|e| e.to_string())?,
+                    skipped: u32::try_from(ran.units.len() - built).map_err(|e| e.to_string())?,
+                    expected_built: overhead.units.get(),
+                    source_bytes_sent: 0,
+                    output_bytes_sent: ran.units.iter().map(|unit| unit.sent).sum(),
+                    identity: Identity::Compared {
+                        outputs: identity(&plan.names, &hashes),
+                        reference: identity(&plan.names, &reference),
+                    },
+                    warm: None,
+                    late: Some(
+                        shikumi_trace::late(&finished.spans)
+                            .iter()
+                            .map(crate::record::LateStep::of)
+                            .collect(),
+                    ),
+                    // its trace starts with the timer.
+                    critical_path: Some(crate::record::Stretch::path(
+                        &finished.spans,
+                        &finished.units,
+                        0,
+                        ran.wall_time_ns,
+                        // the engine runs in the harness's process, whose trace is never written.
+                        shikumi_trace::Tail::default(),
+                    )),
+                    // the overhead fixture's engine roots nothing, so it hands nothing over.
+                    owner_wait_ns: None,
+                    // the trace is the harness's own, made in this process.
+                    trace_version: Some(crate::traces::ReadVersion::CURRENT),
+                },
+                store_valid_paths: None,
+                peak_memory_bytes: None,
+            })
+            .map_err(|e| e.to_string())?;
+            job.added.extend(added(&finished));
+            write(&record)
+        }
+        .await;
+        crate::store::end_job(&work, measured, job).await?;
     }
     Ok(())
 }
@@ -655,34 +683,41 @@ pub async fn again(
                 (edited, expected)
             }
         };
-        let untimed = command(overhead, &setup, Arc::new(first), &work).await?;
-        let mut made = added(&untimed.trace.finish().map_err(|e| e.to_string())?);
-        // the timed command's first commit syncs the database's directory, and on btrfs that
-        // commits whatever metadata the untimed build left uncommitted beneath it, and waits for
-        // writeback already in flight: the edit would pay for the build before it.
-        crate::measure::flush().await?;
-        let timed = command(overhead, &setup, Arc::new(second), &work).await?;
-        let ran = timed.ran();
-        if ran != expected {
-            return Err(format!(
-                "iteration {iteration}'s second build ran {ran} units, where its change runs {expected}"
-            ));
+        let mut job = crate::store::Ran::default();
+        let measured = async {
+            let untimed = command(overhead, &setup, Arc::new(first), &work, &mut job).await?;
+            job.added
+                .extend(added(&untimed.trace.finish().map_err(|e| e.to_string())?));
+            // the timed command's first commit syncs the database's directory, and on btrfs that
+            // commits whatever metadata the untimed build left uncommitted beneath it, and waits for
+            // writeback already in flight: the edit would pay for the build before it.
+            crate::measure::flush().await?;
+            let timed = command(overhead, &setup, Arc::new(second), &work, &mut job).await?;
+            let finished = timed.trace.finish().map_err(|e| e.to_string())?;
+            job.added.extend(added(&finished));
+            let ran = timed.ran();
+            if ran != expected {
+                return Err(format!(
+                    "iteration {iteration}'s second build ran {ran} units, where its change runs \
+                     {expected}"
+                ));
+            }
+            let path = trace_of(traces, iteration);
+            write_trace(&finished, &path)?;
+            writeln!(
+                summary,
+                "iteration={iteration}\twall_ns={}\tmachine_user_ns={}\tmachine_system_ns={}\t\
+                 ran={ran}\tunits={}\ttrace={}",
+                timed.wall_time_ns,
+                timed.machine.user_ns,
+                timed.machine.system_ns,
+                timed.units.len(),
+                path.display(),
+            )
+            .map_err(|e| format!("writing the summary: {e}"))
         }
-        let finished = timed.trace.finish().map_err(|e| e.to_string())?;
-        let path = trace_of(traces, iteration);
-        write_trace(&finished, &path)?;
-        writeln!(
-            summary,
-            "iteration={iteration}\twall_ns={}\tmachine_user_ns={}\tmachine_system_ns={}\tran={ran}\tunits={}\ttrace={}",
-            timed.wall_time_ns,
-            timed.machine.user_ns,
-            timed.machine.system_ns,
-            timed.units.len(),
-            path.display(),
-        )
-        .map_err(|e| format!("writing the summary: {e}"))?;
-        made.extend(added(&finished));
-        crate::store::clean(&work, made).await?;
+        .await;
+        crate::store::end_job(&work, measured, job).await?;
     }
     Ok(())
 }

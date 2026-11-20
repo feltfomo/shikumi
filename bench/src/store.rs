@@ -131,6 +131,46 @@ pub(crate) async fn clean(tree: &Path, added: Vec<String>) -> Result<(), String>
         .await
         .expect("removing a tree doesn't panic")
         .map_err(|e| format!("removing {}: {e}", tree.display()))?;
+    free(tree, added).await
+}
+
+/// keeps `tree`, a job that failed on what a build did, as `<tree>-kept`, and returns where. its
+/// worktrees' links go first, so nothing in it stays rooted and what its builds added is still
+/// deleted. each of `states`' databases is copied into it before it moves, since a state can live
+/// in the memory root, which goes once the tree is no longer where its builds worked.
+async fn keep(tree: &Path, worktrees: &[PathBuf], states: &[PathBuf]) -> Result<PathBuf, String> {
+    let (tree, worktrees, states) = (tree.to_owned(), worktrees.to_vec(), states.to_vec());
+    tokio::task::spawn_blocking(move || {
+        for worktree in &worktrees {
+            let generations = Generations::for_worktree(worktree, NonZeroUsize::MIN);
+            generations
+                .release()
+                .map_err(|e| format!("releasing {}: {e}", generations.dir().display()))?;
+        }
+        for (at, state) in states.iter().enumerate() {
+            if !shikumi_state::StateDir::in_state_home(state)
+                .database()
+                .exists()
+            {
+                continue;
+            }
+            let copy = tree.join(format!("kept-state-{at}.sqlite"));
+            crate::backend::copy_state(state, &copy)?;
+        }
+        let mut name = tree.as_os_str().to_owned();
+        name.push("-kept");
+        let kept = PathBuf::from(name);
+        std::fs::rename(&tree, &kept)
+            .map_err(|e| format!("keeping {} at {}: {e}", tree.display(), kept.display()))?;
+        Ok(kept)
+    })
+    .await
+    .expect("keeping a tree doesn't panic")
+}
+
+/// what [`clean`] does once `tree` is gone from where its builds worked: what they put in the
+/// memory root goes, and so does what they added to the store.
+async fn free(tree: &Path, added: Vec<String>) -> Result<(), String> {
     let left = tokio::task::spawn_blocking(shikumi_engine::sweep_memory)
         .await
         .expect("sweeping the memory root doesn't panic");
@@ -142,6 +182,116 @@ pub(crate) async fn clean(tree: &Path, added: Vec<String>) -> Result<(), String>
         ));
     }
     delete_added(added).await
+}
+
+/// what a job has started so far, which it notes as it goes so that however it ends,
+/// [`end_job`] knows what to clean: the worktrees its Shikumi builds ran in, the traces those
+/// builds were told to write, and what it has gathered of what they added.
+#[derive(Debug, Default)]
+pub(crate) struct Ran {
+    pub(crate) worktrees: Vec<PathBuf>,
+    pub(crate) traces: Vec<PathBuf>,
+    pub(crate) added: Vec<String>,
+    /// set when the job failed on what a build did, such as a record its checks refused: its
+    /// state directories, whose databases are copied out as [`end_job`] keeps the tree.
+    pub(crate) kept: Option<Vec<PathBuf>>,
+}
+
+/// ends a job whose builds worked in `tree`, however it went, as [`clean`] does. a job that
+/// succeeded gathered everything its builds added. one that failed cleans what [`left_by`] finds,
+/// then fails with its own error, beside any the clean ran into. one whose `ran` says to keep its
+/// tree keeps it beside where it was, as [`keep`] does, and says where.
+pub(crate) async fn end_job<T>(
+    tree: &Path,
+    outcome: Result<T, String>,
+    mut ran: Ran,
+) -> Result<T, String> {
+    let error = match outcome {
+        Ok(value) => {
+            clean(tree, ran.added).await?;
+            return Ok(value);
+        }
+        Err(error) => error,
+    };
+    let kept = ran.kept.take();
+    let worktrees = ran.worktrees.clone();
+    let (added, mut problems) = left_by(ran).await;
+    let mut error = error;
+    let cleaned = match kept {
+        Some(states) => match keep(tree, &worktrees, &states).await {
+            Ok(at) => {
+                error = format!("{error}; its round is kept at {}", at.display());
+                free(tree, added).await
+            }
+            Err(problem) => {
+                problems.push(problem);
+                clean(tree, added).await
+            }
+        },
+        None => clean(tree, added).await,
+    };
+    if let Err(problem) = cleaned {
+        problems.push(problem);
+    }
+    match problems.is_empty() {
+        true => Err(error),
+        false => Err(format!(
+            "{error}; and cleaning up after it: {}",
+            problems.join("; ")
+        )),
+    }
+}
+
+/// every store path a job that failed added, and what went wrong finding them. it may have
+/// stopped between a build and its gathering, so each of its worktrees' owners is waited for,
+/// since one still at work would add after its trace was read, and every path its traces name,
+/// the owners' included, is taken beside what it gathered. a trace that isn't there is a build
+/// that never started.
+async fn left_by(ran: Ran) -> (Vec<String>, Vec<String>) {
+    let Ran {
+        worktrees,
+        traces,
+        mut added,
+        kept: _,
+    } = ran;
+    let mut problems = Vec::new();
+    for worktree in &worktrees {
+        let generations = Generations::for_worktree(worktree, NonZeroUsize::MIN);
+        match tokio::fs::try_exists(generations.dir()).await {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(problem) => {
+                problems.push(format!(
+                    "finding {}: {problem}",
+                    generations.dir().display()
+                ));
+                continue;
+            }
+        }
+        if let Err(problem) = shikumi_engine::wait_for_owner(&generations).await {
+            problems.push(format!(
+                "waiting for {}'s owner: {problem}",
+                worktree.display()
+            ));
+        }
+    }
+    for trace in &traces {
+        match tokio::fs::try_exists(trace).await {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(problem) => {
+                problems.push(format!("finding {}: {problem}", trace.display()));
+                continue;
+            }
+        }
+        match crate::backend::added_by(trace).await {
+            Ok(paths) => added.extend(paths),
+            Err(problem) => problems.push(problem),
+        }
+    }
+    added.sort_unstable();
+    added.dedup();
+    (added, problems)
 }
 
 /// deletes the store paths a job added once its record is written, in one call, off the async
@@ -740,6 +890,202 @@ mod tests {
             referrers.is_empty(),
             "the one-path candidate is referred to by {referrers:?}, so it isn't the same work everywhere"
         );
+    }
+
+    /// a trace of one build's whole run, written to `at`, that names `added` and ends as `ended`
+    /// says.
+    fn write_trace(at: &Path, added: &str, ended: fn(&shikumi_trace::Trace)) {
+        let traced = shikumi_trace::Trace::start();
+        traced.added([added.to_owned()]);
+        ended(&traced);
+        let mut text = Vec::new();
+        traced.finish().unwrap().write(&mut text).unwrap();
+        std::fs::write(at, text).unwrap();
+    }
+
+    fn built(trace: &shikumi_trace::Trace) {
+        trace.build(shikumi_trace::BuildLine {
+            memory: None,
+            source_bytes_sent: 0,
+            output_bytes_sent: 0,
+            reused: None,
+            added: Vec::new(),
+            pending: None,
+        });
+    }
+
+    // a job that failed between a build and its gathering is cleaned of what the build's trace
+    // names and of what the worktree's owner added, which it may still have been adding when the
+    // job failed: the owner's trace is read only once the owner is done.
+    #[test]
+    fn a_failed_job_finds_what_its_builds_and_their_owners_added() {
+        let directory = tempfile::tempdir().unwrap();
+        let worktree = directory.path().join("ws");
+        let generations = Generations::for_worktree(&worktree, NonZeroUsize::MIN);
+        std::fs::create_dir_all(generations.dir()).unwrap();
+        let trace = directory.path().join("trace-0-cold.jsonl");
+        let build = "/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-the-build";
+        let owner = "/nix/store/1mdqa9w1p6cmli6976v4wi0sw9r4p5pr-its-owner";
+        let gathered = "/nix/store/2mdqa9w1p6cmli6976v4wi0sw9r4p5pr-gathered";
+        write_trace(&trace, build, shikumi_trace::Trace::failed);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let running = runtime
+            .block_on(shikumi_engine::running(&generations))
+            .unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owning = std::thread::spawn({
+            let (done, owned) = (done.clone(), shikumi_rust::OwnerTrace::Started.of(&trace));
+            move || {
+                std::thread::sleep(Duration::from_millis(300));
+                write_trace(&owned, owner, built);
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(running);
+            }
+        });
+        let (added, problems) = runtime.block_on(left_by(Ran {
+            worktrees: vec![worktree, directory.path().join("never-built")],
+            traces: vec![trace, directory.path().join("never-started.jsonl")],
+            added: vec![gathered.to_owned()],
+            kept: None,
+        }));
+        assert!(
+            done.load(std::sync::atomic::Ordering::SeqCst),
+            "a failed job read its traces while the worktree's owner was still at work"
+        );
+        owning.join().unwrap();
+        assert_eq!(problems, Vec::<String>::new());
+        assert_eq!(added, [build, owner, gathered]);
+    }
+
+    // a job that fails after its builds ends as one that succeeds does: its tree and what its
+    // builds put in the user's memory root go, and it fails with its own error.
+    #[test]
+    fn a_job_that_fails_after_its_builds_leaves_nothing_of_its_own() {
+        shikumi_testing::passes_with_memory(
+            "store::tests::a_job_that_fails_after_its_builds_leaves_nothing_of_its_own_inside",
+            4 << 30,
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a namespace of its own by a_job_that_fails_after_its_builds_leaves_nothing_of_its_own"]
+    fn a_job_that_fails_after_its_builds_leaves_nothing_of_its_own_inside() {
+        use shikumi_state::memory::{Root, place};
+        let directory = tempfile::tempdir().unwrap();
+        let job = directory.path().join("round-0");
+        let root = Root::find().expect("the namespace mounts a memory filesystem");
+        let state = shikumi_state::StateDir::in_state_home(&job.join("state"));
+        std::fs::create_dir_all(state.root()).unwrap();
+        let worktree = job.join("ws");
+        let sessions = worktree.join(".shikumi/roots/sessions");
+        drop(place(Some((&root, root.building().unwrap())), &state, &sessions).unwrap());
+        let trace = job.join("trace-0-cold.jsonl");
+        // the path isn't in the store, so no daemon is asked to delete it.
+        let gone = "/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-never-added";
+        write_trace(&trace, gone, shikumi_trace::Trace::failed);
+        let ended = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(end_job::<()>(
+                &job,
+                Err("the round's record".to_owned()),
+                Ran {
+                    worktrees: vec![worktree],
+                    traces: vec![trace],
+                    added: Vec::new(),
+                    kept: None,
+                },
+            ));
+        assert_eq!(ended, Err("the round's record".to_owned()));
+        assert!(!job.exists(), "a failed job left its tree");
+        let left: Vec<String> = std::fs::read_dir(root.dir())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                entry.file_type().unwrap().is_dir() || name.ends_with(".for")
+            })
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            left,
+            Vec::<String>::new(),
+            "a failed job left its memory in the root"
+        );
+    }
+
+    // a job that failed on what a build did keeps its round: the tree, its lead build's trace and a
+    // copy of each candidate's state database stay beside where it was, its error says where,
+    // and no link in it roots anything, so every store path its builds added still goes.
+    #[test]
+    fn a_round_a_build_s_record_refused_is_kept_with_nothing_rooted() {
+        shikumi_testing::passes_with_memory(
+            "store::tests::a_round_a_build_s_record_refused_is_kept_with_nothing_rooted_inside",
+            4 << 30,
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a namespace of its own by a_round_a_build_s_record_refused_is_kept_with_nothing_rooted"]
+    fn a_round_a_build_s_record_refused_is_kept_with_nothing_rooted_inside() {
+        let directory = tempfile::tempdir().unwrap();
+        let job = directory.path().join("round-4");
+        let worktree = job.join("shikumi-0");
+        let generations = Generations::for_worktree(&worktree, NonZeroUsize::MIN);
+        let printed = generations.dir().join("printed");
+        std::fs::create_dir_all(&printed).unwrap();
+        let rooted = "/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-shikumi-roots";
+        std::os::unix::fs::symlink(rooted, generations.dir().join("generation-1")).unwrap();
+        std::os::unix::fs::symlink(rooted, printed.join("1-0")).unwrap();
+        let state = job.join("state-0");
+        let database = shikumi_state::StateDir::in_state_home(&state).database();
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        drop(shikumi_state::Database::open(&database).unwrap());
+        let lead = job.join("trace-0-back-to-back-hub-edit-lead.jsonl");
+        // the path isn't in the store, so no daemon is asked to delete it.
+        let gone = "/nix/store/1mdqa9w1p6cmli6976v4wi0sw9r4p5pr-never-added";
+        write_trace(&lead, gone, shikumi_trace::Trace::failed);
+        let ended = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(end_job::<()>(
+                &job,
+                Err("the record was refused".to_owned()),
+                Ran {
+                    worktrees: vec![worktree],
+                    traces: vec![lead],
+                    added: Vec::new(),
+                    kept: Some(vec![state]),
+                },
+            ));
+        let kept = directory.path().join("round-4-kept");
+        assert_eq!(
+            ended,
+            Err(format!(
+                "the record was refused; its round is kept at {}",
+                kept.display()
+            ))
+        );
+        assert!(!job.exists(), "the round stayed where its builds worked");
+        assert!(
+            kept.join("trace-0-back-to-back-hub-edit-lead.jsonl")
+                .exists()
+        );
+        assert!(kept.join("kept-state-0.sqlite").exists());
+        let roots = kept.join("shikumi-0/.shikumi/roots");
+        for dir in [roots.clone(), roots.join("printed")] {
+            let links: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.symlink_metadata().unwrap().is_symlink())
+                .collect();
+            assert_eq!(links, Vec::<PathBuf>::new(), "a kept round still roots");
+        }
     }
 
     // a job's clean leaves nothing of its tree in the user's memory root: the worktree and state

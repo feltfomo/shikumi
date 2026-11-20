@@ -30,7 +30,7 @@ pub struct Comparing {
 
 /// builds the workspace cold with each tool, makes the edit in both copies, follows the edit's
 /// build of each, and gives the comparison. everything Shikumi's builds added to the store goes,
-/// with the copies, once it's read.
+/// with Shikumi's copy, once it's read or the comparison failed.
 pub async fn compare(comparing: &Comparing) -> Result<String, String> {
     let dir = &comparing.work_dir;
     let (cargo_tree, shikumi_tree) = (dir.join("cargo"), dir.join("shikumi"));
@@ -54,78 +54,87 @@ pub async fn compare(comparing: &Comparing) -> Result<String, String> {
     let selection = comparing.shikumi.selection;
     let state = dir.join("state");
     let (cold_trace, edit_trace) = (dir.join("cold.jsonl"), dir.join("edit.jsonl"));
-    {
-        let (cargo, tree, isolation) = (
-            comparing.cargo.clone(),
-            cargo_tree.clone(),
-            isolation.clone(),
-        );
-        tokio::task::spawn_blocking(move || {
-            baseline::build(
-                &cargo,
-                &tree,
-                selection,
-                true,
-                Scenario::Cold,
-                &isolation,
-                false,
-            )
-        })
-        .await
-        .expect("a Cargo build doesn't panic")
-        .map_err(|e| e.to_string())?;
-    }
-    backend::build(
-        &comparing.shikumi,
-        &shikumi_root,
-        shikumi_trace::Executor::OwnedSandbox,
-        &state,
-        Some(&cold_trace),
-        false,
-    )
-    .await?;
-    let patch = comparing.workspace.patch(comparing.edit, Edits::default());
-    for tree in [&cargo_tree, &shikumi_tree] {
-        tokio::fs::write(tree.join(&patch.path), &patch.contents)
-            .await
-            .map_err(|e| format!("making the edit: {e}"))?;
-    }
-    let name = comparing.crate_name.clone();
-    let follow = move |args: &[String]| picks(args, &name);
-    let cargo = {
-        let (cargo, tree, isolation, follow) = (
-            comparing.cargo.clone(),
-            cargo_tree.clone(),
-            isolation.clone(),
-            follow.clone(),
-        );
-        tokio::task::spawn_blocking(move || {
-            baseline::traced(
-                &cargo,
-                &tree,
-                selection,
-                &isolation,
-                Scenario::PublicSignatureEdit,
-                follow,
-            )
-        })
-        .await
-        .expect("a Cargo build doesn't panic")
-        .map_err(|e| e.to_string())?
+    let mut ran = crate::store::Ran {
+        worktrees: vec![shikumi_root.clone()],
+        traces: vec![cold_trace.clone(), edit_trace.clone()],
+        ..crate::store::Ran::default()
     };
-    let shikumi = backend::traced(
-        &comparing.shikumi,
-        &shikumi_root,
-        &state,
-        &edit_trace,
-        follow,
-    )
-    .await?;
-    let mut added = backend::added_by(&cold_trace).await?;
-    added.extend(backend::added_by(&edit_trace).await?);
-    crate::store::clean(&shikumi_tree, added).await?;
+    let compared = async {
+        {
+            let (cargo, tree, isolation) = (
+                comparing.cargo.clone(),
+                cargo_tree.clone(),
+                isolation.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                baseline::build(
+                    &cargo,
+                    &tree,
+                    selection,
+                    true,
+                    Scenario::Cold,
+                    &isolation,
+                    false,
+                )
+            })
+            .await
+            .expect("a Cargo build doesn't panic")
+            .map_err(|e| e.to_string())?;
+        }
+        backend::build(
+            &comparing.shikumi,
+            &shikumi_root,
+            shikumi_trace::Executor::OwnedSandbox,
+            &state,
+            Some(&cold_trace),
+            false,
+        )
+        .await?;
+        let patch = comparing.workspace.patch(comparing.edit, Edits::default());
+        for tree in [&cargo_tree, &shikumi_tree] {
+            tokio::fs::write(tree.join(&patch.path), &patch.contents)
+                .await
+                .map_err(|e| format!("making the edit: {e}"))?;
+        }
+        let name = comparing.crate_name.clone();
+        let follow = move |args: &[String]| picks(args, &name);
+        let cargo = {
+            let (cargo, tree, isolation, follow) = (
+                comparing.cargo.clone(),
+                cargo_tree.clone(),
+                isolation.clone(),
+                follow.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                baseline::traced(
+                    &cargo,
+                    &tree,
+                    selection,
+                    &isolation,
+                    Scenario::PublicSignatureEdit,
+                    follow,
+                )
+            })
+            .await
+            .expect("a Cargo build doesn't panic")
+            .map_err(|e| e.to_string())?
+        };
+        let shikumi = backend::traced(
+            &comparing.shikumi,
+            &shikumi_root,
+            &state,
+            &edit_trace,
+            follow,
+        )
+        .await?;
+        ran.added = backend::added_by(&cold_trace).await?;
+        ran.added.extend(backend::added_by(&edit_trace).await?);
+        Ok(render(&comparing.crate_name, &cargo, &shikumi))
+    }
+    .await;
+    let compared = crate::store::end_job(&shikumi_tree, compared, ran).await?;
     session.close().await?;
-    Ok(render(&comparing.crate_name, &cargo, &shikumi))
+    Ok(compared)
 }
 
 /// whether `args` are a rustc compiling the crate `name`, or the Rust builder that starts it,

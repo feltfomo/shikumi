@@ -207,6 +207,30 @@ pub(crate) struct Row {
     pub(crate) added: Vec<String>,
 }
 
+/// why a timed job gave no row.
+#[derive(Debug)]
+pub(crate) enum RowError {
+    /// the build ran and its record's checks refused what it did, as for a build that ran nothing
+    /// its row has to build: a finding about the build, whose round is worth keeping.
+    Refused(String),
+    /// anything else.
+    Failed(String),
+}
+
+impl From<String> for RowError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<RowError> for String {
+    fn from(error: RowError) -> Self {
+        match error {
+            RowError::Refused(why) | RowError::Failed(why) => why,
+        }
+    }
+}
+
 /// times `job`'s build and makes its record from what the build left behind. its outputs are
 /// held to `reference` unless a seeded run made one of them.
 pub(crate) async fn row(
@@ -215,7 +239,7 @@ pub(crate) async fn row(
     job: &Job<'_>,
     lineage: &mut Lineage,
     reference: Reference<'_>,
-) -> Result<Row, String> {
+) -> Result<Row, RowError> {
     let timed = build(
         shikumi,
         job.root,
@@ -248,7 +272,8 @@ pub(crate) async fn row(
     let steps = steps::of(trace).map_err(|e| e.to_string())?;
     let (late, critical_path) = waits(&lines, before_ns, timed.wall_time_ns, tail);
     let built = crates_built(job.crates, &ran);
-    let sent = build_line(&lines).ok_or("the build's trace doesn't say what it sent")?;
+    let sent = build_line(&lines)
+        .ok_or_else(|| "the build's trace doesn't say what it sent".to_owned())?;
     let mut added = sent.added.clone();
     let owned = owners_for(job.trace, job.lead, sent, nar_sizes).await?;
     let owner_reused = owned.reused.filter(|_| version.owner_has_reused());
@@ -284,7 +309,7 @@ pub(crate) async fn row(
                     Executor::OwnedSandbox => Executor::Derivation,
                     Executor::Derivation => Executor::OwnedSandbox,
                 };
-                let traced = job.trace.with_extension("reference.jsonl");
+                let [_, traced] = row_traces(job.trace);
                 build(shikumi, root, other, state, Some(&traced), false).await?;
                 added.extend(added_by(&traced).await?);
                 let state = state.to_owned();
@@ -307,7 +332,7 @@ pub(crate) async fn row(
     let expected = job
         .scenario
         .expected_built(&model)
-        .ok_or("a backend job is a Rust build")?;
+        .ok_or_else(|| "a backend job is a Rust build".to_owned())?;
     let mechanism = match job.executor {
         Executor::OwnedSandbox => Mechanism::OwnedSandbox,
         Executor::Derivation => Mechanism::DerivationPerUnit,
@@ -355,7 +380,7 @@ pub(crate) async fn row(
         store_valid_paths: None,
         peak_memory_bytes: timed.peak_memory_bytes,
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| RowError::Refused(e.to_string()))?;
     Ok(Row {
         record,
         counts: timed.counts,
@@ -396,10 +421,11 @@ pub async fn measure(
             .map_err(|e| e.to_string())?;
         let crates = workspace.unit_prefixes();
         let reference_state = run_dir.join("reference-state");
+        let trace = run_dir.join("trace.jsonl");
         let job = Job {
             root: &root,
             state: &run_dir.join("state"),
-            trace: &run_dir.join("trace.jsonl"),
+            trace: &trace,
             executor: backend.executor,
             scenario: Scenario::Cold,
             fixture: &fixture,
@@ -408,20 +434,29 @@ pub async fn measure(
             counted: false,
             lead: None,
         };
-        let row = row(
-            &backend.shikumi,
-            &session,
-            &job,
-            &mut Lineage::default(),
-            Reference::Build {
-                root: &root,
-                state: &reference_state,
-            },
-        )
-        .await?;
-        write(&row.record)?;
+        let mut ran = crate::store::Ran {
+            worktrees: vec![root.clone()],
+            traces: row_traces(&trace).into(),
+            ..crate::store::Ran::default()
+        };
+        let measured = async {
+            let row = row(
+                &backend.shikumi,
+                &session,
+                &job,
+                &mut Lineage::default(),
+                Reference::Build {
+                    root: &root,
+                    state: &reference_state,
+                },
+            )
+            .await?;
+            ran.added = row.added;
+            write(&row.record)
+        }
+        .await;
         // the workspace's roots keep what its builds added live; the trace and the state stay.
-        crate::store::clean(&run_dir.join("ws"), row.added).await?;
+        crate::store::end_job(&run_dir.join("ws"), measured, ran).await?;
     }
     session.close().await
 }
@@ -638,17 +673,29 @@ pub(crate) async fn lead(
     .map(drop)
 }
 
-/// what the build whose trace is at `trace` added, its worktree's owner's adds included, once
-/// every owner of the worktree is done.
+/// the traces a [`row`] whose job's trace is `trace` has its builds write: the timed build's, then
+/// its reference build's.
+pub(crate) fn row_traces(trace: &Path) -> [PathBuf; 2] {
+    [trace.to_owned(), trace.with_extension("reference.jsonl")]
+}
+
+/// what the build whose trace is at `trace` added, whether it finished or failed, its worktree's
+/// owner's adds included, once every owner of the worktree is done.
 pub(crate) async fn added_by(trace: &Path) -> Result<Vec<String>, String> {
     let text = tokio::fs::read_to_string(trace)
         .await
         .map_err(|e| format!("reading {}: {e}", trace.display()))?;
     let (_, lines) = crate::traces::read(&text)?;
-    let mut added = build_line(&lines)
-        .ok_or_else(|| format!("{} doesn't say what its build added", trace.display()))?
-        .added
-        .clone();
+    let mut added = match (build_line(&lines), lines.last()) {
+        (Some(build), _) => build.added.clone(),
+        (None, Some(Line::Failed(failed))) => failed.added.clone(),
+        (None, _) => {
+            return Err(format!(
+                "{} doesn't say what its build added",
+                trace.display()
+            ));
+        }
+    };
     added.extend(owner_added(trace).await?.added);
     Ok(added)
 }
@@ -1148,10 +1195,14 @@ fn shared(recorded: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
-/// copies the state database at `source` to `copy`, opening it read-only, with SQLite's online
-/// backup: the bench's own state crate can be newer than the candidate that wrote it, and opening
-/// a database brings its schema up to the opener's version, which the candidate would then
-/// refuse.
+/// copies the state database of the build whose `XDG_STATE_HOME` is `state` to `to`, opening it
+/// read-only, with SQLite's online backup: the bench's own state crate can be newer than the
+/// candidate that wrote it, and opening a database brings its schema up to the opener's version,
+/// which the candidate would then refuse.
+pub(crate) fn copy_state(state: &Path, to: &Path) -> Result<(), String> {
+    backup_state(&StateDir::in_state_home(state).database(), to)
+}
+
 fn backup_state(source: &Path, copy: &Path) -> Result<(), String> {
     if let Some(parent) = copy.parent() {
         std::fs::create_dir_all(parent)
@@ -1166,7 +1217,7 @@ fn backup_state(source: &Path, copy: &Path) -> Result<(), String> {
 }
 
 /// runs `read` on a copy of the state database of the build whose `XDG_STATE_HOME` is `state`,
-/// made as [`backup_state`] makes one, and removes the copy; the state crate opens, and migrates,
+/// made as [`copy_state`] makes one, and removes the copy; the state crate opens, and migrates,
 /// the copy beside it.
 fn state_copy<T>(
     state: &Path,
