@@ -1989,7 +1989,10 @@ bench. So the bench reads traces in a closed set of versions, the trace crate's 
 whose lines its types still read, and every version a commit released stays in the set. Where a
 line meant something else in an older version, the bench reads it as that version meant it, and
 every record names the version it read. The trace crate's own reader still takes only its own
-version. [The capability page](../reference/capabilities.md#benchmark-fixtures)
+version. The bench changes a candidate's own files only by running that candidate. It reads a
+candidate's state database from a copy made by SQLite's online backup, the source opened
+read-only, since opening a database brings its schema up to the opener's version and an older
+candidate would then refuse its own state. [The capability page](../reference/capabilities.md#benchmark-fixtures)
 says what it provides today.
 
 ## Scale

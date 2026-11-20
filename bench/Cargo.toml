@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 clap.workspace = true
 libc.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

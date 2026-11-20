@@ -256,9 +256,11 @@ pub(crate) async fn row(
     let (entries, families) = tokio::task::spawn_blocking({
         let state = job.state.to_owned();
         move || {
-            let entries = outputs(&state)?;
-            let families = families(&state, &entries)?;
-            Ok::<_, String>((entries, families))
+            state_copy(&state, |database| {
+                let entries = outputs(database)?;
+                let families = families(database, &entries)?;
+                Ok((entries, families))
+            })
         }
     })
     .await
@@ -286,7 +288,7 @@ pub(crate) async fn row(
                 build(shikumi, root, other, state, Some(&traced), false).await?;
                 added.extend(added_by(&traced).await?);
                 let state = state.to_owned();
-                tokio::task::spawn_blocking(move || outputs(&state))
+                tokio::task::spawn_blocking(move || state_copy(&state, outputs))
                     .await
                     .expect("reading a state database doesn't panic")
                     .map(|entries| identity(&entries))?
@@ -495,11 +497,9 @@ fn build_line(lines: &[Line]) -> Option<&shikumi_trace::BuildLine> {
 
 /// the output family each of `entries`' outputs was recorded in, in their order.
 fn families(
-    state: &Path,
+    database: &Database,
     entries: &[(shikumi_derivation::StorePath, shikumi_derivation::StorePath)],
 ) -> Result<Vec<Option<shikumi_contract::Family>>, String> {
-    let database =
-        Database::open(&StateDir::in_state_home(state).database()).map_err(|e| e.to_string())?;
     let records = database
         .read(|read| read.outputs(entries.iter().map(|(_, output)| output)))
         .map_err(|e| e.to_string())?;
@@ -1113,7 +1113,7 @@ pub(crate) async fn distinct_outputs(states: &[PathBuf]) -> Result<(), String> {
         let recorded = states
             .iter()
             .map(|state| {
-                Ok(outputs(state)?
+                Ok(state_copy(state, outputs)?
                     .into_iter()
                     .map(|(_, output)| output.base_name().to_owned())
                     .collect())
@@ -1148,12 +1148,54 @@ fn shared(recorded: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
+/// copies the state database at `source` to `copy`, opening it read-only, with SQLite's online
+/// backup: the bench's own state crate can be newer than the candidate that wrote it, and opening
+/// a database brings its schema up to the opener's version, which the candidate would then
+/// refuse.
+fn backup_state(source: &Path, copy: &Path) -> Result<(), String> {
+    if let Some(parent) = copy.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    rusqlite::Connection::open_with_flags(
+        source,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|opened| opened.backup(rusqlite::MAIN_DB, copy, rusqlite::backup::NO_PROGRESS))
+    .map_err(|e| format!("copying {} to {}: {e}", source.display(), copy.display()))
+}
+
+/// runs `read` on a copy of the state database of the build whose `XDG_STATE_HOME` is `state`,
+/// made as [`backup_state`] makes one, and removes the copy; the state crate opens, and migrates,
+/// the copy beside it.
+fn state_copy<T>(
+    state: &Path,
+    read: impl FnOnce(&Database) -> Result<T, String>,
+) -> Result<T, String> {
+    let source = StateDir::in_state_home(state).database();
+    let mut dir = state.as_os_str().to_owned();
+    dir.push(".read");
+    let dir = PathBuf::from(dir);
+    let removed = |dir: &Path| match shikumi_tree::remove_tree(dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("removing {}: {error}", dir.display()))
+        }
+        _ => Ok(()),
+    };
+    removed(&dir)?;
+    let copy = StateDir::in_state_home(&dir).database();
+    backup_state(&source, &copy)?;
+    let read = Database::open(&copy)
+        .map_err(|e| e.to_string())
+        .and_then(|database| read(&database));
+    removed(&dir)?;
+    read
+}
+
 /// every unit's action and output, as the build's own state database recorded them.
 fn outputs(
-    state: &Path,
+    database: &Database,
 ) -> Result<Vec<(shikumi_derivation::StorePath, shikumi_derivation::StorePath)>, String> {
-    let database =
-        Database::open(&StateDir::in_state_home(state).database()).map_err(|e| e.to_string())?;
     let mut entries = database
         .read(|read| read.action_entries())
         .map_err(|e| e.to_string())?;
@@ -1241,6 +1283,44 @@ mod tests {
             owned.output_bytes, 2_500,
             "the timed row doesn't count what the first build's owner sent of its paths"
         );
+    }
+
+    // a candidate an older Shikumi built keeps its state database as it wrote it when the bench
+    // reads it: its version, so its own next build opens it, and its bytes. the copy the bench
+    // read goes with the read.
+    #[test]
+    fn reading_a_candidates_state_leaves_its_database_as_it_wrote_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state-0");
+        let database = StateDir::in_state_home(&state).database();
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/state/tests/fixtures/v6.sqlite");
+        std::fs::copy(&fixture, &database).unwrap();
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let written = std::fs::read(&database).unwrap();
+        state_copy(&state, outputs).unwrap();
+        let version: i64 = rusqlite::Connection::open_with_flags(
+            &database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+        assert_eq!(
+            version, 6,
+            "reading the state migrated the candidate's database"
+        );
+        assert!(
+            std::fs::read(&database).unwrap() == written,
+            "reading the state changed the candidate's database"
+        );
+        let left: Vec<String> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["state-0"], "the read's copy stayed");
     }
 
     // outputs two builds both recorded are named, each once, whatever else either holds; builds
