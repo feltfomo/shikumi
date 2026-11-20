@@ -1082,6 +1082,11 @@ A run that can't write its report, as on a full disk, exits 2 naming the stream 
 own error. The three runs in a VM share one work directory, where each run marks itself unfinished
 until it ends: a run that finds an earlier run's mark fails its `earlier-run` check, naming that
 run's transport, so a failure that run left behind reads as such.
+
+Each VM has 4 GiB of memory and a 1536 MiB disk, which holds the most a run keeps on it at once,
+its late cases' and Rust cases' work directories together, with room to spare. The VMs keep no core
+dumps: the CLI's wrong-address case has `nix copy` add a path that all four abort on, by design, and
+that process's core would fill the disk. The crash is still logged.
 The checks need KVM, so they don't run on macOS. The Determinate Nix build leaves out its wasm
 builtins, Sentry and OpenTelemetry, none of which touch the store.
 

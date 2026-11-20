@@ -96,6 +96,18 @@ let
         # available, the reserve, which a smaller VM never has. the case mounts a memory
         # filesystem of its own, so the VM's /dev/shm doesn't matter to it.
         virtualisation.memorySize = 4096;
+        # the harness works and writes its reports on this disk. the size holds the largest a run
+        # writes at once, with the cores below kept off it, and room to spare; the default is
+        # smaller than that.
+        virtualisation.diskSize = 1536;
+        # the wrong-address case has the CLI add a path these implementations' `nix` aborts on, so
+        # a core is dumped by design, and as large as that process's memory. no case reads it and
+        # the VM is thrown away, so the crash is only logged. Storage alone still writes the core
+        # to disk while it's handled; with ProcessSizeMax 0 nothing is, as coredump.conf(5) says.
+        systemd.coredump.settings.Coredump = {
+          Storage = "none";
+          ProcessSizeMax = 0;
+        };
         # each run ends by collecting garbage, and the test script's own programs are rooted only
         # by this.
         system.extraDependencies = [
