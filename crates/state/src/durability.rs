@@ -144,6 +144,7 @@ mod tests {
                     nar_size: 1,
                     references: Vec::new(),
                     staged: crate::Staged::Output(std::path::PathBuf::from("/staged")),
+                    held: true,
                 }],
             ),
             Kind::ForgetPending => {

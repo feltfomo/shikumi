@@ -13,5 +13,7 @@ mod warm;
 pub use guards::Guard;
 pub use pending::PendingGeneration;
 pub use readdress::{ReaddressError, Readdressed, output_address, readdress, readdress_with};
-pub use roots::{FANOUT, Generation, Generations, Rooted, Written, add_manifest, root_manifest};
+pub use roots::{
+    FANOUT, Generation, Generations, PrintedRoot, Rooted, Written, add_manifest, root_manifest,
+};
 pub use warm::{EvictionError, Refreshed, WarmManifest};

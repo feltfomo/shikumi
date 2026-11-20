@@ -194,7 +194,7 @@
           "default": null
         },
         "reused": {
-          "description": "the work products in the kept sessions that rustc took from their seeds rather than made\nagain, which is what shows a seed was used, not only given; null for a build that keeps no\nsessions.",
+          "description": "the work products in the sessions this run kept itself that rustc took from their seeds\nrather than made again, which is what shows a seed was used, not only given. a build that\nhands some runs' keeps to its worktree's owner counts the rest, and the owner's line counts\nthose, so the build reused the two counts' sum. null where this run keeps no sessions: a\nbuild that keeps none at all, and an owner handed no keeps.",
           "type": [
             "integer",
             "null"
@@ -834,7 +834,7 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 7
+          "const": 8
         },
         "minor": {
           "const": 0

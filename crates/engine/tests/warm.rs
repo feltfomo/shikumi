@@ -482,6 +482,50 @@ fn a_seeded_build_counts_the_work_products_it_kept_from_its_seed() {
             unseeded.reused, 0,
             "a run with nothing to reuse reused nothing"
         );
+        // the same seeded run handed to the worktree's owner: the build counts nothing it didn't
+        // keep, and the owner, keeping it, counts what the build would have.
+        let generations = Generations::for_worktree(
+            &world.directory.path().join("a"),
+            NonZeroUsize::new(2).unwrap(),
+        );
+        let pending = world.directory.path().join("pending");
+        let rooting = Rooting {
+            generations: generations.clone(),
+            cached: false,
+            late: Some(shikumi_engine::Late {
+                pending: shikumi_engine::WorkPlace::on_disk(pending.clone()),
+            }),
+            interrupt: None,
+        };
+        let mut handing = engine
+            .build_rooted(
+                Arc::new(plan("third")),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handing.seeds.own, 1);
+        assert_eq!(handing.reused, 0, "the build counted a keep it handed over");
+        let keeps = handed_keeps(&mut handing);
+        assert_eq!(keeps.len(), 1, "the build handed its owner no keep");
+        drop(handing);
+        let mut owner = shikumi_engine::Owner::hold(
+            world.store.shared(),
+            world.database.clone(),
+            world.store.dir().clone(),
+            generations.dir(),
+            vec![pending],
+        )
+        .await
+        .unwrap();
+        let kept = owner.keep_runs(keeps, &Trace::start()).await;
+        assert_eq!(kept.warnings, Vec::<String>::new());
+        assert_eq!(
+            kept.reused, 1,
+            "the owner's keep counted other than the build's would have"
+        );
     });
 }
 
@@ -1218,6 +1262,67 @@ fn a_dropped_build_leaves_every_seeded_unit_its_session() {
     });
 }
 
+// a build that hands its runs' keeps to its owner, an owner killed before it keeps them, or whose
+// sessions went with the machine's memory, leaves each slot as a killed run's keep does: the next
+// build seeds no run from a session its keep never recorded, starting it from nothing instead, and
+// keeps what that run leaves, so the build after seeds from it.
+#[test]
+fn a_handed_keep_its_owner_never_made_costs_a_seed_never_an_unchecked_session() {
+    for lost in [false, true] {
+        let world = World::new();
+        runtime().block_on(async {
+            let sessions = world.sessions("a");
+            let engine = world.engine(Some(sessions.clone())).await;
+            let rooting = Rooting {
+                generations: Generations::for_worktree(
+                    &world.directory.path().join("a"),
+                    NonZeroUsize::new(2).unwrap(),
+                ),
+                cached: false,
+                late: Some(shikumi_engine::Late {
+                    pending: shikumi_engine::WorkPlace::on_disk(
+                        world.directory.path().join("pending"),
+                    ),
+                }),
+                interrupt: None,
+            };
+            let mut first = engine
+                .build_rooted(
+                    Arc::new(Many::new(&world.store, &[1, 2], "first")),
+                    &Arc::new(Trace::start()),
+                    shikumi_trace::Chain::start(),
+                    &rooting,
+                )
+                .await
+                .unwrap();
+            let keeps = handed_keeps(&mut first);
+            assert_eq!(
+                keeps.len(),
+                2,
+                "the build handed its owner no keeps, so the test can't fail"
+            );
+            // the owner dies holding them: their locks go, and no keep is made.
+            drop(keeps);
+            drop(first);
+            if lost {
+                shikumi_tree::remove_tree(&sessions).unwrap();
+            }
+            let (_, next) = world
+                .built(&engine, Many::new(&world.store, &[1, 2], "second"))
+                .await;
+            assert_eq!(
+                seeds_of(&world, &next).await,
+                ["none", "none"],
+                "a run seeded from a session no keep recorded (lost: {lost})"
+            );
+            let (_, after) = world
+                .built(&engine, Many::new(&world.store, &[1, 2], "third"))
+                .await;
+            assert_eq!(seeds_of(&world, &after).await, ["second", "second"]);
+        });
+    }
+}
+
 // a build that fails still finishes what its finished units left warm before it returns: a
 // publish under way when the failure comes is recorded by the time the error is.
 #[test]
@@ -1333,7 +1438,7 @@ fn a_no_op_after_a_build_that_published_roots_what_that_build_rooted() {
             1,
             "an empty start publishes its session"
         );
-        let generation = built.generation.clone();
+        let generation = built.rooted_by.written().cloned();
         drop(built);
         let store = world.store.shared();
         let asked = || {
@@ -1348,22 +1453,25 @@ fn a_no_op_after_a_build_that_published_roots_what_that_build_rooted() {
             "the no-op after a publish wasn't guarded"
         );
         assert_eq!(asked(), before, "a guarded no-op asked the store");
-        assert_eq!(noop.generation, generation);
+        assert_eq!(noop.rooted_by.written(), generation.as_ref());
         drop(noop);
         let through = build(false).await;
         assert_eq!(through.asked, Asked::Store(Some(Guard::Plan)));
         assert_eq!(
-            through.generation, generation,
+            through.rooted_by.written(),
+            generation.as_ref(),
             "a no-op through the store wrote a generation without the snapshot"
         );
     });
 }
 
-// a build that seeds from a snapshot an earlier build in the worktree handed its owner, and the
-// owner hasn't added yet, adds it first and seeds from it, rather than starting empty; the
-// seeding starts where that add ended, which its trace has to say for the trace to be read back.
+// a handing build whose run can't hand its keep over, here one that worked outside its key's slot
+// because another process held the key, publishes in the build: it stages the snapshot the store
+// lacks for its owner, as a pending row, rather than adding it on the build's path. a build in
+// another worktree that seeds from that snapshot before the owner adds it adds it first and seeds
+// from it, rather than starting empty, and its trace reads back.
 #[test]
-fn a_build_seeding_from_a_pending_snapshot_waits_for_it() {
+fn a_build_seeding_from_a_snapshot_a_handing_build_staged_adds_it_first() {
     let world = World::new();
     runtime().block_on(async {
         let generations = Generations::for_worktree(
@@ -1378,8 +1486,12 @@ fn a_build_seeding_from_a_pending_snapshot_waits_for_it() {
             }),
             interrupt: None,
         };
-        let engine = world.engine(Some(world.sessions("a"))).await;
-        let first = engine
+        let sessions = world.sessions("a");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let key = Sha256::from_bytes([1; 32]).to_hex();
+        let held = shikumi_state::lock::take(&sessions.join(format!("{key}.lock")), || {}).unwrap();
+        let engine = world.engine(Some(sessions)).await;
+        let mut first = engine
             .build_rooted(
                 Arc::new(Warmed::new(&world.store, "first", 1, true)),
                 &Arc::new(Trace::start()),
@@ -1388,6 +1500,12 @@ fn a_build_seeding_from_a_pending_snapshot_waits_for_it() {
             )
             .await
             .unwrap();
+        drop(held);
+        assert_eq!(
+            handed_keeps(&mut first).len(),
+            0,
+            "a run outside its slot handed its keep over"
+        );
         assert_eq!(
             first.snapshots.len(),
             1,
@@ -1396,7 +1514,7 @@ fn a_build_seeding_from_a_pending_snapshot_waits_for_it() {
         let snapshot = first.snapshots.first().unwrap().clone();
         assert!(
             first.pending.contains_key(&snapshot),
-            "the snapshot wasn't handed over, so the test can't fail"
+            "the snapshot wasn't staged for the owner, so the test can't fail"
         );
         assert_eq!(world.snapshot(1), None);
         drop(first);
@@ -1430,5 +1548,220 @@ fn a_build_seeding_from_a_pending_snapshot_waits_for_it() {
             .await
             .unwrap();
         assert!(valid.contains(&snapshot), "the seeding build didn't add it");
+    });
+}
+
+/// the runs' keeps `built` handed its worktree's owner, taken out of it.
+fn handed_keeps<H>(built: &mut shikumi_engine::Built<H>) -> Vec<shikumi_engine::HandedKeep> {
+    match std::mem::replace(&mut built.rooted_by, shikumi_engine::RootedBy::Nothing) {
+        shikumi_engine::RootedBy::Owner { keeps } => keeps,
+        _ => Vec::new(),
+    }
+}
+
+/// what `trace` names as added, once it ends.
+fn named_added(trace: Trace) -> Vec<String> {
+    trace.failed();
+    trace
+        .finish()
+        .unwrap()
+        .end
+        .expect("a failed trace ends")
+        .added()
+        .to_vec()
+}
+
+// an owner's publish finds a snapshot the store already has, as identical session bytes from
+// another worktree give, and records it, but it's someone else's path: the owner's trace must not
+// name it added, or a cleanup that deletes what traces name takes the other worktree's snapshot.
+// two worktrees keep the same session before either owner publishes; the first owner adds the
+// snapshot and the second finds it.
+#[test]
+fn an_owner_never_names_added_a_snapshot_the_store_already_had() {
+    let world = World::new();
+    runtime().block_on(async {
+        let pending = world.directory.path().join("pending");
+        let mut handed = Vec::new();
+        for worktree in ["a", "b"] {
+            let generations = Generations::for_worktree(
+                &world.directory.path().join(worktree),
+                NonZeroUsize::new(2).unwrap(),
+            );
+            let rooting = Rooting {
+                generations: generations.clone(),
+                cached: false,
+                late: Some(shikumi_engine::Late {
+                    pending: shikumi_engine::WorkPlace::on_disk(pending.clone()),
+                }),
+                interrupt: None,
+            };
+            let engine = world.engine(Some(world.sessions(worktree))).await;
+            let mut built = engine
+                .build_rooted(
+                    Arc::new(Warmed::new(&world.store, "first", 1, true)),
+                    &Arc::new(Trace::start()),
+                    shikumi_trace::Chain::start(),
+                    &rooting,
+                )
+                .await
+                .unwrap();
+            let keeps = handed_keeps(&mut built);
+            assert_eq!(
+                keeps.len(),
+                1,
+                "the build handed its owner no keep, so the test can't fail"
+            );
+            handed.push((generations, keeps));
+        }
+        let mut named = Vec::new();
+        let mut snapshots = Vec::new();
+        for (generations, keeps) in handed {
+            let mut owner = shikumi_engine::Owner::hold(
+                world.store.shared(),
+                world.database.clone(),
+                world.store.dir().clone(),
+                generations.dir(),
+                vec![pending.clone()],
+            )
+            .await
+            .unwrap();
+            let owned = Trace::start();
+            let kept = owner.keep_runs(keeps, &owned).await;
+            assert_eq!(kept.warnings, Vec::<String>::new());
+            drop(owner);
+            named.push(named_added(owned));
+            snapshots.push(world.snapshot(1).expect("the session wasn't published"));
+        }
+        assert_eq!(
+            snapshots[0], snapshots[1],
+            "the two worktrees' sessions differ, so the test can't fail"
+        );
+        let shown = world.store.dir().display(&snapshots[0]).to_string();
+        assert_eq!(
+            named[0],
+            vec![shown],
+            "the owner that added it didn't name it"
+        );
+        assert_eq!(
+            named[1],
+            Vec::<String>::new(),
+            "the owner that found the snapshot in the store named it added"
+        );
+    });
+}
+
+// a build that hands over hands each run's keep and publish to the worktree's owner with its
+// key's lock: it publishes nothing itself, so no snapshot is recorded or pending when it returns.
+// the owner keeps the session and publishes it, so the snapshot is in the store and recorded, the
+// generation the owner writes roots it, and a build in another worktree seeds from it, with a
+// trace that reads back.
+#[test]
+fn a_handing_build_s_owner_publishes_its_sessions_and_another_worktree_seeds_from_them() {
+    let world = World::new();
+    runtime().block_on(async {
+        let generations = Generations::for_worktree(
+            &world.directory.path().join("a"),
+            NonZeroUsize::new(2).unwrap(),
+        );
+        let rooting = |late: Option<PathBuf>| Rooting {
+            generations: generations.clone(),
+            cached: false,
+            late: late.map(|pending| shikumi_engine::Late {
+                pending: shikumi_engine::WorkPlace::on_disk(pending),
+            }),
+            interrupt: None,
+        };
+        let engine = world.engine(Some(world.sessions("a"))).await;
+        let pending = world.directory.path().join("pending");
+        let mut first = engine
+            .build_rooted(
+                Arc::new(Warmed::new(&world.store, "first", 1, true)),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting(Some(pending.clone())),
+            )
+            .await
+            .unwrap();
+        assert!(
+            first.snapshots.is_empty(),
+            "the build published a session itself"
+        );
+        let keeps = handed_keeps(&mut first);
+        assert_eq!(
+            keeps.len(),
+            1,
+            "the build handed its owner no keep, so the test can't fail"
+        );
+        assert_eq!(world.snapshot(1), None);
+        drop(first);
+        let mut owner = shikumi_engine::Owner::hold(
+            world.store.shared(),
+            world.database.clone(),
+            world.store.dir().clone(),
+            generations.dir(),
+            vec![pending],
+        )
+        .await
+        .unwrap();
+        let owned = Trace::start();
+        let kept = owner.keep_runs(keeps, &owned).await;
+        assert_eq!(kept.warnings, Vec::<String>::new());
+        let ingested = owner
+            .run(&owned, &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert!(
+            ingested.generation.is_some(),
+            "the owner didn't write the generation the build named"
+        );
+        drop(ingested);
+        let snapshot = world
+            .snapshot(1)
+            .expect("an empty start's session wasn't published");
+        // nothing but the generation the owner wrote keeps the snapshot now. the units' program
+        // is rooted, as a toolchain is, so the collection takes only what Shikumi kept.
+        let toolchain = shikumi_transport::GcRoot {
+            link: world.directory.path().join("toolchain"),
+            path: world.store.busybox.clone(),
+        };
+        world.store.add_roots(&[toolchain]).await.unwrap();
+        world.store.collect_garbage();
+        assert!(
+            world.store.holds(&snapshot),
+            "the generation the owner wrote doesn't root the snapshot it published"
+        );
+        // another worktree's sessions, so the build seeds from the snapshot or from nothing.
+        let other = world.engine(Some(world.sessions("b"))).await;
+        let trace = Arc::new(Trace::start());
+        let second = other
+            .build_rooted(
+                Arc::new(Warmed::new(&world.store, "second", 1, true)),
+                &trace,
+                shikumi_trace::Chain::start(),
+                &rooting(None),
+            )
+            .await
+            .unwrap();
+        let mut written = Vec::new();
+        Arc::try_unwrap(trace)
+            .unwrap()
+            .finish()
+            .expect("the seeding build's trace finishes")
+            .write(&mut written)
+            .unwrap();
+        if let Err(error) = shikumi_trace::read(&String::from_utf8_lossy(&written)) {
+            panic!("the seeding build's trace breaks its contract: {error}");
+        }
+        let text = String::from_utf8_lossy(&world.nar(&second.units[0].output).await).into_owned();
+        assert_eq!(seeded_with(&text), "first");
+        let valid = world
+            .store
+            .query_valid(std::slice::from_ref(&snapshot))
+            .await
+            .unwrap();
+        assert!(
+            valid.contains(&snapshot),
+            "the published snapshot isn't in the store"
+        );
     });
 }

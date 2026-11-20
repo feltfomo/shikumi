@@ -458,6 +458,15 @@ impl Seeded {
         }
     }
 
+    /// the files the stats `kept` recorded, which are a seed's where a run worked in its key's
+    /// own session: [`take`] seeds a run only from a session that holds to them.
+    fn from_kept(kept: &shikumi_stat::StatCache<shikumi_stat::Nothing>) -> Self {
+        Self {
+            inodes: kept.stats().map(|(_, stat)| stat.inode()).collect(),
+            names: kept.stats().map(|(name, _)| name.to_owned()).collect(),
+        }
+    }
+
     /// whether the file `name`, with `stat`, is a work product kept from the seed.
     fn kept(&self, name: &str, stat: &shikumi_stat::Stat) -> bool {
         self.inodes.contains(&stat.inode()) && !self.names.contains(name)
@@ -1448,20 +1457,10 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         let seeded = std::mem::take(&mut dir.seeded);
         let clock = context.store.clock(&sessions);
         let kept = blocking(move || -> io::Result<usize> {
-            match fs::remove_file(slot.join(SEED)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
+            match clock {
+                Some(clock) => keep_slot(&slot, lock, &seeded, &clock),
+                None => keep_slot(&slot, lock, &seeded, &clock_in(&sessions)?),
             }
-            // the one walk that records the session's stats also counts what it kept.
-            let files = match clock {
-                Some(clock) => record(&slot, &clock)?,
-                None => record(&slot, &clock_in(&sessions)?)?,
-            };
-            drop(lock);
-            Ok(files
-                .iter()
-                .filter(|(name, stat)| seeded.kept(name, stat))
-                .count())
         })
         .await;
         match kept {
@@ -1472,9 +1471,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         }
     }
 
-    /// adds the session to the store by content and records it as its key's snapshot, in that
-    /// order, so a recorded snapshot is always whole in the store. the NAR streams to a file beside
-    /// the run as it's hashed, and from there to the store, so it's never whole in memory. a build
+    /// publishes the session through [`publish_snapshot`]. the NAR streams to a file beside the
+    /// run as it's hashed, and from there to the store, so it's never whole in memory. a build
     /// that hands its worktree's owner what it doesn't add itself hands it a snapshot the store
     /// lacks too, as that file: the owner adds it and records it, in the same order.
     async fn publish<P: Plan>(
@@ -1512,61 +1510,54 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         })
         .await
         .map_err(io_error(&session))?;
-        let added = async {
-            let snapshot_name = snapshot_name(name.as_str())
-                .map_err(|error| EngineError::Plan(format!("a snapshot's name: {error}")))?;
-            let address = self
-                .dir
-                .source_address(&snapshot_name, hash, References::default())
-                .map_err(|error| EngineError::Plan(format!("a snapshot's address: {error}")))?;
-            let path = address.path().clone();
-            let valid = self
-                .store
-                .hold(context.hold, std::slice::from_ref(&path))
-                .await?;
-            if !valid.contains(&path)
-                && let Some(handing) = context.handing
-                && handing.reserve(size)
-            {
+        let snapshotting = Snapshotting {
+            key: dir.warm.key,
+            name,
+            reads,
+            shareable,
+            hash,
+            size,
+        };
+        let staged_reads = snapshotting.reads.clone();
+        let published = publish_snapshot(
+            (&*self.store, context.hold),
+            (&self.database, &self.dir),
+            snapshotting,
+            async |path: &StorePath| {
+                let Some(handing) = context.handing.filter(|handing| handing.reserve(size)) else {
+                    let reader = tokio::fs::File::open(&file)
+                        .await
+                        .map_err(io_error(&file))?;
+                    return Ok(Missing::Add(Box::new(reader)));
+                };
                 handing.begin().await?;
                 let at = handing.dir().join(format!("{}.nar", path.base_name()));
-                let staged = shikumi_state::Staged::Snapshot {
-                    nar: at.clone(),
-                    key: dir.warm.key,
-                    reads: reads.clone(),
-                    shareable,
-                };
                 let pending = shikumi_state::Pending {
                     path: path.clone(),
                     nar_hash: hash,
                     nar_size: size,
                     references: Vec::new(),
-                    staged,
+                    staged: shikumi_state::Staged::Snapshot {
+                        nar: at.clone(),
+                        key: dir.warm.key,
+                        reads: staged_reads,
+                        shareable,
+                    },
+                    // held by the publish, and found missing.
+                    held: true,
                 };
                 // recorded before its bytes move, so a crash between leaves a record the owner
                 // discards, never a file no record names.
-                handing.record(context.database, vec![pending]).await?;
+                handing
+                    .record(context.database, vec![pending], |_| Ok(()))
+                    .await?;
                 let from = file.clone();
                 blocking(move || move_file(&from, &at))
                     .await
                     .map_err(io_error(&file))?;
-                return Ok::<_, EngineError>((path, false));
-            }
-            if !valid.contains(&path) {
-                let reader = tokio::fs::File::open(&file)
-                    .await
-                    .map_err(io_error(&file))?;
-                self.store
-                    .add_sources(vec![SourceNar {
-                        nar_size: size,
-                        nar: Box::new(reader),
-                        address,
-                    }])
-                    .await?;
-                crate::added(context.trace, &self.dir, [&path]);
-            }
-            Ok::<_, EngineError>((path, true))
-        }
+                Ok(Missing::Handed)
+            },
+        )
         .await;
         let removed = file.clone();
         blocking(move || match fs::remove_file(&removed) {
@@ -1575,21 +1566,495 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         })
         .await
         .map_err(io_error(&file))?;
-        let (path, present) = added?;
-        // a handed-over snapshot is recorded by the owner, once it's in the store.
-        if !present {
-            return Ok(path);
+        let published = published?;
+        crate::added(context.trace, &self.dir, published.added());
+        Ok(published.into_path())
+    }
+}
+
+/// a session to publish as its key's snapshot, once its NAR is hashed.
+struct Snapshotting<'a> {
+    key: Sha256,
+    /// the name of the run's output, which the snapshot's name is made from.
+    name: &'a StoreName,
+    reads: String,
+    shareable: Shareable,
+    hash: Sha256,
+    size: u64,
+}
+
+/// how a publish has a snapshot the store lacks put there.
+enum Missing {
+    /// added from these bytes, which have to hash as the snapshot was named.
+    Add(shikumi_transport::NarReader),
+    /// handed to the worktree's owner, which adds it and records it.
+    Handed,
+}
+
+/// what a publish came to. a snapshot the store had is someone else's, so only one this publish
+/// added is its to name as added.
+#[derive(Debug)]
+pub(crate) enum Published {
+    Present(StorePath),
+    Added(StorePath),
+    Handed(StorePath),
+}
+
+impl Published {
+    pub(crate) fn added(&self) -> Option<&StorePath> {
+        match self {
+            Self::Added(path) => Some(path),
+            Self::Present(_) | Self::Handed(_) => None,
         }
-        let snapshot = Snapshot {
-            key: dir.warm.key,
-            path: path.clone(),
+    }
+
+    pub(crate) fn into_path(self) -> StorePath {
+        match self {
+            Self::Present(path) | Self::Added(path) | Self::Handed(path) => path,
+        }
+    }
+}
+
+/// names a session's snapshot from its hash, holds it, has `missing` put it in the store if the
+/// store lacks it, and records it as its key's snapshot, in that order, so a recorded snapshot is
+/// always whole in the store. one `missing` hands over is recorded by whoever adds it.
+async fn publish_snapshot<T: StoreTransport>(
+    (store, hold): (&T, &T::Hold),
+    (database, dir): (&Database, &shikumi_derivation::StoreDir),
+    snapshotting: Snapshotting<'_>,
+    missing: impl AsyncFnOnce(&StorePath) -> Result<Missing, EngineError>,
+) -> Result<Published, EngineError> {
+    let Snapshotting {
+        key,
+        name,
+        reads,
+        shareable,
+        hash,
+        size,
+    } = snapshotting;
+    let snapshot_name = snapshot_name(name.as_str())
+        .map_err(|error| EngineError::Plan(format!("a snapshot's name: {error}")))?;
+    let address = dir
+        .source_address(&snapshot_name, hash, References::default())
+        .map_err(|error| EngineError::Plan(format!("a snapshot's address: {error}")))?;
+    let path = address.path().clone();
+    let valid = store.hold(hold, std::slice::from_ref(&path)).await?;
+    let published = if valid.contains(&path) {
+        Published::Present(path.clone())
+    } else {
+        match missing(&path).await? {
+            Missing::Handed => return Ok(Published::Handed(path)),
+            Missing::Add(nar) => {
+                store
+                    .add_sources(vec![SourceNar {
+                        nar_size: size,
+                        nar,
+                        address,
+                    }])
+                    .await?;
+                Published::Added(path.clone())
+            }
+        }
+    };
+    let snapshot = Snapshot {
+        key,
+        path,
+        reads,
+        shareable,
+    };
+    database
+        .write_blocking(move |write| write.record_snapshot(&snapshot))
+        .await?;
+    Ok(published)
+}
+
+/// makes the session in `slot` its worktree's for the key and lets the key go: removes the seed
+/// record a run takes in the slot, records the session's stats, then lets go of `lock`. returns
+/// the work products it kept from `seeded`, which the one walk that records the stats counts.
+fn keep_slot(
+    slot: &Path,
+    lock: File,
+    seeded: &Seeded,
+    clock: &shikumi_stat::Clock,
+) -> io::Result<usize> {
+    match fs::remove_file(slot.join(SEED)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let files = record(slot, clock)?;
+    drop(lock);
+    Ok(files
+        .iter()
+        .filter(|(name, stat)| seeded.kept(name, stat))
+        .count())
+}
+
+/// a finished run's keep, and its publish where its seed says so, handed to the worktree's ingest
+/// owner with its key's lock, so the build returns without them. the lock's open file goes to the
+/// owner across its exec, so no other run takes the slot in between; an owner killed before it
+/// keeps the slot leaves it as a killed run's keep does, with the seed record a run takes in it,
+/// which the next holder of the key gives back first.
+#[derive(Debug)]
+pub struct HandedKeep {
+    slot: PathBuf,
+    lock: File,
+    key: Sha256,
+    /// the name of the run's output, which its snapshot's name is made from.
+    name: StoreName,
+    /// the file in the session that says what the run read, relative to it.
+    reads: PathBuf,
+    /// how the session is published, if its seed says it is.
+    publish: Option<Shareable>,
+    /// whether the run worked in its key's own session, whose kept stats are then what it was
+    /// seeded with, which tell the work products it kept from its seed.
+    own: bool,
+}
+
+/// a [`HandedKeep`] on a command line: what a build writes for the owner it starts, and what the
+/// owner reads back, one argument per field in the order [`KEEP_FIELDS`] gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepArgs {
+    /// the descriptor the key's lock is at in the process given the arguments.
+    pub lock: std::os::fd::RawFd,
+    pub slot: PathBuf,
+    pub key: Sha256,
+    pub name: StoreName,
+    pub reads: PathBuf,
+    pub publish: Option<Shareable>,
+    /// whether the run worked in its key's own session.
+    pub own: bool,
+}
+
+/// a field of [`KeepArgs`], by its place on the command line.
+#[derive(Debug, Clone, Copy)]
+enum KeepField {
+    Lock,
+    Slot,
+    Key,
+    Name,
+    Reads,
+    Publish,
+    Own,
+}
+
+const KEEP_FIELDS: [KeepField; 7] = [
+    KeepField::Lock,
+    KeepField::Slot,
+    KeepField::Key,
+    KeepField::Name,
+    KeepField::Reads,
+    KeepField::Publish,
+    KeepField::Own,
+];
+
+/// [`KeepArgs::publish`] as a word.
+const PUBLISH_WORDS: [(Option<Shareable>, &str); 3] = [
+    (None, "none"),
+    (Some(Shareable::Yes), "shared"),
+    (Some(Shareable::Local), "local"),
+];
+
+/// [`KeepArgs::own`] as a word.
+const OWN_WORDS: [(bool, &str); 2] = [(true, "own"), (false, "other")];
+
+fn word_of<T: PartialEq>(words: &[(T, &'static str)], value: &T) -> &'static str {
+    words
+        .iter()
+        .find(|(of, _)| of == value)
+        .map(|(_, word)| *word)
+        .expect("every value has a word")
+}
+
+fn value_of<T: Clone>(words: &[(T, &'static str)], word: &str) -> Option<T> {
+    words
+        .iter()
+        .find(|(_, of)| *of == word)
+        .map(|(value, _)| value.clone())
+}
+
+impl KeepArgs {
+    pub fn to_args(&self) -> [std::ffi::OsString; HandedKeep::ARGS] {
+        KEEP_FIELDS.map(|field| match field {
+            KeepField::Lock => self.lock.to_string().into(),
+            KeepField::Slot => self.slot.clone().into_os_string(),
+            KeepField::Key => self.key.to_hex().into(),
+            KeepField::Name => self.name.as_str().into(),
+            KeepField::Reads => self.reads.clone().into_os_string(),
+            KeepField::Publish => word_of(&PUBLISH_WORDS, &self.publish).into(),
+            KeepField::Own => word_of(&OWN_WORDS, &self.own).into(),
+        })
+    }
+
+    pub fn parse(values: &[std::ffi::OsString]) -> Result<Self, EngineError> {
+        let refused = |what: String| EngineError::Handed(format!("a handed keep's {what}"));
+        let values: &[std::ffi::OsString; HandedKeep::ARGS] = values.try_into().map_err(|_| {
+            refused(format!(
+                "arguments: {} where it takes {}",
+                values.len(),
+                HandedKeep::ARGS
+            ))
+        })?;
+        let text = |value: &std::ffi::OsString| {
+            value
+                .to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| refused(format!("{}, which isn't UTF-8", value.to_string_lossy())))
+        };
+        let (mut lock, mut slot, mut key, mut name) = (None, None, None, None);
+        let (mut reads, mut publish, mut own) = (None, None, None);
+        for (field, value) in KEEP_FIELDS.iter().zip(values) {
+            match field {
+                KeepField::Lock => {
+                    let parsed = text(value)?.parse();
+                    lock = Some(parsed.map_err(|error| refused(format!("lock: {error}")))?);
+                }
+                KeepField::Slot => slot = Some(PathBuf::from(value)),
+                KeepField::Key => {
+                    let parsed = Sha256::parse_hex(&text(value)?);
+                    key = Some(parsed.map_err(|error| refused(format!("key: {error}")))?);
+                }
+                KeepField::Name => {
+                    let parsed = StoreName::new(text(value)?);
+                    name = Some(parsed.map_err(|error| refused(format!("name: {error}")))?);
+                }
+                KeepField::Reads => reads = Some(PathBuf::from(value)),
+                KeepField::Publish => {
+                    let word = text(value)?;
+                    let parsed = value_of(&PUBLISH_WORDS, &word);
+                    publish = Some(parsed.ok_or_else(|| refused(format!("publish, {word}")))?);
+                }
+                KeepField::Own => {
+                    let word = text(value)?;
+                    let parsed = value_of(&OWN_WORDS, &word);
+                    own = Some(parsed.ok_or_else(|| refused(format!("seed, {word}")))?);
+                }
+            }
+        }
+        let every = "KEEP_FIELDS names every field once";
+        Ok(Self {
+            lock: lock.expect(every),
+            slot: slot.expect(every),
+            key: key.expect(every),
+            name: name.expect(every),
+            reads: reads.expect(every),
+            publish: publish.expect(every),
+            own: own.expect(every),
+        })
+    }
+}
+
+impl WarmDir {
+    /// whether the run worked in its key's slot, whose keep a build can hand over.
+    pub(crate) fn in_slot(&self) -> bool {
+        matches!(self.place, Some(Place::Slot { .. }))
+    }
+
+    /// this run's keep and publish, taken out for the worktree's owner, which leaves the warm
+    /// directory nothing to give back; none, and the directory as it was, when it isn't in its
+    /// key's slot, or its session lent to its output won't come home.
+    pub(crate) fn hand(&mut self, name: &StoreName) -> Option<HandedKeep> {
+        let Some(Place::Slot { slot, lent, .. }) = &self.place else {
+            return None;
+        };
+        if lent.come_home(slot).is_err() {
+            return None;
+        }
+        let Place::Slot { slot, lock, .. } = self.take() else {
+            unreachable!("matched as a slot above")
+        };
+        Some(HandedKeep {
+            slot,
+            lock,
+            key: self.warm.key,
+            name: name.clone(),
+            reads: self.warm.reads.clone(),
+            publish: self.seed.publishes(),
+            own: self.seed == Seed::Own,
+        })
+    }
+}
+
+impl HandedKeep {
+    /// how many command-line arguments [`HandedKeep::args`] gives.
+    pub const ARGS: usize = KEEP_FIELDS.len();
+
+    /// the worktree's sessions directory the run's slot is in.
+    pub fn sessions(&self) -> &Path {
+        self.slot
+            .parent()
+            .expect("a slot is in its sessions directory")
+    }
+
+    /// the key's lock, which a process the caller starts has to inherit at the descriptor it's at
+    /// here, which [`HandedKeep::args`] names.
+    pub fn lock(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.lock)
+    }
+
+    /// the keep as command-line arguments, for a process that inherits its lock.
+    pub fn args(&self) -> [std::ffi::OsString; Self::ARGS] {
+        KeepArgs {
+            lock: std::os::fd::AsRawFd::as_raw_fd(&self.lock),
+            slot: self.slot.clone(),
+            key: self.key,
+            name: self.name.clone(),
+            reads: self.reads.clone(),
+            publish: self.publish,
+            own: self.own,
+        }
+        .to_args()
+    }
+
+    /// the keep [`HandedKeep::args`] gave as `values`, adopting the descriptor they name as its
+    /// lock.
+    ///
+    /// # Safety
+    ///
+    /// the descriptor `values` names has to be one this process owns and nothing else in it
+    /// uses, as one a build left open for the owner it started is.
+    pub unsafe fn from_args(values: &[std::ffi::OsString]) -> Result<Self, EngineError> {
+        let KeepArgs {
+            lock,
+            slot,
+            key,
+            name,
+            reads,
+            publish,
+            own,
+        } = KeepArgs::parse(values)?;
+        // SAFETY: the caller promises the descriptor is this process's and unused.
+        let adopted = unsafe { crate::ingest::adopt(lock) };
+        let lock = adopted.map_err(|error| {
+            EngineError::Handed(format!(
+                "a handed keep's lock at descriptor {lock}: {error}"
+            ))
+        })?;
+        Ok(Self {
+            slot,
+            lock: File::from(lock),
+            key,
+            name,
+            reads,
+            publish,
+            own,
+        })
+    }
+
+    /// keeps the run's session in its key's slot, as a build's keep does, or gives the slot back
+    /// for a run that left nothing saying what it read, and lets the key go. returns the work
+    /// products the session kept from its seed, and its publish, if it publishes. it reads and
+    /// writes the slot, so its caller runs it only where file work may run.
+    pub(crate) fn keep(self, clock: &shikumi_stat::Clock) -> io::Result<(u64, Option<Publish>)> {
+        let Self {
+            slot,
+            lock,
+            key,
+            name,
+            reads,
+            publish,
+            own,
+        } = self;
+        let sessions = slot.parent().expect("a slot is in its sessions directory");
+        let Some(reads) = read_if_there(&slot.join(SESSION).join(&reads))? else {
+            give_back_slot(sessions, &slot)?;
+            drop(lock);
+            return Ok((0, None));
+        };
+        // the stats the slot was last kept with are those of the session the run worked in.
+        let seeded = if own {
+            Seeded::from_kept(&stats(&slot))
+        } else {
+            Seeded::default()
+        };
+        let reused = keep_slot(&slot, lock, &seeded, clock)?;
+        let publish = publish.map(|shareable| Publish {
+            slot,
+            key,
+            name,
             reads,
             shareable,
+        });
+        Ok((u64::try_from(reused).unwrap_or(u64::MAX), publish))
+    }
+}
+
+/// a kept session's publish, which the worktree's ingest owner makes after the build that ran it
+/// returned.
+#[derive(Debug)]
+pub(crate) struct Publish {
+    slot: PathBuf,
+    key: Sha256,
+    name: StoreName,
+    reads: String,
+    shareable: Shareable,
+}
+
+impl Publish {
+    /// publishes the session kept in the slot through [`publish_snapshot`], under the key's lock,
+    /// taken again and held throughout, and only while the session holds to the stats its keep
+    /// recorded. its NAR is read twice, once to hash it and once as it streams to the store, so
+    /// it's never whole in memory or in a file. none where a run holds the key now: its run keeps
+    /// the slot after it.
+    pub(crate) async fn publish<T: StoreTransport>(
+        self,
+        store: &T,
+        hold: &T::Hold,
+        database: &Database,
+        dir: &shikumi_derivation::StoreDir,
+    ) -> Result<Option<Published>, EngineError> {
+        let sessions = self
+            .slot
+            .parent()
+            .expect("a slot is in its sessions directory")
+            .to_owned();
+        let session = self.slot.join(SESSION);
+        let io_error = |path: &Path| {
+            let path = path.to_owned();
+            move |source| EngineError::Io { path, source }
         };
-        self.database
-            .write_blocking(move |write| write.record_snapshot(&snapshot))
-            .await?;
-        Ok(path)
+        let hashed = blocking({
+            let (slot, session, key) = (self.slot.clone(), session.clone(), self.key.to_hex());
+            move || -> io::Result<Option<(File, Sha256, u64)>> {
+                let Some(lock) = try_lock(&sessions, &key)? else {
+                    return Ok(None);
+                };
+                if !stats(&slot).holds(&session, &files(&session)?)? {
+                    return Err(io::Error::other("its session changed since it was kept"));
+                }
+                let mut hashing = shikumi_derivation::Hashing::new(io::sink());
+                shikumi_derivation::dump_into(&session, &mut hashing)?;
+                let (hash, size, _) = hashing.finish();
+                Ok(Some((lock, hash, size)))
+            }
+        })
+        .await
+        .map_err(io_error(&session))?;
+        let Some((lock, hash, size)) = hashed else {
+            return Ok(None);
+        };
+        let snapshotting = Snapshotting {
+            key: self.key,
+            name: &self.name,
+            reads: self.reads,
+            shareable: self.shareable,
+            hash,
+            size,
+        };
+        let published = publish_snapshot(
+            (store, hold),
+            (database, dir),
+            snapshotting,
+            async |_: &StorePath| {
+                // the store takes the bytes only under the hash they were read with, so a session
+                // written between the two reads is refused, never added as another.
+                Ok(Missing::Add(shikumi_transport::produced(move |mut out| {
+                    shikumi_derivation::dump_into(&session, &mut out)
+                })))
+            },
+        )
+        .await?;
+        drop(lock);
+        Ok(Some(published))
     }
 }
 
@@ -2042,5 +2507,91 @@ mod tests {
         assert_eq!(Seed::Snapshot.publishes(), Some(Shareable::Local));
         assert_eq!(Seed::Own.publishes(), None);
         assert_eq!(Seed::OwnCopy.publishes(), None);
+    }
+
+    /// a keep of a slot in `directory` whose lock is a file there, opened inheritable, as one a
+    /// build left open across its exec is in the owner it started.
+    fn inherited_keep(directory: &Path, publish: Option<Shareable>, own: bool) -> HandedKeep {
+        let opened = File::create(directory.join("key.lock")).unwrap();
+        // SAFETY: F_DUPFD copies the open descriptor to a new one without close-on-exec.
+        let copy =
+            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&opened), libc::F_DUPFD, 0) };
+        assert!(copy >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: fcntl just opened `copy` for the test, and nothing else owns it.
+        let lock = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(copy) };
+        HandedKeep {
+            slot: directory.join(format!("{:064x}", 1)),
+            lock,
+            key: Sha256::from_bytes([1; 32]),
+            name: StoreName::new("out".to_owned()).unwrap(),
+            reads: PathBuf::from("reads"),
+            publish,
+            own,
+        }
+    }
+
+    /// the arguments `keep` gives, with its lock's descriptor left open for whoever reads them.
+    fn handed_args(keep: HandedKeep) -> [std::ffi::OsString; HandedKeep::ARGS] {
+        let args = keep.args();
+        let _ = std::os::fd::IntoRawFd::into_raw_fd(keep.lock);
+        args
+    }
+
+    // a keep reaches its owner as a command line, which the build writes and the owner reads by
+    // one table: whatever each field holds, the owner reads the keep the build handed, and a
+    // command line one argument short is refused rather than read into the wrong fields.
+    #[test]
+    fn a_handed_keep_reads_back_as_the_keep_it_was_written_from() {
+        let directory = tempfile::tempdir().unwrap();
+        for publish in [None, Some(Shareable::Yes), Some(Shareable::Local)] {
+            for own in [true, false] {
+                let keep = inherited_keep(directory.path(), publish, own);
+                let (slot, key, name, reads) = (
+                    keep.slot.clone(),
+                    keep.key,
+                    keep.name.clone(),
+                    keep.reads.clone(),
+                );
+                let args = handed_args(keep);
+                let written = KeepArgs::parse(&args).unwrap();
+                assert_eq!(written.to_args(), args);
+                // SAFETY: `handed_args` let go of the lock's descriptor for this read.
+                let read = unsafe { HandedKeep::from_args(&args) }.unwrap();
+                assert_eq!(
+                    (
+                        read.slot,
+                        read.key,
+                        read.name,
+                        read.reads,
+                        read.publish,
+                        read.own
+                    ),
+                    (slot, key, name, reads, publish, own)
+                );
+                assert!(matches!(
+                    KeepArgs::parse(&args[1..]),
+                    Err(EngineError::Handed(_))
+                ));
+            }
+        }
+    }
+
+    // the owner adopts a key's lock the build left open across its exec, and a program the owner
+    // starts must not inherit it: it would hold the key past the owner's own end.
+    #[test]
+    fn an_adopted_lock_closes_across_the_owner_s_own_execs() {
+        let directory = tempfile::tempdir().unwrap();
+        let args = handed_args(inherited_keep(directory.path(), None, true));
+        // SAFETY: `handed_args` let go of the lock's descriptor for this read.
+        let keep = unsafe { HandedKeep::from_args(&args) }.unwrap();
+        // SAFETY: F_GETFD only reads the flags of the keep's open lock.
+        let flags =
+            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&keep.lock()), libc::F_GETFD) };
+        assert!(flags >= 0, "{}", io::Error::last_os_error());
+        assert_ne!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "the adopted lock stays open across the owner's execs"
+        );
     }
 }

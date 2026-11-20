@@ -610,12 +610,12 @@ Two executors run the same actions, and a language backend never knows which one
   its own unsaved work, and never leaves a record of an output the store doesn't have.
 - **Nothing written beside a compiler.** While a build's compilers run, Shikumi writes nothing of
   its own beyond starting each unit and handing its output back: its store adds, state records,
-  kept sessions and removals wait until its units are done. A worktree's ingest owner adds what an
-  earlier build handed it, and sweeps what builds left, in bounded chunks, each only while none
-  of the worktree's compilers runs. A build that starts meanwhile waits for one step of the
-  sweep or one chunk of the adds, and never more than the engine's `PATIENCE`: past that, a call the filesystem
-  stalls finishes beside the build's start, and the owner does nothing more until the build is
-  done.
+  kept sessions and removals wait until its units are done. A worktree's ingest owner keeps and
+  publishes the sessions an earlier build handed it, adds what it handed over, and sweeps what
+  builds left, in bounded pieces, each only while none of the worktree's compilers runs, the next
+  build's included. A build that starts meanwhile waits for one piece, and never more than the
+  engine's `PATIENCE`: past that, a call the filesystem stalls finishes beside the build's start,
+  and the owner does nothing more until the build is done.
 - **The memory root.** On Linux a build works in `/dev/shm/shikumi-<uid>`, a directory of the
   user's own on the memory filesystem: its run directories, the copies it hands its owner, and the
   worktree's incremental sessions, which keep their path in the worktree as a link. A worktree
@@ -656,8 +656,8 @@ Two executors run the same actions, and a language backend never knows which one
   output is built as a derivation, and the build says so. What a program writes in the store
   directory beside its output is kept in its slot's view, at most 64 MiB and an inode per KiB of
   that, and a program past either fails naming the bound it reached. A build keeps the outputs it
-  wrote until it returns, then sets them aside for
-  its worktree's ingest owner to remove, so no removal runs beside a unit's compile; what they
+  wrote until it returns, then hands them over, or sets them aside, for its worktree's ingest
+  owner to remove, so no removal runs beside a unit's compile; what they
   take is bounded by the build's room, 256 MiB by default, past which the build adds its oldest
   outputs and removes their directories as it goes, as
   [the architecture](../explanation/architecture.md#execution) states. It needs unprivileged user
@@ -738,10 +738,13 @@ The cut points are the ones known so far.
 
 `shikumi build` builds the workspace a `Cargo.toml` names, through the local daemon, and roots what
 it built in the workspace's next generation under `.shikumi/roots/`. Built in the owned sandbox, it
-returns once its units are done, rooting what's in the store, and the worktree's ingest owner,
-which it starts, adds its last outputs and writes the whole generation; the next build in the
-worktree waits only for the pending outputs and snapshots it reads, and `shikumi ingest --wait`
-waits for all of them. It prints each binary and test executable it made, with the
+returns once its units are done and their outputs usable, and the worktree's ingest owner, which
+it starts and hands what it holds across its exec, keeps and publishes its runs' sessions, adds
+its last outputs and writes the whole generation; the next build in the worktree waits only for
+the pending outputs and snapshots it reads, and `shikumi ingest --wait` waits for all of it. It
+counts the work products reused by the sessions it kept itself, and the owner counts those of the
+sessions it was handed, in its log and its trace. It prints each binary and test executable it
+made, with the
 package directory Cargo runs a test from, an executable whose output is still on its way at its
 stable place under `.shikumi/bin/`. It builds with the toolchain
 the `shikumi` package ships, or the one `--toolchain` names. `--trace` writes the build's trace and

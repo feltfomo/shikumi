@@ -430,6 +430,15 @@ impl StatCache<Nothing> {
         self.cached.files.len()
     }
 
+    /// every file the cache records, by its name, with the stat it was recorded with, in no
+    /// order.
+    pub fn stats(&self) -> impl Iterator<Item = (&str, &Stat)> {
+        self.cached
+            .files
+            .iter()
+            .map(|(name, entry)| (name.as_str(), &entry.stat))
+    }
+
     /// whether the cache records no file.
     pub fn is_empty(&self) -> bool {
         self.cached.files.is_empty()

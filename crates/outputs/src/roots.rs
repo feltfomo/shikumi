@@ -7,6 +7,7 @@
 //! Caches and roots.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Cursor};
 use std::num::NonZeroUsize;
@@ -72,11 +73,32 @@ async fn add_tree<T: StoreTransport>(
     hold: &T::Hold,
     added: &mut Vec<StorePath>,
 ) -> Result<SourceAddress, TransportError> {
+    let missing = hold_tree(store, &tree, hold).await?;
+    add_missing(store, dir, tree, missing, added).await
+}
+
+/// holds every manifest of `tree` in `hold`, in one hold, and returns the ones the store lacks.
+async fn hold_tree<T: StoreTransport>(
+    store: &T,
+    tree: &Tree,
+    hold: &T::Hold,
+) -> Result<Vec<usize>, TransportError> {
     let paths: Vec<StorePath> = tree.nodes.iter().map(|node| node.path.clone()).collect();
     let valid = store.hold(hold, &paths).await?;
-    let missing: Vec<usize> = (0..tree.nodes.len())
+    Ok((0..tree.nodes.len())
         .filter(|&i| !valid.contains(&tree.nodes[i].path))
-        .collect();
+        .collect())
+}
+
+/// adds the manifests of `tree` that [`hold_tree`] found `missing`, in one add, saying in `added`
+/// each it sent, and returns the tree's top.
+async fn add_missing<T: StoreTransport>(
+    store: &T,
+    dir: &StoreDir,
+    tree: Tree,
+    missing: Vec<usize>,
+    added: &mut Vec<StorePath>,
+) -> Result<SourceAddress, TransportError> {
     let (rendered, top) = {
         let dir = dir.clone();
         shikumi_parallel::run(move || {
@@ -327,8 +349,134 @@ const ROOT: &str = "root";
 /// its link, so a link names a generation whose list is there. a generation without one roots
 /// none.
 const SNAPSHOTS: &str = "snapshots-";
+/// the links that root what a build printed for the person, a link per build, until the
+/// directory's next generation is written.
+const PRINTED: &str = "printed";
+
+/// what a build printed for the person, on its way to a root of its own among a directory's
+/// printed links, made by [`Generations::printed`]. its steps, [`PrintedRoot::hold`],
+/// [`PrintedRoot::add`] and [`PrintedRoot::root`], come in that order, so a caller can time each.
+pub struct PrintedRoot {
+    /// the manifest tree over the printed set, until [`PrintedRoot::add`] has sent it.
+    tree: Option<Tree>,
+    link: PathBuf,
+    /// the tree's manifests the store lacked when [`PrintedRoot::hold`] held them.
+    missing: Vec<usize>,
+    top: Option<SourceAddress>,
+}
+
+impl fmt::Debug for PrintedRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrintedRoot")
+            .field("link", &self.link)
+            .field("missing", &self.missing.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PrintedRoot {
+    /// holds the tree's manifests in `hold`, which the caller keeps until [`PrintedRoot::root`]
+    /// has rooted the top, and finds which the store lacks.
+    pub async fn hold<T: StoreTransport>(
+        &mut self,
+        store: &T,
+        hold: &T::Hold,
+    ) -> Result<(), TransportError> {
+        let tree = self
+            .tree
+            .as_ref()
+            .expect("a printed root is held before it's added");
+        self.missing = hold_tree(store, tree, hold).await?;
+        Ok(())
+    }
+
+    /// adds the manifests the store lacked, and returns them.
+    pub async fn add<T: StoreTransport>(
+        &mut self,
+        store: &T,
+        dir: &StoreDir,
+    ) -> Result<Vec<StorePath>, TransportError> {
+        let tree = self.tree.take().expect("a printed root is added once");
+        let mut added = Vec::new();
+        let missing = std::mem::take(&mut self.missing);
+        self.top = Some(add_missing(store, dir, tree, missing, &mut added).await?);
+        Ok(added)
+    }
+
+    /// roots the tree's top at the printed root's link.
+    pub async fn root<T: StoreTransport>(self, store: &T) -> Result<(), TransportError> {
+        let top = self.top.expect("a printed root is rooted once it's added");
+        store
+            .add_roots(&[GcRoot {
+                link: self.link,
+                path: top.path().clone(),
+            }])
+            .await
+    }
+}
 
 impl Generations {
+    /// a root over `printed`, which has to be valid and held by the caller, at a link named
+    /// `name` among the directory's printed links, ready for its steps. nothing else writes the
+    /// link, so builds that do this at once never touch each other's;
+    /// [`Generations::clear_printed`] removes it.
+    pub async fn printed(
+        &self,
+        dir: &StoreDir,
+        printed: BTreeSet<StorePath>,
+        name: &str,
+    ) -> io::Result<PrintedRoot> {
+        let at = self.dir.join(PRINTED);
+        tokio::fs::create_dir_all(&at).await?;
+        Ok(PrintedRoot {
+            tree: Some(Tree::of(dir, printed).await),
+            link: at.join(name),
+            missing: Vec::new(),
+            top: None,
+        })
+    }
+
+    /// removes every link the directory holds, each generation's, the one it registers over them
+    /// and every printed one, so nothing the worktree's builds made stays rooted by it. its other
+    /// files, such as its lock, stay.
+    pub fn release(&self) -> io::Result<()> {
+        for dir in [self.dir.clone(), self.dir.join(PRINTED)] {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                let path = entry?.path();
+                if !path.symlink_metadata()?.is_symlink() {
+                    continue;
+                }
+                match std::fs::remove_file(&path) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// removes every printed link the directory has, whoever made it.
+    pub fn clear_printed(&self) -> io::Result<()> {
+        let at = self.dir.join(PRINTED);
+        let entries = match std::fs::read_dir(&at) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            match std::fs::remove_file(entry?.path()) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(dir: impl Into<PathBuf>, keep: NonZeroUsize) -> Self {
         Self {
             dir: dir.into(),

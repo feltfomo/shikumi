@@ -22,7 +22,9 @@ use tokio::task::JoinSet;
 use crate::jobserver::Jobserver;
 use crate::owned::{Handoff, Release, Running, Staged, Staging};
 use crate::plan::{Graph, Pair};
-use crate::{Asked, Built, Core, EngineError, Input, Node, Plan, Produced, Rooting, Seeds, Spent};
+use crate::{
+    Asked, Built, Core, EngineError, Input, Node, Plan, Produced, RootedBy, Rooting, Seeds, Spent,
+};
 
 /// an owned unit's output on its way to the store.
 struct Adding {
@@ -974,16 +976,46 @@ where
             .expect("no panic holds what the build's runs left warm"),
     );
     let quiet = monotonic_ns();
+    // a build that hands over hands each run's keep and publish to the worktree's owner with its
+    // key's lock, so the build returns without them; the owner does them once it holds what the
+    // build handed it, in its lane off the worktree's compilers.
+    let mut keeps = Vec::new();
+    let hands_keeps =
+        built.is_ok() && hands_at_end(&shared) && left.iter().any(|left| left.warm.in_slot());
+    if hands_keeps
+        && let Some(handing) = &shared.handing
+        && let Err(error) = handing.begin().await
+    {
+        shared
+            .warnings
+            .lock()
+            .expect("no panic holds the build's warnings")
+            .push(format!("handing the runs' sessions to the owner: {error}"));
+    }
+    let handed_begun = hands_keeps
+        && shared
+            .handing
+            .as_ref()
+            .is_some_and(crate::ingest::Handing::begun);
     for LeftWarm {
         unit,
-        warm,
+        mut warm,
         name,
         mut chain,
         asked_ns,
     } in left
     {
+        if handed_begun && let Some(keep) = warm.hand(&name) {
+            keeps.push(keep);
+            continue;
+        }
         chain.queued(Resource::Quiet, asked_ns, quiet);
         shared.finish_warm(unit, warm, name, chain);
+    }
+    if !keeps.is_empty()
+        && let Some(handing) = &shared.handing
+    {
+        handing.hand_keeps();
     }
     let mut warming = std::mem::take(
         &mut *shared
@@ -1011,26 +1043,31 @@ where
     // output out of its run directory before the staging takes the directories away.
     // it's a step of the build's records, which the tidy and the rooting wait for, after the
     // adder's last records and the warm work.
+    let mut handed_over = false;
     let built = match built {
-        Ok((done, added, source_bytes, booked)) if !added.unlanded.is_empty() => {
+        Ok((done, mut added, source_bytes, booked)) if !added.unlanded.is_empty() => {
             let mut handing = added.chain.clone();
             handing.join(&warmed);
+            let records = std::mem::take(&mut added.records);
             let (handed, span) = trace
                 .time_async(
                     Step::State,
                     None,
                     handing.released(),
-                    hand_over(&shared, &added.unlanded),
+                    hand_over(&shared, &added.unlanded, records),
                 )
                 .await;
             chain.wait_for(span);
+            handed_over = handed.is_ok();
             handed.map(|()| (done, added, source_bytes, booked))
         }
         other => other,
     };
-    // with what was handed over out of them, the run directories go aside whole, off every
-    // unit's path, for the worktree's ingest owner to remove; a failed build's go with its staging.
-    if let Ok((done, added, ..)) = &built {
+    // the run directories go aside whole, off every unit's path, for the worktree's ingest owner
+    // to remove, unless the handover took them; a failed build's go with its staging.
+    if let Ok((done, added, ..)) = &built
+        && !handed_over
+    {
         let set_aside = {
             let shared = shared.clone();
             // it waits for the units to be done and their outputs added, which the build's own
@@ -1136,9 +1173,9 @@ where
     chain.join(&warmed);
     let tidied_after = chain.clone();
     let tidying = tidy(core, trace, &tidied_after, ran);
-    // a build that handed paths over writes a generation of what's in the store now and names
-    // the whole set for the worktree's owner to write once the rest is in; one that didn't writes
-    // the whole set here.
+    // a build that handed paths over names the whole set for the worktree's owner to write once
+    // the rest is in, and writes no generation itself: what it roots is the owner's to write,
+    // which holds the paths it names as it does. one that didn't writes the whole set here.
     let handed = handing.as_ref().filter(|handing| handing.handed());
     let rooting = async {
         let Some(rooting) = rooting else {
@@ -1159,70 +1196,53 @@ where
             .filter(|path| valid.contains(path))
             .collect();
         let mut rooted = chain.clone();
-        // a build that handed over holds the worktree's ingest lock already.
-        let locked = match handed {
-            Some(_) => None,
-            None => Some(crate::ingest::ingest_lock(&rooting.generations, &mut rooted).await?),
-        };
-        let landed = match handed {
-            Some(handing) => {
-                let pending = handing.recorded();
-                shikumi_outputs::Rooted {
-                    outputs: live
-                        .outputs
-                        .iter()
-                        .filter(|path| !pending.contains_key(*path))
-                        .cloned()
-                        .collect(),
-                    snapshots: live
-                        .snapshots
-                        .iter()
-                        .filter(|path| !pending.contains_key(*path))
-                        .cloned()
-                        .collect(),
-                }
-            }
-            None => live.clone(),
+        if let Some(handing) = handed {
+            // the build holds the worktree's ingest lock already.
+            trace
+                .time_step(&mut rooted, Step::Rooting, None, handing.root(live))
+                .await?;
+            return Ok(Some((None, rooted)));
+        }
+        // a build whose handing began holds the worktree's ingest lock already, through another
+        // open file, which a second take of the lock would wait on forever.
+        let locked = match &handing {
+            Some(handing) if handing.begun() => None,
+            _ => Some(crate::ingest::ingest_lock(&rooting.generations, &mut rooted).await?),
         };
         let generation = crate::ingest::write_generation(
             &*core.store,
             &core.dir,
             &rooting.generations,
-            (landed, &found),
+            (live, &found),
             &hold,
             (trace, &mut rooted),
         )
         .await?;
-        match handed {
-            Some(handing) => {
-                trace
-                    .time_step(&mut rooted, Step::Rooting, None, handing.root(live))
-                    .await?
-            }
-            None => {
-                crate::ingest::supersede(&core.database, &rooting.generations).await?;
-            }
-        }
+        crate::ingest::supersede(&core.database, &rooting.generations).await?;
         drop(locked);
-        Ok(Some((generation, rooted)))
+        Ok(Some((Some(generation), rooted)))
     };
     let refreshing = refresh(core, trace, &tidied_after, refreshes, Vec::new());
     let (tidied, generation, refreshed) = tokio::join!(tidying, rooting, refreshing);
     refreshed?;
     warnings.extend(tidied);
-    let generation = match generation? {
-        Some((generation, rooted)) => {
+    let rooted_by = match generation? {
+        None => RootedBy::Nothing,
+        Some((written, rooted)) => {
             chain = rooted;
-            Some(generation)
+            match written {
+                Some(generation) => RootedBy::Generation(generation),
+                // only a build that hands over hands its runs' keeps, and it writes none.
+                None => RootedBy::Owner { keeps },
+            }
         }
-        None => None,
     };
     Ok(Built {
         units: done,
         snapshots,
         asked,
         source_bytes,
-        generation,
+        rooted_by,
         pending: handing
             .map(|handing| handing.recorded())
             .unwrap_or_default(),
@@ -1245,12 +1265,14 @@ where
     })
 }
 
-/// hands the worktree's owner what the adder hadn't landed: each output, moved out of its run
-/// directory to the build's handing, and each input kept on disk, read from its kept tree. each
-/// is recorded pending before its bytes move.
+/// hands the worktree's owner what the adder hadn't landed: each output, in its run directory,
+/// which goes to the build's handing whole with every other run directory, and each input kept on
+/// disk, read from its kept tree. the outputs the adder handed over unrecorded are recorded with
+/// the pending rows, in one transaction, before any bytes move.
 async fn hand_over<T, P>(
     shared: &Arc<Build<T, P>>,
     unlanded: &[(StorePath, Unlanded)],
+    records: Records,
 ) -> Result<(), EngineError>
 where
     T: StoreTransport + Send + Sync + 'static,
@@ -1266,10 +1288,11 @@ where
         .filter(|(_, claim)| claim.input.is_none())
         .map(|(path, _)| path.clone())
         .collect();
-    if shared.staging.any_on_disk(&outputs) {
+    if shared.staging.has_disk_dir() {
         handing.begin_on_disk().await?;
     }
-    let handed = shared.staging.handable(&outputs, handing.dirs());
+    let runs = handing.runs();
+    let handed = shared.staging.handable(&outputs, &runs);
     let claims: HashMap<&StorePath, &Unlanded> =
         unlanded.iter().map(|(path, claim)| (path, claim)).collect();
     let pending = |path: StorePath, claim: &Unlanded, staged| shikumi_state::Pending {
@@ -1278,11 +1301,12 @@ where
         nar_size: claim.nar_size,
         references: claim.address.references().iter().cloned().collect(),
         staged,
+        held: claim.held,
     };
-    let mut records = Vec::with_capacity(unlanded.len());
+    let mut pending_rows = Vec::with_capacity(unlanded.len());
     for (path, at) in &handed {
         let claim = claims[path];
-        records.push(pending(
+        pending_rows.push(pending(
             path.clone(),
             claim,
             shikumi_state::Staged::Output(at.clone()),
@@ -1301,12 +1325,16 @@ where
                 tree: tree.path().to_owned(),
                 lock: tree.lock().to_owned(),
             };
-            records.push(pending(path.clone(), claim, staged));
+            pending_rows.push(pending(path.clone(), claim, staged));
         }
     }
-    handing.record(&shared.core.database, records).await?;
+    handing
+        .record(&shared.core.database, pending_rows, move |write| {
+            records.write(write)
+        })
+        .await?;
     let shared = shared.clone();
-    crate::blocking(move || shared.staging.hand_over(&handed))
+    crate::blocking(move || shared.staging.hand_over(&runs))
         .await
         .map_err(|(path, source)| EngineError::Io { path, source })
 }
@@ -1382,7 +1410,7 @@ where
         snapshots: BTreeSet::new(),
         asked: Asked::Guards,
         source_bytes: 0,
-        generation: Some(generation),
+        rooted_by: RootedBy::Generation(generation),
         pending: BTreeMap::new(),
         seeds: Seeds::default(),
         filled: false,
@@ -3273,6 +3301,10 @@ where
     // what a pending record of each path the adder has started adding would hold, for a build
     // that hands over what hasn't landed when its units are done.
     let mut claims: HashMap<StorePath, Unlanded> = HashMap::new();
+    // what was held until the units were done, for a build that hands it over unrecorded and
+    // unheld, and its records.
+    let mut quiet_unlanded: Vec<(StorePath, Unlanded)> = Vec::new();
+    let mut unheld_records = Records::default();
     // what's arrived and waits for the units to be done: nothing is recorded or added beside a
     // running compiler, but what a derivation's build asks for.
     let mut held: Vec<Adding> = Vec::new();
@@ -3353,55 +3385,61 @@ where
             chain.queued(Resource::Quiet, last, quiet_ns);
             ready = ready.max(quiet_ns);
         }
+        // a build that hands over neither records, holds nor adds what it held until its units
+        // were done: their records go in with their pending rows, in the handover's one
+        // transaction, and the worktree's owner adds them once the build has returned.
+        if quiet_ns.is_some() && hands_at_quiet(shared, &batch, &sent) {
+            taken.join(&chain);
+            unheld_records = Records::of(&mut batch);
+            for adding in batch.drain(..) {
+                for reference in adding.staged.address.references() {
+                    let Some(&at) = shared.unadded.get(reference) else {
+                        continue;
+                    };
+                    if !inputs_added.insert(reference.clone()) {
+                        continue;
+                    }
+                    let Input::Added {
+                        address, nar_size, ..
+                    } = &shared.plan.inputs()[at]
+                    else {
+                        unreachable!("only added inputs are kept on disk")
+                    };
+                    // the plan found the store without it as the build started.
+                    let claim = Unlanded {
+                        address: address.clone(),
+                        nar_size: *nar_size,
+                        input: Some(at),
+                        held: true,
+                    };
+                    quiet_unlanded.push((reference.clone(), claim));
+                }
+                let path = adding.staged.address.path().clone();
+                if sent.contains_key(&path) {
+                    continue;
+                }
+                let claim = Unlanded {
+                    address: adding.staged.address,
+                    nar_size: adding.staged.nar_size,
+                    input: None,
+                    held: false,
+                };
+                quiet_unlanded.push((path, claim));
+            }
+            break;
+        }
         if free_ns > ready {
             chain.queued(Resource::WriteLock, ready, free_ns);
         }
         // recorded before the daemon holds any of them, as every producer records its outputs.
-        let records: Vec<OutputRecord> = batch
-            .iter()
-            .filter_map(|adding| {
-                let (_, family) = adding.record.as_ref()?;
-                Some(OutputRecord {
-                    path: adding.staged.address.path().clone(),
-                    facts: Facts {
-                        provenance: Provenance::Asserted,
-                        nar_hash: adding.staged.nar_hash,
-                        redistribution: Redistribution::Allowed,
-                        family: Some(family.clone()),
-                    },
-                })
-            })
-            .collect();
-        let entries: Vec<(StorePath, StorePath)> = batch
-            .iter()
-            .filter_map(|adding| {
-                let (derivation, _) = adding.record.as_ref()?;
-                Some((derivation.clone(), adding.staged.address.path().clone()))
-            })
-            .collect();
-        let read: Vec<(Sha256, SourceReads)> = batch
-            .iter_mut()
-            .filter_map(|adding| {
-                let (key, reads) = adding.reads.take()?;
-                Some((
-                    key,
-                    SourceReads {
-                        reads,
-                        output: adding.staged.address.path().clone(),
-                    },
-                ))
-            })
-            .collect();
+        let records = Records::of(&mut batch);
         trace
             .time_step(
                 &mut chain,
                 Step::State,
                 None,
-                core.database.write_blocking(move |write| {
-                    write.record_outputs(&records)?;
-                    write.record_actions(&entries)?;
-                    write.record_source_reads(&read, now_ms())
-                }),
+                core.database
+                    .write_blocking(move |write| records.write(write)),
             )
             .await?;
         free_ns = monotonic_ns();
@@ -3435,6 +3473,7 @@ where
                         address: address.clone(),
                         nar_size: *nar_size,
                         input: Some(at),
+                        held: true,
                     },
                 );
                 let (landed, landing) = watch::channel(None);
@@ -3499,12 +3538,15 @@ where
                     continue;
                 }
                 sent.insert(path.clone(), 0);
+                // the batch holds its paths before anything stops it, so the build knows which
+                // of them the store had.
                 claims.insert(
                     path.clone(),
                     Unlanded {
                         address: adding.staged.address.clone(),
                         nar_size: adding.staged.nar_size,
                         input: None,
+                        held: true,
                     },
                 );
                 flying.insert(
@@ -3617,7 +3659,7 @@ where
     // its host gives it. a build that can hand over stops them and returns what they carried for
     // the worktree's owner to add; one that can't, or whose handover has no room for them, adds
     // what's left itself, in one add, rather than batch after batch waiting on the ones before.
-    if flying.is_empty() {
+    if flying.is_empty() && quiet_unlanded.is_empty() {
         while let Some(joined) = adding.join_next().await {
             let (chain, bytes, _, input_bytes) = joined_add(joined)?;
             added.join(&chain);
@@ -3629,6 +3671,7 @@ where
             chain: added,
             inputs_sent,
             unlanded: Vec::new(),
+            records: Records::default(),
         });
     }
     let waiting: u64 = flying
@@ -3658,10 +3701,11 @@ where
             flying.remove(path);
         }
     }
-    let unlanded: Vec<(StorePath, Unlanded)> = flying
+    let mut unlanded: Vec<(StorePath, Unlanded)> = flying
         .into_keys()
         .filter_map(|path| claims.remove(&path).map(|claim| (path, claim)))
         .collect();
+    unlanded.append(&mut quiet_unlanded);
     // a store takes a path only once what it refers to is there, and one add carries what's left.
     // a stopped add the store took anyway, before its batch said so, stays among them: handed
     // over, the owner finds it in the store and names it added; sent again, a daemon reads its
@@ -3674,7 +3718,22 @@ where
             chain: added,
             inputs_sent,
             unlanded,
+            records: unheld_records,
         });
+    }
+    // what was held until the units were done and then found no room in the handover after all is
+    // recorded here, before its add, as every output is.
+    if !unheld_records.is_empty() {
+        trace
+            .time_step(
+                &mut added,
+                Step::State,
+                None,
+                core.database
+                    .write_blocking(move |write| unheld_records.write(write)),
+            )
+            .await
+            .map_err(EngineError::from)?;
     }
     let outputs: Vec<StorePath> = unlanded
         .iter()
@@ -3726,7 +3785,44 @@ where
         chain: added,
         inputs_sent,
         unlanded: Vec::new(),
+        records: Records::default(),
     })
+}
+
+/// whether a build that's done hands what's left to its worktree's owner: one that hands over
+/// and wasn't asked to stop, since a build asked to stop returns without a generation and leaves
+/// nothing for one.
+fn hands_at_end<T, P>(shared: &Build<T, P>) -> bool
+where
+    T: StoreTransport,
+{
+    shared.handing.is_some()
+        && !shared
+            .interrupt
+            .as_ref()
+            .is_some_and(|interrupt| *interrupt.borrow())
+}
+
+/// whether a build hands what it held until its units were done, `batch`, to its worktree's owner
+/// rather than adding it: one that hands over and wasn't asked to stop does, while the handover
+/// has room for what the batch carries that no earlier batch claimed.
+fn hands_at_quiet<T, P>(
+    shared: &Build<T, P>,
+    batch: &[Adding],
+    sent: &HashMap<StorePath, u64>,
+) -> bool
+where
+    T: StoreTransport,
+{
+    let Some(handing) = shared.handing.as_ref().filter(|_| hands_at_end(shared)) else {
+        return false;
+    };
+    let bytes = batch
+        .iter()
+        .filter(|adding| !sent.contains_key(adding.staged.address.path()))
+        .map(|adding| adding.staged.nar_size)
+        .sum();
+    handing.reserve(bytes)
 }
 
 /// takes the oldest outputs out of `held` that cover `owed` bytes of room, with every held output
@@ -3796,15 +3892,73 @@ struct Added {
     chain: Chain,
     inputs_sent: u64,
     unlanded: Vec<(StorePath, Unlanded)>,
+    /// the records of the outputs among `unlanded` that the adder handed over unrecorded, which
+    /// the handover writes with their pending rows.
+    records: Records,
 }
 
 /// what a pending record of a path the adder started adding holds beside where its bytes are:
-/// its NAR's hash and size, its references, and, for an input kept on disk, its place in the
-/// plan's inputs.
+/// its NAR's hash and size, its references, for an input kept on disk its place in the plan's
+/// inputs, and whether the build knew the store lacked it.
 struct Unlanded {
     address: SourceAddress,
     nar_size: u64,
     input: Option<usize>,
+    /// whether the build held the path, or knew from the plan that the store lacked it, before
+    /// it handed it over: one it didn't may be one the store had before the build, which no one
+    /// may name added.
+    held: bool,
+}
+
+/// what a batch of outputs is recorded with before the daemon holds any of them: each output's
+/// provenance, the action index entry its derivation gives it, and what its run read.
+#[derive(Debug, Default)]
+struct Records {
+    outputs: Vec<OutputRecord>,
+    actions: Vec<(StorePath, StorePath)>,
+    reads: Vec<(Sha256, SourceReads)>,
+}
+
+impl Records {
+    /// the records of `batch`, each output's reads taken out of it.
+    fn of(batch: &mut [Adding]) -> Self {
+        let mut records = Self::default();
+        for adding in batch {
+            let path = adding.staged.address.path().clone();
+            if let Some((derivation, family)) = &adding.record {
+                records.outputs.push(OutputRecord {
+                    path: path.clone(),
+                    facts: Facts {
+                        provenance: Provenance::Asserted,
+                        nar_hash: adding.staged.nar_hash,
+                        redistribution: Redistribution::Allowed,
+                        family: Some(family.clone()),
+                    },
+                });
+                records.actions.push((derivation.clone(), path.clone()));
+            }
+            if let Some((key, reads)) = adding.reads.take() {
+                records.reads.push((
+                    key,
+                    SourceReads {
+                        reads,
+                        output: path,
+                    },
+                ));
+            }
+        }
+        records
+    }
+
+    fn is_empty(&self) -> bool {
+        self.outputs.is_empty() && self.actions.is_empty() && self.reads.is_empty()
+    }
+
+    fn write(&self, write: &shikumi_state::Write<'_>) -> Result<(), shikumi_state::StateError> {
+        write.record_outputs(&self.outputs)?;
+        write.record_actions(&self.actions)?;
+        write.record_source_reads(&self.reads, now_ms())
+    }
 }
 
 /// a path an add still in flight carries: which add, and what it released once it landed.

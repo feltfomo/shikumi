@@ -9,14 +9,15 @@ use shikumi_trace::{Line, TraceVersion};
 shikumi_contract::closed_set! {
     /// a build trace's version, named `major.minor` as its header has it.
     ReadVersion {
-        Six = "6.0": "a unit waiting for its output's room keeps its unit-work place, and no admission is named",
-        Seven = "7.0": "a unit takes admission before its unit-work place, which it gives back to wait for its output's room",
+        Six = "6.0": "a unit waiting for its output's room keeps its unit-work place, no admission is named, and a build line's reuse count covers every session its build kept",
+        Seven = "7.0": "a unit takes admission before its unit-work place, which it gives back to wait for its output's room, and a build line's reuse count covers every session its build kept",
+        Eight = "8.0": "a build line counts the reuse of the sessions its build kept itself, and its owner's trace those the build handed over",
     }
 }
 
 impl ReadVersion {
     /// the trace crate's own version.
-    pub const CURRENT: Self = Self::Seven;
+    pub const CURRENT: Self = Self::Eight;
 
     /// the version's major and minor numbers, as a header writes them, read from its name in the
     /// set.
@@ -38,10 +39,21 @@ impl ReadVersion {
             .copied()
             .find(|version| version.numbers() == (numbers.major, numbers.minor))
     }
+
+    /// whether a build's worktree owner's trace counts the reuse of the sessions the build handed
+    /// it. before 8.0 no build handed its sessions over, and an owner's count is never the
+    /// build's.
+    pub fn owner_has_reused(self) -> bool {
+        match self {
+            Self::Six | Self::Seven => false,
+            Self::Eight => true,
+        }
+    }
 }
 
-/// reads a trace in a version the bench takes, as the trace crate reads its own.
-pub fn read(text: &str) -> Result<Vec<Line>, String> {
+/// reads a trace in a version the bench takes, as the trace crate reads its own, and says which
+/// version it was.
+pub fn read(text: &str) -> Result<(ReadVersion, Vec<Line>), String> {
     let (header, rest) = text.split_once('\n').unwrap_or((text, ""));
     let mut header: serde_json::Value =
         serde_json::from_str(header).map_err(|error| format!("line 1: {error}"))?;
@@ -59,9 +71,10 @@ pub fn read(text: &str) -> Result<Vec<Line>, String> {
             read.join(", ")
         )
     })?;
-    // every version in the set writes lines the current one reads as they mean, as each one's
-    // entry in the set says. an older one is given the current version's header, so every line
-    // goes through the trace crate's own checks.
+    // every version in the set writes lines the current one reads, as each one's entry in the set
+    // says; where one means something else, the bench reads it as its version meant it. an older
+    // one is given the current version's header, so every line goes through the trace crate's own
+    // checks.
     let lines = if version == ReadVersion::CURRENT {
         shikumi_trace::read(text)
     } else {
@@ -69,7 +82,9 @@ pub fn read(text: &str) -> Result<Vec<Line>, String> {
             serde_json::to_value(TraceVersion).expect("a version always serializes");
         shikumi_trace::read(&format!("{header}\n{rest}"))
     };
-    lines.map_err(|error| error.to_string())
+    lines
+        .map(|lines| (version, lines))
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -131,15 +146,16 @@ mod tests {
         }
     }
 
-    // each version the bench reads is read, and reads as the current one's lines, as its
-    // declaration says.
+    // each version the bench reads is read and named, and reads as the current one's lines, as
+    // its declaration says.
     #[test]
-    fn every_version_the_bench_reads_reads_as_the_current_one() {
+    fn every_version_the_bench_reads_is_read_and_named() {
         let text = written();
         let current = shikumi_trace::read(&text).unwrap();
         for &version in ReadVersion::ALL {
             let (major, minor) = version.numbers();
-            let lines = read(&versioned(&text, major, minor)).unwrap();
+            let (read, lines) = read(&versioned(&text, major, minor)).unwrap();
+            assert_eq!(read, version);
             assert_eq!(lines, current, "a {version} trace reads as the current one");
         }
     }
@@ -151,7 +167,7 @@ mod tests {
             .iter()
             .map(|version| version.as_str())
             .collect();
-        for (major, minor) in [(5, 0), (5, 9), (6, 1), (7, 1), (8, 0)] {
+        for (major, minor) in [(5, 0), (5, 9), (6, 1), (7, 1), (8, 1), (9, 0)] {
             let refused = read(&versioned(&text, major, minor)).unwrap_err();
             assert_eq!(
                 refused,

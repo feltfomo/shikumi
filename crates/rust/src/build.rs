@@ -1,6 +1,7 @@
 //! a workspace built from start to finish, which `shikumi build` runs: planned, then built by the
 //! engine, which roots the outputs in the workspace's next root generation before the build's
-//! hold goes, so nothing the build made is collectable in between. what the command does while it
+//! hold goes, or hands them to the worktree's ingest owner with what keeps them until it roots
+//! them, so nothing the build made is collectable in between. what the command does while it
 //! connects, when it connects at all, how it hands its last adds to the worktree's ingest owner,
 //! and where its work is placed are in docs/explanation/architecture.md, under Language backends,
 //! Execution and The memory root.
@@ -9,10 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use shikumi_derivation::{StoreDir, StorePath};
-use shikumi_engine::{Choice, Config, Engine, Executor, Fallback, Plan, Rooting};
+use shikumi_engine::{Choice, Config, Engine, Executor, Fallback, Plan, RootedBy, Rooting};
 use shikumi_outputs::{Generation, Generations};
 use shikumi_state::{Database, StateDir};
 use shikumi_trace::{BuildLine, Chain, Outcome, Release, Resource, Step, Trace};
@@ -62,8 +62,8 @@ pub struct Report {
     pub source_bytes: u64,
     /// NAR bytes of the units' outputs sent to the store.
     pub output_bytes: u64,
-    /// the generation that roots the build's outputs; none for a build that handed paths over,
-    /// whose generation the worktree's ingest owner writes once they're in the store.
+    /// the generation that roots the build's outputs; none for a build that handed paths over to
+    /// an owner it started, which writes the generation once they're in the store.
     pub generation: Option<Generation>,
     /// how many paths the build handed the worktree's ingest owner.
     pub pending: usize,
@@ -79,8 +79,12 @@ pub struct Report {
     pub host_variables: Vec<crate::HostVariable>,
     /// what the units that ran were seeded from.
     pub seeds: shikumi_engine::Seeds,
-    /// how many work products the kept sessions took from their seeds rather than made again.
+    /// how many work products the sessions the build kept itself took from their seeds rather
+    /// than made again.
     pub reused: usize,
+    /// how many runs' sessions the build handed the worktree's owner to keep. the owner counts
+    /// what they reused, in its log and its trace.
+    pub owner_keeps: usize,
     /// each binary and test executable, at its path in the store, or, for one whose output was
     /// handed over, at its stable place in the worktree, `.shikumi/bin/<package>/`.
     pub executables: Vec<Built>,
@@ -339,7 +343,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         .build_rooted(plan.clone(), trace, made, &rooting)
         .await
         .map_err(RustError::Engine)?;
-    let generation = built.generation.clone();
+    let mut generation = built.rooted_by.written().cloned();
     let ran = built
         .units
         .iter()
@@ -354,16 +358,17 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     } else {
         Seeding::Supported
     };
-    trace.build(BuildLine {
+    let mut line = BuildLine {
         memory: Some(memory_of(&placed.work, built.filled)),
         source_bytes_sent: built.source_bytes,
         output_bytes_sent: output_bytes,
-        reused: (seeding == Seeding::Supported)
-            .then(|| u64::try_from(built.reused).unwrap_or(u64::MAX)),
+        // what the sessions the build keeps itself reused, known once it has handed the rest to
+        // its owner or, where it can't, kept them here too. the owner's line counts its own.
+        reused: None,
         // the trace fills it from what the engine recorded adding.
         added: Vec::new(),
         pending: shikumi_trace::Pending::of(built.pending.keys().map(|path| dir.display(path))),
-    });
+    };
     // the steps that read what the build made read a pending output's staged copy, and none of
     // their failures returns before the pending paths are handed over, so nothing the build
     // recorded is left without an owner.
@@ -452,16 +457,52 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
             }
         })
         .collect();
-    // the build's hold keeps everything a pending path refers to until the worktree's owner
-    // holds it too, which it says before the hold is let go.
-    if !built.pending.is_empty() {
+    let mut reused = built.reused;
+    let mut owner_keeps = 0;
+    if let RootedBy::Owner { keeps } = std::mem::replace(&mut built.rooted_by, RootedBy::Nothing) {
+        // what the person was given at a store path the build's hold found valid: each
+        // executable not installed in the worktree, and, where the project model was written,
+        // every output, which covers the ones it names. a pending path isn't in the store, so
+        // it's left out.
+        let named_by_project = request.rust_project.is_some() && projected.is_ok();
+        let printed: BTreeSet<StorePath> = plan
+            .executables()
+            .filter(|executable| {
+                !installed.contains(
+                    &bin_dir(plan.root())
+                        .join(executable.package)
+                        .join(executable.file),
+                )
+            })
+            .map(|executable| outputs[executable.unit].clone())
+            .chain(outputs.iter().filter(|_| named_by_project).cloned())
+            .filter(|output| !built.pending.contains_key(output))
+            .collect();
+        let rooted = (&**trace, &mut built.chain);
+        shikumi_engine::root_printed(&*store, &dir, &rooting.generations, printed, rooted)
+            .await
+            .map_err(RustError::Engine)?;
         let handing = Handing {
             root: plan.root(),
             store: &store,
             database: &database,
             generations: &rooting.generations,
         };
-        warnings.extend(hand_to_owner(&request, handing, trace).await?);
+        let count = keeps.len();
+        // the build's hold keeps everything a pending path refers to until the worktree's owner
+        // holds it too, which it does across the owner's exec, before the build lets it go.
+        match hand_to_owner(&request, handing, (keeps, &built.hold), trace).await? {
+            Owned::Started => owner_keeps = count,
+            Owned::Here {
+                warning,
+                reused: kept,
+                generation: written,
+            } => {
+                warnings.extend(warning);
+                reused = reused.saturating_add(kept);
+                generation = written;
+            }
+        }
     } else if set_aside_in(plan.root())
         .iter()
         .any(|parent| shikumi_engine::has_set_aside(parent))
@@ -472,6 +513,9 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         let remover = start_remover(owner, &request.socket, plan.root(), &rooting.generations);
         warnings.extend(remover.await);
     }
+    line.reused =
+        (seeding == Seeding::Supported).then(|| u64::try_from(reused).unwrap_or(u64::MAX));
+    trace.build(line);
     projected?;
     warnings.splice(0..0, built.warnings.iter().cloned());
     let printed = built
@@ -490,7 +534,8 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         unwatched: built.unwatched,
         host_variables,
         seeds: built.seeds,
-        reused: built.reused,
+        reused,
+        owner_keeps,
         fallback,
         executor: engine.executor(),
         planning: planned,
@@ -620,16 +665,24 @@ struct Handing<'a> {
     generations: &'a Generations,
 }
 
-/// hands the worktree's ingest owner what the build left pending: starts `shikumi ingest` for the
-/// worktree and waits for it to say it holds what those paths need, so the build's own hold can go
-/// then. where it can't start, or ends without saying so, the build does the owner's work itself
-/// and waits for it, which keeps the same promise, slower.
+/// hands the worktree's ingest owner what the build left it, the paths it left pending and its
+/// runs' keeps, and returns without waiting for it: starts `shikumi ingest` for the worktree
+/// detached, handing it across its exec everything the build holds for it, so nothing the build
+/// held is let go before the owner holds it. where it can't hand all of that over, as over
+/// `ssh-ng`, whose connections aren't sockets to hand on, or can't start it, the build does the
+/// owner's work itself and waits for it, which keeps the same promise, slower.
 async fn hand_to_owner(
     request: &Request,
     handing: Handing<'_>,
+    (keeps, hold): (
+        Vec<shikumi_engine::HandedKeep>,
+        &shikumi_transport::WorkerHold,
+    ),
     trace: &Arc<Trace>,
-) -> Result<Option<String>, RustError> {
-    if let Some(program) = &request.owner {
+) -> Result<Owned, RustError> {
+    if let Some(program) = &request.owner
+        && let Some(Ok(sockets)) = hold.sockets()
+    {
         let args = crate::cli::IngestArgs {
             worktree: handing.root.to_owned(),
             socket: request.socket.clone(),
@@ -639,13 +692,24 @@ async fn hand_to_owner(
                 .map(|trace| OwnerTrace::Started.of(trace)),
             wait: false,
             set_aside_only: false,
+            keeps: Vec::new(),
+            hold_sockets: Vec::new(),
         };
         let log = handing.generations.dir().join(OWNER_LOG);
-        if start_owner(program.clone(), args, log, HELD_WAIT)
-            .await
-            .is_ok()
-        {
-            return Ok(None);
+        let started = match shikumi_engine::running(handing.generations).await {
+            Ok(running) => {
+                let handed = Handed {
+                    running: running.into_file(),
+                    keeps: &keeps,
+                    sockets,
+                };
+                start_owner(program, args, log, handed).await
+            }
+            Err(error) => Err(std::io::Error::other(error.to_string())),
+        };
+        if started.is_ok() {
+            // the owner holds each key's lock and each connection through its own copies now.
+            return Ok(Owned::Started);
         }
     }
     let state = StateDir::for_user().map_err(RustError::State)?;
@@ -653,7 +717,7 @@ async fn hand_to_owner(
         .into_iter()
         .map(|work| work.pending)
         .collect();
-    let owner = shikumi_engine::Owner::hold(
+    let mut owner = shikumi_engine::Owner::hold(
         handing.store.clone(),
         handing.database.clone(),
         StoreDir::default(),
@@ -662,15 +726,111 @@ async fn hand_to_owner(
     )
     .await
     .map_err(RustError::Engine)?;
+    let kept = owner.keep_runs(keeps, trace).await;
     let mut chain = Chain::start();
-    let running = owner
+    let ingested = owner
         .run(trace, &mut chain)
         .await
-        .map_err(RustError::Engine)?
-        .into_running();
+        .map_err(RustError::Engine)?;
+    let generation = ingested.generation.clone();
+    let running = ingested.into_running();
     let removed = remove_here(handing.root).await;
     drop(running);
-    Ok(removed)
+    let mut warnings = kept.warnings;
+    warnings.extend(removed);
+    Ok(Owned::Here {
+        warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
+        reused: usize::try_from(kept.reused).unwrap_or(usize::MAX),
+        generation,
+    })
+}
+
+/// what handing the owner what the build left came to.
+enum Owned {
+    /// the owner started, and does its work after the build returns.
+    Started,
+    /// the build did the owner's work itself: what went wrong, the work products the sessions it
+    /// kept for its runs reused, and the generation it wrote.
+    Here {
+        warning: Option<String>,
+        reused: usize,
+        generation: Option<Generation>,
+    },
+}
+
+/// what a build hands the owner it starts across its exec: the worktree's running lock, which
+/// becomes its stdin, each run's keep with its key's lock, and the connections that hold the
+/// build's temporary roots.
+struct Handed<'a> {
+    running: std::fs::File,
+    keeps: &'a [shikumi_engine::HandedKeep],
+    sockets: Vec<std::os::fd::OwnedFd>,
+}
+
+/// starts the owner in a session of its own, so the terminal's Ctrl-C to the build doesn't reach
+/// it, with its output going to `log`, and goes on without waiting for it. `handed` reaches it
+/// at the descriptors it has here, which its arguments name: the child clears close-on-exec on
+/// exactly those and moves none, so nothing std opened to spawn it, such as the pipe a failed
+/// exec is reported on, is ever overwritten.
+async fn start_owner(
+    program: &Path,
+    mut args: crate::cli::IngestArgs,
+    log: PathBuf,
+    handed: Handed<'_>,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let Handed {
+        running,
+        keeps,
+        sockets,
+    } = handed;
+    let inherited: Vec<std::os::fd::RawFd> = keeps
+        .iter()
+        .map(|keep| keep.lock().as_raw_fd())
+        .chain(sockets.iter().map(AsRawFd::as_raw_fd))
+        .collect();
+    // the child's standard streams are put in place before the hook runs, over anything there.
+    if inherited.iter().any(|&fd| fd <= libc::STDERR_FILENO) {
+        return Err(std::io::Error::other(
+            "a descriptor to hand the owner is one of its standard streams",
+        ));
+    }
+    args.keeps = keeps
+        .iter()
+        .flat_map(shikumi_engine::HandedKeep::args)
+        .collect();
+    args.hold_sockets = sockets.iter().map(AsRawFd::as_raw_fd).collect();
+    let opened = log.clone();
+    let log = tokio::task::spawn_blocking(move || open_log(&opened))
+        .await
+        .expect("opening the owner's log doesn't panic")?;
+    let mut command = tokio::process::Command::new(program);
+    command
+        .arg(crate::cli::INGEST)
+        .args(args.args())
+        .stdin(running)
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    let inherit = move || {
+        // SAFETY: setsid takes nothing and only changes the calling process's session.
+        if unsafe { libc::setsid() } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for &fd in &inherited {
+            // SAFETY: F_GETFD only reads the flags of `fd`, which the build keeps open.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            // SAFETY: F_SETFD only changes the flags of the child's own `fd`.
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: the hook runs in the child between fork and exec and calls only setsid and fcntl,
+    // which are async-signal-safe, over a vector made before the fork.
+    unsafe { command.pre_exec(inherit) };
+    command.spawn().map(drop)
 }
 
 /// starts `shikumi ingest --set-aside-only` for the worktree at `root`, which removes what builds
@@ -693,6 +853,8 @@ async fn start_remover(
         trace: None,
         wait: false,
         set_aside_only: true,
+        keeps: Vec::new(),
+        hold_sockets: Vec::new(),
     };
     // the remover holds the worktree's running lock from before the build returns: the build
     // takes the share and hands the open lock to the child as its stdin, so a wait for the owners
@@ -813,11 +975,6 @@ const OWNER_LOG: &str = "ingest.log";
 /// past this, the log starts again, its last lines kept beside it as `ingest.log.1`.
 const OWNER_LOG_BYTES: u64 = 1 << 20;
 
-/// how long a build waits for its owner to say it holds what it was handed: it holds the paths
-/// pending rows refer to, which a daemon answers in one query, so an owner that hasn't said it by
-/// then is stuck, and the build does its work instead.
-const HELD_WAIT: Duration = Duration::from_secs(120);
-
 /// the run a trace of an ingest owner's work comes from, which names it beside the build's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerTrace {
@@ -839,55 +996,6 @@ impl OwnerTrace {
     }
 }
 
-/// starts the owner in a session of its own, so the terminal's Ctrl-C to the build doesn't reach
-/// it, and waits up to `wait` for its first line, which says it holds what it needs. its other
-/// output goes to `log`. an owner that fails to say it, or doesn't in time, is killed, so it can't
-/// add beside the build that then does its work.
-async fn start_owner(
-    program: PathBuf,
-    args: crate::cli::IngestArgs,
-    log: PathBuf,
-    wait: Duration,
-) -> std::io::Result<()> {
-    use tokio::io::AsyncBufReadExt;
-    let opened = log.clone();
-    let log = tokio::task::spawn_blocking(move || open_log(&opened))
-        .await
-        .expect("opening the owner's log doesn't panic")?;
-    let mut command = tokio::process::Command::new(&program);
-    command
-        .arg(crate::cli::INGEST)
-        .args(args.args())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(log);
-    let session = || {
-        // SAFETY: setsid takes nothing and only changes the calling process's session.
-        if unsafe { libc::setsid() } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
-    };
-    // SAFETY: the hook runs in the child between fork and exec and calls only setsid, which is
-    // async-signal-safe.
-    unsafe { command.pre_exec(session) };
-    let mut child = command.spawn()?;
-    let stdout = child.stdout.take().expect("stdout is piped");
-    let mut line = String::new();
-    let said =
-        tokio::time::timeout(wait, tokio::io::BufReader::new(stdout).read_line(&mut line)).await;
-    if matches!(said, Ok(Ok(_))) && line.trim_end() == crate::cli::HELD {
-        // the owner goes on alone; nothing waits for it here.
-        return Ok(());
-    }
-    let _ = child.start_kill();
-    let _ = child.wait().await;
-    Err(std::io::Error::other(match said {
-        Err(_) => "the worktree's ingest owner didn't say it held what the build left it in time",
-        Ok(_) => "the worktree's ingest owner ended before it held what the build left it",
-    }))
-}
-
 /// the owner's log, opened to append, started again once it's past [`OWNER_LOG_BYTES`].
 fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
     if std::fs::metadata(log).is_ok_and(|log| log.len() > OWNER_LOG_BYTES) {
@@ -903,6 +1011,8 @@ fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     // a program running from its stable place in the worktree goes on running when the next
@@ -982,7 +1092,57 @@ mod tests {
             trace: None,
             wait: false,
             set_aside_only: false,
+            keeps: Vec::new(),
+            hold_sockets: Vec::new(),
         }
+    }
+
+    // std reports a failed exec through a pipe it opens at the lowest free descriptors as it
+    // spawns. putting what the owner is handed in place must never close that pipe in the child,
+    // or a failed exec reads as a started owner, the build returns, and nothing adds what it
+    // handed over. free descriptors are left among the low numbers first, for the owner's log,
+    // what the runtime opens to spawn, and the pipe.
+    #[test]
+    fn an_owner_that_can_t_start_is_reported_whatever_descriptors_the_build_has_free() {
+        use std::os::fd::AsRawFd;
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let holes: Vec<std::fs::File> = (0..6)
+            .map(|_| std::fs::File::open(directory.path()).unwrap())
+            .collect();
+        let numbers: Vec<i32> = holes.iter().map(AsRawFd::as_raw_fd).collect();
+        let pairs: Vec<_> = (0..16)
+            .map(|_| std::os::unix::net::UnixStream::pair().unwrap())
+            .collect();
+        let sockets: Vec<std::os::fd::OwnedFd> = pairs
+            .iter()
+            .map(|(socket, _)| socket.try_clone().unwrap().into())
+            .collect();
+        let lowest = sockets.iter().map(AsRawFd::as_raw_fd).min().unwrap();
+        assert!(
+            numbers.iter().all(|&hole| hole < lowest),
+            "the free descriptors {numbers:?} aren't below what's handed, so the test can't fail"
+        );
+        let running = std::fs::File::open(directory.path()).unwrap();
+        drop(holes);
+        let handed = Handed {
+            running,
+            keeps: &[],
+            sockets,
+        };
+        let started = runtime.block_on(start_owner(
+            &directory.path().join("missing"),
+            ingest_args(directory.path()),
+            directory.path().join("ingest.log"),
+            handed,
+        ));
+        assert!(
+            started.is_err(),
+            "an owner program that doesn't exist was taken as started"
+        );
     }
 
     // a remover a build starts holds the worktree's running lock from before the build returns
@@ -1026,59 +1186,104 @@ mod tests {
         });
     }
 
-    // an owner that never says it holds what it was handed is killed once the build stops
-    // waiting, so it can't add beside the build that then does its work; one that says it goes on
-    // alone; and each appends to the log, after what an earlier owner wrote there.
+    // an owner the build starts finds each thing it was handed at the descriptor its arguments
+    // name, and holds a key's lock after the build has let its own copy go, so no run takes the
+    // slot in between. the build returns without waiting for it. what the owner says on either
+    // stream goes to the log the build points the person to, after what an earlier owner wrote.
     #[test]
-    fn an_owner_that_doesn_t_say_it_holds_in_time_is_ended() {
+    fn an_owner_finds_what_it_was_handed_where_its_arguments_say_and_holds_it() {
+        use std::os::fd::IntoRawFd;
         let directory = tempfile::tempdir().unwrap();
-        let pid = directory.path().join("pid");
         let log = directory.path().join("ingest.log");
         std::fs::write(&log, "earlier\n").unwrap();
+        let said = directory.path().join("said");
+        let release = directory.path().join("release");
+        // the owner names each descriptor it was given, and waits until the test lets it end.
+        let owner = owner_program(
+            directory.path(),
+            &format!(
+                "for fd in \"$@\"; do echo \"$fd\"; done > {said}.args\n\
+                 ls /proc/$$/fd > {said}\n\
+                 echo counted\n\
+                 echo later >&2\n\
+                 while [ ! -e {release} ]; do sleep 0.05; done",
+                said = said.display(),
+                release = release.display(),
+            ),
+        );
+        let lock_path = directory.path().join("key.lock");
+        let lock = shikumi_state::lock::take(&lock_path, || {}).unwrap();
+        let values = shikumi_engine::KeepArgs {
+            lock: lock.into_raw_fd(),
+            slot: directory.path().join(format!("{:064x}", 1)),
+            key: shikumi_derivation::Sha256::from_bytes([1; 32]),
+            name: shikumi_derivation::StoreName::new("out".to_owned()).unwrap(),
+            reads: PathBuf::from("reads"),
+            publish: None,
+            own: true,
+        };
+        let lock_fd = values.lock.to_string();
+        // SAFETY: the test opened the lock and gave up its descriptor with `into_raw_fd`.
+        let keep = unsafe { shikumi_engine::HandedKeep::from_args(&values.to_args()) }.unwrap();
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket_fd = std::os::fd::AsRawFd::as_raw_fd(&socket).to_string();
+        let generations = Generations::for_worktree(directory.path(), NonZeroUsize::MIN);
+        std::fs::create_dir_all(generations.dir()).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let stuck = owner_program(
-            directory.path(),
-            &format!("echo stuck >&2; echo $$ > {}; exec sleep 30", pid.display()),
-        );
-        let started = runtime.block_on(start_owner(
-            stuck,
-            ingest_args(directory.path()),
-            log.clone(),
-            Duration::from_millis(500),
-        ));
+        runtime.block_on(async {
+            let running = shikumi_engine::running(&generations).await.unwrap();
+            let handed = Handed {
+                running: running.into_file(),
+                keeps: std::slice::from_ref(&keep),
+                sockets: vec![socket.into()],
+            };
+            start_owner(&owner, ingest_args(directory.path()), log.clone(), handed)
+                .await
+                .unwrap();
+        });
+        drop(keep);
+        let wait = Duration::from_secs(10);
         assert!(
-            started.is_err(),
-            "an owner that said nothing was taken as holding"
+            shikumi_testing::within(wait, || said.exists()),
+            "the owner never ran"
         );
-        let pid: i32 = std::fs::read_to_string(&pid)
+        let open: Vec<String> = std::fs::read_to_string(&said)
             .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+            .lines()
+            .map(str::to_owned)
+            .collect();
         assert!(
-            !Path::new(&format!("/proc/{pid}")).exists(),
-            "the owner that didn't say it held outlived the wait"
+            [&lock_fd, &socket_fd]
+                .iter()
+                .all(|fd| open.iter().any(|at| at == *fd)),
+            "the owner didn't find its descriptors at {lock_fd} and {socket_fd}: {open:?}"
         );
-        let held = owner_program(directory.path(), "echo held; echo later >&2");
-        let started = runtime.block_on(start_owner(
-            held,
-            ingest_args(directory.path()),
-            log.clone(),
-            Duration::from_secs(30),
-        ));
-        assert!(started.is_ok(), "{started:?}");
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !std::fs::read_to_string(&log).unwrap().contains("later")
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            "earlier\nstuck\nlater\n"
+        let args = std::fs::read_to_string(said.with_extension("args")).unwrap();
+        assert!(
+            args.contains(&format!("--keep\n{lock_fd}\n"))
+                && args.contains(&format!("--hold-socket\n{socket_fd}\n")),
+            "{args}"
+        );
+        assert!(
+            shikumi_state::lock::try_take(&lock_path).unwrap().is_none(),
+            "the key's lock was free while the owner held it"
+        );
+        std::fs::write(&release, "").unwrap();
+        assert!(
+            shikumi_testing::within(wait, || {
+                std::fs::read_to_string(&log).unwrap() == "earlier\ncounted\nlater\n"
+            }),
+            "the owner's log: {}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        assert!(
+            shikumi_testing::within(wait, || {
+                shikumi_state::lock::try_take(&lock_path).unwrap().is_some()
+            }),
+            "the key's lock outlived the owner"
         );
     }
 

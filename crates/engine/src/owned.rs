@@ -897,61 +897,75 @@ impl Staging {
         self.landed.notify_waiters();
     }
 
-    /// where each of `paths` that's staged and not marked added goes when it's handed to the
-    /// worktree's ingest owner: the directory of `to` on its run directory's filesystem, under
-    /// its base name, since it moves there by a rename. a path the store took meanwhile, whose
-    /// add landed as the build stopped it, isn't handed over: it's in the store already. the
-    /// build records each pending before it calls [`Staging::hand_over`], so a crash between
-    /// leaves a record whose bytes aren't there, which the owner discards, never bytes no record
-    /// names.
+    /// where each of `paths` that's staged and not marked added is once [`Staging::hand_over`]
+    /// has moved the build's directory on its run's filesystem to the one `to` names for that
+    /// filesystem. a path the store took meanwhile, whose add landed as the build stopped it,
+    /// isn't handed over: it's in the store already. the build records each pending before it
+    /// calls [`Staging::hand_over`], so a crash between leaves a record whose bytes aren't there,
+    /// which the owner discards, never bytes no record names.
     pub(crate) fn handable(
         &self,
         paths: &[StorePath],
         to: &crate::WorkPlace,
     ) -> Vec<(StorePath, PathBuf)> {
+        let Some(dirs) = &self.dirs else {
+            return Vec::new();
+        };
         let state = self.lock();
         paths
             .iter()
             .filter_map(|path| {
-                let (number, _) = state.staged_at(path)?;
+                let (number, output) = state.staged_at(path)?;
                 let run = state.runs.get(&number)?;
-                (!run.added).then(|| (path.clone(), to.at(run.placement).join(path.base_name())))
+                if run.added {
+                    return None;
+                }
+                let inside = output
+                    .strip_prefix(&dirs.at(run.placement).dir)
+                    .expect("a run stages its outputs in its own directory, in the build's");
+                Some((path.clone(), to.at(run.placement).join(inside)))
             })
             .collect()
     }
 
-    /// whether any of `paths` is staged in a run directory on disk.
-    pub(crate) fn any_on_disk(&self, paths: &[StorePath]) -> bool {
-        let state = self.lock();
-        paths.iter().any(|path| {
-            state
-                .staged_at(path)
-                .and_then(|(number, _)| state.runs.get(&number))
-                .is_some_and(|run| run.placement == Placement::Disk)
-        })
+    /// whether the build has a directory on disk, for a run that went there.
+    pub(crate) fn has_disk_dir(&self) -> bool {
+        self.dirs
+            .as_ref()
+            .and_then(|dirs| dirs.disk.as_ref())
+            .is_some_and(|disk| disk.dir.exists())
     }
 
-    /// moves each of `handed`, a path [`Staging::handable`] gave and where it said, out of its
-    /// run directory.
-    pub(crate) fn hand_over(
-        &self,
-        handed: &[(StorePath, PathBuf)],
-    ) -> Result<(), (PathBuf, std::io::Error)> {
+    /// moves the build's directory on each filesystem to the one `to` names for it, whole, every
+    /// run directory in it, with one rename each, once every session lent to an output is home:
+    /// what's in them is the worktree's ingest owner's now, which removes them with its handing,
+    /// so the build sets nothing aside.
+    pub(crate) fn hand_over(&self, to: &crate::WorkPlace) -> Result<(), (PathBuf, std::io::Error)> {
+        let Some(dirs) = &self.dirs else {
+            return Ok(());
+        };
         let mut state = self.lock();
-        for (path, at) in handed {
-            let Some((number, output)) = state
-                .staged_at(path)
-                .map(|(number, output)| (number, output.clone()))
-            else {
-                continue;
-            };
-            std::fs::rename(&output, at).map_err(|error| (output.clone(), error))?;
-            state
-                .runs
-                .get_mut(&number)
-                .expect("a staged output's run is kept")
-                .added = true;
+        for run in state.runs.values_mut() {
+            if let Some((loan, output)) = run.loan.take() {
+                loan.take_back(&output)
+                    .map_err(|error| (output.clone(), error))?;
+            }
         }
+        let moving = [
+            Some((&dirs.dir.dir, &to.dir)),
+            dirs.disk
+                .as_ref()
+                .zip(to.disk.as_ref())
+                .map(|(from, to)| (&from.dir, to)),
+        ];
+        for (from, to) in moving.into_iter().flatten() {
+            if !from.exists() {
+                continue;
+            }
+            std::fs::rename(from, to).map_err(|error| (from.clone(), error))?;
+        }
+        state.runs.clear();
+        state.outputs.clear();
         Ok(())
     }
 }

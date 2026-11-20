@@ -243,7 +243,7 @@ pub(crate) async fn row(
     let text = tokio::fs::read_to_string(job.trace)
         .await
         .map_err(|e| format!("reading {}: {e}", job.trace.display()))?;
-    let lines = crate::traces::read(&text)?;
+    let (version, lines) = crate::traces::read(&text)?;
     let (trace, ran, before_ns) = rebuild(&lines, &timed, job.executor)?;
     let steps = steps::of(trace).map_err(|e| e.to_string())?;
     let (late, critical_path) = waits(&lines, before_ns, timed.wall_time_ns, tail);
@@ -251,6 +251,7 @@ pub(crate) async fn row(
     let sent = build_line(&lines).ok_or("the build's trace doesn't say what it sent")?;
     let mut added = sent.added.clone();
     let owned = owners_for(job.trace, job.lead, sent, nar_sizes).await?;
+    let owner_reused = owned.reused.filter(|_| version.owner_has_reused());
     added.extend(owned.added);
     let (entries, families) = tokio::task::spawn_blocking({
         let state = job.state.to_owned();
@@ -267,8 +268,8 @@ pub(crate) async fn row(
         &lines,
         job.executor,
         &families,
-        work_products,
-        seeded_outputs,
+        (work_products, seeded_outputs),
+        owner_reused,
     )?;
     let seeded = warm.is_some_and(|warm| warm.seeded_outputs > 0);
     let (identity, reference) = if seeded {
@@ -283,18 +284,7 @@ pub(crate) async fn row(
                 };
                 let traced = job.trace.with_extension("reference.jsonl");
                 build(shikumi, root, other, state, Some(&traced), false).await?;
-                let text = tokio::fs::read_to_string(&traced)
-                    .await
-                    .map_err(|e| format!("reading {}: {e}", traced.display()))?;
-                let lines = crate::traces::read(&text)?;
-                added.extend(
-                    build_line(&lines)
-                        .ok_or("the reference build's trace doesn't say what it added")?
-                        .added
-                        .iter()
-                        .cloned(),
-                );
-                added.extend(owner_added(&traced).await?.added);
+                added.extend(added_by(&traced).await?);
                 let state = state.to_owned();
                 tokio::task::spawn_blocking(move || outputs(&state))
                     .await
@@ -436,14 +426,16 @@ pub async fn measure(
 /// what a build's units started from, as the build recorded it. a build is incremental when any
 /// output is in the incremental family, which only a unit with a session builds in. a derivation
 /// starts every unit from an empty session and keeps none, so its build line says it reused
-/// nothing at all, and it has no warm state. an incremental build in the owned sandbox whose
-/// trace doesn't say what it reused is an error, not a row that reused nothing.
+/// nothing at all, and it has no warm state. a build that handed runs' keeps to its owner counts
+/// only those it kept itself, and its owner's trace, `owner_reused`, counts the rest, so the row
+/// takes the sum. an incremental build in the owned sandbox whose line says nothing is an error,
+/// not a row that reused nothing.
 fn warm_state(
     lines: &[Line],
     executor: Executor,
     families: &[Option<shikumi_contract::Family>],
-    work_products: u32,
-    seeded_outputs: u32,
+    (work_products, seeded_outputs): (u32, u32),
+    owner_reused: Option<u64>,
 ) -> Result<Option<Warm>, String> {
     let incremental = shikumi_rust::RustFamily::DevIncremental.as_str();
     if !families
@@ -453,13 +445,19 @@ fn warm_state(
     {
         return Ok(None);
     }
-    let reused = build_line(lines).map(|build| build.reused);
+    let reused = build_line(lines).map(|build| {
+        build
+            .reused
+            .map(|kept| kept.saturating_add(owner_reused.unwrap_or(0)))
+    });
     let reused = match (executor, reused) {
         (Executor::Derivation, Some(None)) => return Ok(None),
         (_, Some(Some(reused))) => reused,
         (Executor::OwnedSandbox, Some(None)) | (_, None) => {
             return Err(
-                "an incremental build's trace doesn't say what its sessions reused".to_owned(),
+                "an incremental build's trace, and its owner's, don't say what its sessions \
+                 reused"
+                    .to_owned(),
             );
         }
     };
@@ -645,7 +643,7 @@ pub(crate) async fn added_by(trace: &Path) -> Result<Vec<String>, String> {
     let text = tokio::fs::read_to_string(trace)
         .await
         .map_err(|e| format!("reading {}: {e}", trace.display()))?;
-    let lines = crate::traces::read(&text)?;
+    let (_, lines) = crate::traces::read(&text)?;
     let mut added = build_line(&lines)
         .ok_or_else(|| format!("{} doesn't say what its build added", trace.display()))?
         .added
@@ -845,6 +843,8 @@ async fn wait_for_owner(
         trace: trace.map(|trace| shikumi_rust::OwnerTrace::Waited.of(trace)),
         wait: true,
         set_aside_only: false,
+        keeps: Vec::new(),
+        hold_sockets: Vec::new(),
     };
     let start_ns = monotonic_ns();
     let output = tokio::process::Command::new(&backend.shikumi)
@@ -867,7 +867,8 @@ async fn wait_for_owner(
 
 /// what the worktree's ingest owner did for the build whose trace is `trace`, from the owner's
 /// own trace and the wait's, where either did any of its work: what it added and the NAR bytes it
-/// sent, which the build's row counts as its own.
+/// sent, which the build's row counts as its own, and what the sessions it kept for the build
+/// reused.
 async fn owner_added(trace: &Path) -> Result<Owned, String> {
     let mut owned = Owned::default();
     for path in [
@@ -879,12 +880,15 @@ async fn owner_added(trace: &Path) -> Result<Owned, String> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(format!("reading {}: {error}", path.display())),
         };
-        let lines = crate::traces::read(&text)?;
+        let (_, lines) = crate::traces::read(&text)?;
         let line = build_line(&lines)
             .ok_or_else(|| format!("{} doesn't say what its owner added", path.display()))?;
         owned.added.extend(line.added.iter().cloned());
         owned.source_bytes += line.source_bytes_sent;
         owned.output_bytes += line.output_bytes_sent;
+        if let Some(reused) = line.reused {
+            owned.reused = Some(owned.reused.unwrap_or(0).saturating_add(reused));
+        }
     }
     Ok(owned)
 }
@@ -954,12 +958,14 @@ async fn nar_sizes(paths: Vec<String>) -> Result<u64, String> {
         .sum()
 }
 
-/// what a build's ingest owner added and sent.
+/// what a build's ingest owner added and sent, and the work products the sessions it kept for
+/// the build reused, where it kept any.
 #[derive(Debug, Default)]
 struct Owned {
     added: Vec<String>,
     source_bytes: u64,
     output_bytes: u64,
+    reused: Option<u64>,
 }
 
 /// deletes what a failed build's trace at `trace` says it added.
@@ -967,7 +973,7 @@ async fn delete_failed(trace: &Path) -> Result<(), String> {
     let text = tokio::fs::read_to_string(trace)
         .await
         .map_err(|e| format!("reading {}: {e}", trace.display()))?;
-    let lines = crate::traces::read(&text)?;
+    let (_, lines) = crate::traces::read(&text)?;
     let Some(Line::Failed(failed)) = lines.last() else {
         return Err(format!(
             "{} doesn't end with a failed build's line",
@@ -1188,7 +1194,7 @@ mod tests {
             list(pending)
         };
         format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":7,\"minor\":0}},\"started_at_unix_ms\":0,\"started_at_monotonic_ns\":0}}\n\
+            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":8,\"minor\":0}},\"started_at_unix_ms\":0,\"started_at_monotonic_ns\":0}}\n\
              {{\"kind\":\"build\",\"source_bytes_sent\":0,\"output_bytes_sent\":{output_bytes},\"reused\":null,\"added\":{},\"pending\":{pending},\"memory\":null}}\n",
             list(added)
         )
@@ -1286,7 +1292,7 @@ mod tests {
     fn lines(started_ms: u64, run: &str) -> Vec<Line> {
         let monotonic = started_ms * 1_000_000;
         let text = format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":7,\"minor\":0}},\
+            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":8,\"minor\":0}},\
              \"started_at_unix_ms\":{started_ms},\"started_at_monotonic_ns\":{monotonic}}}\n\
              {{\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
              \"released\":[{{\"kind\":\"start\"}}]}}\n\
@@ -1366,7 +1372,7 @@ mod tests {
     #[test]
     fn a_release_part_way_through_a_compile_survives_the_placing() {
         let lines = shikumi_trace::read(
-            "{\"kind\":\"header\",\"schema_version\":{\"major\":7,\"minor\":0},\
+            "{\"kind\":\"header\",\"schema_version\":{\"major\":8,\"minor\":0},\
              \"started_at_unix_ms\":1000,\"started_at_monotonic_ns\":1000000000}\n\
              {\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
              \"released\":[{\"kind\":\"start\"}]}\n\
@@ -1454,15 +1460,16 @@ mod tests {
                 &lines,
                 Executor::OwnedSandbox,
                 &[family("rust-dev"), None],
-                5,
-                2
+                (5, 2),
+                None,
             ),
             Ok(None),
             "no unit was incremental"
         );
-        let error = warm_state(&lines, Executor::OwnedSandbox, &incremental, 5, 2).unwrap_err();
+        let error =
+            warm_state(&lines, Executor::OwnedSandbox, &incremental, (5, 2), None).unwrap_err();
         assert!(
-            error.contains("doesn't say what its sessions reused"),
+            error.contains("don't say what its sessions reused"),
             "{error}"
         );
         let mut lines = lines.to_vec();
@@ -1476,14 +1483,27 @@ mod tests {
         };
         lines.push(Line::Build(keeps_none.clone()));
         assert_eq!(
-            warm_state(&lines, Executor::Derivation, &incremental, 5, 2),
+            warm_state(&lines, Executor::Derivation, &incremental, (5, 2), None),
             Ok(None),
             "a derivation build keeps no sessions"
         );
         assert!(
-            warm_state(&lines, Executor::OwnedSandbox, &incremental, 5, 2).is_err(),
-            "an owned build that says it keeps no sessions passed"
+            warm_state(&lines, Executor::OwnedSandbox, &incremental, (5, 2), None).is_err(),
+            "an owned build that says it keeps no sessions, with no owner that kept them, passed"
         );
+        assert!(
+            warm_state(
+                &lines,
+                Executor::OwnedSandbox,
+                &incremental,
+                (5, 2),
+                Some(3)
+            )
+            .is_err(),
+            "an owned build whose line says it keeps no sessions passed on its owner's count"
+        );
+        // a build counts the sessions it kept itself and its owner those it was handed; the row
+        // takes their sum, with none from an owner handed nothing.
         lines.pop();
         lines.push(Line::Build(shikumi_trace::BuildLine {
             source_bytes_sent: 1,
@@ -1493,15 +1513,18 @@ mod tests {
             pending: None,
             memory: None,
         }));
-        assert_eq!(
-            warm_state(&lines, Executor::OwnedSandbox, &incremental, 5, 2),
-            Ok(Some(Warm {
-                seeded: 2,
-                seeded_outputs: 2,
-                work_products: 5,
-                reused: 4
-            }))
-        );
+        for (owner, reused) in [(Some(3), 7), (None, 4)] {
+            assert_eq!(
+                warm_state(&lines, Executor::OwnedSandbox, &incremental, (5, 2), owner),
+                Ok(Some(Warm {
+                    seeded: 2,
+                    seeded_outputs: 2,
+                    work_products: 5,
+                    reused
+                })),
+                "the owner's count is {owner:?}"
+            );
+        }
     }
 
     // an output keeps the lineage of the run that made it: a seeded run's output counts in every

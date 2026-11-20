@@ -3150,8 +3150,10 @@ fn discards(
 }
 
 // a build killed between returning and its owner's adds, so no owner ever runs, leaves nothing
-// asserted: its pending outputs aren't in the store and no generation names them. the next build
-// in the worktree adds them before it reads anything, reuses them and leaves no staged copy.
+// asserted: its pending outputs aren't in the store and no generation names them, since a build
+// that hands over writes none and leaves its set for the owner to root. the next build in the
+// worktree adds them before it reads anything, reuses them, roots them and leaves none of their
+// staged copies.
 #[test]
 fn a_build_killed_before_its_adds_land_leaves_nothing_asserted_and_the_next_recovers() {
     let world = World::new();
@@ -3161,14 +3163,15 @@ fn a_build_killed_before_its_adds_land_leaves_nothing_asserted_and_the_next_reco
         let engine = world.engine().await;
         let built = handed_over(&engine, plan.clone(), &rooting).await;
         let pending: Vec<StorePath> = built.pending.keys().cloned().collect();
-        let written = built
-            .generation
-            .clone()
-            .expect("a handing build roots what's in the store");
+        let copies: Vec<PathBuf> = built.pending.values().cloned().collect();
+        assert!(
+            matches!(built.rooted_by, shikumi_engine::RootedBy::Owner { .. }),
+            "a handing build wrote a generation"
+        );
         drop(built);
         drop(engine);
         assert!(valid(&world, &pending).await.is_empty());
-        assert_eq!(rooting.generations.list().unwrap(), vec![written]);
+        assert_eq!(rooting.generations.list().unwrap(), Vec::new());
         let engine = world.engine().await;
         let next = engine
             .build_rooted(
@@ -3186,9 +3189,400 @@ fn a_build_killed_before_its_adds_land_leaves_nothing_asserted_and_the_next_reco
             "the next build ran what the killed one had handed over"
         );
         assert_eq!(valid(&world, &pending).await.len(), 2);
-        assert_eq!(rooting.generations.list().unwrap().len(), 2);
+        assert_eq!(rooting.generations.list().unwrap().len(), 1);
         assert!(!rooting.generations.has_pending());
-        assert_eq!(staged_copies(&world), Vec::<PathBuf>::new());
+        assert!(
+            copies.iter().all(|copy| !copy.exists()),
+            "a staged copy outlived its add: {copies:?}"
+        );
+    });
+}
+
+// a build that returned and whose owner never ran, killed or lost with the machine's memory,
+// leaves what it handed over in a place that may go with that memory: here the place for pending
+// paths goes, as a restart empties a memory filesystem. the next build in the worktree discards
+// the rows whose copies went, runs those units again, adds and roots their outputs, and leaves no
+// row and no generation naming a path the store lacks.
+#[test]
+fn a_build_whose_handed_copies_went_with_memory_runs_them_again() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let built = handed_over(&engine, plan.clone(), &rooting).await;
+        let pending: Vec<StorePath> = built.pending.keys().cloned().collect();
+        drop(built);
+        drop(engine);
+        shikumi_tree::remove_tree(&pending_dir(&world)).unwrap();
+        let engine = world.engine().await;
+        let next = engine
+            .build_rooted(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting,
+            )
+            .await
+            .unwrap();
+        assert!(
+            next.units
+                .iter()
+                .all(|unit| matches!(unit.outcome, Outcome::Ran { .. })),
+            "the next build reused an output whose bytes went"
+        );
+        let outputs: Vec<StorePath> = next.units.iter().map(|unit| unit.output.clone()).collect();
+        assert_eq!(
+            outputs.iter().collect::<BTreeSet<_>>(),
+            pending.iter().collect::<BTreeSet<_>>(),
+            "the units gave other outputs the second time"
+        );
+        let in_store = valid(&world, &outputs).await;
+        let left_for_owner: BTreeSet<StorePath> = next.pending.keys().cloned().collect();
+        assert!(
+            outputs
+                .iter()
+                .all(|path| in_store.contains(path) || left_for_owner.contains(path)),
+            "an output is neither in the store nor handed to an owner"
+        );
+        drop(next);
+        owner(&world, &rooting)
+            .await
+            .run(&Trace::start(), &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert_eq!(rows(&world, &rooting).await, Vec::new());
+        assert!(!rooting.generations.has_pending());
+        assert!(
+            !rooting.generations.list().unwrap().is_empty(),
+            "nothing rooted the outputs"
+        );
+        assert_eq!(valid(&world, &outputs).await.len(), outputs.len());
+    });
+}
+
+// a build that hands over roots nothing itself: what it reused, and what landed while it ran, is
+// held only by the temporary roots it hands its owner. an owner killed before its own hold leaves
+// records naming paths a collection takes. the next build checks every record's path in the
+// store before it reuses it, so a record whose path went gives way and its unit runs again; a
+// pending row that refers to a path that went is discarded, and its unit runs again too. here
+// the library was built before, unrooted, and the handing build reuses it and hands the binary
+// over.
+#[test]
+fn a_build_after_an_owner_killed_before_its_hold_and_a_collection_is_correct() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let lib_only =
+            Arc::new(world.shells(&[("lib", &[], "{bb} mkdir $out; echo lib > $out/lib")]));
+        let before = engine
+            .build(
+                lib_only,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .unwrap();
+        let lib = before.units[0].output.clone();
+        drop(before);
+        let built = engine
+            .build_rooted(
+                plan.clone(),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting,
+            )
+            .await
+            .unwrap();
+        assert_eq!(built.units[0].output, lib, "the library's output moved");
+        assert_eq!(built.units[0].outcome, Outcome::Reused);
+        let bin = built.units[1].output.clone();
+        assert!(
+            built.pending.contains_key(&bin) && !built.pending.contains_key(&lib),
+            "the build didn't reuse the library and hand the binary over, so the test can't fail"
+        );
+        assert!(matches!(
+            built.rooted_by,
+            shikumi_engine::RootedBy::Owner { .. }
+        ));
+        // the owner is killed before its hold: nothing but the build's hold kept the library. the
+        // units' program is rooted, as a toolchain is, so the collection takes only that.
+        drop(built);
+        drop(engine);
+        let toolchain = shikumi_transport::GcRoot {
+            link: world.directory.path().join("toolchain"),
+            path: world.store.busybox.clone(),
+        };
+        world.store.add_roots(&[toolchain]).await.unwrap();
+        world.store.collect_garbage();
+        assert!(
+            valid(&world, std::slice::from_ref(&lib)).await.is_empty(),
+            "the collection kept the library, so the test can't fail"
+        );
+        let engine = world.engine().await;
+        let next = engine
+            .build_rooted(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(next.units[0].outcome, Outcome::Ran { .. }),
+            "the next build reused a library the store no longer has"
+        );
+        assert!(
+            matches!(next.units[1].outcome, Outcome::Ran { .. }),
+            "the next build reused a binary that refers to a library the store no longer has"
+        );
+        let outputs: Vec<StorePath> = next.units.iter().map(|unit| unit.output.clone()).collect();
+        drop(next);
+        owner(&world, &rooting)
+            .await
+            .run(&Trace::start(), &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert_eq!(valid(&world, &outputs).await.len(), 2);
+        assert_eq!(rows(&world, &rooting).await, Vec::new());
+        assert!(!rooting.generations.has_pending());
+        assert!(
+            !rooting.generations.list().unwrap().is_empty(),
+            "nothing rooted the outputs"
+        );
+    });
+}
+
+/// a handing build of `handed_plan` in `world` whose library a build before it made and nothing
+/// roots, with the library's printed path rooted as a handing build's command roots what it
+/// printed. returns the library's path and what the build's trace named added; the build and
+/// its hold are gone, as its owner is.
+async fn printed_and_left(
+    world: &World,
+    rooting: &shikumi_engine::Rooting,
+) -> (StorePath, Vec<String>) {
+    let engine = world.engine().await;
+    let lib_only = Arc::new(world.shells(&[("lib", &[], "{bb} mkdir $out; echo lib > $out/lib")]));
+    let before = engine
+        .build(
+            lib_only,
+            &Arc::new(Trace::start()),
+            shikumi_trace::Chain::start(),
+        )
+        .await
+        .unwrap();
+    let lib = before.units[0].output.clone();
+    drop(before);
+    let trace = Arc::new(Trace::start());
+    let mut built = engine
+        .build_rooted(
+            Arc::new(handed_plan(world)),
+            &trace,
+            shikumi_trace::Chain::start(),
+            rooting,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(built.rooted_by, shikumi_engine::RootedBy::Owner { .. })
+            && built.units[0].output == lib
+            && !built.pending.contains_key(&lib),
+        "the build didn't reuse the library and hand over, so the test can't fail"
+    );
+    shikumi_engine::root_printed(
+        &*world.store.shared(),
+        world.store.dir(),
+        &rooting.generations,
+        BTreeSet::from([lib.clone()]),
+        (&trace, &mut built.chain),
+    )
+    .await
+    .unwrap();
+    drop(built);
+    let named = named_added(&Arc::try_unwrap(trace).unwrap());
+    drop(engine);
+    let toolchain = shikumi_transport::GcRoot {
+        link: world.directory.path().join("toolchain"),
+        path: world.store.busybox.clone(),
+    };
+    world.store.add_roots(&[toolchain]).await.unwrap();
+    (lib, named)
+}
+
+/// the links under the worktree's printed roots.
+fn printed_links(rooting: &shikumi_engine::Rooting) -> Vec<PathBuf> {
+    match std::fs::read_dir(rooting.generations.dir().join("printed")) {
+        Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+// a path a handing build printed for the person stays valid through a collection whatever
+// happens to its owner: here the owner never runs, so the build's hold is gone and nothing else
+// keeps the library, which a build before made and nothing roots.
+#[test]
+fn a_printed_path_survives_a_collection_after_its_owner_died_before_its_hold() {
+    let world = World::new();
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let (lib, _) = printed_and_left(&world, &rooting).await;
+        world.store.collect_garbage();
+        assert!(
+            world.store.holds(&lib),
+            "a collection took a path the build printed"
+        );
+    });
+}
+
+// the next generation written for the worktree replaces a printed root: the owner's here, which
+// roots what was printed, so the link goes and the path stays. any link there when a generation
+// is written goes, whatever its name, and one made after the write stays until the next. the
+// root's manifest is named added in the build's trace, as everything a build adds is.
+#[test]
+fn printed_links_go_at_the_next_generation_write_and_one_made_after_stays() {
+    let world = World::new();
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let (lib, named) = printed_and_left(&world, &rooting).await;
+        let manifests = named
+            .iter()
+            .filter(|path| path.ends_with("-shikumi-roots"))
+            .count();
+        assert_eq!(
+            manifests, 1,
+            "the build's trace doesn't name the root's manifest added: {named:?}"
+        );
+        let odd = rooting
+            .generations
+            .dir()
+            .join("printed")
+            .join("zz-no-build-of-mine");
+        std::os::unix::fs::symlink(world.store.dir().display(&lib), &odd).unwrap();
+        assert_eq!(printed_links(&rooting).len(), 2);
+        owner(&world, &rooting)
+            .await
+            .run(&Trace::start(), &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert_eq!(
+            printed_links(&rooting),
+            Vec::<PathBuf>::new(),
+            "a printed link outlived the generation that covers it"
+        );
+        world.store.collect_garbage();
+        assert!(
+            world.store.holds(&lib),
+            "the generation the owner wrote doesn't root the printed path"
+        );
+        let later = rooting.generations.dir().join("printed").join("made-after");
+        std::os::unix::fs::symlink(world.store.dir().display(&lib), &later).unwrap();
+        let rooted_here = shikumi_engine::Rooting {
+            late: None,
+            ..handing_rooting(&world)
+        };
+        let engine = world.engine().await;
+        assert!(later.exists(), "a link made after the write went");
+        let built = engine
+            .build_rooted(
+                Arc::new(handed_plan(&world)),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooted_here,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            built.rooted_by,
+            shikumi_engine::RootedBy::Generation(_)
+        ));
+        assert_eq!(
+            printed_links(&rooting),
+            Vec::<PathBuf>::new(),
+            "a build that roots itself left an earlier printed link"
+        );
+    });
+}
+
+// a build killed part way through its handover leaves what the next build recovers from,
+// whichever way the handover's one transaction ends. here the build has begun handing over, so
+// the worktree says paths are on their way, and its transaction waits for the database's writer,
+// which the test holds; the build is dropped there, and the writer let go after. the next build
+// and its owner leave every output in the store and rooted, and no row behind.
+#[test]
+fn a_build_killed_part_way_through_its_handover_leaves_the_next_build_correct() {
+    let world = World::new();
+    let plan = Arc::new(handed_plan(&world));
+    let rooting = handing_rooting(&world);
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (holding, held) = tokio::sync::oneshot::channel::<()>();
+        let database = world.database.clone();
+        let writer = tokio::spawn(async move {
+            database
+                .write_blocking(move |_| {
+                    let _ = holding.send(());
+                    let _ = wait.recv();
+                    Ok(())
+                })
+                .await
+        });
+        held.await.unwrap();
+        let trace = Arc::new(Trace::start());
+        let building = engine.build_rooted(
+            plan.clone(),
+            &trace,
+            shikumi_trace::Chain::start(),
+            &rooting,
+        );
+        let began = async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !rooting.generations.has_pending() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the build never began handing over while the database's writer was held"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            built = building => panic!(
+                "the build ended while the database's writer was held: {:?}",
+                built.map(|built| built.pending.len())
+            ),
+            () = began => {}
+        }
+        release.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+        drop(engine);
+        let engine = world.engine().await;
+        let next = engine
+            .build_rooted(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting,
+            )
+            .await
+            .unwrap();
+        let outputs: Vec<StorePath> = next.units.iter().map(|unit| unit.output.clone()).collect();
+        drop(next);
+        drop(engine);
+        owner(&world, &rooting)
+            .await
+            .run(&Trace::start(), &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert_eq!(valid(&world, &outputs).await.len(), outputs.len());
+        assert_eq!(rows(&world, &rooting).await, Vec::new());
+        assert!(!rooting.generations.has_pending());
+        assert!(
+            !rooting.generations.list().unwrap().is_empty(),
+            "nothing rooted the outputs"
+        );
     });
 }
 
@@ -3495,6 +3889,7 @@ fn a_gone_worktree_s_pending_rows_are_swept() {
             nar_size: 0,
             references: Vec::new(),
             staged: shikumi_state::Staged::Output(copy.clone()),
+            held: true,
         };
         let at = gone.clone();
         world
@@ -3542,6 +3937,7 @@ fn a_pending_source_without_its_tree_lock_is_discarded() {
                 tree: tree.clone(),
                 lock: lock.clone(),
             },
+            held: true,
         };
         rooting.generations.begin_pending().unwrap();
         let roots = rooting.generations.dir().to_owned();
@@ -3576,35 +3972,38 @@ fn named_added(trace: &Trace) -> Vec<String> {
         .to_vec()
 }
 
-// a path a build handed over can be in the store before its owner adds it, as when an add the
-// daemon had read whole registers after the build that stopped it let go. the build last held it
-// missing, so whoever finds it in the store, here the owner, names it as added, so a delete of
-// what traces name takes it. the path is put in the store by hand, from its staged copy.
+// a path a build held missing and handed over can be in the store before its owner adds it, as
+// when an add the daemon had read whole registers after the build that stopped it let go. the
+// build last held it missing, which its row says, so whoever finds it in the store, here the
+// owner, names it as added, so a delete of what traces name takes it. the row is recorded, and the
+// path put in the store, by hand, as a build's stopped add leaves them.
 #[test]
 fn an_add_that_lands_after_the_build_let_go_is_named_by_whoever_finds_it() {
     let world = World::new();
-    let plan = Arc::new(handed_plan(&world));
     let rooting = handing_rooting(&world);
     runtime().block_on(async {
-        let engine = world.engine().await;
-        let built = engine
-            .build_rooted(
-                plan,
-                &Arc::new(Trace::start()),
-                shikumi_trace::Chain::start(),
-                &rooting,
-            )
+        let copy = pending_dir(&world).join("5-6").join("late");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("lib"), "lib\n").unwrap();
+        let lib = StorePath::from_base_name("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-late").unwrap();
+        let nar = shikumi_derivation::dump(&copy).unwrap();
+        let row = shikumi_state::Pending {
+            path: lib.clone(),
+            nar_hash: shikumi_derivation::Sha256::from_bytes([0; 32]),
+            nar_size: u64::try_from(nar.len()).unwrap(),
+            references: Vec::new(),
+            staged: shikumi_state::Staged::Output(copy.clone()),
+            held: true,
+        };
+        let at = rooting.generations.dir().to_owned();
+        world
+            .database
+            .write_blocking(move |write| write.record_pending(&at, &[row]))
             .await
             .unwrap();
-        let lib = built.units[0].output.clone();
-        let staged = built
-            .pending
-            .get(&lib)
-            .expect("the build didn't hand its library over, so the test can't fail");
-        let nar = shikumi_derivation::dump(staged).unwrap();
+        rooting.generations.begin_pending().unwrap();
         world.store.insert(lib.clone(), BTreeSet::new(), nar);
         let owner = owner(&world, &rooting).await;
-        drop(built);
         let trace = Trace::start();
         let ingested = owner
             .run(&trace, &mut shikumi_trace::Chain::start())
@@ -3622,10 +4021,63 @@ fn an_add_that_lands_after_the_build_let_go_is_named_by_whoever_finds_it() {
     });
 }
 
-// a path the store had before the build isn't the build's: a batch that held it and found it
-// valid as the build's adds stopped leaves it out of the trace, so a delete of what the trace
-// names never takes a path someone else made. the store holds the same bytes from another
-// action, and every hold is slowed so the units are done while the batch holds it.
+// the same as above, through a real build: a handing build whose output refers to a source kept
+// on disk hands the source over with a row saying the build held it missing. when the source is
+// in the store before the owner adds it, as a daemon that registers a stopped add late leaves
+// it, the owner forgets the row's copy and names the source added, from the row a build wrote.
+#[test]
+fn a_held_row_a_build_wrote_names_its_path_added_when_the_owner_finds_it_in_the_store() {
+    let world = World::new();
+    let rooting = handing_rooting(&world);
+    let tree = tempfile::tempdir().unwrap();
+    let plan = Arc::new(
+        world
+            .shells(&[("keeper", &[], "echo {source} > $out")])
+            .sourced(tree.path(), &[("src/lib.rs", "fn f() {}\n")]),
+    );
+    let source = plan.source().unwrap().clone();
+    // the kept tree's lock, which a worktree's kept tree has and the fixture's doesn't make.
+    std::fs::write(tree.path().join("lock"), "").unwrap();
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let built = engine
+            .build_rooted(
+                plan,
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting,
+            )
+            .await
+            .unwrap();
+        assert!(
+            built.pending.contains_key(&source) && !world.store.holds(&source),
+            "the build didn't hand its source over, so the test can't fail"
+        );
+        drop(built);
+        drop(engine);
+        let nar = shikumi_derivation::dump(tree.path()).unwrap();
+        world.store.insert(source.clone(), BTreeSet::new(), nar);
+        let trace = Trace::start();
+        let ingested = owner(&world, &rooting)
+            .await
+            .run(&trace, &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert_eq!(discards(&ingested.added.discarded), Default::default());
+        let added = named_added(&trace);
+        assert!(
+            added.contains(&world.store.dir().display(&source).to_string()),
+            "the owner forgot a held source the store had without naming it: {added:?}"
+        );
+        assert_eq!(rows(&world, &rooting).await, Vec::new());
+    });
+}
+
+// a path the store had before the build is neither the build's nor its owner's: a build that
+// hands over holds nothing at its end, so it may hand over a path the store has, and then no
+// trace of the build's or of its owner's names it added, so a delete of what traces name never
+// takes a path someone else made. the store holds the same bytes from another action, and every
+// hold is slowed so the units are done while a batch holds it.
 #[test]
 fn a_path_the_store_had_before_the_build_is_never_named_added() {
     let world = World::new();
@@ -3668,14 +4120,31 @@ fn a_path_the_store_had_before_the_build_is_never_named_added() {
             "the two actions' outputs differ, so the test can't fail"
         );
         assert!(
-            !built.pending.contains_key(&lib),
-            "a valid path was handed over"
+            built.pending.contains_key(&lib),
+            "the path the store had wasn't handed over, so the owner's trace can't fail"
         );
         drop(built);
-        let added = named_added(&trace);
+        let owned = Trace::start();
+        owner(&world, &rooting)
+            .await
+            .run(&owned, &mut shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let shown = world.store.dir().display(&lib).to_string();
+        for (whose, added) in [
+            ("build", named_added(&trace)),
+            ("owner", named_added(&owned)),
+        ] {
+            assert!(
+                !added.contains(&shown),
+                "the {whose}'s trace names a path the store had before the build: {added:?}"
+            );
+        }
         assert!(
-            !added.contains(&world.store.dir().display(&lib).to_string()),
-            "the trace names a path the store had before the build: {added:?}"
+            valid(&world, std::slice::from_ref(&lib))
+                .await
+                .contains(&lib),
+            "the path the store had is gone"
         );
     });
 }

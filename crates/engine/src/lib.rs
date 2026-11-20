@@ -47,12 +47,14 @@ use shikumi_transport::{ClientOptions, StoreTransport, TransportError};
 
 pub use aside::{has_set_aside, remove_set_aside};
 pub use ingest::{
-    Discard, Discarded, Ingested, LateAdds, Owner, Running, running, wait as wait_for_owner,
+    Discard, Discarded, Ingested, KeptRuns, LateAdds, Owner, Running, adopt, root_printed, running,
+    wait as wait_for_owner,
 };
 pub use owned::NO_SPACE;
 pub use plan::{Input, Node, Pair, Plan, ToolRun, Tree, Unit, Warm};
 pub use shikumi_state::Confirmation;
 pub use upkeep::{sweep_memory, upkeep};
+pub use warm::{HandedKeep, KeepArgs};
 pub use workdir::layout;
 
 use crate::closure::Closures;
@@ -147,6 +149,8 @@ pub enum EngineError {
         unit: String,
         missing: Vec<StorePath>,
     },
+    /// what a build handed the owner it started isn't what the owner was told it is.
+    Handed(String),
     /// a build asked to stop, which stopped its compilers and saved what it had finished.
     Interrupted,
     /// a build that failed, with what went wrong with its warm state on the way.
@@ -180,6 +184,7 @@ impl fmt::Display for EngineError {
                      it, and a build of derivations, such as push's, adds every one",
                 )
             }
+            Self::Handed(what) => write!(f, "what the build handed its owner: {what}"),
             Self::Interrupted => f.write_str(
                 "interrupted: its compilers were stopped, and what it had finished is saved",
             ),
@@ -347,9 +352,7 @@ pub struct Built<H> {
     pub asked: Asked,
     /// the NAR bytes of the plan's inputs it sent to the store.
     pub source_bytes: u64,
-    /// the generation that roots the outputs, for a build given a [`Rooting`] that waited for
-    /// its adds; one that handed some over names its generation for the worktree's owner to write.
-    pub generation: Option<Generation>,
+    pub rooted_by: RootedBy,
     /// the paths the build returned before their adds landed, each with where its bytes are
     /// until its owner adds it. none is present: nothing names one as a store path until it is.
     pub pending: std::collections::BTreeMap<StorePath, PathBuf>,
@@ -375,6 +378,33 @@ pub struct Built<H> {
     pub chain: Chain,
     pub hold: H,
     pub spent: Spent,
+}
+
+/// what roots a build's outputs once it returns.
+#[derive(Debug)]
+pub enum RootedBy {
+    /// a build given no [`Rooting`] roots nothing.
+    Nothing,
+    /// the generation the build wrote.
+    Generation(Generation),
+    /// the build handed paths, or its runs' keeps, to its worktree's owner, and named its
+    /// generation for the owner to write once they're in the store. its caller has to start the
+    /// owner: until then only the build's hold keeps what it made.
+    Owner {
+        /// the runs' keeps and publishes, each with its key's lock, for the owner to do once it
+        /// holds what the build handed it.
+        keeps: Vec<warm::HandedKeep>,
+    },
+}
+
+impl RootedBy {
+    /// the generation the build wrote, if it wrote one.
+    pub fn written(&self) -> Option<&Generation> {
+        match self {
+            Self::Generation(generation) => Some(generation),
+            Self::Nothing | Self::Owner { .. } => None,
+        }
+    }
 }
 
 /// what a build made and reads no more, such as what its walk made of each unit, given to its

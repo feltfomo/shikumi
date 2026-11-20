@@ -59,6 +59,21 @@ struct Asked {
 }
 
 impl WorkerHold {
+    /// a duplicate of each of the hold's connections, for a process that takes its temporary
+    /// roots over: each connection is a daemon process of its own, which keeps them while any
+    /// process has the connection open. none where a connection isn't a local daemon's socket, as
+    /// over `ssh-ng`, or is in use by a call, since then the hold can't be handed over whole.
+    pub fn sockets(&self) -> Option<std::io::Result<Vec<std::os::fd::OwnedFd>>> {
+        let lanes = self.lanes.lock().expect("no panic holds a hold's lanes");
+        let mut sockets = Vec::new();
+        for held in lanes.iter().filter_map(|lane| lane.get()) {
+            let state = held.lock();
+            let socket = state.connection.as_ref()?.socket.as_ref()?;
+            sockets.push(socket.try_clone());
+        }
+        Some(sockets.into_iter().collect())
+    }
+
     /// adds `paths` to the hold, spread over `lanes` of its connections, and returns which are
     /// valid, opening a lane's connection with `open` on its first call. a grow on one lane goes
     /// to the first, which every small grow shares.

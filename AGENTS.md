@@ -80,7 +80,11 @@ output for the current system:
   sandbox's fallback, Ctrl-C, and that a build's trace names exactly the store paths it added, so
   deleting them leaves the store as it was. They also check that the daemon refuses a late add's
   staged copy changed after it was recorded, and that a build whose executables can't be placed
-  still hands its late adds over, so a collection after it loses none of them. Each run ends by collecting garbage in the VM's store.
+  still hands its late adds over, so a collection after it loses none of them. They hold a
+  collection in the window between a build's return and its owner's hold, which takes nothing the
+  build held, check that a collection after an owner killed before its hold takes nothing the
+  build printed, and check that a build whose owner can't start does the owner's work before it
+  returns. Each run ends by collecting garbage in the VM's store.
   These checks exist only on Linux, and they need KVM: without `/dev/kvm` and the `kvm` system
   feature the builder refuses them. Each boots a VM and builds its Nix if the cache lacks it;
   Determinate Nix is built from source.

@@ -75,6 +75,10 @@ const MIGRATIONS: &[&str] = &[
         worktree TEXT NOT NULL,
         PRIMARY KEY (worktree, path)
     ) STRICT, WITHOUT ROWID;",
+    // whether the build that recorded a pending path held it, or knew the store lacked it, before
+    // it handed it over: one it didn't may be a path the store had before the build, which no one
+    // may name added. a row recorded before carries no such fact, so it's taken as unheld.
+    "ALTER TABLE pending ADD COLUMN held INTEGER NOT NULL DEFAULT 0 CHECK (held IN (0, 1));",
 ];
 
 /// the schema version this build of Shikumi writes.
@@ -320,6 +324,48 @@ mod tests {
         assert_eq!(found[&key][0].reads, record);
         let connection = Connection::open(&copy).unwrap();
         assert_eq!(version(&connection, &copy).unwrap(), VERSION);
+    }
+
+    /// a database at schema version 6, as migrations 1 to 6 wrote it, with one path pending for a
+    /// worktree. tracked, never regenerated.
+    const V6: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/v6.sqlite");
+
+    // a path pending from before builds said whether they held what they handed over carries no
+    // such fact, so it reads as unheld, which whoever finds it in the store names nowhere.
+    #[test]
+    fn a_version_six_database_opens_migrated_with_its_pending_paths_unheld() {
+        let directory = tempfile::tempdir().unwrap();
+        let copy = directory.path().join("state.sqlite");
+        std::fs::copy(V6, &copy).unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let database = Database::open(&copy).unwrap();
+        let rows = database
+            .read(|read| read.pending(Path::new("/worktree/.shikumi/roots")))
+            .unwrap();
+        assert_eq!(rows.len(), 1, "the fixture's pending path went");
+        assert_eq!(
+            rows[0].path,
+            path("1mdqa9w1p6cmli6976v4wi0sw9r4p5pr-pending")
+        );
+        assert!(
+            !rows[0].held,
+            "a pending path from before was taken as held"
+        );
+        let connection = Connection::open(&copy).unwrap();
+        assert_eq!(version(&connection, &copy).unwrap(), VERSION);
+    }
+
+    // migrations 5 and 6 are released: the version 6 fixture is what they made.
+    #[test]
+    fn the_first_six_migrations_still_make_the_version_six_schema() {
+        let directory = tempfile::tempdir().unwrap();
+        let fresh = directory.path().join("fresh.sqlite");
+        let mut connection = Connection::open(&fresh).unwrap();
+        migrate_to(&mut connection, &fresh, 6).unwrap();
+        let fixture =
+            Connection::open_with_flags(V6, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(schema_of(&connection), schema_of(&fixture));
+        assert_eq!(version(&fixture, Path::new(V6)).unwrap(), 6);
     }
 
     #[test]

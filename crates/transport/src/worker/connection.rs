@@ -12,8 +12,10 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 
 use shikumi_derivation::StoreDir;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
@@ -215,11 +217,69 @@ impl Writer {
     }
 }
 
+/// a daemon socket's writing half that only closes its descriptor when dropped. tokio's own shuts
+/// the socket's writing down on drop (tokio 1.54.1 `src/net/unix/split_owned.rs`), and a shutdown
+/// acts on the socket, not the descriptor. so it would reach the duplicate a hold hands another
+/// process, and the daemon would end that connection and drop its temporary roots. the connection
+/// still ends when its last descriptor closes, and [`Connection::close`] still shuts it down.
+struct SocketWriter(Option<tokio::net::unix::OwnedWriteHalf>);
+
+impl SocketWriter {
+    fn half(&mut self) -> Pin<&mut tokio::net::unix::OwnedWriteHalf> {
+        Pin::new(
+            self.0
+                .as_mut()
+                .expect("only drop takes the half, and nothing writes after it"),
+        )
+    }
+}
+
+impl AsyncWrite for SocketWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.get_mut().half().poll_write(cx, bytes)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffers: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        self.get_mut().half().poll_write_vectored(cx, buffers)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.as_ref().is_some_and(AsyncWrite::is_write_vectored)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.get_mut().half().poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.get_mut().half().poll_shutdown(cx)
+    }
+}
+
+impl Drop for SocketWriter {
+    fn drop(&mut self) {
+        if let Some(half) = self.0.take() {
+            half.forget();
+        }
+    }
+}
+
 pub(crate) struct Connection {
     pub(crate) reader: Reader,
     pub(crate) writer: Writer,
     /// the ssh process for an `ssh-ng` connection. it's killed if the connection is dropped.
     child: Option<Child>,
+    /// a duplicate of a local daemon connection's socket, closed with the connection: what a hold
+    /// hands a process that takes its temporary roots over. none over `ssh-ng`.
+    pub(crate) socket: Option<std::os::fd::OwnedFd>,
     pub(crate) minor: u8,
     /// what this connection last told its daemon, which keeps it for the connection's daemon
     /// process until it's told otherwise.
@@ -241,20 +301,27 @@ impl Connection {
         endpoint: &Endpoint,
         label: Arc<str>,
     ) -> Result<(Self, Hello), TransportError> {
+        let mut socket = None;
         let (read, write, child): (
             Box<dyn AsyncRead + Send + Unpin>,
             Box<dyn AsyncWrite + Send + Unpin>,
             _,
         ) = match endpoint {
             Endpoint::Socket(path) => {
+                let failed = |source| TransportError::Connection {
+                    endpoint: label.to_string(),
+                    source,
+                };
                 let stream = tokio::net::UnixStream::connect(path)
                     .await
-                    .map_err(|source| TransportError::Connection {
-                        endpoint: label.to_string(),
-                        source,
-                    })?;
+                    .map_err(failed)?;
+                socket = Some(
+                    std::os::fd::AsFd::as_fd(&stream)
+                        .try_clone_to_owned()
+                        .map_err(failed)?,
+                );
                 let (read, write) = stream.into_split();
-                (Box::new(read), Box::new(write), None)
+                (Box::new(read), Box::new(SocketWriter(Some(write))), None)
             }
             Endpoint::Ssh(destination) => {
                 // no agent or X11 forwarding and no tty, and no prompt a program can't answer;
@@ -295,6 +362,7 @@ impl Connection {
                 message: Encoder::default(),
             },
             child,
+            socket,
             minor: 0,
             told: None,
         };

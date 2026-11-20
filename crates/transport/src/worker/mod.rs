@@ -1575,6 +1575,57 @@ mod tests {
         });
     }
 
+    // a build hands its hold's connections to the worktree's owner as duplicates and then drops
+    // the hold. the daemon keeps a connection's temporary roots only while the connection lasts,
+    // so dropping the hold must close the build's descriptors without ending the connection the
+    // owner still has open.
+    #[test]
+    fn a_hold_s_connection_outlives_the_hold_while_a_duplicate_of_it_is_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (_seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+            let store = WorkerStore::connect(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::new(4).unwrap(),
+            )
+            .await
+            .unwrap();
+            let hold = WorkerHold::default();
+            store.hold(&hold, &paths(3)).await.unwrap();
+            let mut duplicates = hold
+                .sockets()
+                .expect("a local daemon's idle hold can be handed over")
+                .unwrap();
+            assert_eq!(duplicates.len(), 1);
+            drop(hold);
+            let duplicate = std::os::unix::net::UnixStream::from(duplicates.remove(0));
+            duplicate.set_nonblocking(true).unwrap();
+            let mut duplicate = UnixStream::from_std(duplicate).unwrap();
+            let mut query = Encoder::default();
+            query
+                .u64(op::QUERY_VALID_PATHS)
+                .paths(&StoreDir::default(), paths(1).iter())
+                .u64(0);
+            let asked = duplicate.write_all(&query.bytes).await;
+            assert!(
+                asked.is_ok(),
+                "dropping the hold shut the connection its duplicate shares: {asked:?}"
+            );
+            let mut reply = [0; 16];
+            let answered =
+                tokio::time::timeout(Duration::from_secs(10), duplicate.read_exact(&mut reply))
+                    .await
+                    .expect("the daemon answers the duplicate");
+            assert!(
+                answered.is_ok(),
+                "the daemon ended the connection when the hold was dropped: {answered:?}"
+            );
+            assert_eq!(reply[..8], STDERR_LAST.to_le_bytes());
+        });
+    }
+
     #[test]
     fn the_handshake_reports_the_negotiated_version_and_trust() {
         let directory = tempfile::tempdir().unwrap();

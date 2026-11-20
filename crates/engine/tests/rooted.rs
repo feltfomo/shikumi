@@ -247,7 +247,7 @@ fn a_guarded_no_op_opens_nothing_and_a_build_opens_the_store_once() {
         first.source_bytes > 0,
         "the engine didn't add the plan's source"
     );
-    let rooted = first.generation.clone().unwrap();
+    let rooted = first.rooted_by.written().cloned().unwrap();
     drop(first);
     let before = asked(&world.store);
     let noop = world.build(Sourced::new(&world.store, 3, "one"), &world.rooting);
@@ -258,7 +258,7 @@ fn a_guarded_no_op_opens_nothing_and_a_build_opens_the_store_once() {
         before,
         "a guarded no-op asked the store"
     );
-    assert_eq!(noop.generation, Some(rooted));
+    assert_eq!(noop.rooted_by.written(), Some(&rooted));
     assert!(
         noop.units
             .iter()

@@ -74,10 +74,6 @@ pub struct BuildArgs {
 /// the hidden subcommand a build starts the worktree's ingest owner with.
 pub const INGEST: &str = "ingest";
 
-/// the line an owner says once it holds what the paths a build handed it need, after which the
-/// build lets its own hold go.
-pub const HELD: &str = "held";
-
 /// `shikumi ingest`'s arguments, which a build that starts an owner and the benchmark harness,
 /// which waits for one, write as a command line with [`IngestArgs::args`].
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
@@ -101,6 +97,18 @@ pub struct IngestArgs {
         help = "Only remove what keeping the worktree's sessions set aside, adding nothing"
     )]
     pub set_aside_only: bool,
+    #[arg(
+        long = "keep",
+        num_args = shikumi_engine::HandedKeep::ARGS,
+        value_parser = clap::value_parser!(OsString),
+        help = "A run's keep the build that started the owner handed it, its key's lock at the descriptor it names first"
+    )]
+    pub keeps: Vec<OsString>,
+    #[arg(
+        long = "hold-socket",
+        help = "A descriptor that holds a connection to the daemon, whose temporary roots the owner keeps until it holds its own"
+    )]
+    pub hold_sockets: Vec<std::os::fd::RawFd>,
 }
 
 /// the arguments `ingest` takes, as clap holds them.
@@ -114,6 +122,8 @@ struct ParsedIngest {
 enum Given {
     Flag,
     Value(OsString),
+    /// the argument once for each of these, each time with its values.
+    Each(Vec<Vec<OsString>>),
 }
 
 impl IngestArgs {
@@ -130,23 +140,33 @@ impl IngestArgs {
                 .find(|arg| arg.get_id() == id)
                 .and_then(|arg| arg.get_long())
                 .expect("every argument given is one `ingest` parses, which a test holds");
-            args.push(OsString::from(format!("--{long}")));
-            if let Given::Value(value) = given {
-                args.push(value);
+            let flag = OsString::from(format!("--{long}"));
+            match given {
+                Given::Flag => args.push(flag),
+                Given::Value(value) => args.extend([flag, value]),
+                Given::Each(each) => {
+                    for values in each {
+                        args.push(flag.clone());
+                        args.extend(values);
+                    }
+                }
             }
         }
         args
     }
 
     /// each argument by clap's id for it, and what the command line gives for it, if anything.
-    fn given(&self) -> [(&'static str, Option<Given>); 5] {
+    fn given(&self) -> [(&'static str, Option<Given>); 7] {
         let IngestArgs {
             worktree,
             socket,
             trace,
             wait,
             set_aside_only,
+            keeps,
+            hold_sockets,
         } = self;
+        let each = |values: Vec<Vec<OsString>>| (!values.is_empty()).then_some(Given::Each(values));
         [
             ("worktree", Some(Given::Value(worktree.into()))),
             ("socket", Some(Given::Value(socket.into()))),
@@ -156,15 +176,34 @@ impl IngestArgs {
             ),
             ("wait", wait.then_some(Given::Flag)),
             ("set_aside_only", set_aside_only.then_some(Given::Flag)),
+            (
+                "keeps",
+                each(
+                    keeps
+                        .chunks(shikumi_engine::HandedKeep::ARGS)
+                        .map(<[OsString]>::to_vec)
+                        .collect(),
+                ),
+            ),
+            (
+                "hold_sockets",
+                each(
+                    hold_sockets
+                        .iter()
+                        .map(|fd| vec![OsString::from(fd.to_string())])
+                        .collect(),
+                ),
+            ),
         ]
     }
 }
 
-/// the worktree's ingest owner: it takes what the worktree has pending into its keeping, says
-/// [`HELD`] on `out` unless it's only waiting, then adds every pending path, writes the
-/// generation the last build named, and says on `err` what it couldn't add. last, with the
-/// worktree's ingest lock let go, it removes what the worktree's builds set aside, which is all
-/// an owner started with `--set-aside-only` does.
+/// the worktree's ingest owner: it takes what the worktree has pending into its keeping, with
+/// what the build that started it handed it across its exec, keeps the sessions of the runs that
+/// build handed it, saying on `out` how many work products they reused, then adds every pending
+/// path, writes the generation the last build named, and says on `err` what it couldn't do. last,
+/// with the worktree's ingest lock let go, it removes what the worktree's builds set aside, which
+/// is all an owner started with `--set-aside-only` does.
 pub fn ingest(
     args: IngestArgs,
     out: &mut impl Write,
@@ -172,6 +211,7 @@ pub fn ingest(
 ) -> Result<(), RustError> {
     use shikumi_outputs::Generations;
     use shikumi_trace::{BuildLine, Chain, Trace};
+    let (keeps, hold_sockets) = inherited(&args)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -212,22 +252,36 @@ pub fn ingest(
         .map(|work| work.pending)
         .collect();
     let trace = std::sync::Arc::new(Trace::start());
-    let ingested = runtime.block_on(async {
-        let owner = shikumi_engine::Owner::hold(store, database, dir, generations.dir(), pending)
-            .await
-            .map_err(RustError::Engine)?;
-        if !args.wait {
-            writeln!(out, "{HELD}").map_err(RustError::Print)?;
-            out.flush().map_err(RustError::Print)?;
-        }
+    let handed_keeps = !keeps.is_empty();
+    let (ingested, kept) = runtime.block_on(async {
+        let mut owner =
+            shikumi_engine::Owner::hold(store, database, dir, generations.dir(), pending)
+                .await
+                .map_err(RustError::Engine)?;
+        // the owner holds what the build's hold held now, so the build's connections can go.
+        drop(hold_sockets);
+        let kept = owner.keep_runs(keeps, &trace).await;
         let mut chain = Chain::start();
-        owner
+        let ingested = owner
             .run(&trace, &mut chain)
             .await
-            .map_err(RustError::Engine)
+            .map_err(RustError::Engine)?;
+        Ok::<_, RustError>((ingested, kept))
     })?;
+    for warning in &kept.warnings {
+        writeln!(err, "{warning}").map_err(RustError::Print)?;
+    }
     for discarded in &ingested.added.discarded {
         writeln!(err, "{discarded}").map_err(RustError::Print)?;
+    }
+    if handed_keeps {
+        writeln!(
+            out,
+            "{} work products reused from the seeds of the incremental sessions the build handed \
+             over",
+            kept.reused
+        )
+        .map_err(RustError::Print)?;
     }
     // written while the owner still has the worktree's lock, which `ingested` keeps.
     if let Some(path) = &args.trace {
@@ -235,7 +289,7 @@ pub fn ingest(
             memory: None,
             source_bytes_sent: ingested.added.source_bytes,
             output_bytes_sent: ingested.added.output_bytes,
-            reused: None,
+            reused: handed_keeps.then_some(kept.reused),
             // the trace fills it from what the owner recorded adding.
             added: Vec::new(),
             pending: None,
@@ -247,6 +301,33 @@ pub fn ingest(
     keep_memory(&args.worktree, err)?;
     drop(running);
     Ok(())
+}
+
+/// what the build that started this owner handed it across its exec, each at the descriptor its
+/// arguments name: the runs' keeps, with their keys' locks, and the connections that hold the
+/// build's temporary roots.
+fn inherited(
+    args: &IngestArgs,
+) -> Result<(Vec<shikumi_engine::HandedKeep>, Vec<std::os::fd::OwnedFd>), RustError> {
+    let mut keeps = Vec::new();
+    for values in args.keeps.chunks(shikumi_engine::HandedKeep::ARGS) {
+        // SAFETY: the build that started this owner left each keep's lock open at the descriptor
+        // its arguments name, for this process alone, and nothing here opened or uses it.
+        let keep = unsafe { shikumi_engine::HandedKeep::from_args(values) };
+        keeps.push(keep.map_err(RustError::Engine)?);
+    }
+    let mut sockets = Vec::new();
+    for &fd in &args.hold_sockets {
+        // SAFETY: the build left a held connection open at this descriptor for this process
+        // alone, and nothing here opened or uses it.
+        let adopted = unsafe { shikumi_engine::adopt(fd) };
+        sockets.push(adopted.map_err(|error| {
+            RustError::Engine(shikumi_engine::EngineError::Handed(format!(
+                "a held connection at descriptor {fd}: {error}"
+            )))
+        })?);
+    }
+    Ok((keeps, sockets))
 }
 
 /// keeps the user's memory root for the worktree at `worktree`, as its owner's last work, while it
@@ -441,10 +522,17 @@ fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Resul
     }
     if report.seeding == crate::Seeding::Supported {
         let seeds = report.seeds;
+        let owner = match report.owner_keeps {
+            0 => String::new(),
+            keeps => format!(
+                ", and the worktree's owner counts those of the {keeps} it keeps, in its log and \
+                 its trace"
+            ),
+        };
         writeln!(
             err,
             "incremental sessions seeded: {} from the worktree's own, {} copied from it, {} from \
-             store snapshots; {} work products reused from them",
+             store snapshots; {} work products reused from those the build kept{owner}",
             seeds.own, seeds.own_copy, seeds.snapshot, report.reused
         )?;
     }
@@ -539,10 +627,27 @@ mod tests {
     // without a way to give it fails here.
     #[test]
     fn an_owner_s_invocation_parses_back_as_it_was_written() {
-        for (trace, wait, set_aside_only) in [
-            (Some(PathBuf::from("/t.ingest")), false, false),
-            (None, true, false),
-            (None, false, true),
+        // two keeps' arguments, one of them a path that isn't UTF-8.
+        let keeps: Vec<OsString> = (0..2 * shikumi_engine::HandedKeep::ARGS)
+            .map(|at| {
+                if at == 1 {
+                    std::os::unix::ffi::OsStringExt::from_vec(b"/slot/\xff".to_vec())
+                } else {
+                    OsString::from(format!("value {at}"))
+                }
+            })
+            .collect();
+        for (trace, wait, set_aside_only, keeps, hold_sockets) in [
+            (
+                Some(PathBuf::from("/t.ingest")),
+                false,
+                false,
+                Vec::new(),
+                Vec::new(),
+            ),
+            (None, true, false, Vec::new(), Vec::new()),
+            (None, false, true, Vec::new(), Vec::new()),
+            (None, false, false, keeps, vec![5, 6]),
         ] {
             let written = IngestArgs {
                 worktree: PathBuf::from("/w"),
@@ -550,6 +655,8 @@ mod tests {
                 trace,
                 wait,
                 set_aside_only,
+                keeps,
+                hold_sockets,
             };
             let matches = ParsedIngest::command()
                 .try_get_matches_from(std::iter::once(OsString::from(INGEST)).chain(written.args()))
@@ -592,6 +699,7 @@ mod tests {
             host_variables: Vec::new(),
             seeds: shikumi_engine::Seeds::default(),
             reused: 0,
+            owner_keeps: 0,
             executables: Vec::new(),
             printed: Vec::new(),
             spent: shikumi_engine::Spent::default(),

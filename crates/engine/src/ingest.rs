@@ -17,7 +17,7 @@ use shikumi_derivation::{References, StoreDir, StoreName, StorePath};
 use shikumi_outputs::{Generation, Generations, Rooted};
 use shikumi_state::lock;
 use shikumi_state::turns::Turns;
-use shikumi_state::{Database, Pending, Staged};
+use shikumi_state::{Database, Pending, Staged, StateError, Write};
 use shikumi_trace::{Chain, Resource, Step, Trace, monotonic_ns};
 use shikumi_transport::{SourceNar, StoreTransport};
 
@@ -28,6 +28,8 @@ use crate::{EngineError, blocking};
 const LOCK: &str = "ingest.lock";
 /// beside a worktree's generations, the directory of each pending path's lock.
 const ADDING: &str = "adding";
+/// in a build's handing directory, where its run directories go whole as it hands them over.
+const RUNS: &str = "runs";
 /// beside a worktree's generations, the lock a build holds shared from its run's setup until its
 /// units are done, and its owner takes as a [`Lane`] for each chunk it adds and each piece of
 /// its sweep: the owner's adds, the daemon's work for them among it, wait for the worktree's
@@ -39,6 +41,27 @@ const YIELDING_CHUNK: usize = 32;
 /// step in progress: a step the filesystem stalls costs a build this much at most, and an
 /// ordinary one ends well inside it.
 const PATIENCE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// takes the descriptor `fd`, which the build that started this owner left open across its exec,
+/// as this process's own. it's closed across any exec of this process's, so a program the owner
+/// starts never holds a key's lock or a daemon connection the build handed over.
+///
+/// # Safety
+///
+/// `fd` has to be a descriptor this process owns and nothing else in it uses.
+pub unsafe fn adopt(fd: std::os::fd::RawFd) -> io::Result<std::os::fd::OwnedFd> {
+    // SAFETY: F_GETFD only reads the flags of whatever is at `fd`, and fails if nothing is.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: F_SETFD only sets the flags of the descriptor just found open.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the caller promises `fd` is this process's and unused elsewhere, and it's open.
+    Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
+}
 
 /// the compiling lock of the worktree whose generations are in `roots`.
 fn compiling_turns(roots: &Path) -> Turns {
@@ -180,6 +203,9 @@ pub(crate) struct Handing {
     bytes: AtomicU64,
     /// every path recorded pending, with where its bytes are.
     recorded: std::sync::Mutex<BTreeMap<StorePath, PathBuf>>,
+    /// whether the build handed its runs' keeps to the owner, whose publishes then go in the
+    /// generation the owner writes.
+    keeps: std::sync::atomic::AtomicBool,
 }
 
 /// what a handing holds once begun: the worktree's ingest lock and its own directory's.
@@ -201,7 +227,18 @@ impl Handing {
             begun_on_disk: tokio::sync::OnceCell::new(),
             bytes: AtomicU64::new(0),
             recorded: std::sync::Mutex::default(),
+            keeps: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// whether [`Handing::begin`] has taken the worktree's ingest lock.
+    pub(crate) fn begun(&self) -> bool {
+        self.begun.initialized()
+    }
+
+    /// says the build handed its runs' keeps to the owner. [`Handing::begin`] comes first.
+    pub(crate) fn hand_keeps(&self) {
+        self.keeps.store(true, Ordering::SeqCst);
     }
 
     /// the build's directory for what it hands over.
@@ -209,9 +246,10 @@ impl Handing {
         &self.dir.dir
     }
 
-    /// the build's directories for what it hands over, on each run directory's filesystem.
-    pub(crate) fn dirs(&self) -> &crate::WorkPlace {
-        &self.dir
+    /// where the build's run directories go whole as it hands them over, in its directory on
+    /// each one's filesystem.
+    pub(crate) fn runs(&self) -> crate::WorkPlace {
+        self.dir.map(|dir| dir.join(RUNS))
     }
 
     /// makes the build's directory on disk and takes its lock, once, before any output there is
@@ -251,9 +289,9 @@ impl Handing {
         }
     }
 
-    /// whether the build recorded any path pending.
+    /// whether the build left the owner anything: a path recorded pending, or its runs' keeps.
     pub(crate) fn handed(&self) -> bool {
-        !self.taken().is_empty()
+        !self.taken().is_empty() || self.keeps.load(Ordering::SeqCst)
     }
 
     /// every path the build recorded pending, with where its bytes are.
@@ -293,13 +331,14 @@ impl Handing {
             .map(drop)
     }
 
-    /// records `pending` for the worktree. its bytes are moved where the records say after this,
-    /// so a crash between leaves a record whose bytes the store refuses, never bytes no record
-    /// names.
+    /// records `pending` for the worktree, in one transaction after what `first` writes. its
+    /// bytes are moved where the records say after this, so a crash between leaves a record whose
+    /// bytes the store refuses, never bytes no record names.
     pub(crate) async fn record(
         &self,
         database: &Database,
         pending: Vec<Pending>,
+        first: impl FnOnce(&Write<'_>) -> Result<(), StateError> + Send + 'static,
     ) -> Result<(), EngineError> {
         self.taken().extend(
             pending
@@ -308,7 +347,10 @@ impl Handing {
         );
         let worktree = self.generations.dir().to_owned();
         database
-            .write_blocking(move |write| write.record_pending(&worktree, &pending))
+            .write_blocking(move |write| {
+                first(write)?;
+                write.record_pending(&worktree, &pending)
+            })
             .await?;
         Ok(())
     }
@@ -345,7 +387,65 @@ pub(crate) async fn write_generation<T: StoreTransport>(
         )
         .await?;
     crate::added(trace, dir, &written.added);
+    // every printed link here was made by a build that named its set under this lock before this
+    // writer took it, and the set written is the last one named, so each link's paths are rooted
+    // now or its build was superseded by a later one of the worktree's.
+    let clearing = generations.clone();
+    blocking(move || clearing.clear_printed())
+        .await
+        .map_err(|source| EngineError::Io {
+            path: generations.dir().to_owned(),
+            source,
+        })?;
     Ok(written.generation)
+}
+
+/// roots `printed`, what a build that hands its last adds to the worktree's owner printed or
+/// linked for the person at a store path, until the worktree's next generation is written, so a
+/// collection between the build's return and its owner's hold, or one after an owner that never
+/// ran, takes none of it. `printed` has to be valid and held by the caller. the root's three steps
+/// follow `chain`, the build's end, as spans of their own: holding its manifest tree, adding what
+/// the store lacked of it, and rooting it. the trace names the manifests it added.
+pub async fn root_printed<T: StoreTransport>(
+    store: &T,
+    dir: &StoreDir,
+    generations: &Generations,
+    printed: BTreeSet<StorePath>,
+    (trace, chain): (&Trace, &mut Chain),
+) -> Result<(), EngineError> {
+    static ROOTED: AtomicU64 = AtomicU64::new(0);
+    if printed.is_empty() {
+        return Ok(());
+    }
+    // the name keeps one process's builds, and different processes' builds, apart; nothing
+    // orders by it.
+    let name = format!(
+        "{}-{}",
+        std::process::id(),
+        ROOTED.fetch_add(1, Ordering::Relaxed)
+    );
+    let hold = T::Hold::default();
+    let held = async {
+        let mut root = generations
+            .printed(dir, printed, &name)
+            .await
+            .map_err(|source| EngineError::Io {
+                path: generations.dir().to_owned(),
+                source,
+            })?;
+        root.hold(store, &hold).await?;
+        Ok::<_, EngineError>(root)
+    };
+    let mut root = trace.time_step(chain, Step::Hold, None, held).await?;
+    let added = trace
+        .time_step(chain, Step::OutputAdd, None, root.add(store, dir))
+        .await?;
+    crate::added(trace, dir, &added);
+    trace
+        .time_step(chain, Step::Rooting, None, root.root(store))
+        .await?;
+    drop(hold);
+    Ok(())
 }
 
 /// after a build that handed nothing over wrote its generation, under the worktree's ingest lock:
@@ -423,6 +523,17 @@ pub struct Owner<T: StoreTransport> {
     valid: BTreeSet<StorePath>,
     trees: Trees,
     running: File,
+    /// the snapshots the owner published for the runs a build handed it, added or found in the
+    /// store, which go in the generation it writes.
+    published: Vec<StorePath>,
+}
+
+/// what an owner's keeps of a build's runs came to: the work products their sessions kept from
+/// their seeds, and what went wrong, which costs speed and fails nothing.
+#[derive(Debug, Default)]
+pub struct KeptRuns {
+    pub reused: u64,
+    pub warnings: Vec<String>,
 }
 
 /// the kept trees pending sources are read from: the shared locks taken on them, and the locks
@@ -516,7 +627,58 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
             valid,
             trees,
             running,
+            published: Vec::new(),
         })
+    }
+
+    /// keeps the session of each run a build handed over, then publishes those that publish,
+    /// each a piece of the worktree's compiling lane, so a build of the worktree that starts
+    /// meets the piece in progress at most and none of the rest is beside its compilers. a key's
+    /// lock goes as its slot is kept, and a publish takes it again, so a run that wants the key
+    /// meanwhile seeds from it as kept. a snapshot it added goes in `trace` as added; one the
+    /// store had is rooted all the same, and named nowhere.
+    pub async fn keep_runs(&mut self, keeps: Vec<crate::HandedKeep>, trace: &Trace) -> KeptRuns {
+        let mut kept = KeptRuns::default();
+        let Some(sessions) = keeps.first().map(|keep| keep.sessions().to_owned()) else {
+            return kept;
+        };
+        let lane = compiling_lane(self.generations.dir());
+        let keeping = {
+            let lane = lane.clone();
+            blocking(move || keep_in_lane(&lane, &sessions, keeps))
+        };
+        let (reused, publishes, warnings) = keeping.await;
+        kept.reused = reused;
+        kept.warnings = warnings;
+        for publish in publishes {
+            let held = {
+                let lane = lane.clone();
+                blocking(move || lane.hold()).await
+            };
+            let piece = match held {
+                Ok(piece) => piece,
+                Err(error) => {
+                    kept.warnings
+                        .push(format!("waiting for the worktree's compilers: {error}"));
+                    break;
+                }
+            };
+            let published = publish
+                .publish(&*self.store, &self.hold, &self.database, &self.dir)
+                .await;
+            drop(piece);
+            match published {
+                Ok(Some(published)) => {
+                    crate::added(trace, &self.dir, published.added());
+                    self.published.push(published.into_path());
+                }
+                Ok(None) => {}
+                Err(error) => kept
+                    .warnings
+                    .push(format!("publishing a kept session: {error}")),
+            }
+        }
+        kept
     }
 
     /// adds every path pending for the worktree, its own and any a build records meanwhile, each
@@ -559,7 +721,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
                 })?
         };
         let generation = match named.and_then(|named| named.rooted) {
-            Some(rooted) => {
+            Some(mut rooted) => {
+                // the snapshots the owner published for the build that named the set.
+                rooted.snapshots.extend(self.published.iter().cloned());
                 let live: Vec<StorePath> = rooted.live().into_iter().collect();
                 let valid = self.store.hold(&self.hold, &live).await?;
                 let rooted = Rooted {
@@ -882,9 +1046,11 @@ impl<T: StoreTransport + Send + Sync + 'static> Adding<'_, T> {
 
     /// adds the rows the store lacks of `chunk`, which come after the rows they refer to, in one
     /// hold and one add; if the store refuses the add, each alone, in order, so one changed copy
-    /// discards only its own path and the rows above it. a row the store has already is one its
-    /// build stopped adding that landed once the build had let go: the build held it missing
-    /// last, so it's named added here, where it's found, and nowhere else.
+    /// discards only its own path and the rows above it. a held row the store has already is one
+    /// its build stopped adding that landed once the build had let go: the build held it missing
+    /// last, so it's named added here, where it's found, and nowhere else. an unheld row the store
+    /// has may be a path it had before the build, so it's forgotten with its copy and named
+    /// nowhere.
     async fn add_chunk(
         &self,
         chunk: Vec<Pending>,
@@ -898,6 +1064,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Adding<'_, T> {
             .await?;
         let (present, missing): (Vec<Pending>, Vec<Pending>) =
             chunk.into_iter().partition(|row| valid.contains(&row.path));
+        let (present, had): (Vec<Pending>, Vec<Pending>) =
+            present.into_iter().partition(|row| row.held);
+        self.done(&had).await?;
         if missing.is_empty() {
             return self.landed(present, Vec::new(), added, trace).await;
         }
@@ -1202,6 +1371,56 @@ fn remove_staged(staged: &[PathBuf]) -> Result<(), (PathBuf, io::Error)> {
     Ok(())
 }
 
+/// keeps each of `keeps`, runs whose sessions are in `sessions`, one keep a step, a chunk of steps
+/// at a time in `lane`, giving way before each step to a sharer that waits. returns the work
+/// products their sessions kept from their seeds, the publishes they're owed, and what went wrong.
+/// a keep it can't make lets its key go as it is, for the next holder to give back.
+fn keep_in_lane(
+    lane: &Lane,
+    sessions: &Path,
+    keeps: Vec<crate::HandedKeep>,
+) -> (u64, Vec<crate::warm::Publish>, Vec<String>) {
+    let (mut reused, mut publishes, mut warnings) = (0u64, Vec::new(), Vec::new());
+    let clock = match crate::warm::clock_in(sessions) {
+        Ok(clock) => clock,
+        Err(error) => {
+            warnings.push(format!("keeping the runs' sessions: {error}"));
+            return (reused, publishes, warnings);
+        }
+    };
+    let mut keeps = keeps.into_iter().peekable();
+    while keeps.peek().is_some() {
+        let piece = match lane.hold() {
+            Ok(piece) => piece,
+            Err(error) => {
+                warnings.push(format!("waiting for the worktree's compilers: {error}"));
+                break;
+            }
+        };
+        loop {
+            match piece.wanted() {
+                Ok(false) => {}
+                Ok(true) => break,
+                Err(error) => {
+                    warnings.push(format!("looking for a build of the worktree: {error}"));
+                    break;
+                }
+            }
+            let Some(keep) = keeps.next() else {
+                break;
+            };
+            match keep.keep(&clock) {
+                Ok((kept, publish)) => {
+                    reused = reused.saturating_add(kept);
+                    publishes.extend(publish);
+                }
+                Err(error) => warnings.push(format!("keeping a run's session: {error}")),
+            }
+        }
+    }
+    (reused, publishes, warnings)
+}
+
 /// sweeps the state directory's places for pending paths, `pending`: forgets the rows of every
 /// worktree whose generations are gone, with their staged copies, and removes every build's
 /// directory whose build has ended and no row names. what it discards is said. the database's
@@ -1230,11 +1449,17 @@ async fn sweep_in_lane(
     for roots in worktrees {
         let rows = rows_of(database, &roots).await?;
         if roots.exists() {
-            named.extend(
-                rows.iter()
-                    .filter_map(owned_copy)
-                    .filter_map(|copy| copy.parent().map(Path::to_owned)),
-            );
+            // a copy may be deep in its build's run directories, which the build handed over
+            // whole: what a row names is the build's directory, the one right under a pending
+            // place.
+            named.extend(rows.iter().filter_map(owned_copy).filter_map(|copy| {
+                copy.ancestors()
+                    .find(|at| {
+                        at.parent()
+                            .is_some_and(|parent| pending.iter().any(|p| p == parent))
+                    })
+                    .map(Path::to_owned)
+            }));
             continue;
         }
         let paths: Vec<StorePath> = rows.iter().map(|row| row.path.clone()).collect();
@@ -1422,6 +1647,7 @@ mod tests {
             nar_size: 0,
             references: references.iter().map(|name| path(name)).collect(),
             staged: Staged::Output(PathBuf::from(name)),
+            held: true,
         }
     }
 

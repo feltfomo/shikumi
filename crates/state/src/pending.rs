@@ -22,6 +22,10 @@ pub struct Pending {
     pub nar_size: u64,
     pub references: Vec<StorePath>,
     pub staged: Staged,
+    /// whether the build that recorded it held it, or knew the store lacked it, before it handed
+    /// it over. one it didn't may be a path the store had before the build, which whoever finds
+    /// it in the store names nowhere.
+    pub held: bool,
 }
 
 /// what a pending path's add reads, which nothing writes again.
@@ -114,6 +118,7 @@ struct Row {
     snapshot_key: Option<Vec<u8>>,
     snapshot_reads: Option<String>,
     snapshot_shareable: Option<Shareable>,
+    held: bool,
 }
 
 impl Read<'_> {
@@ -124,7 +129,7 @@ impl Read<'_> {
             .connection
             .prepare_cached(
                 "SELECT path, nar_hash, nar_size, refs, kind, staged, tree_lock, snapshot_key,
-                     snapshot_reads, snapshot_shareable
+                     snapshot_reads, snapshot_shareable, held
                  FROM pending WHERE worktree = ?1 ORDER BY path",
             )
             .map_err(self.fail("prepare a pending lookup"))?
@@ -140,6 +145,7 @@ impl Read<'_> {
                     snapshot_key: row.get(7)?,
                     snapshot_reads: row.get(8)?,
                     snapshot_shareable: row.get(9)?,
+                    held: row.get(10)?,
                 })
             })
             .map_err(self.fail("look up pending paths"))?
@@ -184,6 +190,7 @@ impl Read<'_> {
                         .map_err(|_| broken(format!("a pending NAR size is {}", row.nar_size)))?,
                     references: row.refs.lines().map(parse).collect::<Result<_, _>>()?,
                     staged,
+                    held: row.held,
                 })
             })
             .collect()
@@ -218,14 +225,15 @@ impl Write<'_> {
                 .connection
                 .prepare_cached(
                     "INSERT INTO pending (path, nar_hash, nar_size, refs, kind, staged, tree_lock,
-                         snapshot_key, snapshot_reads, snapshot_shareable, worktree)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                         snapshot_key, snapshot_reads, snapshot_shareable, worktree, held)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                      ON CONFLICT (worktree, path) DO UPDATE SET nar_hash = excluded.nar_hash,
                          nar_size = excluded.nar_size, refs = excluded.refs, kind = excluded.kind,
                          staged = excluded.staged, tree_lock = excluded.tree_lock,
                          snapshot_key = excluded.snapshot_key,
                          snapshot_reads = excluded.snapshot_reads,
-                         snapshot_shareable = excluded.snapshot_shareable",
+                         snapshot_shareable = excluded.snapshot_shareable,
+                         held = excluded.held",
                 )
                 .map_err(self.fail("prepare a pending record"))?;
             for output in pending {
@@ -265,6 +273,7 @@ impl Write<'_> {
                         reads,
                         shareable,
                         worktree,
+                        output.held,
                     ])
                     .map_err(self.fail("record a pending path"))?;
             }
@@ -311,6 +320,8 @@ mod tests {
             nar_size: 7,
             references: vec![path("dep"), path("other")],
             staged,
+            // both values, so a round trip that lost the column fails.
+            held: name == "a",
         }
     }
 

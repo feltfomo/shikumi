@@ -551,6 +551,12 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                     watch::step("late-unplaced");
                     let toolchain = rust_toolchain(&args, &dir)?;
                     late::unplaced(&context, &toolchain, &args.socket, report).await?;
+                    watch::step("late-window");
+                    late::window(&context, &toolchain, &args.socket, report).await?;
+                    watch::step("late-ownerless");
+                    late::ownerless(&context, &toolchain, &args.socket, report).await?;
+                    watch::step("late-printed");
+                    late::printed(&context, &toolchain, &args.socket, report).await?;
                     watch::step("memory");
                     memory::run(&context, report).await?;
                 }
@@ -631,6 +637,13 @@ fn main() -> ExitCode {
         == Some(std::ffi::OsStr::new(shikumi_rust::cli::INGEST))
     {
         let ingest = Ingest::parse_from(std::env::args_os().skip(1));
+        if late::killed(&ingest.args.worktree) {
+            return ExitCode::SUCCESS;
+        }
+        if let Err(error) = late::held_back(&ingest.args.worktree) {
+            eprintln!("shikumi-conformance: {error}");
+            return ExitCode::from(2);
+        }
         let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
         return match shikumi_rust::cli::ingest(ingest.args, &mut out, &mut err) {
             Ok(()) => ExitCode::SUCCESS,
