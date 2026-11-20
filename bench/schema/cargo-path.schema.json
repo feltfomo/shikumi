@@ -151,7 +151,7 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 2
+          "const": 3
         },
         "minor": {
           "const": 0
@@ -634,9 +634,14 @@
           "const": "build-slot"
         },
         {
-          "description": "the engine's room for units' work around their processes' runs, outside any build slot:\nseeding, setting up, waiting for inputs and addressing and queueing outputs.",
+          "description": "the engine's room for units' work around their processes' runs, outside any build slot:\nseeding, setting up, waiting for inputs and addressing and queueing outputs. a unit whose\noutput waits for the build's output room gives its place back first.",
           "type": "string",
           "const": "unit-work"
+        },
+        {
+          "description": "the engine's bound on outputs started and not yet done, every one waiting for the build's\noutput room included, which a unit takes before its unit-work place: one for a run's or a\nnode's output, two for a fused pair's.",
+          "type": "string",
+          "const": "admission"
         },
         {
           "description": "the build's quiet: while any of its units' processes runs, Shikumi does no file work of\nits own that can wait, so such work queues for the last one to end.",

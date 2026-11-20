@@ -62,8 +62,13 @@ resources! {
     /// slot is held only for its process's run.
     BuildSlot = "build-slot",
     /// the engine's room for units' work around their processes' runs, outside any build slot:
-    /// seeding, setting up, waiting for inputs and addressing and queueing outputs.
+    /// seeding, setting up, waiting for inputs and addressing and queueing outputs. a unit whose
+    /// output waits for the build's output room gives its place back first.
     UnitWork = "unit-work",
+    /// the engine's bound on outputs started and not yet done, every one waiting for the build's
+    /// output room included, which a unit takes before its unit-work place: one for a run's or a
+    /// node's output, two for a fused pair's.
+    Admission = "admission",
     /// the build's quiet: while any of its units' processes runs, Shikumi does no file work of
     /// its own that can wait, so such work queues for the last one to end.
     Quiet = "quiet",

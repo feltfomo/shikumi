@@ -589,8 +589,9 @@ fn setting_the_run_directories_aside_names_the_units_it_waits_for() {
 
 // a ran unit's line says each bounded resource it held and when: its build slot over its
 // process's run, the token the engine took for its program inside that, the pool's threads its
-// action was made on before, by the build's walk or its own task, its room for the work around the process over the slot, and the
-// build's quiet for as long as its task ran. a step queued for any of them waited behind these,
+// action was made on before, by the build's walk or its own task, its room for the work around
+// the process over the slot, its admission over that room, and the build's quiet for as long as
+// its task ran. a step queued for any of them waited behind these,
 // so a critical path can say what that wait was.
 #[test]
 fn a_ran_unit_s_line_carries_what_it_held_and_when() {
@@ -630,12 +631,14 @@ fn a_ran_unit_s_line_carries_what_it_held_and_when() {
                 "{inner:?} isn't within {outer:?}"
             );
         };
-        let (slot, room, quiet) = (
+        let (slot, room, admitted, quiet) = (
             held(Resource::BuildSlot),
             held(Resource::UnitWork),
+            held(Resource::Admission),
             held(Resource::Quiet),
         );
         within(slot, room);
+        within(room, admitted);
         within(room, quiet);
         let cores = all(Resource::Core);
         let (token, pool): (Vec<Hold>, Vec<Hold>) = cores
@@ -1154,6 +1157,466 @@ fn a_unit_waiting_for_its_output_s_room_holds_no_build_slot() {
         started, 3,
         "a unit waiting for room kept the only build slot, so {started} of 3 units ran"
     );
+}
+
+/// a plan whose runs say when they've been keyed, which is the last thing the engine asks of the
+/// plan before it admits a run that missed, when they've taken their unit-work place, which is
+/// when it asks for their warm state, and when they've reached their output's queue, which is
+/// when it asks what they read: a run placed and queued is running nothing.
+struct Placed {
+    shells: Shells,
+    keyed: std::sync::Mutex<BTreeSet<usize>>,
+    placed: std::sync::Mutex<BTreeSet<usize>>,
+    queued: std::sync::Mutex<BTreeSet<usize>>,
+}
+
+impl Placed {
+    fn new(shells: Shells) -> Self {
+        Self {
+            shells,
+            keyed: std::sync::Mutex::default(),
+            placed: std::sync::Mutex::default(),
+            queued: std::sync::Mutex::default(),
+        }
+    }
+
+    /// whether at least `placed` runs have taken a place, and every one that has is at its
+    /// output's queue.
+    fn settled(&self, placed: usize) -> bool {
+        let (taken, queued) = (self.placed.lock().unwrap(), self.queued.lock().unwrap());
+        taken.len() >= placed && taken.is_subset(&queued)
+    }
+
+    /// whether every unit has been keyed.
+    fn all_keyed(&self) -> bool {
+        self.keyed.lock().unwrap().len() == self.shells.units().len()
+    }
+}
+
+impl Plan for Placed {
+    fn units(&self) -> &[Unit] {
+        self.shells.units()
+    }
+
+    fn inputs(&self) -> &[Input] {
+        self.shells.inputs()
+    }
+
+    fn pairs(&self) -> &[Pair] {
+        self.shells.pairs()
+    }
+
+    fn node(&self, unit: usize, inputs: &[StorePath]) -> Result<Option<Node>, String> {
+        Plan::node(&self.shells, unit, inputs)
+    }
+
+    fn tool_ran(&self, line: &str) -> Option<shikumi_engine::ToolRun> {
+        self.shells.tool_ran(line)
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        self.shells.action(unit, inputs)
+    }
+
+    fn warm(
+        &self,
+        unit: usize,
+        _: &[StorePath],
+        _: &Action,
+        _: &std::collections::BTreeMap<String, String>,
+        _: &dyn Fn(&StorePath) -> PathBuf,
+    ) -> Option<shikumi_engine::Warm> {
+        self.placed.lock().unwrap().insert(unit);
+        None
+    }
+
+    fn source_reads_key(
+        &self,
+        unit: usize,
+        _: &[StorePath],
+        _: &Action,
+    ) -> Option<shikumi_derivation::Sha256> {
+        self.keyed.lock().unwrap().insert(unit);
+        Some(shikumi_derivation::Sha256::digest(&unit.to_le_bytes()))
+    }
+
+    fn source_reads_of(
+        &self,
+        unit: usize,
+        _: &Action,
+        _: &Path,
+        _: &BTreeSet<StorePath>,
+    ) -> Option<String> {
+        self.queued.lock().unwrap().insert(unit);
+        Some(String::new())
+    }
+}
+
+/// the room the tests of outputs waiting for it give a build: under one output of
+/// [`ROOM_FILLING`]'s, so that output fills it alone.
+const ROOM: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
+
+/// a script whose output is over 100 KB, more than [`ROOM`].
+const ROOM_FILLING: &str = "{bb} seq 1 20000 > $out";
+
+/// shells of [`ROOM_FILLING`]'s unit, then `units`, each after it: it has the room before they
+/// run, and fills it, rather than parking itself behind one of theirs.
+fn after_room_filling(world: &World, units: &[(String, String)]) -> Shells {
+    let mut all: Vec<(&str, &[usize], &str)> = vec![("a", &[], ROOM_FILLING)];
+    all.extend(
+        units
+            .iter()
+            .map(|(name, script)| (name.as_str(), &[0][..], script.as_str())),
+    );
+    world.shells(&all)
+}
+
+/// `count` units named `u0` on, each running `script` with its number in place of `{n}`.
+fn numbered(count: usize, script: &str) -> Vec<(String, String)> {
+    (0..count)
+        .map(|n| (format!("u{n}"), script.replace("{n}", &n.to_string())))
+        .collect()
+}
+
+/// builds `plan` with one slot and [`ROOM`], its first add held until at least `placed` runs have
+/// taken a place and every one that has is at its output's queue, then lets the add go and returns
+/// the finished build's trace. what the bounds allow is read from that trace afterwards, so no
+/// count depends on how fast the machine got there.
+fn built_with_an_add_held(world: &World, plan: Arc<Placed>, placed: usize) -> Vec<Line> {
+    let adding = world.store.pause(shikumi_transport::Operation::AddSources);
+    let trace = Arc::new(Trace::start());
+    runtime().block_on(async {
+        let engine = world.engine_with(NonZeroUsize::MIN, ROOM).await;
+        let build = engine.build(plan.clone(), &trace, shikumi_trace::Chain::start());
+        tokio::pin!(build);
+        let deadline = held_add_deadline();
+        let what = format!("fewer than {placed} runs took a place while the add was held");
+        settle(build.as_mut(), deadline, || plan.settled(placed), &what).await;
+        adding.release.notify_one();
+        finished_by(deadline, build).await.unwrap();
+    });
+    lines(trace)
+}
+
+/// when a test that holds an add fails if its builds haven't settled, or haven't finished once
+/// the add goes: inside nextest's own deadline, so the failure says which.
+fn held_add_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(90)
+}
+
+/// runs `build` until `settled` holds, failing with `what` if it doesn't by `deadline`, or if the
+/// build finishes first, which it can't while an add it waits on is held.
+async fn settle<F: std::future::Future>(
+    mut build: std::pin::Pin<&mut F>,
+    deadline: tokio::time::Instant,
+    settled: impl Fn() -> bool,
+    what: &str,
+) {
+    while !settled() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::select! {
+            _ = build.as_mut() => panic!("the build finished while an add it waits on was held"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+}
+
+/// what `build` gives, failing if it's still running at `deadline`.
+async fn finished_by<F: std::future::Future>(
+    deadline: tokio::time::Instant,
+    build: F,
+) -> F::Output {
+    tokio::time::timeout_at(deadline, build)
+        .await
+        .expect("a build was still running at its deadline after the held add went")
+}
+
+/// each unit's holds of `resource`, by unit.
+fn holds_of(
+    lines: &[Line],
+    resource: shikumi_trace::Resource,
+) -> Vec<(String, shikumi_trace::Hold)> {
+    lines
+        .iter()
+        .filter_map(|line| match line {
+            Line::Unit(unit) => Some(unit),
+            _ => None,
+        })
+        .flat_map(|unit| {
+            unit.holds
+                .iter()
+                .filter(move |hold| hold.resource == resource)
+                .map(move |hold| (unit.unit.as_str().to_owned(), *hold))
+        })
+        .collect()
+}
+
+/// the most of `spans` that overlap at any one instant, each from its start to its end.
+fn most_at_once(spans: impl IntoIterator<Item = (u64, u64)>) -> usize {
+    let mut edges: Vec<(u64, bool)> = spans
+        .into_iter()
+        .flat_map(|(start, end)| [(start, true), (end, false)])
+        .collect();
+    // an end before a start at one instant, so spans that only touch don't count as overlapping.
+    edges.sort_by_key(|&(at, starts)| (at, starts));
+    let (mut now, mut most) = (0usize, 0usize);
+    for (_, starts) in edges {
+        if starts {
+            now += 1;
+            most = most.max(now);
+        } else {
+            now -= 1;
+        }
+    }
+    most
+}
+
+/// each unit's wait for room without a unit-work place: from its place's end to its admission's,
+/// where the admission outlived the place by more than the trace's scheduling bound.
+fn parked(lines: &[Line]) -> Vec<(String, u64, u64)> {
+    let places = holds_of(lines, shikumi_trace::Resource::UnitWork);
+    holds_of(lines, shikumi_trace::Resource::Admission)
+        .into_iter()
+        .filter_map(|(unit, admitted)| {
+            let (_, place) = places.iter().find(|(name, _)| *name == unit)?;
+            (admitted.end_ns > place.end_ns + shikumi_trace::SCHEDULING_BOUND_NS).then_some((
+                unit,
+                place.end_ns,
+                admitted.end_ns,
+            ))
+        })
+        .collect()
+}
+
+/// that every unit held at most one unit-work place: a place granted and given straight back would
+/// show as a second.
+fn one_place_each(lines: &[Line]) {
+    let mut places = std::collections::BTreeMap::<String, usize>::new();
+    for (unit, _) in holds_of(lines, shikumi_trace::Resource::UnitWork) {
+        *places.entry(unit).or_default() += 1;
+    }
+    let twice: Vec<_> = places.iter().filter(|&(_, &n)| n > 1).collect();
+    assert!(
+        twice.is_empty(),
+        "units that took a unit-work place more than once: {twice:?}"
+    );
+}
+
+// a unit whose output waits for the build's room gives its unit-work place back. with one slot,
+// so two places, and a room the first output fills while that output's add is held, the next
+// three units' outputs all wait for room at once, none holding a place: holding them, the third
+// couldn't have run.
+#[test]
+fn a_unit_waiting_for_its_output_s_room_holds_no_unit_work_place() {
+    let world = World::new();
+    let plan = Arc::new(Placed::new(after_room_filling(
+        &world,
+        &numbered(3, "echo {n} > $out"),
+    )));
+    let lines = built_with_an_add_held(&world, plan, 4);
+    let waiting = parked(&lines);
+    assert_eq!(
+        most_at_once(waiting.iter().map(|(_, from, to)| (*from, *to))),
+        3,
+        "outputs waiting for room without a unit-work place at once: {waiting:?}"
+    );
+    one_place_each(&lines);
+}
+
+// what waits for the build's room is bounded in count, outside unit-work: with one slot and the
+// first output's add held, the units admitted at once reach the engine's four per slot and no
+// more, however many more are ready, and the unit-work places stay at two per slot.
+#[test]
+fn outputs_waiting_for_room_stop_at_the_admitted_count() {
+    let world = World::new();
+    let plan = Arc::new(Placed::new(after_room_filling(
+        &world,
+        &numbered(6, "echo {n} > $out"),
+    )));
+    let lines = built_with_an_add_held(&world, plan, 1 + 4);
+    let admitted = holds_of(&lines, shikumi_trace::Resource::Admission);
+    assert_eq!(
+        most_at_once(
+            admitted
+                .iter()
+                .map(|(_, hold)| (hold.start_ns, hold.end_ns))
+        ),
+        4,
+        "admitted at once, against four per slot: {admitted:?}"
+    );
+    let places = holds_of(&lines, shikumi_trace::Resource::UnitWork);
+    assert!(most_at_once(places.iter().map(|(_, hold)| (hold.start_ns, hold.end_ns))) <= 2);
+    one_place_each(&lines);
+}
+
+// what waits for the build's room is bounded in bytes too: a place goes to a unit only while the
+// waiting outputs are under the room's size, so they never pass it plus the outputs of the units
+// holding the two places. each output here is a 3,494-byte file in a NAR's few hundred bytes of
+// framing, so with a 4,096-byte room that bound lets at most three wait at once, where the count
+// alone would let four.
+#[test]
+fn outputs_waiting_for_room_stop_at_the_room_s_size() {
+    let world = World::new();
+    let plan = Arc::new(Placed::new(after_room_filling(
+        &world,
+        &numbered(6, "{bb} seq 1 900 > $out; echo {n} >> $out"),
+    )));
+    let lines = built_with_an_add_held(&world, plan, 1 + 2);
+    let waiting = parked(&lines);
+    assert!(
+        most_at_once(waiting.iter().map(|(_, from, to)| (*from, *to))) <= 3,
+        "outputs waiting for room at once past the bytes' bound: {waiting:?}"
+    );
+    one_place_each(&lines);
+}
+
+/// the units of the fused pair numbered `n`, `meta{n}` then `code{n}`.
+fn fused(n: usize) -> [(String, String); 2] {
+    [
+        (
+            format!("meta{n}"),
+            "{bb} mkdir $out; echo interface > $out/lib.rmeta".to_owned(),
+        ),
+        (
+            format!("code{n}"),
+            format!(
+                "{{bb}} mkdir $out; echo interface > $out/lib.rmeta; echo '{RELEASED}'; echo code{n} > $out/lib.rlib"
+            ),
+        ),
+    ]
+}
+
+/// that each of the first `pairs` fused pairs was admitted for both its outputs in one grant, and
+/// that the metadata unit's admission is on the codegen unit's line from that grant until it's
+/// handed over, then on the metadata unit's own: the codegen unit holds two admissions from its
+/// grant, one of them ending where the metadata unit's begins.
+fn admitted_together(lines: &[Line], pairs: usize) {
+    let admitted = holds_of(lines, shikumi_trace::Resource::Admission);
+    let of = |unit: &str| -> Vec<shikumi_trace::Hold> {
+        admitted
+            .iter()
+            .filter(|(name, _)| name == unit)
+            .map(|(_, hold)| *hold)
+            .collect()
+    };
+    for n in 0..pairs {
+        let (metadata, codegen) = (of(&format!("meta{n}")), of(&format!("code{n}")));
+        let granted = codegen
+            .iter()
+            .map(|hold| hold.start_ns)
+            .min()
+            .unwrap_or_else(|| panic!("code{n} holds no admission: {admitted:?}"));
+        let handed = metadata
+            .iter()
+            .map(|hold| hold.start_ns)
+            .min()
+            .unwrap_or_else(|| panic!("meta{n} holds no admission: {admitted:?}"));
+        assert!(
+            codegen
+                .iter()
+                .any(|hold| hold.start_ns == granted && hold.end_ns == handed),
+            "pair {n}'s metadata admission wasn't on its codegen unit's line from their one grant \
+             until it was handed over: {admitted:?}"
+        );
+        assert_eq!(
+            codegen
+                .iter()
+                .filter(|hold| hold.start_ns == granted)
+                .count(),
+            2,
+            "pair {n} wasn't admitted for both its outputs in one grant: {admitted:?}"
+        );
+    }
+}
+
+// a node's output and a fused pair's metadata output wait for room as a run's does, so each is
+// admitted: with the first add held, the units admitted at once, nodes and both halves of each
+// pair included, stay at four per slot. a codegen unit takes its pair's two admissions in one
+// grant before its place, so with four, after the first unit's, one pair runs and the next waits
+// for both.
+#[test]
+fn nodes_and_fused_pairs_wait_for_room_inside_the_admitted_count() {
+    let world = World::new();
+    let mut units: Vec<(String, String)> = fused(0).into_iter().chain(fused(1)).collect();
+    units.extend([
+        ("node0".to_owned(), String::new()),
+        ("node1".to_owned(), String::new()),
+    ]);
+    let shells = after_room_filling(&world, &units)
+        .paired(1, 2)
+        .paired(3, 4)
+        .node(5)
+        .node(6);
+    let lines = built_with_an_add_held(&world, Arc::new(Placed::new(shells)), 1 + 1);
+    let admitted = holds_of(&lines, shikumi_trace::Resource::Admission);
+    for unit in ["meta0", "meta1", "node0", "node1"] {
+        assert!(
+            admitted.iter().any(|(name, _)| name == unit),
+            "{unit} waited for room without an admission: {admitted:?}"
+        );
+    }
+    assert!(
+        most_at_once(
+            admitted
+                .iter()
+                .map(|(_, hold)| (hold.start_ns, hold.end_ns))
+        ) <= 4,
+        "admitted at once past four per slot: {admitted:?}"
+    );
+    admitted_together(&lines, 2);
+    one_place_each(&lines);
+}
+
+// a fused pair is admitted for both its outputs in one grant. one slot, so four admissions: a
+// first build's four units take them all and wait for room while its first output's add is held,
+// and a second build's four pairs wait to be admitted. once the add lands, the four give their
+// admissions back in one burst, before any pair's task runs again; pairs admitted an output at a
+// time would each take one of the four and wait for a second nobody gives back.
+#[test]
+fn fused_pairs_waiting_at_once_are_each_admitted_for_both_outputs_together() {
+    let world = World::new();
+    let first = Arc::new(Placed::new(after_room_filling(
+        &world,
+        &numbered(4, "echo {n} > $out"),
+    )));
+    let units: Vec<(String, String)> = (0..4).flat_map(fused).collect();
+    let leaves: Vec<(&str, &[usize], &str)> = units
+        .iter()
+        .map(|(name, script)| (name.as_str(), &[][..], script.as_str()))
+        .collect();
+    let second = Arc::new(Placed::new(
+        (0..4).fold(world.shells(&leaves), |shells, n| {
+            shells.paired(2 * n, 2 * n + 1)
+        }),
+    ));
+    let adding = world.store.pause(shikumi_transport::Operation::AddSources);
+    let (one, two) = (Arc::new(Trace::start()), Arc::new(Trace::start()));
+    runtime().block_on(async {
+        let engine = world.engine_with(NonZeroUsize::MIN, ROOM).await;
+        let deadline = held_add_deadline();
+        let first_build = engine.build(first.clone(), &one, shikumi_trace::Chain::start());
+        tokio::pin!(first_build);
+        let what = "the first build's four units didn't all wait for room holding an admission";
+        settle(
+            first_build.as_mut(),
+            deadline,
+            || first.settled(1 + 4),
+            what,
+        )
+        .await;
+        let second_build = engine.build(second.clone(), &two, shikumi_trace::Chain::start());
+        tokio::pin!(second_build);
+        let what = "the second build's pairs didn't all reach their admission";
+        settle(second_build.as_mut(), deadline, || second.all_keyed(), what).await;
+        adding.release.notify_one();
+        let (first_built, second_built) =
+            finished_by(deadline, async { tokio::join!(first_build, second_build) }).await;
+        first_built.unwrap();
+        second_built.unwrap();
+    });
+    let lines = lines(two);
+    admitted_together(&lines, 4);
+    one_place_each(&lines);
 }
 
 /// a plan whose unit 0's warm state, which the engine asks for before its process runs, waits

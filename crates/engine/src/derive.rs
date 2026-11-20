@@ -7,6 +7,7 @@
 //! record, its address's, and the action index's entry for its derivation.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use shikumi_action::{Action, OUTPUT, output};
 use shikumi_derivation::{StoreDerivation, StorePath};
@@ -78,7 +79,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         &self,
         deriving: Deriving<'_>,
         hold: &T::Hold,
-        trace: &Trace,
+        trace: &Arc<Trace>,
         chain: &mut Chain,
         within: impl FnOnce(&Write<'_>, &OutputRecord) -> Result<R, StateError> + Send + 'static,
     ) -> Result<(Derived, R), EngineError> {

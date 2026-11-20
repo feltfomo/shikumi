@@ -133,6 +133,8 @@ pub(crate) enum Handoff {
         number: u64,
         dir: PathBuf,
         said: shikumi_trace::SpanId,
+        /// the admission the codegen unit took for the metadata unit's output, in its own grant.
+        admitted: crate::queue::Share,
     },
     /// a file couldn't be copied out.
     Failed(String),
@@ -151,6 +153,8 @@ pub(crate) struct Release {
     pub(crate) line: String,
     pub(crate) files: Vec<String>,
     pub(crate) to: oneshot::Sender<Handoff>,
+    /// the admission for the metadata unit's output, which goes to it with the files.
+    pub(crate) admitted: crate::queue::Share,
 }
 
 /// an owned unit's output, addressed, and where its bytes are on disk until the adder streams
@@ -1091,7 +1095,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         lent: Lending<'_>,
         running: Running<'_>,
         release: Option<Release>,
-        trace: &Trace,
+        trace: &Arc<Trace>,
         chain: &mut Chain,
     ) -> Result<(Staged, Vec<u8>), EngineError> {
         let Running {
@@ -1269,7 +1273,12 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         };
         let ran = match release {
             None => lent.slot().run(spec, None).await.map(engine_s),
-            Some(Release { line, files, to }) => {
+            Some(Release {
+                line,
+                files,
+                to,
+                admitted,
+            }) => {
                 let (seen, said) = oneshot::channel();
                 let watch = Watch {
                     line: line.into_bytes(),
@@ -1300,6 +1309,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                                 number,
                                 dir,
                                 said: span,
+                                admitted,
                             },
                             Err(why) => Handoff::Failed(why),
                         };

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -362,6 +363,9 @@ struct Build<T: StoreTransport, P> {
     heights: Arc<[u32]>,
     /// a permit per byte of owned outputs the build may keep waiting for the store.
     room: Arc<Semaphore>,
+    /// the bytes of the build's outputs waiting for room, under which, up to the room's size, its
+    /// units are granted unit-work places.
+    parked: crate::queue::Gate,
     /// the owned sandbox's pool of tokens, the engine's, which the build holds while it runs.
     jobserver: Option<Arc<Jobserver>>,
     /// whether each unit is a pair's metadata unit, whose program run alone stops part way and
@@ -854,6 +858,7 @@ where
         ),
         slots: crate::owned::Slots::default(),
         room: Arc::new(Semaphore::new(core.queued as usize)),
+        parked: crate::queue::Gate::new(&core.units, u64::from(core.queued)),
         jobserver,
         placing,
         unadded,
@@ -2404,14 +2409,22 @@ where
                 )
                 .await?;
         }
-        let mut release = None;
+        let mut releasing = None;
         match end {
             Some(End::Metadata { wanted, handoff }) => {
                 // a codegen unit that has stopped waiting runs alone, and says so below.
                 let _ = wanted.send((true, chain.clone()));
                 match handoff.await {
-                    Ok(Handoff::Released { number, dir, said }) => {
+                    Ok(Handoff::Released {
+                        number,
+                        dir,
+                        said,
+                        admitted,
+                    }) => {
                         chain = Chain::after(said);
+                        // the admission its codegen unit took for it, in the same grant as its own,
+                        // which its output holds while it waits for room, as a run's does.
+                        let _admitted = admitted.held(self.holder(unit));
                         let made = Made {
                             unit,
                             action: &action,
@@ -2466,44 +2479,33 @@ where
                 // a metadata unit that ended before saying, failing, runs nothing to fuse with.
                 if let Ok((true, said)) = wanted.await {
                     chain.join(&said);
-                    release = Some(Release {
-                        line,
-                        files,
-                        to: handoff,
-                    });
+                    releasing = Some((line, files, handoff));
                 }
             }
             None => {}
         }
         // the unit's work around its process takes room in the engine's bound for it, and the
         // process a build slot of its own, each in the same order; a fused pair's one process is
-        // the codegen unit's, whose task owns it.
-        let priority = crate::queue::Priority {
-            build: self.started,
-            height: self.heights[unit],
-            unit: u32::try_from(unit).unwrap_or(u32::MAX),
-        };
-        let _room = crate::queue::Claim {
-            queue: &core.units,
-            priority,
-        }
-        .take(
-            Resource::UnitWork,
-            &mut chain,
-            crate::queue::Holder {
-                trace: &self.trace,
-                unit: name,
-            },
-        )
-        .await;
+        // the codegen unit's, whose task owns it. before either, the unit is admitted, a fused
+        // pair once for each of its outputs, the metadata unit's handed over with its files.
+        let (_admitted, pair, mut place) = self.admit(unit, releasing.is_some(), &mut chain).await;
+        let release = releasing
+            .zip(pair)
+            .map(|((line, files, to), admitted)| Release {
+                line,
+                files,
+                to,
+                admitted,
+            });
         let made = Made {
             unit,
             action: &action,
             drv: &drv,
             key,
         };
+        let to = Queuing::placed(adds, &mut place);
         let ran = self
-            .execute(made, inputs, rests, adds, release, &mut chain)
+            .execute(made, inputs, rests, to, release, &mut chain)
             .await;
         if ran.is_err() {
             self.trace.unit(
@@ -2569,6 +2571,9 @@ where
         }
         let sent = match &core.owned {
             Some(owned) => {
+                // a node's output waits for room as a run's does, so it's admitted and placed as
+                // one is.
+                let (_admitted, _, mut place) = self.admit(unit, false, &mut chain).await;
                 let start = monotonic_ns();
                 let staged = core.write_node(owned, &self.staging, &written).await;
                 self.trace.step(
@@ -2578,7 +2583,8 @@ where
                     start,
                     monotonic_ns(),
                 );
-                self.queue(staged?, None, None, adds, &mut chain).await;
+                let to = Queuing::placed(adds, &mut place);
+                self.queue(staged?, None, None, to, &mut chain).await;
                 0
             }
             None => {
@@ -2632,13 +2638,13 @@ where
     /// runs the unit in the build's executor; with `release`, as a fused pair's codegen unit.
     /// with a source-reads key, what the run read is recorded beside its output. a derivation
     /// whose inputs `rests` on a source-reads hit gives an asserted output. its steps are
-    /// `chain`'s sequence.
+    /// `chain`'s sequence. its output goes through `to`.
     async fn execute(
         self: &Arc<Self>,
         made: Made<'_>,
         inputs: &[StorePath],
         rests: bool,
-        adds: &mpsc::Sender<Adding>,
+        to: Queuing<'_, '_>,
         release: Option<Release>,
         chain: &mut Chain,
     ) -> Result<Produced, EngineError> {
@@ -2649,11 +2655,7 @@ where
         let name = &self.names[unit];
         let build_slot = crate::queue::Claim {
             queue: &core.slots,
-            priority: crate::queue::Priority {
-                build: self.started,
-                height: self.heights[unit],
-                unit: u32::try_from(unit).unwrap_or(u32::MAX),
-            },
+            priority: self.priority(unit),
         };
         // the owned sandbox makes a program's output as a directory, on disk, so an action that
         // writes a file is built as its own derivation, as it would be with the sandbox off.
@@ -2690,7 +2692,7 @@ where
                 let references = staged.address.references().clone();
                 let queuing = async {
                     let reads = self.reads(made, on_disk, references, chain).await;
-                    self.queue(staged, Some((action, drv)), reads, adds, chain)
+                    self.queue(staged, Some((action, drv)), reads, to, chain)
                         .await
                 };
                 let output = queuing.await;
@@ -3016,7 +3018,13 @@ where
             .reads(made, on_disk, staged.address.references().clone(), chain)
             .await;
         let output = self
-            .queue(staged, Some((action, drv)), reads, adds, chain)
+            .queue(
+                staged,
+                Some((action, drv)),
+                reads,
+                Queuing::unplaced(adds),
+                chain,
+            )
             .await;
         Ok(Produced {
             output,
@@ -3052,16 +3060,71 @@ where
             .await
     }
 
+    /// `unit`'s claim on the engine's bounds, by its build and its height.
+    fn priority(&self, unit: usize) -> crate::queue::Priority {
+        crate::queue::Priority {
+            build: self.started,
+            height: self.heights[unit],
+            unit: u32::try_from(unit).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// `unit` as the holder of what it takes, in the build's trace.
+    fn holder(&self, unit: usize) -> crate::queue::Holder<'_> {
+        crate::queue::Holder {
+            trace: &self.trace,
+            unit: &self.names[unit],
+        }
+    }
+
+    /// admits `unit`, and when it's a fused pair's codegen unit its metadata unit's output in the
+    /// same grant, then takes its unit-work place, granted only while the build's outputs waiting
+    /// for room are under the room's size. a pair admitted one output at a time could hold one
+    /// admission while it waits for the other, and pairs doing that could hold them all.
+    async fn admit(
+        &self,
+        unit: usize,
+        pair: bool,
+        chain: &mut Chain,
+    ) -> (
+        crate::queue::Held<'_, crate::queue::Permit>,
+        Option<crate::queue::Share>,
+        Place<'_>,
+    ) {
+        let (priority, holder) = (self.priority(unit), self.holder(unit));
+        let outputs = if pair { NonZeroUsize::new(2) } else { None };
+        let mut admitted = crate::queue::Claim {
+            queue: &self.core.admission,
+            priority,
+        }
+        .take_units(
+            outputs.unwrap_or(NonZeroUsize::MIN),
+            Resource::Admission,
+            chain,
+            holder,
+        )
+        .await;
+        let pair = outputs.map(|_| admitted.share());
+        let place = self
+            .parked
+            .claim(priority, Resource::OutputRoom)
+            .take(Resource::UnitWork, chain, holder)
+            .await;
+        (admitted, pair, Some(place))
+    }
+
     /// sends an owned output to the adder once the build's room has space for it, and returns
-    /// its address. the room it queued for joins `chain`, which the adder takes too.
+    /// its address, through `to`. the room it queued for joins `chain`, which the adder takes
+    /// too. an output that has to wait for room waits parked, as [`park`] does.
     async fn queue(
         &self,
         staged: Staged,
         record: Option<(&Action, &StoreDerivation)>,
         reads: Option<(Sha256, String)>,
-        adds: &mpsc::Sender<Adding>,
+        to: Queuing<'_, '_>,
         chain: &mut Chain,
     ) -> StorePath {
+        let Queuing { adds, place } = to;
         let output = staged.address.path().clone();
         // an output larger than the whole room takes all of it, so it still goes alone.
         let bytes = u32::try_from(staged.nar_size).unwrap_or(u32::MAX);
@@ -3070,6 +3133,7 @@ where
             Ok(room) => room,
             Err(_) => {
                 // the room is full of outputs held for after the compilers: the adder makes room.
+                let _parked = park(&self.parked, place, staged.nar_size);
                 let asked = monotonic_ns();
                 let _ = self.room_asks.send(u64::from(wanted)).await;
                 let room = self
@@ -3094,6 +3158,56 @@ where
             })
             .await;
         output
+    }
+}
+
+/// a unit's unit-work place, until the unit gives it back: its run ends, or its output waits for
+/// the build's room, which it does without one.
+type Place<'t> = Option<crate::queue::Held<'t, crate::queue::Permit>>;
+
+/// where a unit's owned output goes: the adder's queue, and the unit's unit-work place, if it
+/// holds one, which it gives back if the output has to wait for the build's room. a fused pair's
+/// metadata unit holds none: its codegen unit's place covers the pair's one process.
+struct Queuing<'a, 't> {
+    adds: &'a mpsc::Sender<Adding>,
+    place: Option<&'a mut Place<'t>>,
+}
+
+impl<'a, 't> Queuing<'a, 't> {
+    fn placed(adds: &'a mpsc::Sender<Adding>, place: &'a mut Place<'t>) -> Self {
+        Self {
+            adds,
+            place: Some(place),
+        }
+    }
+
+    fn unplaced(adds: &'a mpsc::Sender<Adding>) -> Self {
+        Self { adds, place: None }
+    }
+}
+
+/// counts `bytes` among the outputs waiting for the build's room, under `gate`, then gives
+/// `place` back to the gate's queue, in that order: giving it back grants it at once, and the
+/// unit it goes to has to see these bytes.
+fn park<'p>(gate: &'p crate::queue::Gate, place: Option<&mut Place<'_>>, bytes: u64) -> Parked<'p> {
+    gate.raise(bytes);
+    let parked = Parked { gate, bytes };
+    if let Some(place) = place {
+        drop(place.take());
+    }
+    parked
+}
+
+/// an output's bytes counted among those waiting for the build's room, until it's dropped: once
+/// it has room, or its unit's task is gone. dropping it grants the places the bytes held back.
+struct Parked<'p> {
+    gate: &'p crate::queue::Gate,
+    bytes: u64,
+}
+
+impl Drop for Parked<'_> {
+    fn drop(&mut self) {
+        self.gate.lower(self.bytes);
     }
 }
 
@@ -3881,5 +3995,59 @@ mod tests {
         let before = earlier(named, &flying);
         assert_eq!(before.len(), 2, "one wait for each of the two earlier adds");
         assert!(before[0].same_channel(&landing_one) != before[1].same_channel(&landing_one));
+    }
+
+    // an output that parks counts its bytes before it gives its unit-work place back: giving it
+    // back grants it at once, so a unit waiting for a place under the parked bytes' gate would
+    // otherwise start without seeing them. one place, held, and a waiter on it whose gate the
+    // parking output's bytes close: the queue decides every grant under its lock, so one poll
+    // after each step shows whether the waiter has its place.
+    #[test]
+    fn an_output_that_parks_counts_its_bytes_before_its_place_goes_back() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (trace, name) = (Arc::new(Trace::start()), UnitName::new("parking").unwrap());
+            let holder = crate::queue::Holder {
+                trace: &trace,
+                unit: &name,
+            };
+            let units = crate::queue::Queue::new(1);
+            let gate = crate::queue::Gate::new(&units, 10);
+            let priority = |unit| crate::queue::Priority {
+                build: 0,
+                height: 1,
+                unit,
+            };
+            let mut place: Place<'_> = Some(
+                crate::queue::Claim {
+                    queue: &units,
+                    priority: priority(0),
+                }
+                .take(Resource::UnitWork, &mut Chain::start(), holder)
+                .await,
+            );
+            let mut chain = Chain::start();
+            let mut waiting = Box::pin(gate.claim(priority(1), Resource::OutputRoom).take(
+                Resource::UnitWork,
+                &mut chain,
+                holder,
+            ));
+            assert!(
+                crate::queue::poll_once(&mut waiting).is_none(),
+                "a unit took a place another unit holds"
+            );
+            let parked = park(&gate, Some(&mut place), 10);
+            assert!(
+                crate::queue::poll_once(&mut waiting).is_none(),
+                "a unit took the place the parking output gave back before its bytes were counted"
+            );
+            drop(parked);
+            assert!(
+                crate::queue::poll_once(&mut waiting).is_some(),
+                "the place didn't go to the waiter once the parked bytes went"
+            );
+        });
     }
 }

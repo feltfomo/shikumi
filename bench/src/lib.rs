@@ -16,6 +16,7 @@ pub mod placement;
 pub mod record;
 pub mod steps;
 pub mod store;
+pub mod traces;
 pub mod verdict;
 
 mod rng;

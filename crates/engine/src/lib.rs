@@ -90,9 +90,11 @@ pub struct Config {
     pub slots: NonZeroUsize,
     pub choice: Choice,
     /// the build's room: the most bytes of owned outputs it holds on disk until its units are
-    /// done, by their NARs' sizes. a unit whose output doesn't fit waits, holding no slot, while
-    /// the build makes room by adding its oldest outputs and removing their directories; an output
-    /// waits on disk, never in memory. what that makes of the build's run directories is in
+    /// done, by their NARs' sizes. a unit whose output doesn't fit waits, holding neither a build
+    /// slot nor a unit-work place, while the build makes room by adding its oldest outputs and
+    /// removing their directories; an output waits on disk, never in memory. the outputs that wait
+    /// are bounded too: no unit starts while they're this many bytes. what that makes of the
+    /// build's run directories is in
     /// docs/explanation/architecture.md, under Execution. [`QUEUED`] suits a build.
     pub queued: NonZeroUsize,
     /// the worktree's directory for its own warm sessions, one per key, which the owned sandbox
@@ -459,6 +461,10 @@ pub(crate) struct Core<T> {
     /// with its own, while that work, which waits on disks and the daemon, can't queue without
     /// bound.
     pub(crate) units: Arc<queue::Queue>,
+    /// one permit per output started and not yet done, granted in the slots' order before a
+    /// unit-work place: four times the slots. what it bounds is in docs/explanation/architecture.md,
+    /// under Execution.
+    pub(crate) admission: Arc<queue::Queue>,
     /// how many builds and confirmations have started on the engine, which orders their claims on
     /// its slots.
     pub(crate) started: std::sync::atomic::AtomicU64,
@@ -537,6 +543,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
             owned,
             slots: queue::Queue::new(config.slots.get()),
             units: queue::Queue::new(config.slots.get().saturating_mul(2)),
+            admission: queue::Queue::new(config.slots.get().saturating_mul(4)),
             started: std::sync::atomic::AtomicU64::new(0),
             cores,
             options: tokio::sync::OnceCell::new(),

@@ -967,8 +967,39 @@ up its sandbox, waiting for its inputs, and addressing and queueing its output, 
 slot: a slot is a core for a compiler, and nothing that waits on a disk or the daemon may hold one.
 That work has its own bound, the engine's room for unit work, twice the slots and granted in the
 same order, so lifting it out of the slots can't queue without limit; a unit holds it from when it's
-ready until its output is queued. Waiting for a slot and waiting for that room are each their own
-reason in the trace, `build-slot` and `unit-work`.
+ready until its output is queued, or until its output has to wait for the build's room for outputs,
+which it waits for without it. A unit waiting for that room does nothing, and holding a place there
+would keep a ready unit from its work while the daemon takes the build's outputs.
+
+Every output that waits for that room is bounded instead, a run's, a node's and both of a fused
+pair's alike, by admission. A unit takes it before its place for unit work, in the same order, and
+keeps it until its output has room. Admission is four times the slots, so the outputs started and
+not done are at most twice what unit work alone allowed. A fused pair's codegen unit takes two in
+one grant, its own and its metadata unit's, which goes to the metadata unit with the files it
+releases: pairs that each held one while they waited for a second could hold every admission.
+
+A place for unit work is also granted only while the build's outputs waiting for room are under
+the room's own size. That gate is part of the grant: a unit it holds back keeps its place in the
+queue, and when the outputs waiting shrink, the places go out again in the same order. Each gate
+keeps its waiters apart from the rest, so a release looks only at the most urgent waiter of each
+open gate and of the ungated ones, and a closed gate's waiters cost it nothing however many there
+are. An output counts as waiting before its unit's place goes back, since the place goes to the
+next unit the moment it's given back. So the outputs waiting are at most the room's size plus the
+outputs of the units holding places, and a unit waits for that before its place, never in it.
+
+Admission and the room for unit work are the engine's, shared by every build it runs, while the
+room for outputs and its gate are each build's own. A unit its build's gate holds back keeps the
+admission it took, so a build whose outputs fill its room holds those admissions until its outputs
+drain, and another build's units wait for what's left. The order across builds is the asking
+build's start: an earlier build's waiter its gate lets in is granted before a later one's, but
+nothing a build already holds is taken back for another. Within one build, the unit with the most
+work still depending on it goes first, so the critical chain is never queued behind work off it.
+
+Waiting for a slot, for the room for unit work and for admission are each their own reason in the
+trace: `build-slot`, `unit-work` and `admission`. A place the gate held back is a wait for the room
+the outputs wait for, `output-room`, from the moment a place was free for it to its grant. Had the
+gate been open, the unit would have had a place from that moment, so the rest of its wait is the
+gate's, a wait behind more urgent units the same opening let in included.
 
 Every lookup has a second place to look. A unit whose action exposes more source than its program
 reads, as a compile is given its package's whole source, has a source-reads key from its backend:
@@ -1317,8 +1348,9 @@ nothing while units run: the adder adds the oldest outputs it holds, just enough
 them first as always, and removes their run directories once no running unit leases them, a later
 reader binding them from the store. That's the one file work of Shikumi's own a build does beside a
 compiler, since a hang is worse than a slower compile. So a build's run directories hold its room,
-an output for each unit waiting for room, which [the room for unit work](#execution) bounds at
-twice the slots, and the leased inputs of the units running.
+the outputs waiting for room, which [admission](#execution) bounds at four times the slots and at
+the room's size plus the outputs of the units holding places for unit work, nodes' and fused
+pairs' included, and the leased inputs of the units running.
 
 **No file work beside a compiler.** While any of a build's compilers runs, Shikumi does no file
 work of its own beyond what a unit's process needs to start, making its run directory, seeding
@@ -1361,9 +1393,9 @@ can take, one that was killed among them.
 **No wait without a reason.** A step starts as soon as the data it needs exists. It may wait for
 only two kinds of reason: data it needs from another step, or a bounded resource that's full, such
 as every core busy, every pooled connection in use, the state database's write lock, a build slot,
-the room for unit work, the build's room for the outputs it holds, a session's lock, the build's
-quiet, which work that waits for the last compiler to end queues for, or one chunk of the
-worktree's owner's adds or of [the memory root's](#the-memory-root) upkeep. A step that takes two
+the room for unit work, admission, the build's room for the outputs it holds, a session's lock,
+the build's quiet, which work that waits for the last compiler to end queues for, or one chunk of
+the worktree's owner's adds or of [the memory root's](#the-memory-root) upkeep. A step that takes two
 resources in turn, as a run takes its slot and then a token, asks for the second once the first is
 granted. Independent work runs at
 the same time, I/O on the runtime and CPU work on the data-parallel pool: a build reads its options,
@@ -1386,10 +1418,11 @@ program's own work around its tool. The rest of the path is what Shikumi adds, e
 step, a full resource or a wait no trace says, and the benchmark harness names it.
 
 A wait on the path for a full resource counts as what the resource's holders were doing over it.
-Each unit's line records every resource it held, from grant to release: its build slot and room
-for unit work as their permits are given back, a jobserver token or a thread of the data-parallel
-pool for as long as it ran on one, and the build's quiet for as long as its task ran, since the
-quiet waits for every unit to be done. The build's own steps that still run then hold the quiet
+Each unit's line records every resource it held, from grant to release: its build slot, room
+for unit work and admission as their permits are given back, a fused pair's metadata admission on
+its codegen unit's line until it's handed over, a jobserver token or a thread of
+the data-parallel pool for as long as it ran on one, and the build's quiet for as long as its task
+ran, since the quiet waits for every unit to be done. The build's own steps that still run then hold the quiet
 too. Each instant of the wait is shared evenly among the holders at that instant, and each share
 goes to what its holder was doing: its tool running, its program around the tool, its sandbox's
 setup, Shikumi's file work, the daemon's work, Shikumi's work in memory, or nothing. A thread of
@@ -1839,11 +1872,11 @@ Its lifetime rules, each with a test that drives it:
 | Serialized declarations `shikumi.declarations` | JSON with a schema, `declarations.schema.json` version 1.0 | declaration layer | the checker |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 6.0 | core | benchmarks, profiling tools |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 7.0 | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 9.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 10.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work |
-| Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 2.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's |
+| Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 3.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement |
 
 A contract changes only through a reviewed design change, by a version bump its schema records. Eight
@@ -1894,7 +1927,12 @@ the records and the verdict all read; its records name the placement in another 
 and the verdict never judges its rows. The verdict judges a row on its pairs, Shikumi's wall minus
 Cargo's in each round the two built one after the other, so load that slows a round moves both
 halves together; one definition of the pairs, read by the verdict and its table. Every speed
-claim in Shikumi is measured through it. [The capability page](../reference/capabilities.md#benchmark-fixtures)
+claim in Shikumi is measured through it.
+
+A paired run can measure a build from before a trace bump against one after it, with the one
+bench. So the bench reads traces in a closed set of versions, the trace crate's own and older ones
+whose lines its types still read, and every version a commit released stays in the set. The trace
+crate's own reader still takes only its own version. [The capability page](../reference/capabilities.md#benchmark-fixtures)
 says what it provides today.
 
 ## Scale

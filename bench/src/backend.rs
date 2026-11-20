@@ -243,7 +243,7 @@ pub(crate) async fn row(
     let text = tokio::fs::read_to_string(job.trace)
         .await
         .map_err(|e| format!("reading {}: {e}", job.trace.display()))?;
-    let lines = shikumi_trace::read(&text).map_err(|e| e.to_string())?;
+    let lines = crate::traces::read(&text)?;
     let (trace, ran, before_ns) = rebuild(&lines, &timed, job.executor)?;
     let steps = steps::of(trace).map_err(|e| e.to_string())?;
     let (late, critical_path) = waits(&lines, before_ns, timed.wall_time_ns, tail);
@@ -286,7 +286,7 @@ pub(crate) async fn row(
                 let text = tokio::fs::read_to_string(&traced)
                     .await
                     .map_err(|e| format!("reading {}: {e}", traced.display()))?;
-                let lines = shikumi_trace::read(&text).map_err(|e| e.to_string())?;
+                let lines = crate::traces::read(&text)?;
                 added.extend(
                     build_line(&lines)
                         .ok_or("the reference build's trace doesn't say what it added")?
@@ -645,7 +645,7 @@ pub(crate) async fn added_by(trace: &Path) -> Result<Vec<String>, String> {
     let text = tokio::fs::read_to_string(trace)
         .await
         .map_err(|e| format!("reading {}: {e}", trace.display()))?;
-    let lines = shikumi_trace::read(&text).map_err(|e| e.to_string())?;
+    let lines = crate::traces::read(&text)?;
     let mut added = build_line(&lines)
         .ok_or_else(|| format!("{} doesn't say what its build added", trace.display()))?
         .added
@@ -879,7 +879,7 @@ async fn owner_added(trace: &Path) -> Result<Owned, String> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(format!("reading {}: {error}", path.display())),
         };
-        let lines = shikumi_trace::read(&text).map_err(|e| e.to_string())?;
+        let lines = crate::traces::read(&text)?;
         let line = build_line(&lines)
             .ok_or_else(|| format!("{} doesn't say what its owner added", path.display()))?;
         owned.added.extend(line.added.iter().cloned());
@@ -967,7 +967,7 @@ async fn delete_failed(trace: &Path) -> Result<(), String> {
     let text = tokio::fs::read_to_string(trace)
         .await
         .map_err(|e| format!("reading {}: {e}", trace.display()))?;
-    let lines = shikumi_trace::read(&text).map_err(|e| e.to_string())?;
+    let lines = crate::traces::read(&text)?;
     let Some(Line::Failed(failed)) = lines.last() else {
         return Err(format!(
             "{} doesn't end with a failed build's line",
@@ -1188,7 +1188,7 @@ mod tests {
             list(pending)
         };
         format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":6,\"minor\":0}},\"started_at_unix_ms\":0,\"started_at_monotonic_ns\":0}}\n\
+            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":7,\"minor\":0}},\"started_at_unix_ms\":0,\"started_at_monotonic_ns\":0}}\n\
              {{\"kind\":\"build\",\"source_bytes_sent\":0,\"output_bytes_sent\":{output_bytes},\"reused\":null,\"added\":{},\"pending\":{pending},\"memory\":null}}\n",
             list(added)
         )
@@ -1286,7 +1286,7 @@ mod tests {
     fn lines(started_ms: u64, run: &str) -> Vec<Line> {
         let monotonic = started_ms * 1_000_000;
         let text = format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":6,\"minor\":0}},\
+            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":7,\"minor\":0}},\
              \"started_at_unix_ms\":{started_ms},\"started_at_monotonic_ns\":{monotonic}}}\n\
              {{\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
              \"released\":[{{\"kind\":\"start\"}}]}}\n\
@@ -1366,7 +1366,7 @@ mod tests {
     #[test]
     fn a_release_part_way_through_a_compile_survives_the_placing() {
         let lines = shikumi_trace::read(
-            "{\"kind\":\"header\",\"schema_version\":{\"major\":6,\"minor\":0},\
+            "{\"kind\":\"header\",\"schema_version\":{\"major\":7,\"minor\":0},\
              \"started_at_unix_ms\":1000,\"started_at_monotonic_ns\":1000000000}\n\
              {\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
              \"released\":[{\"kind\":\"start\"}]}\n\

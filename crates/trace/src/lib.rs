@@ -28,7 +28,7 @@ pub use step::Step;
 contract_version!(
     /// the trace contract's version.
     TraceVersion,
-    6,
+    7,
     0
 );
 
@@ -743,6 +743,16 @@ impl Trace {
         self.recorded.lock().expect("no panic holds a trace's lock")
     }
 
+    /// the lock, for a record a `drop` makes, as a held resource's is: a drop runs while a panic
+    /// unwinds, where a second panic aborts the process with no cause named, so it takes the lines
+    /// even when a panic under the lock poisoned it. a line added then is no less whole than what
+    /// the panic left.
+    fn recorded_in_drop(&self) -> std::sync::MutexGuard<'_, Recorded> {
+        self.recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// records one run of `step` between two monotonic-clock readings, for `unit` or for the
     /// whole build, released by `released`, whose queued times are readings too. readings can come
     /// from another process on this machine, since the clock is shared. the span's id is what a
@@ -878,7 +888,8 @@ impl Trace {
 
     /// records that `unit` held `resource` between two monotonic-clock readings, its grant and its
     /// release, with the data-parallel pool's thread it's recorded on, if any, as the pool's work
-    /// records its holds; a reading from before the trace's start is left out, as a tool's is.
+    /// records its holds; a reading from before the trace's start is left out, as a tool's is. a
+    /// held resource records its hold from its `drop`, so this takes the lock as a drop does.
     pub fn hold(&self, unit: &UnitName, resource: Resource, start_ns: u64, end_ns: u64) {
         let (Some(start), Some(end)) = (
             start_ns.checked_sub(self.start_ns),
@@ -888,7 +899,7 @@ impl Trace {
         };
         let thread = shikumi_parallel::rayon::current_thread_index()
             .map(|index| u32::try_from(index).unwrap_or(u32::MAX));
-        self.recorded().holds.push((
+        self.recorded_in_drop().holds.push((
             unit.clone(),
             Hold {
                 resource,
@@ -1070,6 +1081,34 @@ impl Finished {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // a hold is recorded from a `drop`, which runs while a panic unwinds, where a second panic
+    // aborts with no cause named. so a hold recorded after a panic poisoned the trace's lock is
+    // recorded rather than panicking.
+    #[test]
+    fn a_hold_is_recorded_after_a_panic_poisoned_the_trace() {
+        let trace = std::sync::Arc::new(Trace::start());
+        let poisoner = std::sync::Arc::clone(&trace);
+        let poisoned = std::thread::spawn(move || {
+            let _recorded = poisoner.recorded();
+            panic!("a panic under the trace's lock, on purpose");
+        })
+        .join();
+        assert!(poisoned.is_err() && trace.recorded.is_poisoned());
+        let unit = UnitName::new("held").unwrap();
+        let now = monotonic_ns();
+        trace.hold(&unit, Resource::Admission, now, now + 1);
+        assert_eq!(
+            trace
+                .recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .holds
+                .len(),
+            1,
+            "a hold recorded after the panic was lost"
+        );
+    }
 
     /// one line of every kind, which the schema test walks: a kind added to [`Line`] without a
     /// line here leaves the schema with a kind this list lacks, and fails.
@@ -1303,7 +1342,7 @@ mod tests {
 
     #[test]
     fn a_trace_that_breaks_a_rule_is_refused() {
-        let header = r#"{"kind":"header","schema_version":{"major":6,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
+        let header = r#"{"kind":"header","schema_version":{"major":7,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
         let build = concat!(
             r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"#,
             r#""reused":null,"added":[],"memory":"used"}"#
@@ -1449,7 +1488,7 @@ mod tests {
     // or after its own start is refused, and one inside its unit's span is read.
     #[test]
     fn a_part_way_release_has_to_fall_inside_its_units_step() {
-        let header = r#"{"kind":"header","schema_version":{"major":6,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
+        let header = r#"{"kind":"header","schema_version":{"major":7,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
         let span = |step: &str, unit: &str, start: u64, end: u64, released: &str| {
             format!(
                 concat!(

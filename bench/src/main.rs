@@ -903,7 +903,8 @@ fn verdict(
 fn waits(trace: &Path) -> Result<(), String> {
     let text =
         fs::read_to_string(trace).map_err(|e| format!("reading {}: {e}", trace.display()))?;
-    let lines = shikumi_trace::read(&text).map_err(|e| format!("{}: {e}", trace.display()))?;
+    let lines =
+        shikumi_bench::traces::read(&text).map_err(|e| format!("{}: {e}", trace.display()))?;
     let late = shikumi_bench::steps::late(&lines);
     for step in &late {
         println!("{step}");
