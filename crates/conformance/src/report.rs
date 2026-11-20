@@ -67,6 +67,30 @@ impl Report {
         });
     }
 
+    /// a check that a build warned nothing beyond what its case plants: each of `warnings` that
+    /// `planted` doesn't claim fails it, word for word. a build's warnings are where a failure it
+    /// doesn't fail on lands, such as a session it couldn't keep for want of room, so a case that
+    /// reads none of them passes whatever went wrong there.
+    pub(crate) fn warned(
+        &mut self,
+        case: impl Into<String>,
+        check: impl Into<String>,
+        warnings: &[String],
+        planted: impl Fn(&str) -> bool,
+    ) {
+        let unplanted: Vec<&str> = warnings
+            .iter()
+            .map(String::as_str)
+            .filter(|warning| !planted(warning))
+            .collect();
+        let warned = if unplanted.is_empty() {
+            "none".to_owned()
+        } else {
+            unplanted.join("; ")
+        };
+        self.push(case, check, "none", warned);
+    }
+
     #[cfg(test)]
     pub(crate) fn checks(&self) -> &[Check] {
         &self.checks
@@ -175,6 +199,46 @@ mod tests {
         assert!(report.passed());
         assert!(report.render().contains("note\tprobe\tanswer"));
         assert!(report.render().contains("0 checks, 0 failed, 1 notes"));
+    }
+
+    // a late case's build that couldn't keep a session for want of room warns and still succeeds,
+    // so only its warnings show it. one planted beside the case's own fails the check, naming it;
+    // the case's own pass.
+    #[test]
+    fn a_build_warning_the_case_didnt_plant_fails_it() {
+        let planted = |warning: &str| warning.contains("isn't at");
+        let theirs = "unit-a: an executable isn't at its place: Permission denied".to_owned();
+        let refused =
+            "unit-b: keeping its session: No space left on device (os error 28)".to_owned();
+        let mut report = Report::default();
+        report.warned(
+            "late",
+            "warnings from build 0",
+            std::slice::from_ref(&theirs),
+            planted,
+        );
+        report.warned(
+            "late",
+            "warnings from build 1",
+            &[theirs, refused.clone()],
+            planted,
+        );
+        report.warned("late", "warnings from the next build", &[], planted);
+        let rendered = report.render();
+        assert!(
+            rendered.contains("pass\tlate\twarnings from build 0\tnone\tnone"),
+            "a case's own warning failed it: {rendered}"
+        );
+        assert!(
+            rendered.contains(&format!(
+                "FAIL\tlate\twarnings from build 1\tnone\t{refused}"
+            )),
+            "a warning the case didn't plant passed: {rendered}"
+        );
+        assert!(
+            rendered.contains("pass\tlate\twarnings from the next build\tnone\tnone"),
+            "a build that warned nothing failed: {rendered}"
+        );
     }
 
     #[test]

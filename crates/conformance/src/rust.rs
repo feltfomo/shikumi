@@ -469,15 +469,11 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         },
     );
     for (build, warnings) in [("first", &sandboxed.warnings), ("edited", &seeded.warnings)] {
-        report.push(
+        report.warned(
             "rust-seeding",
             format!("warm-state warnings from the {build} owned build"),
-            "none",
-            if warnings.is_empty() {
-                "none".to_owned()
-            } else {
-                warnings.join("; ")
-            },
+            warnings,
+            |_| false,
         );
     }
     let outputs: Vec<_> = seeded

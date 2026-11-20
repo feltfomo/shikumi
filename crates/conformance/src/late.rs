@@ -188,6 +188,13 @@ fn blob_bytes(seed: u64) -> Vec<u8> {
         .collect()
 }
 
+/// whether `warning` is one late-unplaced plants: an executable that couldn't be put in the place
+/// it made unwritable. one that couldn't be put there for another reason, such as a full disk,
+/// isn't the case's, and fails it.
+fn unplaceable(warning: &str) -> bool {
+    warning.contains("isn't at") && warning.contains("Permission denied")
+}
+
 /// the end-to-end case through the Rust backend's whole build over `socket`: nothing can be made in
 /// the worktree's place for executables, so none can be put there, and the build's owner is this
 /// harness's own `ingest`.
@@ -256,11 +263,7 @@ pub(crate) async fn unplaced(
     // whose install fails and says so, a few times at most; what it checks rests only on that
     // build.
     let unplaced = |built: &shikumi_rust::Report| {
-        built.pending > 0
-            && built
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("isn't at"))
+        built.pending > 0 && built.warnings.iter().any(|warning| unplaceable(warning))
     };
     let mut handed = None;
     for attempt in 0..8_u64 {
@@ -275,6 +278,12 @@ pub(crate) async fn unplaced(
         eprintln!(
             "late-unplaced: build {attempt} handed {} paths over, warned {:?}",
             built.pending, built.warnings
+        );
+        report.warned(
+            "late-unplaced",
+            format!("warnings from build {attempt} but the executables it couldn't place"),
+            &built.warnings,
+            unplaceable,
         );
         if unplaced(&built) {
             handed = Some(built);
@@ -320,6 +329,12 @@ pub(crate) async fn unplaced(
         "units the next build ran after the collection",
         "0",
         next.ran.to_string(),
+    );
+    report.warned(
+        "late-unplaced",
+        "warnings from the next build",
+        &next.warnings,
+        |_| false,
     );
     report.push(
         "late-unplaced",
