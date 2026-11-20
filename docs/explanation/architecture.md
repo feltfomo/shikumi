@@ -1987,22 +1987,24 @@ claim in Shikumi is measured through it.
 A paired run can measure a build from before a trace bump against one after it, with the one
 bench. So the bench reads traces in a closed set of versions, the trace crate's own and older ones
 whose lines its types still read, and every version a commit released stays in the set. Where a
-line meant something else in an older version, the bench reads it as that version meant it, and
-every record names the version it read. The trace crate's own reader still takes only its own
-version. The bench changes a candidate's own files only by running that candidate. It reads a
-candidate's state database from a copy made by SQLite's online backup, the source opened
-read-only, since opening a database brings its schema up to the opener's version and an older
-candidate would then refuse its own state.
+line meant something else in an older version, the bench
+reads it as that version meant it, and every record names the version it read. The trace crate's
+own reader still takes only its own version. The bench changes a candidate's own files only by
+running that candidate. It reads a candidate's state database from a copy made by SQLite's online
+backup, the source opened read-only, since opening a database brings its schema up to the
+opener's version and an older candidate would then refuse its own state.
 
 A job ends with the machine as it found it, however it went. As it starts each worktree and build,
 it notes them, along with what it has gathered of their adds. A job that fails waits for each
 worktree's owner, since an owner still at work would add after its trace was read. It then takes
 every path its traces name, removes its tree and what its builds put in the memory root, deletes
 those paths, and fails with its own error beside any the clean ran into. A round that failed on
-what a build did, such as a record the checks refused, keeps its tree beside where it was
-instead, as evidence. Its lead builds' traces stay in it, and a copy of each candidate's state
-database is made into it. Its roots are released first, so it holds no store path and the deletes
-still take every path its builds added. The error says where it's kept. [The capability page](../reference/capabilities.md#benchmark-fixtures)
+what a build did, a record the checks refused or an edit the file's bytes don't show, keeps its
+tree beside where it was instead, as evidence. Its lead builds' traces stay in it, and a copy of
+each candidate's state database is made into it. Its roots are released first, so it holds no
+store path and the deletes still take every path its builds added. The error says where it's
+kept. A back-to-back row checks each edit by the file's bytes after it, and checks the timed
+build's file again as that build starts. [The capability page](../reference/capabilities.md#benchmark-fixtures)
 says what it provides today.
 
 ## Scale

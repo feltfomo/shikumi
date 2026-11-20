@@ -524,12 +524,56 @@ async fn plan(
     .map_err(|e| e.to_string())
 }
 
-/// copies the trace at `from` to `to`, if the build got as far as writing one.
+/// where round `number`'s files of `candidate`'s build of `scenario` are kept in the job's
+/// `traces`, before each file's own ending. a counted round's builds were slowed by every call
+/// the counter heard, so their names say so, and no one reads their times as a timed round's.
+fn kept_as(
+    traces: &Path,
+    counted: bool,
+    number: u32,
+    scenario: Scenario,
+    candidate: &str,
+) -> String {
+    let kind = if counted { "counted-" } else { "" };
+    let name = crate::record::Scenario::name(scenario);
+    traces
+        .join(format!("{kind}round-{number}-{name}-{candidate}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// writes a back-to-back row's edit digests to `to`: the file's after its lead edit, which its
+/// lead build starts from, after its timed edit, and as its timed build starts, which the
+/// timed build checked was the timed edit's.
+async fn keep_edits(
+    to: &Path,
+    lead: shikumi_contract::Sha256,
+    timed: shikumi_contract::Sha256,
+) -> Result<(), String> {
+    tokio::fs::write(
+        to,
+        format!("lead edit {lead}\ntimed edit {timed}\ntimed build {timed}\n"),
+    )
+    .await
+    .map_err(|e| format!("writing {}: {e}", to.display()))
+}
+
+/// copies the trace at `from` to `to`, if the build got as far as writing one, with what the
+/// build said beside it and its worktree owner's traces, which its owner has finished writing
+/// once its build's wait for it is over.
 async fn keep_trace(from: &Path, to: &Path) -> Result<(), String> {
-    // with what the build said beside it.
+    let owner = |trace: &Path, which| shikumi_rust::OwnerTrace::of(which, trace);
     for (from, to) in [
         (from.to_owned(), to.to_owned()),
         (from.with_extension("stderr"), to.with_extension("stderr")),
+        (
+            owner(from, shikumi_rust::OwnerTrace::Started),
+            owner(to, shikumi_rust::OwnerTrace::Started),
+        ),
+        (
+            owner(from, shikumi_rust::OwnerTrace::Waited),
+            owner(to, shikumi_rust::OwnerTrace::Waited),
+        ),
     ] {
         match tokio::fs::copy(&from, &to).await {
             Ok(_) => {}
@@ -650,6 +694,10 @@ async fn measure_round(
         // a back-to-back row's first build follows an edit of this candidate's copy, and its timed
         // build follows another at once. each adds an item to the edit's file the workspace never
         // had, so neither is of a state an earlier build made, which Shikumi would reuse.
+        // a back-to-back row's edited file, with its digest after each edit: an edit the file
+        // doesn't show, or a write between the timed edit and its build, stops the job, which
+        // keeps the round.
+        let mut edited = None;
         let lead = match scenario.back_to_back() {
             Some(edit) => {
                 let (path, _) = round.source.patch(edit, applied);
@@ -657,7 +705,11 @@ async fn measure_round(
                     Side::Cargo => &trees.cargo,
                     Side::Shikumi(at) => &trees.shikumi[at],
                 };
-                append(&tree.join(&path), &item(edit, scenario, "lead")).await?;
+                let file = tree.join(&path);
+                let lead_edit = match append(&file, &item(edit, scenario, "lead")).await {
+                    Ok(digest) => digest,
+                    Err(error) => return Err(kept(ran, trees, error)),
+                };
                 let lead = match side {
                     Side::Cargo => {
                         lead_cargo(bar, isolation, &cargo_root, scenario).await?;
@@ -673,7 +725,11 @@ async fn measure_round(
                     }
                 };
                 let timed = item(edit, scenario, "timed");
-                append(&tree.join(&path), &timed).await?;
+                let timed_edit = match append(&file, &timed).await {
+                    Ok(digest) => digest,
+                    Err(error) => return Err(kept(ran, trees, error)),
+                };
+                edited = Some((file, lead_edit, timed_edit));
                 // each build's reference is built from the state its timed build is of.
                 if let Side::Shikumi(at) = side
                     && referenced[at] != Some(scenario)
@@ -688,6 +744,31 @@ async fn measure_round(
             }
             None => None,
         };
+        let candidate = match side {
+            Side::Cargo => "cargo".to_owned(),
+            Side::Shikumi(at) => shikumi[at]
+                .run
+                .built
+                .as_ref()
+                .map_or_else(|| at.to_string(), crate::identity::Built::name),
+        };
+        // the round's directory goes with the round, so what's kept of it goes beside the
+        // traces, or with the round when the job keeps no traces.
+        let kept_at = match &bar.traces {
+            Some(traces) => kept_as(traces, counted, number, scenario, &candidate),
+            None => kept_as(&trees.dir, counted, number, scenario, &candidate),
+        };
+        if let Some((file, lead_edit, timed_edit)) = &edited {
+            if let Err(error) = unchanged(file, *timed_edit).await {
+                return Err(kept(ran, trees, error));
+            }
+            keep_edits(
+                Path::new(&format!("{kept_at}.edits.txt")),
+                *lead_edit,
+                *timed_edit,
+            )
+            .await?;
+        }
         let expected = scenario
             .expected_built(&model)
             .expect("every scenario in the sequence is a build");
@@ -771,21 +852,8 @@ async fn measure_round(
                     reference,
                 )
                 .await;
-                if let Some(traces) = &bar.traces {
-                    // a counted round's builds were slowed by every call the counter heard, so its
-                    // traces say so in their names, and no one reads their times as a timed
-                    // round's.
-                    let kind = if counted { "counted-" } else { "" };
-                    let candidate = shikumi[at]
-                        .run
-                        .built
-                        .as_ref()
-                        .map_or_else(|| at.to_string(), crate::identity::Built::name);
-                    keep_trace(
-                        job.trace,
-                        &traces.join(format!("{kind}round-{number}-{name}-{candidate}.jsonl")),
-                    )
-                    .await?;
+                if bar.traces.is_some() {
+                    keep_trace(job.trace, Path::new(&format!("{kept_at}.jsonl"))).await?;
                 }
                 let row = match row {
                     Ok(row) => row,
@@ -794,9 +862,13 @@ async fn measure_round(
                 };
                 known[at] = known[at].or(row.reference);
                 ran.added.extend(row.added);
-                // the timed build's wait outlasts the first build's owner too.
+                // the timed build's wait outlasts the first build's owner too, so the lead's
+                // owner traces are whole by now.
                 if let Some(lead) = &lead {
                     ran.added.extend(backend::added_by(lead).await?);
+                    if bar.traces.is_some() {
+                        keep_trace(lead, Path::new(&format!("{kept_at}-lead.jsonl"))).await?;
+                    }
                 }
                 (row.record, row.counts, &shikumi[at].run)
             }
@@ -960,17 +1032,63 @@ fn item(edit: Edit, scenario: Scenario, which: &str) -> String {
     format!("\n{visibility}fn {name}() -> u64 {{\n    0\n}}\n")
 }
 
-/// appends `text` to the file at `path`.
-async fn append(path: &Path, text: &str) -> Result<(), String> {
-    use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::OpenOptions::new()
-        .append(true)
-        .open(path)
+/// appends `text` to the file at `path`, and returns the file's digest once it reads as the edit
+/// left it. the edit is std's, on one blocking task, since `tokio::fs::File`'s write returns once
+/// the pool has the bytes rather than the file: a build started on that return can read the file
+/// as it was before the edit.
+async fn append(path: &Path, text: &str) -> Result<shikumi_contract::Sha256, String> {
+    let (path, text) = (path.to_owned(), text.to_owned());
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let read = |path: &Path| {
+            std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))
+        };
+        let before = read(&path)?;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .map_err(|e| format!("appending to {}: {e}", path.display()))?;
+        let after = read(&path)?;
+        landed(&before, &after, &text)
+            .map_err(|why| format!("the edit to {}: {why}", path.display()))?;
+        Ok(shikumi_contract::Sha256::of(&after))
+    })
+    .await
+    .expect("an edit's append doesn't panic")
+}
+
+/// whether `after` is `before` with `text` appended, as the file an append wrote has to read: a
+/// build of anything else measures a state its row didn't make.
+fn landed(before: &[u8], after: &[u8], text: &str) -> Result<(), String> {
+    if after.len() == before.len() + text.len()
+        && after.starts_with(before)
+        && after.ends_with(text.as_bytes())
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "it reads {} bytes, where the {} it held and the {}-byte edit make {}",
+        after.len(),
+        before.len(),
+        text.len(),
+        before.len() + text.len()
+    ))
+}
+
+/// refuses a timed build whose edited file isn't what its timed edit left, `timed`: another
+/// write between the edit and the build would make it measure another state.
+async fn unchanged(path: &Path, timed: shikumi_contract::Sha256) -> Result<(), String> {
+    let now = tokio::fs::read(path)
         .await
-        .map_err(|e| format!("opening {}: {e}", path.display()))?;
-    file.write_all(text.as_bytes())
-        .await
-        .map_err(|e| format!("appending to {}: {e}", path.display()))
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+    match shikumi_contract::Sha256::of(&now) == timed {
+        true => Ok(()),
+        false => Err(format!(
+            "{} changed between its timed edit and its timed build",
+            path.display()
+        )),
+    }
 }
 
 /// a back-to-back row's first Cargo build of `tree`, incremental on, unmeasured and unchecked:
@@ -1103,8 +1221,9 @@ mod tests {
         }
     }
 
-    // a back-to-back row's two builds are each of a state no build made before: the items they
-    // add differ from each other and from the other row's, and only the hub's is public.
+    // within a round, the items the back-to-back rows add, lead and timed for each row, differ
+    // from each other, so each of those builds is of a state of its own; only the hub's are
+    // public.
     #[test]
     fn back_to_back_builds_each_add_an_item_of_their_own() {
         let items = [
@@ -1122,5 +1241,173 @@ mod tests {
                 "{scenario:?} times no edit"
             );
         }
+    }
+
+    // an edit the file's bytes don't show is refused by its bytes, whatever its stat would say:
+    // a file left as it was, one the edit landed in twice, and one another write changed.
+    #[test]
+    fn an_edit_a_file_doesn_t_show_is_refused() {
+        let text = "\nfn f() {}\n";
+        assert_eq!(landed(b"a", b"a\nfn f() {}\n", text), Ok(()));
+        for after in [&b"a"[..], b"a\nfn f() {}\n\nfn f() {}\n", b"b\nfn f() {}\n"] {
+            assert!(
+                landed(b"a", after, text).is_err(),
+                "{} was taken as the edit",
+                String::from_utf8_lossy(after)
+            );
+        }
+    }
+
+    // a timed build starts from the file its timed edit left, or the job stops: a write between
+    // them would have it measure a state its row didn't make.
+    #[test]
+    fn a_file_written_after_its_timed_edit_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("lib.rs");
+        std::fs::write(&file, "a").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let timed = runtime.block_on(append(&file, "\nfn f() {}\n")).unwrap();
+        assert_eq!(runtime.block_on(unchanged(&file, timed)), Ok(()));
+        std::fs::write(&file, "b").unwrap();
+        assert!(runtime.block_on(unchanged(&file, timed)).is_err());
+    }
+
+    // what a round keeps of a build outlives the round: the trace, what the build said, and its
+    // owner's traces land in the job's traces directory, under the round's name, and a file the
+    // build never wrote is skipped rather than failing the round.
+    #[test]
+    fn a_kept_build_leaves_its_trace_stderr_and_owner_traces_beside_the_job_s_traces() {
+        let directory = tempfile::tempdir().unwrap();
+        let round = directory.path().join("round-4");
+        let traces = directory.path().join("traces");
+        std::fs::create_dir_all(&round).unwrap();
+        std::fs::create_dir_all(&traces).unwrap();
+        let lead = round.join("trace-0-back-to-back-hub-edit-lead.jsonl");
+        let owner = |trace: &Path, which| shikumi_rust::OwnerTrace::of(which, trace);
+        for (path, text) in [
+            (lead.clone(), "trace"),
+            (lead.with_extension("stderr"), "said"),
+            (owner(&lead, shikumi_rust::OwnerTrace::Started), "owner"),
+        ] {
+            std::fs::write(path, text).unwrap();
+        }
+        let kept_at = kept_as(
+            &traces,
+            false,
+            4,
+            Scenario::BackToBackHubEdit,
+            "sffp382x+k91ryby7",
+        );
+        let to = PathBuf::from(format!("{kept_at}-lead.jsonl"));
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(keep_trace(&lead, &to))
+            .unwrap();
+        shikumi_tree::remove_tree(&round).unwrap();
+        assert_eq!(
+            to,
+            traces.join("round-4-back-to-back-hub-edit-sffp382x+k91ryby7-lead.jsonl")
+        );
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "trace");
+        assert_eq!(
+            std::fs::read_to_string(to.with_extension("stderr")).unwrap(),
+            "said"
+        );
+        assert_eq!(
+            std::fs::read_to_string(owner(&to, shikumi_rust::OwnerTrace::Started)).unwrap(),
+            "owner"
+        );
+        assert!(!owner(&to, shikumi_rust::OwnerTrace::Waited).exists());
+    }
+
+    // a counted round's kept files say so in their names, so no one reads them as a timed round's.
+    #[test]
+    fn a_counted_round_s_kept_files_say_so() {
+        let kept_at = kept_as(Path::new("/t"), true, 6, Scenario::Cold, "cargo");
+        assert_eq!(kept_at, "/t/counted-round-6-cold-cargo");
+    }
+
+    // a back-to-back row's digests outlive its round: the file after each edit and as the timed
+    // build starts.
+    #[test]
+    fn a_back_to_back_row_s_edit_digests_are_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let kept_at = kept_as(
+            directory.path(),
+            false,
+            0,
+            Scenario::BackToBackLeafEdit,
+            "cargo",
+        );
+        let to = PathBuf::from(format!("{kept_at}.edits.txt"));
+        let (lead, timed) = (
+            shikumi_contract::Sha256::of(b"lead"),
+            shikumi_contract::Sha256::of(b"timed"),
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(keep_edits(&to, lead, timed))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&to).unwrap(),
+            format!("lead edit {lead}\ntimed edit {timed}\ntimed build {timed}\n")
+        );
+    }
+
+    // an edit's append returns only once its bytes are in the file, however late the blocking
+    // pool gets to it: a build started on its return would otherwise read the file before the
+    // edit. the pool has one thread, held once the append has started, so a write the append
+    // leaves to the pool can't land until the hold ends, which is after the file is read.
+    #[test]
+    fn an_append_returns_only_once_its_bytes_are_in_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("lib.rs");
+        std::fs::write(&file, "a").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (returned, seen) = runtime.block_on(async {
+            let mut edit = Box::pin(append(&file, "\nfn f() {}\n"));
+            // the first poll gives the pool the append's first piece of work, so the hold
+            // queues behind it.
+            std::future::poll_fn(|cx| {
+                let _ = edit.as_mut().poll(cx);
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let hold = tokio::task::spawn_blocking(move || {
+                held.recv_timeout(std::time::Duration::from_secs(30))
+            });
+            let returned =
+                tokio::time::timeout(std::time::Duration::from_secs(1), edit.as_mut()).await;
+            let seen = std::fs::read(&file).unwrap();
+            release.send(()).unwrap();
+            hold.await.unwrap().unwrap();
+            let returned = match returned {
+                Ok(returned) => Some(returned),
+                Err(_) => {
+                    edit.await.unwrap();
+                    None
+                }
+            };
+            (returned, seen)
+        });
+        if let Some(returned) = returned {
+            returned.unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&seen),
+                "a\nfn f() {}\n",
+                "the append returned before its bytes were in the file"
+            );
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"a\nfn f() {}\n");
     }
 }

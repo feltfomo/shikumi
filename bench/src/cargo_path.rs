@@ -119,8 +119,9 @@ struct Unit {
     unblocked_units: Vec<usize>,
     #[serde(default)]
     unblocked_rmeta_units: Vec<usize>,
+    /// null where Cargo has no sections for the unit, as for a test harness.
     #[serde(default)]
-    sections: Vec<(String, Section)>,
+    sections: Option<Vec<(String, Section)>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -190,6 +191,7 @@ impl Report {
                     metadata: unit
                         .sections
                         .iter()
+                        .flatten()
                         .find(|(name, _)| name == "frontend")
                         .map(|(_, section)| start + ns(section.end)),
                 }
@@ -316,6 +318,20 @@ mod tests {
     }
 
     const MS: u64 = 1_000_000;
+
+    // Cargo 1.99.0 writes `"sections": null` for a unit it has no sections for, as for the test
+    // harnesses a tests build runs, and the report still reads: such a unit has no metadata time.
+    #[test]
+    fn a_unit_without_sections_reads_as_one_with_no_metadata() {
+        let without = r#"{"i": 1, "name": "c1", "version": "0.1.0", "mode": "test",
+            "target": "", "features": [], "start": 0.5, "duration": 0.25,
+            "unblocked_units": [], "unblocked_rmeta_units": [], "sections": null}"#;
+        let units = format!("[{}, {without}]", unit(0, 0.0, 0.5, &[1], &[]));
+        let read = Report::read(&report(1, &units)).unwrap();
+        assert_eq!(read.units.len(), 2);
+        assert_eq!(read.units[1].metadata, None);
+        assert_eq!(read.units[1].end, 750 * MS);
+    }
 
     // a unit let start by another's metadata, which waited while every job ran a rustc, waited
     // behind those rustc runs; its wait with a job free is Cargo's own, which the report doesn't
