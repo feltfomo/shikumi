@@ -11,7 +11,7 @@ use shikumi_derivation::{StoreDir, StoreName, StorePath};
 use shikumi_engine::{Choice, Config, Engine, Executor, Plan, Unit, WorkPlace};
 use shikumi_state::Database;
 use shikumi_testing::runtime;
-use shikumi_trace::Trace;
+use shikumi_trace::{Step, Trace};
 use shikumi_transport::{MemoryStore, Operation, Told};
 
 const PROGRAM: &str = "0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-program";
@@ -342,6 +342,74 @@ fn the_cores_a_build_is_told_never_reach_a_derivation_s_hash() {
         told(1),
         "a build wasn't told its share of the machine"
     );
+}
+
+// an engine reads the client's options once, under the trace of the first build that needs them,
+// and serves later builds on it too. a later build under a trace of its own builds a derivation
+// with those options, and its trace still finishes: nothing in it waits on a span another trace
+// holds.
+#[test]
+fn a_second_build_on_one_engine_reads_no_span_of_the_first_s_trace() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+    let store = Arc::new(MemoryStore::default());
+    store.insert(
+        StorePath::from_base_name(PROGRAM).unwrap(),
+        BTreeSet::new(),
+        b"program".to_vec(),
+    );
+    let (first, second) = (Arc::new(Trace::start()), Arc::new(Trace::start()));
+    runtime().block_on(async {
+        let (engine, _) = Engine::new(
+            store.clone(),
+            database,
+            Config {
+                dir: StoreDir::default(),
+                work_dir: WorkPlace::on_disk(directory.path().join("work")),
+                slots: NonZeroUsize::MIN,
+                choice: Choice::Derivations,
+                queued: shikumi_engine::QUEUED,
+                sessions: None,
+            },
+        )
+        .await
+        .unwrap();
+        // a trace numbers its spans from zero, so the first trace's span for the read has to have
+        // a number the second's never reaches, or a wait on it would name some other span of the
+        // second's and nothing would fail.
+        for _ in 0..1000 {
+            let now = shikumi_trace::monotonic_ns();
+            first.step(
+                &mut shikumi_trace::Chain::start(),
+                Step::Planning,
+                None,
+                now,
+                now,
+            );
+        }
+        // the second chain's first unit is the first's, reused; its second is built.
+        for (length, trace) in [(1, &first), (2, &second)] {
+            engine
+                .build(
+                    Arc::new(Chain::new(length)),
+                    trace,
+                    shikumi_trace::Chain::start(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    assert_eq!(
+        store.calls(Operation::Build),
+        2,
+        "the second build built nothing"
+    );
+    first
+        .finish()
+        .expect("the first build's trace didn't finish");
+    second
+        .finish()
+        .expect("the second build's trace names a span only the first's holds");
 }
 
 // a daemon reached over `ssh-ng` builds on a machine of its own, whose cores this one's count

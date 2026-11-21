@@ -43,7 +43,7 @@ use shikumi_sandbox::{Availability, Cause, Sandbox, SandboxError};
 use shikumi_state::{Database, StateError};
 pub use shikumi_trace::Executor;
 use shikumi_trace::{Chain, Outcome, Trace};
-use shikumi_transport::{ClientOptions, StoreTransport, TransportError};
+use shikumi_transport::{StoreTransport, TransportError};
 
 pub use aside::{has_set_aside, remove_set_aside};
 pub use ingest::{
@@ -505,9 +505,9 @@ pub(crate) struct Core<T> {
     /// elsewhere has cores of its own, which its own setting gives.
     pub(crate) cores: NonZeroU32,
     /// what the client's Nix configuration says, which every derivation build on this machine
-    /// tells the daemon beside its cores: read the first time one needs it, with the span that
-    /// read it, so a build that runs no derivation never reads it.
-    pub(crate) options: tokio::sync::OnceCell<(ClientOptions, shikumi_trace::SpanId)>,
+    /// tells the daemon beside its cores: read the first time one needs it, so a build that runs
+    /// no derivation never reads it.
+    pub(crate) options: tokio::sync::OnceCell<derive::OptionsRead>,
     pub(crate) closures: Closures,
     /// [`Config::queued`], in the permits a build's room for waiting outputs starts with.
     pub(crate) queued: u32,

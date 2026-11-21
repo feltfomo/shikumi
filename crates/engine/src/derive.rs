@@ -44,15 +44,27 @@ pub(crate) struct Deriving<'a> {
     pub(crate) tokens: Option<(&'a crate::jobserver::Jobserver, usize)>,
 }
 
+/// the client's Nix configuration as the engine read it, once, for every derivation build after:
+/// the span is in the trace of the build that read it, and only that trace may name it. the weak
+/// handle keeps that trace's allocation, so no later trace can have its address while this lives.
+#[derive(Debug)]
+pub(crate) struct OptionsRead {
+    options: ClientOptions,
+    span: SpanId,
+    reader: std::sync::Weak<Trace>,
+}
+
 impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     /// the client's Nix configuration, read through the host's `nix` the first time a derivation
-    /// build needs it, released by that build's `chain`, and kept for every later one, with the
-    /// span that read it. a build that runs nothing as a derivation never reads it.
+    /// build needs it, released by that build's `chain`, and kept for every later one. the span
+    /// that read it comes back only to a caller under the trace it's in: a build or confirmation
+    /// on the same engine under another trace never waited for that read, and its own trace has
+    /// no such span. a build that runs nothing as a derivation never reads it.
     async fn options(
         &self,
-        trace: &Trace,
+        trace: &Arc<Trace>,
         chain: &Chain,
-    ) -> Result<(ClientOptions, SpanId), EngineError> {
+    ) -> Result<(ClientOptions, Option<SpanId>), EngineError> {
         let read = self
             .options
             .get_or_try_init(|| async {
@@ -64,10 +76,15 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                         self.store.options(),
                     )
                     .await;
-                Ok::<_, EngineError>((options?, span))
+                Ok::<_, EngineError>(OptionsRead {
+                    options: options?,
+                    span,
+                    reader: Arc::downgrade(trace),
+                })
             })
             .await?;
-        Ok(*read)
+        let same = std::ptr::eq(read.reader.as_ptr(), Arc::as_ptr(trace));
+        Ok((read.options, same.then_some(read.span)))
     }
 
     /// builds `deriving`'s derivation, records its output and the action's entry, and
@@ -133,7 +150,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         let (held, read) = tokio::try_join!(adding, reading)?;
         *chain = written;
         let told = read.map(|(options, span)| {
-            chain.wait_for(span);
+            if let Some(span) = span {
+                chain.wait_for(span);
+            }
             Told {
                 cores: self.cores,
                 options,
