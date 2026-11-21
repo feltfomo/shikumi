@@ -1302,44 +1302,40 @@ free reads against the next build's seeds. The build names its set, starts the o
   build's return against each implementation, on NixOS, and elsewhere it's unverified. Over
   `ssh-ng`, whose connections are an ssh process's pipes and can't be handed on, or where the
   owner can't start, the build does the owner's work itself and waits for it.
-- **The owner.** It first keeps the sessions of the runs the build handed it, each in its key's
-  slot as a build's keep does, letting each key's lock go as its slot is kept, then publishes
-  those that publish, each under its key's lock taken again and only while its session holds to
-  the stats its keep recorded, read once to hash and once as it streams to the store. It adds
-  every pending path of the worktree, its build's and any a later build records meanwhile, as one
-  adder adds them; then it writes the named set. Its keeps, its publishes and its adds each hold
-  `compiling.lock` beside the generations whole a piece at a time, a keep or a publish a piece
-  and the adds in chunks of at most `YIELDING_CHUNK` paths. A build of the worktree holds that
-  lock shared from its run's setup until its units are done, so the owner's work, the daemon's
-  work for its adds among it, waits for the worktree's compilers rather than running beside them,
-  the next build's included: the owner's work after the return is out of the command, not beside
-  the next build's compilers. A run of the next build that wants a key whose keep the owner
-  hasn't made yet finds its lock held and seeds as a run whose key another run holds does. The
-  keeps give way before each one to a build waiting. The lock is taken in turns, as
-  [the memory root's](#the-memory-root) build lock is. Last, it sweeps: it forgets the records of
-  worktrees whose generations are gone, with their staged copies, and removes each build's
-  directory that no record names and no running build holds, which a lock in it shows. The
-  records are read and written outside the lock; each removal takes it a piece of at most
-  `CHUNK_ENTRIES` entries at a time, and looks before each step for a build waiting, letting the
-  lock go at the next step if one is. A piece goes on where the last stopped: `shikumi-tree`'s
-  `Removal` keeps each directory on its way down open between pieces and reads it once, so a
-  piece's work is its bound however wide a directory is, and a removal in pieces is linear in the
-  tree.
-
-  A build that starts meanwhile waits for one step of the sweep, or one chunk of the adds, or
-  `PATIENCE`, in the engine's `ingest` module, whichever is shorter; its trace shows that
-  wait for the `ingest` resource. A step or a chunk can stall in the kernel for as long as the
-  filesystem takes, under another program's sync for one, so past `PATIENCE` the build goes on
-  holding the lock's queue instead of the lock. The stalled call in progress finishes beside the
-  build's start, and the owner starts nothing more until the build is done.
-
-  With the ingest lock let go, it removes what builds set aside:
-  the worktree's sessions set aside, and the run directories of every build that
-  returned. It's the one owner of late adds, never a task the command
-  leaves behind. Every owner holds `running.lock` beside the generations shared until it has
-  written down what it did, and `shikumi ingest --wait` takes it whole first, so a wait returns
-  only once each owner's trace is complete. Spawned owners append what they say to `ingest.log` beside the generations,
-  started again past 1 MiB.
+- **The owner.** It first keeps the sessions of the runs the build handed it, each in its key's slot
+  as a build's keep does, all at once as it starts and beside whatever compiles, letting each key's
+  lock go as its slot is kept, then publishes those that publish, each under its key's lock taken
+  again and only while its session holds to the stats its keep recorded, read once to hash and once
+  as it streams to the store. It adds every pending path of the worktree, its build's and any a
+  later build records meanwhile, as one adder adds them; then it writes the named set. Its publishes
+  and its adds each hold `compiling.lock` beside the generations whole a piece at a time, a publish
+  a piece and the adds in chunks of at most `YIELDING_CHUNK` paths; its keeps don't take it, as [the
+  rule against file work beside a compiler](#execution) excepts them. A build of the worktree holds
+  that lock shared from its run's setup until its units are done, so the owner's publishes and adds,
+  the daemon's work for its adds among them, wait for the worktree's compilers rather than running
+  beside them, the next build's included: the owner's work after the return is out of the command,
+  and only its keeps run beside the next build's compilers. A run of the next build that wants a key
+  whose keep the owner hasn't made yet, in the owner's first moments, finds its lock held and seeds
+  as a run whose key another run holds does. The lock is taken in turns, as [the memory
+  root's](#the-memory-root) build lock is. Last, it sweeps: it forgets the records of worktrees
+  whose generations are gone, with their staged copies, and removes each build's directory that no
+  record names and no running build holds, which a lock in it shows. The records are read and
+  written outside the lock; each removal takes it a piece of at most `CHUNK_ENTRIES` entries at a
+  time, and looks before each step for a build waiting, letting the lock go at the next step if one
+  is. A piece goes on where the last stopped: `shikumi-tree`'s `Removal` keeps each directory on its
+  way down open between pieces and reads it once, so a piece's work is its bound however wide a
+  directory is, and a removal in pieces is linear in the tree. A build that starts meanwhile waits
+  for one step of the sweep, or one chunk of the adds, or `PATIENCE`, in the engine's `ingest`
+  module, whichever is shorter; its trace shows that wait for the `ingest` resource. A step or a
+  chunk can stall in the kernel for as long as the filesystem takes, under another program's sync
+  for one, so past `PATIENCE` the build goes on holding the lock's queue instead of the lock. The
+  stalled call in progress finishes beside the build's start, and the owner starts nothing more
+  until the build is done. With the ingest lock let go, it removes what builds set aside: the
+  worktree's sessions set aside, and the run directories of every build that returned. It's the one
+  owner of late adds, never a task the command leaves behind. Every owner holds `running.lock`
+  beside the generations shared until it has written down what it did, and `shikumi ingest --wait`
+  takes it whole first, so a wait returns only once each owner's trace is complete. Spawned owners
+  append what they say to `ingest.log` beside the generations, started again past 1 MiB.
 - **Bounded.** A build hands over at most 1 GiB of NAR bytes, what the adder held, adds in
   flight and snapshots together. What the adder held that doesn't fit, it records and adds itself
   as before the handover; past the bound it stops its adds in flight all the same and adds what's
@@ -1414,31 +1410,34 @@ unit's output takes its share of the room before the adder holds it. At the room
 room rather than waiting on nothing, since under [the rule below](#execution) the store takes
 nothing while units run: the adder adds the oldest outputs it holds, just enough to fit, records
 them first as always, and removes their run directories once no running unit leases them, a later
-reader binding them from the store. That's the one file work of Shikumi's own a build does beside a
+reader binding them from the store. That's file work of Shikumi's own a build does beside a
 compiler, since a hang is worse than a slower compile. So a build's run directories hold its room,
 the outputs waiting for room, which [admission](#execution) bounds at four times the slots and at
 the room's size plus the outputs of the units holding places for unit work, nodes' and fused
 pairs' included, and the leased inputs of the units running.
 
-**No file work beside a compiler.** While any of a build's compilers runs, Shikumi does no file
-work of its own beyond what a unit's process needs to start, making its run directory, seeding
-its session in its key's slot, lending it into the output, emptying the slot's view of the last run's mountpoints,
-which is a tmpfs of the slot's own, and binding its inputs, and what handing its output back
-needs, taking the session back out, which dependents mustn't see, reclaiming the output, copying
-out a released metadata file, addressing it and staging it. What a unit's start would otherwise
-make each time is made before the first: the engine makes the directory run directories go in
-when it starts, and the state database opens every connection its reads use when it opens. The
-record saying where a run's session was lent stays in its run directory, which goes with the build. Any filesystem's locks slow a
-compiler that shares them with a writer, as btrfs's tree locks and rename mutex were measured
-slowing rustc, while Cargo writes nothing of its own beside a running rustc. So the store's adds,
-the state database's records and commits, the warm finish's publish and keep, and removals all
-wait until every unit is done: the adds, the records and the warm finish go to the worktree's
-ingest owner, which does them off the worktree's compilers, the next build's too, or the build
-makes them itself where no owner can run, the warm finish in parallel before it returns, each
-run's queued in its trace for the build's quiet, with its publish and its keep each a step of their
-own. The exceptions are the room's above, and a unit built as a
-derivation, whose daemon reads its inputs from the store: the adder adds those, with what they
-refer to, when it asks.
+**No file work beside a compiler.** While any of a build's compilers runs, Shikumi does no file work
+of its own beyond what a unit's process needs to start, making its run directory, seeding its
+session in its key's slot, lending it into the output, emptying the slot's view of the last run's
+mountpoints, which is a tmpfs of the slot's own, and binding its inputs, and what handing its output
+back needs, taking the session back out, which dependents mustn't see, reclaiming the output,
+copying out a released metadata file, addressing it and staging it. What a unit's start would
+otherwise make each time is made before the first: the engine makes the directory run directories go
+in when it starts, and the state database opens every connection its reads use when it opens. The
+record saying where a run's session was lent stays in its run directory, which goes with the build.
+Any filesystem's locks slow a compiler that shares them with a writer, as btrfs's tree locks and
+rename mutex were measured slowing rustc, while Cargo writes nothing of its own beside a running
+rustc. So the store's adds, the state database's records and commits, the warm finish's publish, and
+removals all wait until every unit is done: the adds, the records and the warm finish go to the
+worktree's ingest owner, which publishes and adds off the worktree's compilers, the next build's
+too, or the build makes them itself where no owner can run, the warm finish in parallel before it
+returns, each run's queued in its trace for the build's quiet, with its publish and its keep each a
+step of their own. The exceptions are three. The room's above. A unit built as a derivation, whose
+daemon reads its inputs from the store: the adder adds those, with what they refer to, when it asks.
+And the owner's keep of each run a build handed it, made as soon as the owner starts, beside
+whatever compiles: a key still held when the next build seeds sends that build's run to a directory
+of its own, seeded slowly from the store and published at that build's end, on its path, while a
+keep only removes the slot's seed record and records the stats of the slot's files.
 
 **A build asked to stop.** The first Ctrl-C asks a build to stop: its compilers are killed at once,
 and then, with nothing compiling, it saves what it had finished, recording and adding its outputs
@@ -1687,17 +1686,17 @@ after its copy.
 **With no file work beside a compiler.** [The rule](#execution) counts the file work a unit's start
 and its output's return need, wherever it lands: making a run's directory in memory or on disk,
 seeding its session, a copy for a run on disk among them, and handing its output back. The memory
-root changes which filesystem that work is on, not what it is. Placement and the owner's keeps,
-publishes, adds and sweep are outside the rule's window: placement comes before any unit starts,
-and the owner's work waits for the worktree's compilers, those of the builds after the one that
-started it included. The one overlap there is a call of the owner's the filesystem
-stalls past `PATIENCE`: it finishes beside a build's start, and nothing of the owner's follows it
-until the build is done. The upkeep keeps the rule for every build of the user's, other
-worktrees' included, without making any of them wait: its steps that hold the build lock are short
-and wait for a gap, and the rest stops at the first look that finds a build running. What overlaps
-a build's compilers is the one step in progress as it started, and that step finishes beside the
-build rather than in its wait, since the filesystem can hold one write for as long as a commit
-takes.
+root changes which filesystem that work is on, not what it is. Placement and the owner's publishes,
+adds and sweep are outside the rule's window: placement comes before any unit starts, and that work
+of the owner's waits for the worktree's compilers, those of the builds after the one that started it
+included. The owner's keeps are the rule's own exception: each is made as the owner starts, beside
+whatever compiles. The one overlap there is a call of the owner's the filesystem stalls past
+`PATIENCE`: it finishes beside a build's start, and nothing of the owner's follows it until the
+build is done. The upkeep keeps the rule for every build of the user's, other worktrees' included,
+without making any of them wait: its steps that hold the build lock are short and wait for a gap,
+and the rest stops at the first look that finds a build running. What overlaps a build's compilers
+is the one step in progress as it started, and that step finishes beside the build rather than in
+its wait, since the filesystem can hold one write for as long as a commit takes.
 
 **Where it runs.** The memory filesystem at `/dev/shm`, its size and its limits are verified on
 NixOS only. Elsewhere, such as another distribution, a container whose `/dev/shm` is small, or

@@ -63,9 +63,15 @@ pub unsafe fn adopt(fd: std::os::fd::RawFd) -> io::Result<std::os::fd::OwnedFd> 
     Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
 }
 
+/// the compiling lock of the worktree whose generations are in `roots`, which a build holds shared
+/// while its units run, as a path.
+pub fn compiling_lock(roots: &Path) -> PathBuf {
+    roots.join(COMPILING)
+}
+
 /// the compiling lock of the worktree whose generations are in `roots`.
 fn compiling_turns(roots: &Path) -> Turns {
-    Turns::at(&roots.join(COMPILING))
+    Turns::at(&compiling_lock(roots))
 }
 
 /// the compiling lane of the worktree whose generations are in `roots`, which its owner takes a
@@ -84,7 +90,7 @@ pub(crate) async fn compiling(
     blocking(move || turns.share_within(PATIENCE))
         .await
         .map_err(|source| EngineError::Io {
-            path: generations.dir().join(COMPILING),
+            path: compiling_lock(generations.dir()),
             source,
         })
 }
@@ -631,29 +637,30 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
         })
     }
 
-    /// keeps the session of each run a build handed over, then publishes those that publish,
-    /// each a piece of the worktree's compiling lane, so a build of the worktree that starts
-    /// meets the piece in progress at most and none of the rest is beside its compilers. a key's
-    /// lock goes as its slot is kept, and a publish takes it again, so a run that wants the key
-    /// meanwhile seeds from it as kept. each keep and each publish is a span of the run's in
-    /// `trace`, ending as the key's lock goes, so a lock's release reads against the next build's
-    /// seeds. a snapshot it added goes in `trace` as added; one the store had is rooted all the
-    /// same, and named nowhere.
+    /// keeps the session of each run a build handed over at once, whatever the worktree's
+    /// compilers are doing, then publishes those that publish, each a piece of the worktree's
+    /// compiling lane, so a build of the worktree that starts meets the piece in progress at most.
+    /// why the keeps don't wait is in docs/explanation/architecture.md, under Execution's rule
+    /// against file work beside a compiler. a key's lock goes as its slot is kept, and a publish
+    /// takes it again. each keep and each publish is a span of the run's in `trace`, ending as the
+    /// key's lock goes. a snapshot it added goes in `trace` as added; one the store had is rooted
+    /// all the same, and named nowhere.
     pub async fn keep_runs(&mut self, keeps: Vec<crate::HandedKeep>, trace: &Trace) -> KeptRuns {
         let mut kept = KeptRuns::default();
         let Some(sessions) = keeps.first().map(|keep| keep.sessions().to_owned()) else {
             return kept;
         };
         let lane = compiling_lane(self.generations.dir());
-        let keeping = {
-            let lane = lane.clone();
-            blocking(move || keep_in_lane(&lane, &sessions, keeps))
-        };
-        let (reused, publishes, warnings, timed) = keeping.await;
+        let Kept {
+            reused,
+            publishes,
+            warnings,
+            timed,
+        } = blocking(move || keep_all(&sessions, keeps)).await;
         kept.reused = reused;
         kept.warnings = warnings;
-        // the keeps follow one another, each after the lane let it in, so a wait for the lane
-        // shows as the gap before a keep.
+        // the keeps and the publishes after them follow one another, so a publish's wait for the
+        // lane shows as the gap before it.
         let mut chain = Chain::start();
         for (name, start_ns, end_ns) in &timed {
             run_span(trace, &mut chain, name, *start_ns, *end_ns);
@@ -889,7 +896,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Adding<'_, T> {
                         let lane = lane.clone();
                         Some(blocking(move || lane.hold()).await.map_err(|source| {
                             EngineError::Io {
-                                path: self.roots.join(COMPILING),
+                                path: compiling_lock(self.roots),
                                 source,
                             }
                         })?)
@@ -1391,65 +1398,47 @@ fn run_span(trace: &Trace, chain: &mut Chain, name: &StoreName, start_ns: u64, e
     }
 }
 
-/// what [`keep_in_lane`] did: the work products the kept sessions kept from their seeds, the
-/// publishes they're owed, what went wrong, and each keep made, by its run's output's name, from
-/// its start until its key's lock went.
-type Kept = (
-    u64,
-    Vec<crate::warm::Publish>,
-    Vec<String>,
-    Vec<(StoreName, u64, u64)>,
-);
+/// what [`keep_all`] did.
+#[derive(Default)]
+struct Kept {
+    /// the work products the kept sessions kept from their seeds.
+    reused: u64,
+    /// the publishes they're owed.
+    publishes: Vec<crate::warm::Publish>,
+    warnings: Vec<String>,
+    /// each keep made, by its run's output's name, from its start until its key's lock went.
+    timed: Vec<(StoreName, u64, u64)>,
+}
 
-/// keeps each of `keeps`, runs whose sessions are in `sessions`, one keep a step, a chunk of steps
-/// at a time in `lane`, giving way before each step to a sharer that waits. a keep it can't make
-/// lets its key go as it is, for the next holder to give back.
-fn keep_in_lane(lane: &Lane, sessions: &Path, keeps: Vec<crate::HandedKeep>) -> Kept {
-    let (mut reused, mut publishes, mut warnings, mut timed) =
-        (0u64, Vec::new(), Vec::new(), Vec::new());
+/// keeps each of `keeps`, runs whose sessions are in `sessions`, one after another. a keep it
+/// can't make lets its key go as it is, for the next holder to give back.
+fn keep_all(sessions: &Path, keeps: Vec<crate::HandedKeep>) -> Kept {
+    let mut kept = Kept::default();
     let clock = match crate::warm::clock_in(sessions) {
         Ok(clock) => clock,
         Err(error) => {
-            warnings.push(format!("keeping the runs' sessions: {error}"));
-            return (reused, publishes, warnings, timed);
+            kept.warnings
+                .push(format!("keeping the runs' sessions: {error}"));
+            return kept;
         }
     };
-    let mut keeps = keeps.into_iter().peekable();
-    while keeps.peek().is_some() {
-        let piece = match lane.hold() {
-            Ok(piece) => piece,
-            Err(error) => {
-                warnings.push(format!("waiting for the worktree's compilers: {error}"));
-                break;
+    for keep in keeps {
+        let name = keep.name().clone();
+        let start_ns = monotonic_ns();
+        let made = keep.keep(&clock);
+        // the keep has let its key go however it ended.
+        kept.timed.push((name, start_ns, monotonic_ns()));
+        match made {
+            Ok((reused, publish)) => {
+                kept.reused = kept.reused.saturating_add(reused);
+                kept.publishes.extend(publish);
             }
-        };
-        loop {
-            match piece.wanted() {
-                Ok(false) => {}
-                Ok(true) => break,
-                Err(error) => {
-                    warnings.push(format!("looking for a build of the worktree: {error}"));
-                    break;
-                }
-            }
-            let Some(keep) = keeps.next() else {
-                break;
-            };
-            let name = keep.name().clone();
-            let start_ns = monotonic_ns();
-            let made = keep.keep(&clock);
-            // the keep has let its key go however it ended.
-            timed.push((name, start_ns, monotonic_ns()));
-            match made {
-                Ok((kept, publish)) => {
-                    reused = reused.saturating_add(kept);
-                    publishes.extend(publish);
-                }
-                Err(error) => warnings.push(format!("keeping a run's session: {error}")),
-            }
+            Err(error) => kept
+                .warnings
+                .push(format!("keeping a run's session: {error}")),
         }
     }
-    (reused, publishes, warnings, timed)
+    kept
 }
 
 /// sweeps the state directory's places for pending paths, `pending`: forgets the rows of every
@@ -1621,7 +1610,7 @@ mod tests {
         }
         let remaining = || std::fs::read_dir(&left).map_or(0, |entries| entries.count());
         let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
-        let lane = roots.join(COMPILING);
+        let lane = compiling_lock(&roots);
         let held = || {
             let file = std::fs::File::options()
                 .create(true)

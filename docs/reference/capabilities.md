@@ -589,7 +589,7 @@ shikumi.lock/toolchain/nixpkgs.jsonl
 | Seeding a Rust unit's incremental state in the owned sandbox        | Current, Linux  |
 | Every step's wait named in the build's trace, and a late one found  | Current         |
 | Working in the user's memory root, within its bound, on disk when it's short or full | Current, Linux; verified on NixOS only |
-| A worktree's owner adding only while none of its compilers runs     | Current         |
+| An owner's keeps at once, its publishes and adds off its compilers  | Current         |
 | Every unit as a derivation on macOS                                 | Current, unverified on macOS |
 
 Two executors run the same actions, and a language backend never knows which one ran a unit.
@@ -609,9 +609,10 @@ Two executors run the same actions, and a language backend never knows which one
   its builds and drops what the build held. A build killed outright, or by a power loss, loses only
   its own unsaved work, and never leaves a record of an output the store doesn't have.
 - **Nothing written beside a compiler.** While a build's compilers run, Shikumi writes nothing of
-  its own beyond starting each unit and handing its output back: its store adds, state records,
-  kept sessions and removals wait until its units are done. A worktree's ingest owner keeps and
-  publishes the sessions an earlier build handed it, adds what it handed over, and sweeps what
+  its own beyond starting each unit and handing its output back: its store adds, state records, kept
+  sessions and removals wait until its units are done. A worktree's ingest owner keeps the sessions
+  an earlier build handed it as soon as it starts, beside whatever compiles, so the next build seeds
+  each from its key's slot. Then it publishes them, adds what the build handed over, and sweeps what
   builds left, in bounded pieces, each only while none of the worktree's compilers runs, the next
   build's included. A build that starts meanwhile waits for one piece, and never more than the
   engine's `PATIENCE`: past that, a call the filesystem stalls finishes beside the build's start,

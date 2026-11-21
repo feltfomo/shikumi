@@ -745,7 +745,7 @@ pub(crate) fn is_slot(name: &str) -> bool {
 /// keys' locks at once. a lock file removed with its slot while this opened it is no longer the
 /// key's, so it opens the file at the path again until the one it holds is the one there.
 fn try_lock(sessions: &Path, key: &str) -> io::Result<Option<File>> {
-    let path = sessions.join(format!("{key}{LOCK}"));
+    let path = key_lock(sessions, key);
     loop {
         let Some(lock) = shikumi_state::lock::try_take(&path)? else {
             return Ok(None);
@@ -758,6 +758,11 @@ fn try_lock(sessions: &Path, key: &str) -> io::Result<Option<File>> {
             Err(error) => return Err(error),
         }
     }
+}
+
+/// the lock file of `key`'s slot among the worktree's `sessions`.
+fn key_lock(sessions: &Path, key: &str) -> PathBuf {
+    sessions.join(format!("{key}{LOCK}"))
 }
 
 /// every file and link under `dir`, relative to it, with the stat the walk took of it: what a
@@ -1882,6 +1887,11 @@ impl HandedKeep {
 
     /// how many command-line arguments [`HandedKeep::args`] gives.
     pub const ARGS: usize = KEEP_FIELDS.len();
+
+    /// the lock file of the run's key, which the run's keep lets go.
+    pub fn key_lock(&self) -> PathBuf {
+        key_lock(self.sessions(), &self.key.to_hex())
+    }
 
     /// the worktree's sessions directory the run's slot is in.
     pub fn sessions(&self) -> &Path {

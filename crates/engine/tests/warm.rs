@@ -551,6 +551,102 @@ fn a_seeded_build_counts_the_work_products_it_kept_from_its_seed() {
     });
 }
 
+// a handed run's keep lets its key go while the worktree's compilers run, so the next build seeds
+// from the session in its key's slot rather than slowly in a directory of its own; only the publish
+// the run owes waits for them. a stand-in compiler holds the worktree's compiling lock shared
+// throughout: the key's lock comes free under it, and the owner is still waiting to publish.
+#[test]
+fn a_handed_run_s_key_goes_beside_a_compiler_and_only_its_publish_waits() {
+    let world = World::new();
+    runtime().block_on(async {
+        let engine = world.engine(Some(world.sessions("a"))).await;
+        let generations = Generations::for_worktree(
+            &world.directory.path().join("a"),
+            NonZeroUsize::new(2).unwrap(),
+        );
+        let pending = world.directory.path().join("pending");
+        let rooting = Rooting {
+            generations: generations.clone(),
+            cached: false,
+            late: Some(shikumi_engine::Late {
+                pending: shikumi_engine::WorkPlace::on_disk(pending.clone()),
+            }),
+            interrupt: None,
+        };
+        // a first build seeds from nothing, so the run it hands over owes a publish.
+        let mut handing = engine
+            .build_rooted(
+                Arc::new(Warmed::new(&world.store, "first", 1, true)),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+                &rooting,
+            )
+            .await
+            .unwrap();
+        let keeps = handed_keeps(&mut handing);
+        assert_eq!(keeps.len(), 1, "the build handed its owner no keep");
+        drop(handing);
+        let key = keeps[0].key_lock();
+        let compiler =
+            shikumi_state::turns::Turns::at(&shikumi_engine::compiling_lock(generations.dir()))
+                .share()
+                .unwrap();
+        let mut owner = shikumi_engine::Owner::hold(
+            world.store.shared(),
+            world.database.clone(),
+            world.store.dir().clone(),
+            generations.dir(),
+            vec![pending],
+        )
+        .await
+        .unwrap();
+        let owned = Arc::new(Trace::start());
+        let keeping = tokio::spawn({
+            let owned = Arc::clone(&owned);
+            async move { owner.keep_runs(keeps, &owned).await }
+        });
+        // the key's lock, taken once the keep lets it go, which it has to while the compiler runs:
+        // a key still held at the deadline fails here rather than hanging.
+        let taken = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || shikumi_state::lock::take(&key, || {})),
+        )
+        .await;
+        assert!(
+            matches!(taken, Ok(Ok(Ok(_)))),
+            "the handed run's key stayed locked while a compiler ran"
+        );
+        drop(taken);
+        assert!(
+            !keeping.is_finished(),
+            "the owner published beside a running compiler"
+        );
+        drop(compiler);
+        let kept = keeping.await.unwrap();
+        assert_eq!(kept.warnings, Vec::<String>::new());
+        // the keep, then the publish once the compiler let go: one span each, the run's.
+        let mut bytes = Vec::new();
+        owned.finish().unwrap().write(&mut bytes).unwrap();
+        let spans: Vec<_> = shikumi_trace::read(std::str::from_utf8(&bytes).unwrap())
+            .unwrap()
+            .into_iter()
+            .filter_map(|line| match line {
+                shikumi_trace::Line::Span(span)
+                    if span.step() == shikumi_trace::Step::IncrementalState =>
+                {
+                    span.unit().map(|unit| unit.as_str().to_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            spans,
+            ["warmed", "warmed"],
+            "the owner didn't keep and then publish the run"
+        );
+    });
+}
+
 // a key that differs in anything is a miss, whatever is kept or published for another.
 #[test]
 fn a_session_is_never_seeded_across_keys() {

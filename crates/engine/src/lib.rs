@@ -47,8 +47,8 @@ use shikumi_transport::{StoreTransport, TransportError};
 
 pub use aside::{has_set_aside, remove_set_aside};
 pub use ingest::{
-    Discard, Discarded, Ingested, KeptRuns, LateAdds, Owner, Running, adopt, root_printed, running,
-    wait as wait_for_owner,
+    Discard, Discarded, Ingested, KeptRuns, LateAdds, Owner, Running, adopt, compiling_lock,
+    root_printed, running, wait as wait_for_owner,
 };
 pub use owned::NO_SPACE;
 pub use plan::{Input, Node, Pair, Plan, ToolRun, Tree, Unit, Warm};
