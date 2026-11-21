@@ -31,7 +31,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub use ask::{InputKind, Missed, Planned, Unkeyed};
-pub use build::{Built, OwnerTrace, Report, Request, Seeding, Unseeded, build, sessions_dir};
+pub use build::{
+    Built, OwnerTrace, Report, Request, Seeding, Unseeded, build, owner_log, sessions_dir,
+};
 pub use plan::{Executable, HostVariable, RustFamily, RustPlan};
 pub use project::rust_project;
 pub use source::source_bytes;

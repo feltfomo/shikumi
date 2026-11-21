@@ -74,6 +74,11 @@ pub struct BuildArgs {
 /// the hidden subcommand a build starts the worktree's ingest owner with.
 pub const INGEST: &str = "ingest";
 
+/// what an owner says, after the count, of the sessions a build handed it: the one line it writes
+/// to its log when nothing went wrong, so a reader of the log tells it from the rest by this.
+pub const HANDED_REUSE: &str =
+    "work products reused from the seeds of the incremental sessions the build handed over";
+
 /// `shikumi ingest`'s arguments, which a build that starts an owner and the benchmark harness,
 /// which waits for one, write as a command line with [`IngestArgs::args`].
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
@@ -275,13 +280,7 @@ pub fn ingest(
         writeln!(err, "{discarded}").map_err(RustError::Print)?;
     }
     if handed_keeps {
-        writeln!(
-            out,
-            "{} work products reused from the seeds of the incremental sessions the build handed \
-             over",
-            kept.reused
-        )
-        .map_err(RustError::Print)?;
+        writeln!(out, "{} {HANDED_REUSE}", kept.reused).map_err(RustError::Print)?;
     }
     // written while the owner still has the worktree's lock, which `ingested` keeps.
     if let Some(path) = &args.trace {

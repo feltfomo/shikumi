@@ -695,7 +695,7 @@ async fn hand_to_owner(
             keeps: Vec::new(),
             hold_sockets: Vec::new(),
         };
-        let log = handing.generations.dir().join(OWNER_LOG);
+        let log = owner_log(handing.generations.dir());
         let started = match shikumi_engine::running(handing.generations).await {
             Ok(running) => {
                 let handed = Handed {
@@ -863,7 +863,7 @@ async fn start_remover(
         Ok(running) => running.into_file(),
         Err(_) => return remove_here(root).await,
     };
-    let opened = generations.dir().join(OWNER_LOG);
+    let opened = owner_log(generations.dir());
     let started = match tokio::task::spawn_blocking(move || open_log(&opened))
         .await
         .expect("opening the owner's log doesn't panic")
@@ -971,6 +971,11 @@ fn memory_of(work: &shikumi_state::memory::Work, filled: bool) -> shikumi_trace:
 /// where spawned owners write what they say, in the worktree's roots, appended, so an owner still
 /// writing keeps its lines.
 const OWNER_LOG: &str = "ingest.log";
+
+/// the log the worktree's owners write to, beside the generations in `generations`.
+pub fn owner_log(generations: &Path) -> PathBuf {
+    generations.join(OWNER_LOG)
+}
 
 /// past this, the log starts again, its last lines kept beside it as `ingest.log.1`.
 const OWNER_LOG_BYTES: u64 = 1 << 20;

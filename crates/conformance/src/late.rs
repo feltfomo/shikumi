@@ -26,6 +26,62 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> HarnessError + '_ {
     move |error| HarnessError::Usage(format!("{}: {error}", path.display()))
 }
 
+/// the log a worktree's owners write to, read on from where a case last read it. an owner writes
+/// there what went wrong, a refused keep or publish among it, and otherwise only the count of
+/// what the sessions it was handed reused, which ends with [`shikumi_rust::cli::HANDED_REUSE`].
+struct OwnerLog {
+    path: PathBuf,
+    read: usize,
+}
+
+impl OwnerLog {
+    fn of(generations: &Generations) -> Self {
+        Self {
+            path: shikumi_rust::owner_log(generations.dir()),
+            read: 0,
+        }
+    }
+
+    /// the lines owners wrote since the last read, but the counts. a log that started again past
+    /// its size is read from its start.
+    fn since(&mut self) -> Result<Vec<String>, HarnessError> {
+        let text = match std::fs::read(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(io(&self.path)(error)),
+        };
+        let from = if text.len() < self.read { 0 } else { self.read };
+        self.read = text.len();
+        Ok(String::from_utf8_lossy(&text[from..])
+            .lines()
+            .filter(|line| {
+                !line.trim().is_empty() && !line.ends_with(shikumi_rust::cli::HANDED_REUSE)
+            })
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// a check that `owner`, the owner of a case's build, said nothing went wrong since the last
+    /// check but what the case plants: a build hands its keeps and publishes to its owner, so a
+    /// refusal of one lands here and nowhere the build's own warnings reach.
+    fn checked(
+        &mut self,
+        report: &mut Report,
+        case: &str,
+        owner: &str,
+        planted: impl Fn(&str) -> bool,
+    ) -> Result<(), HarnessError> {
+        let said = self.since()?;
+        report.warned(
+            case,
+            format!("what the {owner}'s owner said went wrong"),
+            &said,
+            planted,
+        );
+        Ok(())
+    }
+}
+
 /// a staged copy: a directory holding `file` with `contents`, recorded under the NAR it has now.
 fn staged(
     context: &Context<'_>,
@@ -281,6 +337,7 @@ pub(crate) async fn window(
     .await?;
     let owner = std::env::current_exe().map_err(|error| HarnessError::Usage(error.to_string()))?;
     let generations = Generations::for_worktree(&root, NonZeroUsize::MIN);
+    let mut owners = OwnerLog::of(&generations);
     let request = |trace: &str| rust_build(&root, toolchain, socket, &owner, work.join(trace));
     let first = shikumi_rust::build(request("first.trace"))
         .await
@@ -295,6 +352,7 @@ pub(crate) async fn window(
     shikumi_engine::wait_for_owner(&generations)
         .await
         .map_err(engine_error)?;
+    owners.checked(report, "late-window", "first build", |_| false)?;
     // nothing roots the first build's outputs once the worktree's links go, so the next build's
     // reuse of them is held only by its own hold, and then by the connections it hands over.
     generations.release().map_err(io(generations.dir()))?;
@@ -340,6 +398,7 @@ pub(crate) async fn window(
     shikumi_engine::wait_for_owner(&generations)
         .await
         .map_err(engine_error)?;
+    owners.checked(report, "late-window", "edited build", |_| false)?;
     let next = shikumi_rust::build(request("next.trace"))
         .await
         .map_err(engine_error)?;
@@ -373,6 +432,7 @@ pub(crate) async fn window(
     shikumi_engine::wait_for_owner(&generations)
         .await
         .map_err(engine_error)?;
+    owners.checked(report, "late-window", "next build", |_| false)?;
     Ok(())
 }
 
@@ -398,6 +458,7 @@ pub(crate) async fn printed(
     .await?;
     let owner = std::env::current_exe().map_err(|error| HarnessError::Usage(error.to_string()))?;
     let generations = Generations::for_worktree(&root, NonZeroUsize::MIN);
+    let mut owners = OwnerLog::of(&generations);
     let request = |trace: &str| rust_build(&root, toolchain, socket, &owner, work.join(trace));
     let first = shikumi_rust::build(request("first.trace"))
         .await
@@ -406,6 +467,7 @@ pub(crate) async fn printed(
     shikumi_engine::wait_for_owner(&generations)
         .await
         .map_err(engine_error)?;
+    owners.checked(report, "late-printed", "first build", |_| false)?;
     generations.release().map_err(io(generations.dir()))?;
     // the crate nothing depends on, so every other crate's tests are reused.
     let crates = root.join("crates");
@@ -462,6 +524,7 @@ pub(crate) async fn printed(
     shikumi_engine::wait_for_owner(&generations)
         .await
         .map_err(engine_error)?;
+    owners.checked(report, "late-printed", "edited build", |_| false)?;
     std::fs::remove_file(&marker).map_err(io(&marker))?;
     crate::roots::collect(report).await?;
     let gone = printed.iter().filter(|path| !path.exists()).count();
@@ -478,6 +541,7 @@ pub(crate) async fn printed(
     shikumi_engine::wait_for_owner(&generations)
         .await
         .map_err(engine_error)?;
+    owners.checked(report, "late-printed", "next build", |_| false)?;
     let at = generations.dir().join("printed");
     let left = std::fs::read_dir(&at).map_or(0, |entries| entries.count());
     report.push(
@@ -677,9 +741,11 @@ pub(crate) async fn unplaced(
     // a collection while the owner may still be adding what the build handed it.
     crate::roots::collect(report).await?;
     let generations = Generations::for_worktree(&root, NonZeroUsize::MIN);
+    let mut owners = OwnerLog::of(&generations);
     shikumi_engine::wait_for_owner(&generations)
         .await
         .map_err(engine_error)?;
+    owners.checked(report, "late-unplaced", "handed-over builds", unplaceable)?;
     let next = shikumi_rust::build(request(work.join("next.trace")))
         .await
         .map_err(engine_error)?;
@@ -714,5 +780,59 @@ pub(crate) async fn unplaced(
     shikumi_engine::wait_for_owner(&generations)
         .await
         .map_err(engine_error)?;
+    owners.checked(report, "late-unplaced", "next build", unplaceable)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // a build hands its keeps and publishes to its owner, so a publish refused for want of room
+    // is said only in the owner's log. each owner's check reads what it wrote since the last, and
+    // fails on anything but the count of what its handed sessions reused.
+    #[test]
+    fn an_owner_s_refusal_in_its_log_fails_its_check() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut owners = OwnerLog {
+            path: directory.path().join("ingest.log"),
+            read: 0,
+        };
+        let mut report = Report::default();
+        owners
+            .checked(&mut report, "late", "absent build", |_| false)
+            .unwrap();
+        let counted = format!("7 {}\n", shikumi_rust::cli::HANDED_REUSE);
+        let refused = "c0002-0.1.0-test-lib: publishing a kept session: No space left on device \
+                       (os error 28)";
+        std::fs::write(&owners.path, &counted).unwrap();
+        owners
+            .checked(&mut report, "late", "first build", |_| false)
+            .unwrap();
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&owners.path)
+            .unwrap();
+        std::io::Write::write_all(&mut log, format!("{counted}{refused}\n").as_bytes()).unwrap();
+        owners
+            .checked(&mut report, "late", "edited build", |_| false)
+            .unwrap();
+        owners
+            .checked(&mut report, "late", "next build", |_| false)
+            .unwrap();
+        let rendered = report.render();
+        for (owner, verdict, said) in [
+            ("absent build", "pass", "none"),
+            ("first build", "pass", "none"),
+            ("edited build", "FAIL", refused),
+            ("next build", "pass", "none"),
+        ] {
+            assert!(
+                rendered.contains(&format!(
+                    "{verdict}\tlate\twhat the {owner}'s owner said went wrong\tnone\t{said}"
+                )),
+                "the {owner}'s owner should read {verdict} with {said}: {rendered}"
+            );
+        }
+    }
 }
