@@ -1088,8 +1088,9 @@ action index keys on.
   adds the output to the store by content, and seeds a unit's warm state there, as
   [Rust below the crate](#rust-below-the-crate) describes.
 - **Its invariant:** a unit sees only its declared inputs, and nothing a run does reaches the next
-  run in its slot. On Linux each run gets its own user, PID, network, IPC and UTS namespaces and a
-  session keyring of its own, and the program has no capability over its slot's namespaces. Its
+  run in its slot. On Linux each run gets its own user, PID, IPC and UTS namespaces and a session
+  keyring of its own, and runs in its slot's network namespace, whose loopback stays down; the
+  program has no capability over its slot's namespaces, so it can change none of them. Its
   store directory is its slot's view, which holds exactly its declared closure, every mount below
   each input included, bound read-only, an input that's a link shown as that link, and the inputs
   its action names, each also bound read-only at the name the action gives it, as the Rust backend

@@ -371,9 +371,13 @@ impl Leaks {
         !self.shared_keyrings
     }
 
-    /// the namespaces a run's first process is cloned into.
+    /// the namespaces a run's first process is cloned into. the network namespace is the slot's,
+    /// made once with it: a run has no capability over it, since the slot's user namespace owns it
+    /// and the run's is a child, so its loopback stays down and what a run can leave there is a
+    /// socket, which goes with the run's processes. making and tearing down one per run was most
+    /// of a run's clone.
     fn run_namespaces(self) -> libc::c_int {
-        let mut namespaces = libc::CLONE_NEWNET | libc::CLONE_NEWUTS;
+        let mut namespaces = libc::CLONE_NEWUTS;
         if self.own_user_namespace() {
             namespaces |= libc::CLONE_NEWUSER;
         }
@@ -397,12 +401,13 @@ impl Leaks {
         !self.shared_scratch
     }
 
-    /// the namespaces the slot's process is cloned into.
+    /// the namespaces the slot's process is cloned into. its network namespace is held by nothing
+    /// but its processes, so it goes when the slot's process does.
     fn slot_namespaces(self) -> libc::c_int {
         if self.shared_slot_pid {
-            libc::CLONE_NEWUSER
+            libc::CLONE_NEWUSER | libc::CLONE_NEWNET
         } else {
-            libc::CLONE_NEWUSER | libc::CLONE_NEWPID
+            libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET
         }
     }
 

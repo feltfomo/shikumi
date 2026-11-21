@@ -40,9 +40,9 @@ macro_rules! setup {
 }
 
 setup! {
-    /// creating the slot's user, PID and mount namespaces.
+    /// creating the slot's user, PID, network and mount namespaces.
     Unshare => "creating its namespaces",
-    /// creating a run's own user, PID, network, IPC and UTS namespaces, nested in the slot's.
+    /// creating a run's own user, PID, IPC and UTS namespaces, nested in the slot's.
     RunNamespaces => "creating a run's namespaces",
     /// moving between the slot's control and run mount namespaces.
     Switch => "switching between its mount namespaces",

@@ -2162,6 +2162,97 @@ mod tests {
         );
     }
 
+    // runs share their slot's network namespace, but a run has no capability over it, so a
+    // loopback one run brings up isn't up for the next. the control runs as root in the slot's
+    // user namespace, which owns the network namespace, so its change does reach the next run.
+    // what a run could still leave there is a socket, which goes with its processes
+    // (`a_process_a_run_starts_ends_with_it`).
+    #[test]
+    fn a_network_change_doesnt_reach_the_next_run() {
+        let bb = bb();
+        caught(
+            Leaks {
+                root_in_slot: true,
+                ..Leaks::default()
+            },
+            &format!("{bb} ip link set lo up"),
+            &format!("{bb} ip link show lo"),
+            "LOOPBACK,UP",
+        );
+    }
+
+    // a socket a run leaves in its slot's network namespace goes with the process holding it, so
+    // the next run can bind the same port. the control keeps the run's processes past the run,
+    // and its listener refuses the bind. a listener stands for every socket of the namespace's
+    // here, an abstract unix one included: the test's busybox binds no unix socket, and both live
+    // exactly as long as their process.
+    #[test]
+    fn a_socket_a_run_leaves_doesnt_reach_the_next_run() {
+        let bb = bb();
+        caught(
+            Leaks {
+                shared_pid: true,
+                ..Leaks::default()
+            },
+            &format!("{bb} setsid {bb} nc -l -p 47123 > /dev/null 2>&1 & {bb} sleep 1"),
+            &format!("{bb} timeout 1 {bb} nc -l -p 47123 2>&1; true"),
+            "in use",
+        );
+    }
+
+    /// whether any process this test can see holds the network namespace `namespace`, as a
+    /// `/proc/<pid>/ns/net` link names one.
+    fn held(namespace: &str) -> bool {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                std::fs::read_link(entry.path().join("ns/net"))
+                    .is_ok_and(|link| link.to_string_lossy() == namespace)
+            })
+    }
+
+    // the network namespace a slot's runs share is its process's alone: one of its own, held while
+    // the slot lives, and gone once it's ended, with nothing kept open on it. a run has no /proc,
+    // so the namespace is read from the slot's process outside it.
+    #[test]
+    fn a_slot_s_network_namespace_goes_with_it() {
+        let world = World::new();
+        let namespace = shikumi_testing::runtime().block_on(async {
+            let mut slot = world.slot(Leaks::default());
+            slot.run(world.spec("true", Vec::new()), Mode::Run, None)
+                .await
+                .unwrap();
+            let pid = live(&slot)
+                .process
+                .life
+                .state
+                .load(std::sync::atomic::Ordering::SeqCst);
+            assert!(pid > 0, "the slot's process isn't running after its run");
+            let namespace = std::fs::read_link(format!("/proc/{pid}/ns/net"))
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let own = std::fs::read_link("/proc/self/ns/net").unwrap();
+            assert_ne!(
+                namespace,
+                own.to_string_lossy(),
+                "the slot's process is in the test's own network namespace"
+            );
+            assert!(
+                held(&namespace),
+                "the slot's network namespace isn't held while it lives"
+            );
+            drop(slot);
+            namespace
+        });
+        let gone = shikumi_testing::within(Duration::from_secs(10), || !held(&namespace));
+        assert!(
+            gone,
+            "an ended slot's network namespace {namespace} is still held"
+        );
+    }
+
     /// two runs in one slot, `leaks` left out of it, each handed `named`, an input at a name of
     /// the kind the engine names a library by, as an entry of the store view, with what each
     /// printed.
