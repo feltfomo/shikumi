@@ -610,13 +610,14 @@ Two executors run the same actions, and a language backend never knows which one
   its own unsaved work, and never leaves a record of an output the store doesn't have.
 - **Nothing written beside a compiler.** While a build's compilers run, Shikumi writes nothing of
   its own beyond starting each unit and handing its output back: its store adds, state records, kept
-  sessions and removals wait until its units are done. A worktree's ingest owner keeps the sessions
-  an earlier build handed it as soon as it starts, beside whatever compiles, so the next build seeds
-  each from its key's slot. Then it publishes them, adds what the build handed over, and sweeps what
-  builds left, in bounded pieces, each only while none of the worktree's compilers runs, the next
-  build's included. A build that starts meanwhile waits for one piece, and never more than the
-  engine's `PATIENCE`: past that, a call the filesystem stalls finishes beside the build's start,
-  and the owner does nothing more until the build is done.
+  sessions and removals wait until its units are done, apart from the adds that make room once its
+  held outputs pass half the build's room. A worktree's ingest owner keeps the sessions an earlier
+  build handed it as soon as it starts, beside whatever compiles, so the next build seeds each from
+  its key's slot. Then it publishes them, adds what the build handed over, and sweeps what builds
+  left, in bounded pieces, each only while none of the worktree's compilers runs, the next build's
+  included. A build that starts meanwhile waits for one piece, and never more than the engine's
+  `PATIENCE`: past that, a call the filesystem stalls finishes beside the build's start, and the
+  owner does nothing more until the build is done.
 - **The memory root.** On Linux a build works in `/dev/shm/shikumi-<uid>`, a directory of the
   user's own on the memory filesystem: its run directories, the copies it hands its owner, and the
   worktree's incremental sessions, which keep their path in the worktree as a link. A worktree

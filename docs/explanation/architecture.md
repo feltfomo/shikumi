@@ -1406,15 +1406,19 @@ it's done.
 
 **The room.** What a build's held outputs take on disk has one bound, its room, 256 MiB by default,
 which an ordinary build never reaches: a gen03 cold build's outputs are about a third of it. A
-unit's output takes its share of the room before the adder holds it. At the room, the build makes
-room rather than waiting on nothing, since under [the rule below](#execution) the store takes
-nothing while units run: the adder adds the oldest outputs it holds, just enough to fit, records
-them first as always, and removes their run directories once no running unit leases them, a later
-reader binding them from the store. That's file work of Shikumi's own a build does beside a
-compiler, since a hang is worse than a slower compile. So a build's run directories hold its room,
-the outputs waiting for room, which [admission](#execution) bounds at four times the slots and at
-the room's size plus the outputs of the units holding places for unit work, nodes' and fused
-pairs' included, and the leased inputs of the units running.
+unit's output takes its share of the room before the adder holds it. Past half the room, its mark,
+the build makes room before any unit has to wait for it, rather than waiting on nothing, since under
+[the rule below](#execution) the store otherwise takes nothing while units run: the adder adds the
+oldest outputs it holds, just enough to bring what it holds back under the mark, or to fit an output
+whose unit waits, records them first as always, and removes their run directories once no running
+unit leases them, a later reader binding them from the store. A unit whose output doesn't fit waits
+for room keeping its admission, and units ready meanwhile can't start under that admission, so
+making room from the mark leaves the other half for what arrives while those adds land. That's file
+work of Shikumi's own a build does beside a compiler, since a hang is worse than a slower compile.
+So a build's run directories hold its room, the outputs waiting for room, which
+[admission](#execution) bounds at four times the slots and at the room's size plus the outputs of
+the units holding places for unit work, nodes' and fused pairs' included, and the leased inputs of
+the units running.
 
 **No file work beside a compiler.** While any of a build's compilers runs, Shikumi does no file work
 of its own beyond what a unit's process needs to start, making its run directory, seeding its

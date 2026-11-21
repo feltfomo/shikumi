@@ -408,13 +408,14 @@ struct Build<T: StoreTransport, P> {
     /// waits for them before it returns, so nothing still holds the build when it's taken apart.
     stopping: watch::Sender<bool>,
     /// outputs a unit built as a derivation reads, which the daemon's build reads from the store:
-    /// the adder adds these as they're asked for, the one add it makes while units run.
+    /// the adder adds these as they're asked for.
     needs: mpsc::Sender<Vec<StorePath>>,
     /// set once the build is asked to stop, from its rooting.
     interrupt: Option<watch::Receiver<bool>>,
     /// the bytes a unit's output needs that the room doesn't have: the adder makes room by adding
-    /// the oldest outputs it holds and removing their directories, [K]'s one exception, since a
-    /// build waiting on nothing would never finish.
+    /// the oldest outputs it holds and removing their directories, as it does once what it holds
+    /// passes the room's mark ([`room_mark`]). it's the room's exception to the rule against file
+    /// work beside a compiler, since a build waiting on nothing would never finish.
     room_asks: mpsc::Sender<u64>,
     /// where the build hands its worktree what hasn't landed when its units are done: a build
     /// that roots in a worktree, runs in the owned sandbox and was given a place for it.
@@ -3323,8 +3324,8 @@ where
     let mut quiet_unlanded: Vec<(StorePath, Unlanded)> = Vec::new();
     let mut unheld_records = Records::default();
     // what's arrived and waits for the units to be done: nothing is recorded or added beside a
-    // running compiler, but what a derivation's build asks for.
-    let mut held: Vec<Adding> = Vec::new();
+    // running compiler, but what a derivation's build asks for and what makes room.
+    let mut held = Held::new(core.queued);
     let mut done = false;
     // the room units have asked for and the adder hasn't made yet: an ask can come before the
     // outputs whose adds make it, so it's owed until they're held.
@@ -3339,16 +3340,15 @@ where
                 if received == 0 {
                     done = true;
                     quiet_ns = Some(monotonic_ns());
-                    batch.append(&mut held);
+                    batch = held.take_all();
                     if batch.is_empty() {
                         break;
                     }
                 } else {
                     held.append(&mut batch);
-                    if owed == 0 {
-                        continue;
-                    }
-                    batch = make_room(&mut held, &mut owed);
+                    // what's held past the room's mark is made room for now, before a unit has to
+                    // wait for it: the adds are the ones the room would ask for, made earlier.
+                    batch = held.make_room(&mut owed);
                     if batch.is_empty() {
                         continue;
                     }
@@ -3356,14 +3356,14 @@ where
                 }
             }
             Some(paths) = needed.recv() => {
-                batch = needed_now(&mut held, &paths);
+                batch = held.needed_now(&paths);
                 if batch.is_empty() {
                     continue;
                 }
             }
             Some(bytes) = asked_room.recv() => {
                 owed = owed.saturating_add(bytes);
-                batch = make_room(&mut held, &mut owed);
+                batch = held.make_room(&mut owed);
                 if batch.is_empty() {
                     continue;
                 }
@@ -3842,63 +3842,123 @@ where
     handing.reserve(bytes)
 }
 
-/// takes the oldest outputs out of `held` that cover `owed` bytes of room, with every held output
-/// they refer to, and takes what they cover off `owed`.
-fn make_room(held: &mut Vec<Adding>, owed: &mut u64) -> Vec<Adding> {
-    let mut covered = 0u64;
-    let oldest: Vec<StorePath> = held
-        .iter()
-        .take_while(|adding| {
-            let more = covered < *owed;
-            covered = covered.saturating_add(adding.staged.nar_size);
-            more
-        })
-        .map(|adding| adding.staged.address.path().clone())
-        .collect();
-    let taken = needed_now(held, &oldest);
-    let freed: u64 = taken.iter().map(|adding| adding.staged.nar_size).sum();
-    *owed = owed.saturating_sub(freed);
-    taken
+/// the share of the build's room for outputs past which the adder makes room before any unit has
+/// to wait for it: half the room's bytes. a unit waits for room only once its output doesn't fit,
+/// and each wait holds its admission, which other units then can't start under. making room from
+/// half leaves the other half for what arrives while the adds made from the mark land.
+fn room_mark(room: u32) -> u64 {
+    u64::from(room) / 2
 }
 
-/// takes out of `held` the outputs `paths` names, and every held output they refer to, through
-/// the references each holds, for a derivation's build to read from the store now. what's held is
-/// what one build made, so a walk of it is linear in it.
-fn needed_now(held: &mut Vec<Adding>, paths: &[StorePath]) -> Vec<Adding> {
-    let at: HashMap<&StorePath, usize> = held
-        .iter()
-        .enumerate()
-        .map(|(index, adding)| (adding.staged.address.path(), index))
-        .collect();
-    let mut wanted = vec![false; held.len()];
-    let mut waiting: Vec<usize> = paths
-        .iter()
-        .filter_map(|path| at.get(path).copied())
-        .collect();
-    while let Some(index) = waiting.pop() {
-        if std::mem::replace(&mut wanted[index], true) {
-            continue;
+/// the outputs the adder holds until the units are done, oldest first, kept so a take costs what
+/// it takes and the held outputs they refer to, not everything held: each output's place is indexed
+/// by its path, a taken one leaves its place empty until the front passes it, and the permits
+/// they hold are counted as they come and go.
+struct Held {
+    outputs: std::collections::VecDeque<Option<Adding>>,
+    /// each held output's place, counted from the first place the build ever held.
+    at: HashMap<StorePath, u64>,
+    /// the place of the front of `outputs`.
+    front: u64,
+    permits: u64,
+    /// [`room_mark`] of the build's room.
+    mark: u64,
+}
+
+impl Held {
+    fn new(room: u32) -> Self {
+        Self {
+            outputs: std::collections::VecDeque::new(),
+            at: HashMap::new(),
+            front: 0,
+            permits: 0,
+            mark: room_mark(room),
         }
-        waiting.extend(
-            held[index]
-                .staged
-                .address
-                .references()
-                .iter()
-                .filter_map(|reference| at.get(reference).copied()),
-        );
     }
-    let mut kept = Vec::with_capacity(held.len());
-    let mut taken = Vec::new();
-    for (adding, wanted) in held.drain(..).zip(wanted) {
-        if wanted {
+
+    fn append(&mut self, batch: &mut Vec<Adding>) {
+        for adding in batch.drain(..) {
+            let place = self.front + self.outputs.len() as u64;
+            self.at.insert(adding.staged.address.path().clone(), place);
+            self.permits += adding.room.num_permits() as u64;
+            self.outputs.push_back(Some(adding));
+        }
+    }
+
+    fn take_all(&mut self) -> Vec<Adding> {
+        self.at.clear();
+        self.permits = 0;
+        self.front += self.outputs.len() as u64;
+        self.outputs.drain(..).flatten().collect()
+    }
+
+    /// the oldest held outputs covering the larger of `owed` bytes and what's held past the mark,
+    /// with every held output they refer to, what they cover taken off `owed`: none while units
+    /// owe nothing and what's held is under the mark.
+    fn make_room(&mut self, owed: &mut u64) -> Vec<Adding> {
+        let wanted = (*owed).max(self.permits.saturating_sub(self.mark));
+        let mut covered = 0u64;
+        let mut oldest = Vec::new();
+        for (offset, adding) in self.outputs.iter().enumerate() {
+            if covered >= wanted {
+                break;
+            }
+            if let Some(adding) = adding {
+                covered = covered.saturating_add(adding.staged.nar_size);
+                oldest.push(self.front + offset as u64);
+            }
+        }
+        let taken = self.take(oldest);
+        let freed: u64 = taken.iter().map(|adding| adding.staged.nar_size).sum();
+        *owed = owed.saturating_sub(freed);
+        taken
+    }
+
+    /// the held outputs `paths` names, and every held output they refer to, for a derivation's
+    /// build to read from the store now.
+    fn needed_now(&mut self, paths: &[StorePath]) -> Vec<Adding> {
+        let places = paths
+            .iter()
+            .filter_map(|path| self.at.get(path).copied())
+            .collect();
+        self.take(places)
+    }
+
+    /// takes the outputs at `places` and every held output they refer to, through the references
+    /// each holds, in their order, giving back the permits they held.
+    fn take(&mut self, mut waiting: Vec<u64>) -> Vec<Adding> {
+        let mut wanted = std::collections::BTreeSet::new();
+        while let Some(place) = waiting.pop() {
+            if !wanted.insert(place) {
+                continue;
+            }
+            let adding = self.outputs[(place - self.front) as usize]
+                .as_ref()
+                .expect("an indexed place holds its output");
+            waiting.extend(
+                adding
+                    .staged
+                    .address
+                    .references()
+                    .iter()
+                    .filter_map(|reference| self.at.get(reference).copied()),
+            );
+        }
+        let mut taken = Vec::with_capacity(wanted.len());
+        for place in wanted {
+            let adding = self.outputs[(place - self.front) as usize]
+                .take()
+                .expect("an indexed place holds its output");
+            self.at.remove(adding.staged.address.path());
+            self.permits -= adding.room.num_permits() as u64;
             taken.push(adding);
-        } else {
-            kept.push(adding);
         }
+        while self.outputs.front().is_some_and(Option::is_none) {
+            self.outputs.pop_front();
+            self.front += 1;
+        }
+        taken
     }
-    *held = kept;
-    taken
 }
 
 /// what the adder did: the NAR bytes it sent for each output's address, what released its last

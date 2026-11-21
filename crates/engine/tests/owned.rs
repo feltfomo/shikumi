@@ -1464,6 +1464,47 @@ fn an_output_waiting_for_room_is_a_span_of_its_unit_s() {
     }
 }
 
+// the adder makes room once what it holds passes half the room, before any unit has to wait: with
+// a room of 4096 bytes, two outputs of about 1.4 KB each fit in it, so no unit asks for room, but
+// together they're past its mark of 2048, so an add starts while a third unit still runs. the third
+// never ends, so nothing but the mark could start an add before the build is dropped.
+#[test]
+fn the_adder_makes_room_from_the_mark_before_a_unit_waits() {
+    let world = World::new();
+    let marker = format!("shikumi-engine-mark-{}", std::process::id());
+    let plan = Arc::new(world.shells(&[
+        ("a", &[], "{bb} seq 1 300 > $out"),
+        ("b", &[], "{bb} seq 2 301 > $out"),
+        (
+            "z",
+            &[],
+            &format!("{}={marker} {{bb}} sleep 1000", shikumi_testing::MARKER),
+        ),
+    ]));
+    let adding = world.store.pause(shikumi_transport::Operation::AddSources);
+    let trace = Arc::new(Trace::start());
+    let early = runtime().block_on(async {
+        let engine = world.engine_with(NonZeroUsize::new(2).unwrap(), ROOM).await;
+        let build = engine.build(plan, &trace, shikumi_trace::Chain::start());
+        tokio::pin!(build);
+        let entered = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                () = adding.entered.notified() => true,
+                _ = build.as_mut() => false,
+            }
+        })
+        .await;
+        adding.release.notify_one();
+        entered
+    });
+    assert_all_gone(&marker);
+    assert_eq!(
+        early,
+        Ok(true),
+        "no add started while a unit still ran, though what the adder held passed half the room"
+    );
+}
+
 // what waits for the build's room is bounded in count, outside unit-work: with one slot and the
 // first output's add held, the units admitted at once reach the engine's four per slot and no
 // more, however many more are ready, and the unit-work places stay at two per slot.
