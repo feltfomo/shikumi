@@ -25,7 +25,8 @@ use tokio::sync::oneshot;
 pub(crate) struct Priority {
     /// the order the asking build started in, among the engine's builds and confirmations.
     pub(crate) build: u64,
-    /// the units on the longest chain from the unit to its build's end, itself included.
+    /// the summed cost of the units on the costliest chain from the unit to its build's end,
+    /// itself included, as the build's plan guesses each unit's cost.
     pub(crate) height: u32,
     /// the unit's place in its plan.
     pub(crate) unit: u32,

@@ -1,13 +1,15 @@
 //! what a backend gives the engine: its units, which units each one reads the output of, a way to
-//! make a unit's action once those outputs are known, the pairs of units the owned sandbox may run
-//! as one process, the warm state a unit's program keeps between runs, and what a unit's runs read
-//! of a source its action exposes more of than that, and the nodes a unit's program finds what its
-//! direct inputs reach through. a unit's inputs are content addressed, so its
+//! make a unit's action once those outputs are known, a guess of each unit's cost before it runs,
+//! the pairs of units the owned sandbox may run as one process, the warm state a unit's program
+//! keeps between runs, and what a unit's runs read of a source its action exposes more of than
+//! that, and the nodes a unit's program finds what its direct inputs reach through. a unit's
+//! inputs are content addressed, so its
 //! action, and with it its derivation and identity, exist only once every input has finished;
 //! that's what makes the schedule dataflow.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -215,6 +217,13 @@ pub trait Plan: Send + Sync + 'static {
         &[]
     }
 
+    /// how much work `unit` is beside the plan's other units, as the backend can guess it before
+    /// the unit runs. a free build slot goes to the unit with the most of it on the costliest chain
+    /// from it to the build's end. a backend that can't tell counts each unit as one.
+    fn cost(&self, _unit: usize) -> NonZeroU32 {
+        NonZeroU32::MIN
+    }
+
     /// the warm state `unit` keeps, given its inputs' outputs, the action they made and the
     /// environment the sandbox gives its program, if it keeps any. it may read the inputs'
     /// outputs, from where `on_disk` says each is: an output the build made is in its run's
@@ -294,19 +303,24 @@ pub(crate) struct Graph {
     pub(crate) dependents: Vec<Vec<usize>>,
     /// the units in an order where each comes after its inputs.
     pub(crate) order: Vec<usize>,
-    /// each unit's height: the units on the longest chain of dependents from it to a unit nothing
-    /// reads, itself included, a pair's units each the taller of the two, since the pair asks for
-    /// one build slot for both. a free slot goes to the tallest unit waiting, the one with the
-    /// most work still behind it. no unit's cost is known before it runs, so a unit counts as
-    /// one: the critical-path priority of Hu's list scheduling, linear in units and edges, where
-    /// Cargo's own, a sum over every transitive dependent (`src/cargo/util/dependency_queue.rs`,
+    /// each unit's height: the summed [`Plan::cost`] of the units on the costliest chain of
+    /// dependents from it to a unit nothing reads, itself included, a pair's units each the taller
+    /// of the two, since the pair asks for one build slot for both. a free slot goes to the
+    /// tallest unit waiting, the one with the most work still behind it: the critical-path
+    /// priority of Hu's list scheduling, weighted, linear in units and edges, where Cargo's own, a
+    /// sum over every transitive dependent (`src/cargo/util/dependency_queue.rs`,
     /// `queue_finished`, at Cargo's rust-1.80.0 branch), grows with their product on a wide graph.
     pub(crate) heights: Vec<u32>,
 }
 
 impl Graph {
-    /// checks `units` and `pairs` and lays them out, in time linear in units plus edges.
-    pub(crate) fn new(units: &[Unit], pairs: &[Pair]) -> Result<Self, EngineError> {
+    /// checks `units` and `pairs` and lays them out, each unit weighing what `cost` says, in time
+    /// linear in units plus edges.
+    pub(crate) fn new(
+        units: &[Unit],
+        pairs: &[Pair],
+        cost: impl Fn(usize) -> NonZeroU32,
+    ) -> Result<Self, EngineError> {
         let mut dependents = vec![Vec::new(); units.len()];
         let mut waiting = Vec::with_capacity(units.len());
         for (index, unit) in units.iter().enumerate() {
@@ -346,8 +360,9 @@ impl Graph {
         check_pairs(units, pairs)?;
         let mut heights = vec![1u32; units.len()];
         for &unit in order.iter().rev() {
+            let own = cost(unit).get();
             let below = dependents[unit].iter().map(|&d| heights[d]).max();
-            heights[unit] = below.map_or(1, |below| below.saturating_add(1));
+            heights[unit] = below.map_or(own, |below| below.saturating_add(own));
         }
         for pair in pairs {
             let taller = heights[pair.metadata].max(heights[pair.codegen]);
@@ -425,16 +440,26 @@ mod tests {
 
     #[test]
     fn units_come_after_their_inputs_and_a_cycle_is_refused() {
-        let graph = Graph::new(&[unit("c", &[1]), unit("b", &[2]), unit("a", &[])], &[]).unwrap();
+        let graph = Graph::new(
+            &[unit("c", &[1]), unit("b", &[2]), unit("a", &[])],
+            &[],
+            |_| NonZeroU32::MIN,
+        )
+        .unwrap();
         assert_eq!(graph.order, vec![2, 1, 0]);
         assert_eq!(graph.dependents, vec![vec![], vec![0], vec![1]]);
-        let cycle = Graph::new(&[unit("a", &[1]), unit("b", &[0]), unit("c", &[])], &[]);
+        let cycle = Graph::new(
+            &[unit("a", &[1]), unit("b", &[0]), unit("c", &[])],
+            &[],
+            |_| NonZeroU32::MIN,
+        );
         assert!(matches!(cycle, Err(EngineError::Plan(message)) if message.contains("a, b")));
-        assert!(Graph::new(&[unit("a", &[7])], &[]).is_err());
+        assert!(Graph::new(&[unit("a", &[7])], &[], |_| NonZeroU32::MIN).is_err());
     }
 
-    // a unit's height counts the units on the longest chain of dependents from it, itself
-    // included; a pair's units both take the taller one's, since they ask for one slot.
+    // with every unit costing one, a unit's height counts the units on the longest chain of
+    // dependents from it, itself included; a pair's units both take the taller one's, since they
+    // ask for one slot.
     #[test]
     fn a_unit_s_height_is_its_longest_chain_of_dependents() {
         // b and d read a, c reads b; nothing reads c or d.
@@ -444,7 +469,12 @@ mod tests {
             unit("c", &[1]),
             unit("d", &[0]),
         ];
-        assert_eq!(Graph::new(&units, &[]).unwrap().heights, [3, 2, 1, 1]);
+        assert_eq!(
+            Graph::new(&units, &[], |_| NonZeroU32::MIN)
+                .unwrap()
+                .heights,
+            [3, 2, 1, 1]
+        );
         // m and g read a, r reads m: g, m's pair, is as tall as m.
         let paired = [
             unit("a", &[]),
@@ -453,9 +483,41 @@ mod tests {
             unit("r", &[1]),
         ];
         assert_eq!(
-            Graph::new(&paired, &[pair(1, 2)]).unwrap().heights,
+            Graph::new(&paired, &[pair(1, 2)], |_| NonZeroU32::MIN)
+                .unwrap()
+                .heights,
             [3, 2, 2, 1]
         );
+    }
+
+    // a costly unit nothing reads outranks a longer chain of cheap ones, and lifts what it reads.
+    #[test]
+    fn a_unit_s_height_sums_the_costs_on_its_costliest_chain() {
+        // b and d read a, c reads b; d costs 5, the rest 1.
+        let units = [
+            unit("a", &[]),
+            unit("b", &[0]),
+            unit("c", &[1]),
+            unit("d", &[0]),
+        ];
+        let costs = |u| NonZeroU32::new(if u == 3 { 5 } else { 1 }).unwrap();
+        let graph = Graph::new(&units, &[], costs).unwrap();
+        assert_eq!(graph.heights, [6, 2, 1, 5]);
+    }
+
+    // a chain whose costs pass u32's range saturates rather than wrapping to a short height.
+    #[test]
+    fn a_huge_sum_of_costs_saturates() {
+        let chain = [unit("a", &[]), unit("b", &[0]), unit("c", &[1])];
+        let costs = |u| {
+            if u == 0 {
+                NonZeroU32::MIN
+            } else {
+                NonZeroU32::MAX
+            }
+        };
+        let huge = Graph::new(&chain, &[], costs).unwrap();
+        assert_eq!(huge.heights, [u32::MAX, u32::MAX, u32::MAX]);
     }
 
     fn pair(metadata: usize, codegen: usize) -> Pair {
@@ -479,18 +541,18 @@ mod tests {
             unit("c-wider", &[0, 1]),
             unit("c-reads-m", &[0, 2]),
         ];
-        assert!(Graph::new(&units, &[pair(2, 3)]).is_ok());
-        let wider = Graph::new(&units, &[pair(2, 4)]);
+        assert!(Graph::new(&units, &[pair(2, 3)], |_| NonZeroU32::MIN).is_ok());
+        let wider = Graph::new(&units, &[pair(2, 4)], |_| NonZeroU32::MIN);
         assert!(
             matches!(&wider, Err(EngineError::Plan(message)) if message.contains("reads other")),
             "a codegen unit reading outside its metadata unit's inputs was fused: {wider:?}"
         );
-        let reads_m = Graph::new(&units, &[pair(2, 5)]);
+        let reads_m = Graph::new(&units, &[pair(2, 5)], |_| NonZeroU32::MIN);
         assert!(
             matches!(&reads_m, Err(EngineError::Plan(message)) if message.contains("reads the metadata unit's output")),
             "a codegen unit reading its own metadata unit was fused: {reads_m:?}"
         );
-        assert!(Graph::new(&units, &[pair(2, 3), pair(2, 3)]).is_err());
-        assert!(Graph::new(&units, &[pair(3, 3)]).is_err());
+        assert!(Graph::new(&units, &[pair(2, 3), pair(2, 3)], |_| NonZeroU32::MIN).is_err());
+        assert!(Graph::new(&units, &[pair(3, 3)], |_| NonZeroU32::MIN).is_err());
     }
 }

@@ -4,6 +4,7 @@
 //! docs/explanation/architecture.md, under Language backends.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -91,6 +92,9 @@ pub(crate) struct Pkg {
     pub(crate) version: String,
     pub(crate) member: bool,
     pub(crate) source: PkgSource,
+    /// what each of its compiles weighs: its source's files, or one for a registry crate, whose
+    /// files aren't known until its unpack runs.
+    compile_cost: NonZeroU32,
     /// the directory the package is in on this machine, for rust-project.json.
     pub(crate) disk: PathBuf,
     /// the path rustc names the package's directory by in what it writes: the same in any checkout.
@@ -852,12 +856,17 @@ impl RustPlan {
                 ))
             })?;
             let p = making.packages.len();
-            let source = match sources.remove(id) {
-                Some(Source::Store { path, rel, files }) => PkgSource::Store { path, rel, files },
+            let (source, compile_cost) = match sources.remove(id) {
+                Some(Source::Store { path, rel, files }) => {
+                    let count = u32::try_from(files.under(&rel).count()).unwrap_or(u32::MAX);
+                    let cost = NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN);
+                    (PkgSource::Store { path, rel, files }, cost)
+                }
                 Some(Source::Crate { file }) => {
                     let name = format!("{}-{}-src", package.name, package.version);
                     making.names.insert(name.clone());
-                    PkgSource::Unit(making.push(name, p, What::Unpack { file }, Inputs::default()))
+                    let unpack = making.push(name, p, What::Unpack { file }, Inputs::default());
+                    (PkgSource::Unit(unpack), NonZeroU32::MIN)
                 }
                 None => {
                     return Err(RustError::Workspace(format!(
@@ -893,6 +902,7 @@ impl RustPlan {
                 version: package.version.clone(),
                 member,
                 source,
+                compile_cost,
                 remap: in_workspace
                     .unwrap_or_else(|| format!("{}-{}", package.name, package.version)),
                 disk,
@@ -1091,6 +1101,14 @@ impl Plan for RustPlan {
 
     fn pairs(&self) -> &[Pair] {
         &self.pairs
+    }
+
+    fn cost(&self, unit: usize) -> NonZeroU32 {
+        let recipe = &self.recipes[unit];
+        match &recipe.what {
+            What::Compile(_) => self.packages[recipe.pkg].compile_cost,
+            What::Unpack { .. } | What::RunBuildScript { .. } | What::Node => NonZeroU32::MIN,
+        }
     }
 
     fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {

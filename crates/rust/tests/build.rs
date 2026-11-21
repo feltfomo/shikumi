@@ -33,53 +33,53 @@ fn write(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
-/// a workspace with one of each kind of unit the backend makes.
+/// the files of a workspace with one of each kind of unit the backend makes, by their paths from
+/// its root.
+const WORKSPACE: &[(&str, &str)] = &[
+    (
+        "Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"core\", \"derive\", \"app\"]\n",
+    ),
+    (
+        "core/Cargo.toml",
+        "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nname = \"core_lib\"\n",
+    ),
+    (
+        "core/build.rs",
+        "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    std::fs::write(format!(\"{out}/answer.rs\"), \"pub const ANSWER: u32 = 42;\").unwrap();\n    println!(\"cargo::rustc-cfg=generated\");\n    println!(\"cargo::rustc-check-cfg=cfg(generated)\");\n}\n",
+    ),
+    (
+        "core/src/lib.rs",
+        "include!(concat!(env!(\"OUT_DIR\"), \"/answer.rs\"));\n\n#[cfg(generated)]\npub fn answer() -> u32 {\n    ANSWER\n}\n",
+    ),
+    (
+        "derive/Cargo.toml",
+        "[package]\nname = \"derive\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
+    ),
+    (
+        "derive/src/lib.rs",
+        "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn twice(input: TokenStream) -> TokenStream {\n    format!(\"2 * ({input})\").parse().unwrap()\n}\n",
+    ),
+    (
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ncore-lib = { path = \"../core\" }\nderive = { path = \"../derive\" }\n",
+    ),
+    (
+        "app/src/lib.rs",
+        "pub fn doubled() -> u32 {\n    derive::twice!(core_lib::answer())\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn doubles() {\n        assert_eq!(super::doubled(), 84);\n    }\n}\n",
+    ),
+    (
+        "app/src/main.rs",
+        "fn main() {\n    println!(\"{}\", app::doubled());\n}\n",
+    ),
+    (
+        "app/tests/run.rs",
+        "#[test]\nfn the_binary_prints_the_answer() {\n    assert!(std::path::Path::new(env!(\"CARGO_BIN_EXE_app\")).ends_with(\"app\"));\n}\n",
+    ),
+];
+
 fn workspace(root: &Path) {
-    write(
-        root,
-        &[
-            (
-                "Cargo.toml",
-                "[workspace]\nresolver = \"3\"\nmembers = [\"core\", \"derive\", \"app\"]\n",
-            ),
-            (
-                "core/Cargo.toml",
-                "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nname = \"core_lib\"\n",
-            ),
-            (
-                "core/build.rs",
-                "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    std::fs::write(format!(\"{out}/answer.rs\"), \"pub const ANSWER: u32 = 42;\").unwrap();\n    println!(\"cargo::rustc-cfg=generated\");\n    println!(\"cargo::rustc-check-cfg=cfg(generated)\");\n}\n",
-            ),
-            (
-                "core/src/lib.rs",
-                "include!(concat!(env!(\"OUT_DIR\"), \"/answer.rs\"));\n\n#[cfg(generated)]\npub fn answer() -> u32 {\n    ANSWER\n}\n",
-            ),
-            (
-                "derive/Cargo.toml",
-                "[package]\nname = \"derive\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
-            ),
-            (
-                "derive/src/lib.rs",
-                "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn twice(input: TokenStream) -> TokenStream {\n    format!(\"2 * ({input})\").parse().unwrap()\n}\n",
-            ),
-            (
-                "app/Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ncore-lib = { path = \"../core\" }\nderive = { path = \"../derive\" }\n",
-            ),
-            (
-                "app/src/lib.rs",
-                "pub fn doubled() -> u32 {\n    derive::twice!(core_lib::answer())\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn doubles() {\n        assert_eq!(super::doubled(), 84);\n    }\n}\n",
-            ),
-            (
-                "app/src/main.rs",
-                "fn main() {\n    println!(\"{}\", app::doubled());\n}\n",
-            ),
-            (
-                "app/tests/run.rs",
-                "#[test]\nfn the_binary_prints_the_answer() {\n    assert!(std::path::Path::new(env!(\"CARGO_BIN_EXE_app\")).ends_with(\"app\"));\n}\n",
-            ),
-        ],
-    );
+    write(root, WORKSPACE);
     let locked = std::process::Command::new("cargo")
         .args(["generate-lockfile", "--offline"])
         .current_dir(root)
@@ -192,6 +192,57 @@ fn the_default_selection_builds_no_test_harness_and_tests_add_only_harnesses() {
         "--tests added more than harnesses: {added:?}"
     );
     assert!(!added.is_empty());
+}
+
+// a compile weighs its package's source files, here every file the fixture writes in the
+// package's directory; a node, which nothing runs, and a build script's run, the unit Cargo gives
+// the build-script variable HOST, weigh one.
+#[test]
+fn a_compile_weighs_its_package_s_files_and_a_run_or_node_weighs_one() {
+    let world = World::new();
+    let plan = runtime().block_on(world.plan());
+    let mut files: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    let mut directory_of = std::collections::BTreeMap::new();
+    for (path, contents) in WORKSPACE {
+        let Some((directory, file)) = path.split_once('/') else {
+            continue;
+        };
+        *files.entry(directory.to_owned()).or_default() += 1;
+        if file == "Cargo.toml" {
+            let name = contents
+                .lines()
+                .find_map(|line| line.strip_prefix("name = \""))
+                .and_then(|rest| rest.strip_suffix('"'))
+                .expect("a package's manifest names it first");
+            directory_of.insert(name.to_owned(), directory.to_owned());
+        }
+    }
+    let (mut nodes, mut runs) = (0, 0);
+    for unit in 0..plan.units().len() {
+        let inputs = built(&plan, unit);
+        let name = &plan.units()[unit].name;
+        let expected = if plan.node(unit, &inputs).unwrap().is_some() {
+            nodes += 1;
+            1
+        } else {
+            let environment =
+                plan.action(unit, &inputs)
+                    .unwrap()
+                    .environment(&StoreDir::default(), "/out", 1);
+            if environment.contains_key("HOST") {
+                runs += 1;
+                1
+            } else {
+                let package = &environment["CARGO_PKG_NAME"];
+                files[&directory_of[package]]
+            }
+        };
+        assert_eq!(plan.cost(unit).get(), expected, "{name}'s cost");
+    }
+    assert!(
+        nodes > 0 && runs > 0,
+        "the plan has no node or no build script run to weigh"
+    );
 }
 
 /// a store path for each of a unit's inputs, as if each had been built.

@@ -603,6 +603,11 @@ that.
   [reach nodes](#rust-reach-nodes). A proc macro, a build script's compile and its run, and each
   workspace member's binaries, examples, tests and benches are units of their own, a test or bench
   as its harness. The owned sandbox runs a library's two units as [one process](#execution).
+- <a id="rust-unit-cost"></a>**Cost.** A compile weighs its package's source files, counted once
+  per package from its source's listing, so a crate several times its neighbours' size heads its
+  chain for a [build slot](#execution) rather than waiting as long as a leaf: its compile time grows
+  with its source. A registry crate's files aren't known until its unpack runs, so its compiles
+  weigh one, as its unpack, a build script's run and a node do.
 - **Flags.** `-C metadata` is a hash of the package's name, version, origin, features, compiler and
   its dependencies' hashes. A library's is the first hash, of that and then of it with a count,
   that puts its [crate id](#rust-crate-ids) below every path package's for a registry or git
@@ -945,20 +950,24 @@ once the engine gives it the outputs of the unit's inputs. A build then runs in 
    is early cutoff, and takes a build slot only to run.
 
 **Build slots go to the critical chain.** A free build slot goes to the waiting unit with the most
-work still depending on it, not to the one that asked first: a build's units ask as they become
+work still depending on it, not to the one that asked first. A build's units ask as they become
 ready, so a first-come order hands the slot to whichever ready leaf asked first while the unit
-heading the longest chain waits, and that chain's wait is the build's. A unit's claim is its
-height in the plan's graph, the units on the longest chain of dependents from it to the build's
-end, itself included, a fused pair's two units each the taller one's. No unit's cost is known
-before it runs, so each counts as one: the critical-path priority of Hu's list scheduling, computed
-once per plan in one reverse pass over its order, linear in units and edges. Cargo instead weighs a
-unit by the cost of every transitive dependent it has, a set of them per unit, which grows with
-their product on a wide graph (`src/cargo/util/dependency_queue.rs`, `queue_finished` and
-`dequeue`, read at Cargo's rust-1.80.0 branch; the pinned 1.99.0's isn't verified). Across the builds and confirmations
-on one engine the one that started first is served first, so a later build never starves an
-earlier one, and equal claims go by the unit's place in its plan, the same way every time. A
-waiter that gives up its place is passed over, and one granted as it gave up gives the slot
-back.
+heading the costliest chain waits, and that chain's wait is the build's.
+
+A unit's claim is its height in the plan's graph: the summed cost of the units on the costliest
+chain of dependents from it to the build's end, itself included, a fused pair's two units each the
+taller one's. A unit's cost is its backend's guess before it runs, one where the backend can't
+tell; the Rust backend's is [a compile's source files](#rust-unit-cost). That's the critical-path
+priority of Hu's list scheduling, weighted, computed once per plan in one reverse pass over its
+order, linear in units and edges, with a sum past the claim's range saturating. Cargo instead
+weighs a unit by the cost of every transitive dependent it has, a set of them per unit, which grows
+with their product on a wide graph (`src/cargo/util/dependency_queue.rs`, `queue_finished` and
+`dequeue`, read at Cargo's rust-1.80.0 branch; the pinned 1.99.0's isn't verified).
+
+Across the builds and confirmations on one engine the one that started first is served first, so a
+later build never starves an earlier one, and equal claims go by the unit's place in its plan, the
+same way every time. A waiter that gives up its place is passed over, and one granted as it gave up
+gives the slot back.
 
 **A build slot is the process's alone.** A unit takes its slot just before its program's process
 starts, or before its derivation's build, and gives it back when that exits; a fused pair's one

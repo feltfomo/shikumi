@@ -1431,7 +1431,7 @@ where
 /// `plan`'s units checked and laid out, with each one's name as its spans and outcome name it.
 fn checked<P: Plan>(plan: &P) -> Result<(Graph, Arc<[UnitName]>), EngineError> {
     let units = plan.units();
-    let graph = Graph::new(units, plan.pairs())?;
+    let graph = Graph::new(units, plan.pairs(), |unit| plan.cost(unit))?;
     let names = units
         .iter()
         .map(|unit| {
@@ -4095,6 +4095,8 @@ fn joined_add<T>(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use super::*;
 
     fn path(name: &str) -> StorePath {
@@ -4203,5 +4205,47 @@ mod tests {
                 "the place didn't go to the waiter once the parked bytes went"
             );
         });
+    }
+
+    /// a plan of `costs.len()` units, each reading the units `inputs` lists, that weighs each as
+    /// `costs` says. nothing asks it for an action.
+    struct Weighed {
+        units: Vec<crate::Unit>,
+        costs: Vec<NonZeroU32>,
+    }
+
+    impl Plan for Weighed {
+        fn units(&self) -> &[crate::Unit] {
+            &self.units
+        }
+
+        fn cost(&self, unit: usize) -> NonZeroU32 {
+            self.costs[unit]
+        }
+
+        fn action(&self, _unit: usize, _inputs: &[StorePath]) -> Result<Action, String> {
+            Err("a plan laid out is never asked for an action".to_owned())
+        }
+    }
+
+    // the heights a build's units claim its slots by are its plan's costs summed: a unit costing
+    // eight that nothing reads stands above a cheap one with another behind it.
+    #[test]
+    fn a_build_s_heights_weigh_its_plan_s_costs() {
+        let unit = |name: &str, inputs: &[usize]| crate::Unit {
+            name: name.to_owned(),
+            inputs: inputs.to_vec(),
+        };
+        let cost = |cost| NonZeroU32::new(cost).unwrap();
+        let plan = Weighed {
+            units: vec![unit("a", &[]), unit("b", &[]), unit("c", &[1])],
+            costs: vec![cost(8), cost(1), cost(1)],
+        };
+        let (graph, _) = checked(&plan).unwrap();
+        assert_eq!(
+            graph.heights,
+            [8, 2, 1],
+            "the build's heights didn't weigh its plan's costs"
+        );
     }
 }
