@@ -12,12 +12,13 @@ shikumi_contract::closed_set! {
         Six = "6.0": "a unit waiting for its output's room keeps its unit-work place, no admission is named, and a build line's reuse count covers every session its build kept",
         Seven = "7.0": "a unit takes admission before its unit-work place, which it gives back to wait for its output's room, and a build line's reuse count covers every session its build kept",
         Eight = "8.0": "a build line counts the reuse of the sessions its build kept itself, and its owner's trace those the build handed over",
+        Nine = "9.0": "as 8.0, and a unit's output waiting for the build's room is a span of the unit's, and its owner's trace has a span for each handed run it keeps or publishes",
     }
 }
 
 impl ReadVersion {
     /// the trace crate's own version.
-    pub const CURRENT: Self = Self::Eight;
+    pub const CURRENT: Self = Self::Nine;
 
     /// the version's major and minor numbers, as a header writes them, read from its name in the
     /// set.
@@ -46,7 +47,7 @@ impl ReadVersion {
     pub fn owner_has_reused(self) -> bool {
         match self {
             Self::Six | Self::Seven => false,
-            Self::Eight => true,
+            Self::Eight | Self::Nine => true,
         }
     }
 }
@@ -167,7 +168,7 @@ mod tests {
             .iter()
             .map(|version| version.as_str())
             .collect();
-        for (major, minor) in [(5, 0), (5, 9), (6, 1), (7, 1), (8, 1), (9, 0)] {
+        for (major, minor) in [(5, 0), (5, 9), (6, 1), (7, 1), (8, 1), (9, 1), (10, 0)] {
             let refused = read(&versioned(&text, major, minor)).unwrap_err();
             assert_eq!(
                 refused,

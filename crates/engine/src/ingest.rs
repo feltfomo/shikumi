@@ -635,8 +635,10 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
     /// each a piece of the worktree's compiling lane, so a build of the worktree that starts
     /// meets the piece in progress at most and none of the rest is beside its compilers. a key's
     /// lock goes as its slot is kept, and a publish takes it again, so a run that wants the key
-    /// meanwhile seeds from it as kept. a snapshot it added goes in `trace` as added; one the
-    /// store had is rooted all the same, and named nowhere.
+    /// meanwhile seeds from it as kept. each keep and each publish is a span of the run's in
+    /// `trace`, ending as the key's lock goes, so a lock's release reads against the next build's
+    /// seeds. a snapshot it added goes in `trace` as added; one the store had is rooted all the
+    /// same, and named nowhere.
     pub async fn keep_runs(&mut self, keeps: Vec<crate::HandedKeep>, trace: &Trace) -> KeptRuns {
         let mut kept = KeptRuns::default();
         let Some(sessions) = keeps.first().map(|keep| keep.sessions().to_owned()) else {
@@ -647,9 +649,15 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
             let lane = lane.clone();
             blocking(move || keep_in_lane(&lane, &sessions, keeps))
         };
-        let (reused, publishes, warnings) = keeping.await;
+        let (reused, publishes, warnings, timed) = keeping.await;
         kept.reused = reused;
         kept.warnings = warnings;
+        // the keeps follow one another, each after the lane let it in, so a wait for the lane
+        // shows as the gap before a keep.
+        let mut chain = Chain::start();
+        for (name, start_ns, end_ns) in &timed {
+            run_span(trace, &mut chain, name, *start_ns, *end_ns);
+        }
         for publish in publishes {
             let held = {
                 let lane = lane.clone();
@@ -663,9 +671,12 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
                     break;
                 }
             };
+            let name = publish.name().clone();
+            let start_ns = monotonic_ns();
             let published = publish
                 .publish(&*self.store, &self.hold, &self.database, &self.dir)
                 .await;
+            run_span(trace, &mut chain, &name, start_ns, monotonic_ns());
             drop(piece);
             match published {
                 Ok(Some(published)) => {
@@ -1371,21 +1382,36 @@ fn remove_staged(staged: &[PathBuf]) -> Result<(), (PathBuf, io::Error)> {
     Ok(())
 }
 
+/// a span of a handed run's keep or publish in an owner's trace, from `start_ns` until its key's
+/// lock went at `end_ns`, under the run's output's name, released by `chain`. a name that isn't a
+/// unit's name, which no backend gives a run, records none.
+fn run_span(trace: &Trace, chain: &mut Chain, name: &StoreName, start_ns: u64, end_ns: u64) {
+    if let Ok(unit) = shikumi_trace::UnitName::new(name.as_str()) {
+        trace.step(chain, Step::IncrementalState, Some(&unit), start_ns, end_ns);
+    }
+}
+
+/// what [`keep_in_lane`] did: the work products the kept sessions kept from their seeds, the
+/// publishes they're owed, what went wrong, and each keep made, by its run's output's name, from
+/// its start until its key's lock went.
+type Kept = (
+    u64,
+    Vec<crate::warm::Publish>,
+    Vec<String>,
+    Vec<(StoreName, u64, u64)>,
+);
+
 /// keeps each of `keeps`, runs whose sessions are in `sessions`, one keep a step, a chunk of steps
-/// at a time in `lane`, giving way before each step to a sharer that waits. returns the work
-/// products their sessions kept from their seeds, the publishes they're owed, and what went wrong.
-/// a keep it can't make lets its key go as it is, for the next holder to give back.
-fn keep_in_lane(
-    lane: &Lane,
-    sessions: &Path,
-    keeps: Vec<crate::HandedKeep>,
-) -> (u64, Vec<crate::warm::Publish>, Vec<String>) {
-    let (mut reused, mut publishes, mut warnings) = (0u64, Vec::new(), Vec::new());
+/// at a time in `lane`, giving way before each step to a sharer that waits. a keep it can't make
+/// lets its key go as it is, for the next holder to give back.
+fn keep_in_lane(lane: &Lane, sessions: &Path, keeps: Vec<crate::HandedKeep>) -> Kept {
+    let (mut reused, mut publishes, mut warnings, mut timed) =
+        (0u64, Vec::new(), Vec::new(), Vec::new());
     let clock = match crate::warm::clock_in(sessions) {
         Ok(clock) => clock,
         Err(error) => {
             warnings.push(format!("keeping the runs' sessions: {error}"));
-            return (reused, publishes, warnings);
+            return (reused, publishes, warnings, timed);
         }
     };
     let mut keeps = keeps.into_iter().peekable();
@@ -1409,7 +1435,12 @@ fn keep_in_lane(
             let Some(keep) = keeps.next() else {
                 break;
             };
-            match keep.keep(&clock) {
+            let name = keep.name().clone();
+            let start_ns = monotonic_ns();
+            let made = keep.keep(&clock);
+            // the keep has let its key go however it ended.
+            timed.push((name, start_ns, monotonic_ns()));
+            match made {
                 Ok((kept, publish)) => {
                     reused = reused.saturating_add(kept);
                     publishes.extend(publish);
@@ -1418,7 +1449,7 @@ fn keep_in_lane(
             }
         }
     }
-    (reused, publishes, warnings)
+    (reused, publishes, warnings, timed)
 }
 
 /// sweeps the state directory's places for pending paths, `pending`: forgets the rows of every

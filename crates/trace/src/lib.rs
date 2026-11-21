@@ -28,7 +28,7 @@ pub use step::Step;
 contract_version!(
     /// the trace contract's version.
     TraceVersion,
-    8,
+    9,
     0
 );
 
@@ -1344,7 +1344,7 @@ mod tests {
 
     #[test]
     fn a_trace_that_breaks_a_rule_is_refused() {
-        let header = r#"{"kind":"header","schema_version":{"major":8,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
+        let header = r#"{"kind":"header","schema_version":{"major":9,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
         let build = concat!(
             r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"#,
             r#""reused":null,"added":[],"memory":"used"}"#
@@ -1490,7 +1490,7 @@ mod tests {
     // or after its own start is refused, and one inside its unit's span is read.
     #[test]
     fn a_part_way_release_has_to_fall_inside_its_units_step() {
-        let header = r#"{"kind":"header","schema_version":{"major":8,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
+        let header = r#"{"kind":"header","schema_version":{"major":9,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
         let span = |step: &str, unit: &str, start: u64, end: u64, released: &str| {
             format!(
                 concat!(

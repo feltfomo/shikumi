@@ -520,11 +520,33 @@ fn a_seeded_build_counts_the_work_products_it_kept_from_its_seed() {
         )
         .await
         .unwrap();
-        let kept = owner.keep_runs(keeps, &Trace::start()).await;
+        let owned = Trace::start();
+        let kept = owner.keep_runs(keeps, &owned).await;
         assert_eq!(kept.warnings, Vec::<String>::new());
         assert_eq!(
             kept.reused, 1,
             "the owner's keep counted other than the build's would have"
+        );
+        // the keep is a span of its run's in the owner's trace, so when its key's lock went
+        // reads against the next build's seeds.
+        let mut bytes = Vec::new();
+        owned.finish().unwrap().write(&mut bytes).unwrap();
+        let keeps: Vec<_> = shikumi_trace::read(std::str::from_utf8(&bytes).unwrap())
+            .unwrap()
+            .into_iter()
+            .filter_map(|line| match line {
+                shikumi_trace::Line::Span(span)
+                    if span.step() == shikumi_trace::Step::IncrementalState =>
+                {
+                    span.unit().map(|unit| unit.as_str().to_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            keeps,
+            ["warmed"],
+            "the owner's trace has no span of the run it kept"
         );
     });
 }

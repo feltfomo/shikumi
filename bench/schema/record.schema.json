@@ -1325,14 +1325,15 @@
       "enum": [
         "6.0",
         "7.0",
-        "8.0"
+        "8.0",
+        "9.0"
       ]
     },
     "RecordVersion": {
       "type": "object",
       "properties": {
         "major": {
-          "const": 11
+          "const": 12
         },
         "minor": {
           "const": 0
@@ -1761,6 +1762,11 @@
           "description": "adding outputs an executor produced itself to the store by content.",
           "type": "string",
           "const": "output-add"
+        },
+        {
+          "description": "a unit's output waiting for the build's room for outputs, from its ask to the room's\ngrant, once its process is done. it's on no chain: the batch the adder makes room with\ncarries the wait to whatever reads the output.",
+          "type": "string",
+          "const": "output-wait"
         },
         {
           "description": "writing the root manifest and registering its root.",

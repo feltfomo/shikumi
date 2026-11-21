@@ -393,6 +393,8 @@ impl Activity {
             Step::Evaluation | Step::Planning | Step::DrvSynthesis | Step::ReadsKey => {
                 Self::Compute
             }
+            // a holder whose output waits for room runs nothing of its own.
+            Step::OutputWait => Self::Idle,
         }
     }
 

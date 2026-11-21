@@ -75,6 +75,10 @@ steps! {
     Readdress = "readdress",
     /// adding outputs an executor produced itself to the store by content.
     OutputAdd = "output-add",
+    /// a unit's output waiting for the build's room for outputs, from its ask to the room's
+    /// grant, once its process is done. it's on no chain: the batch the adder makes room with
+    /// carries the wait to whatever reads the output.
+    OutputWait = "output-wait",
     /// writing the root manifest and registering its root.
     Rooting = "rooting",
     /// setting up a build's run once its walk and holds are done: its fused pairs' ends, its

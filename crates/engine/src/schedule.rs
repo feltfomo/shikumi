@@ -2531,7 +2531,7 @@ where
             drv: &drv,
             key,
         };
-        let to = Queuing::placed(adds, &mut place);
+        let to = Queuing::placed(adds, &mut place, &self.names[unit]);
         let ran = self
             .execute(made, inputs, rests, to, release, &mut chain)
             .await;
@@ -2611,7 +2611,7 @@ where
                     start,
                     monotonic_ns(),
                 );
-                let to = Queuing::placed(adds, &mut place);
+                let to = Queuing::placed(adds, &mut place, name);
                 self.queue(staged?, None, None, to, &mut chain).await;
                 0
             }
@@ -3050,7 +3050,7 @@ where
                 staged,
                 Some((action, drv)),
                 reads,
-                Queuing::unplaced(adds),
+                Queuing::unplaced(adds, &self.names[unit]),
                 chain,
             )
             .await;
@@ -3152,7 +3152,7 @@ where
         to: Queuing<'_, '_>,
         chain: &mut Chain,
     ) -> StorePath {
-        let Queuing { adds, place } = to;
+        let Queuing { adds, place, unit } = to;
         let output = staged.address.path().clone();
         // an output larger than the whole room takes all of it, so it still goes alone.
         let bytes = u32::try_from(staged.nar_size).unwrap_or(u32::MAX);
@@ -3162,6 +3162,7 @@ where
             Err(_) => {
                 // the room is full of outputs held for after the compilers: the adder makes room.
                 let _parked = park(&self.parked, place, staged.nar_size);
+                let released = chain.released();
                 let asked = monotonic_ns();
                 let _ = self.room_asks.send(u64::from(wanted)).await;
                 let room = self
@@ -3170,7 +3171,12 @@ where
                     .acquire_many_owned(wanted)
                     .await
                     .expect("the build's room is never closed");
-                chain.queued(Resource::OutputRoom, asked, monotonic_ns());
+                let granted = monotonic_ns();
+                // the wait is the unit's own span, beside the chain rather than on it: what reads
+                // the output waits for the adder's batch, which the wait releases.
+                self.trace
+                    .record(Step::OutputWait, Some(unit), released, asked, granted);
+                chain.queued(Resource::OutputRoom, asked, granted);
                 room
             }
         };
@@ -3195,22 +3201,33 @@ type Place<'t> = Option<crate::queue::Held<'t, crate::queue::Permit>>;
 
 /// where a unit's owned output goes: the adder's queue, and the unit's unit-work place, if it
 /// holds one, which it gives back if the output has to wait for the build's room. a fused pair's
-/// metadata unit holds none: its codegen unit's place covers the pair's one process.
+/// metadata unit holds none: its codegen unit's place covers the pair's one process. `unit` names
+/// the output's unit, whose span a wait for room is.
 struct Queuing<'a, 't> {
     adds: &'a mpsc::Sender<Adding>,
     place: Option<&'a mut Place<'t>>,
+    unit: &'a UnitName,
 }
 
 impl<'a, 't> Queuing<'a, 't> {
-    fn placed(adds: &'a mpsc::Sender<Adding>, place: &'a mut Place<'t>) -> Self {
+    fn placed(
+        adds: &'a mpsc::Sender<Adding>,
+        place: &'a mut Place<'t>,
+        unit: &'a UnitName,
+    ) -> Self {
         Self {
             adds,
             place: Some(place),
+            unit,
         }
     }
 
-    fn unplaced(adds: &'a mpsc::Sender<Adding>) -> Self {
-        Self { adds, place: None }
+    fn unplaced(adds: &'a mpsc::Sender<Adding>, unit: &'a UnitName) -> Self {
+        Self {
+            adds,
+            place: None,
+            unit,
+        }
     }
 }
 

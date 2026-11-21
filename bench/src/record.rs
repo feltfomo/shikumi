@@ -22,7 +22,7 @@ use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 use crate::steps::{Bucket, Step};
 
-contract_version!(RecordVersion, 11, 0);
+contract_version!(RecordVersion, 12, 0);
 
 /// one measured build whose buckets, outcome and fixture agree with each other. it holds the
 /// record as written, checked, so writing it out never regenerates or re-checks anything.
@@ -1706,7 +1706,7 @@ pub(crate) mod tests {
     pub(crate) fn valid() -> Value {
         let digest = workspace().render().digest().to_string();
         json!({
-            "schema_version": { "major": 11, "minor": 0 },
+            "schema_version": { "major": 12, "minor": 0 },
             "started_at_unix_ms": 1_790_000_000_000u64,
             "machine": {
                 "name": "bench-host",
@@ -1995,17 +1995,18 @@ pub(crate) mod tests {
         // a 5.0 record's sized overhead outputs were zeros, which no 6.0 fixture makes, a 6.0
         // Cargo row has no machine CPU to show its load by, a 7.0 critical path counts a wait for
         // a full resource whole, without its holders, an 8.0 reader refuses a wait for the
-        // memory root's upkeep, a 9.0 reader refuses a wait for admission, and a 10.0 record
-        // doesn't say which trace version its counts were read from, so the one reader is 11.0's.
-        for major in [4, 5, 6, 7, 8, 9, 10] {
+        // memory root's upkeep, a 9.0 reader refuses a wait for admission, a 10.0 record doesn't
+        // say which trace version its counts were read from, and an 11.0 reader refuses a bucket
+        // of outputs waiting for room, so the one reader is 12.0's.
+        for major in [4, 5, 6, 7, 8, 9, 10, 11] {
             rejects(
                 |v| v["schema_version"] = json!({ "major": major, "minor": 0 }),
-                "not the supported version 11.0",
+                "not the supported version 12.0",
             );
         }
         rejects(
-            |v| v["schema_version"] = json!({ "major": 11, "minor": 1 }),
-            "not the supported version 11.0",
+            |v| v["schema_version"] = json!({ "major": 12, "minor": 1 }),
+            "not the supported version 12.0",
         );
     }
 
@@ -2079,7 +2080,7 @@ pub(crate) mod tests {
         rejects(|v| v["wall_time_s"] = json!(1.5), "unknown field");
         rejects(
             |v| v["schema_version"] = json!(1),
-            r#"written {"major": 11, "minor": 0}"#,
+            r#"written {"major": 12, "minor": 0}"#,
         );
         rejects(|v| v["scenario"] = json!("warm"), "unknown variant");
         rejects(
@@ -2362,7 +2363,7 @@ pub(crate) mod tests {
         );
         rejects_from(
             owned_row(),
-            |v| v["outcome"]["trace_version"] = json!("9.0"),
+            |v| v["outcome"]["trace_version"] = json!("10.0"),
             "unknown variant",
         );
     }

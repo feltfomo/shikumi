@@ -1423,6 +1423,47 @@ fn a_unit_waiting_for_its_output_s_room_holds_no_unit_work_place() {
     one_place_each(&lines);
 }
 
+// an output waiting for the build's room is a span of its own unit's, over the wait, so what a
+// unit holds while it waits can be told apart from a unit doing nothing. the three outputs the
+// held add makes wait for room each have one, from when their place went to their admission's
+// end, within the trace's scheduling bound.
+#[test]
+fn an_output_waiting_for_room_is_a_span_of_its_unit_s() {
+    let world = World::new();
+    let plan = Arc::new(Placed::new(after_room_filling(
+        &world,
+        &numbered(3, "echo {n} > $out"),
+    )));
+    let lines = built_with_an_add_held(&world, plan, 4);
+    let waiting = parked(&lines);
+    assert_eq!(
+        waiting.len(),
+        3,
+        "outputs that waited for room: {waiting:?}"
+    );
+    let bound = shikumi_trace::SCHEDULING_BOUND_NS;
+    for (unit, from, to) in &waiting {
+        let spans = spans(&lines, Step::OutputWait, unit);
+        assert_eq!(
+            spans.len(),
+            1,
+            "{unit}'s wait for room is {} spans",
+            spans.len()
+        );
+        let span = spans[0];
+        assert!(
+            span.start_ns() + bound >= *from && span.start_ns() <= *from + bound,
+            "{unit}'s wait span starts at {}, its place went at {from}",
+            span.start_ns()
+        );
+        assert!(
+            span.end_ns() <= *to && span.end_ns() + bound >= *to,
+            "{unit}'s wait span ends at {}, its admission at {to}",
+            span.end_ns()
+        );
+    }
+}
+
 // what waits for the build's room is bounded in count, outside unit-work: with one slot and the
 // first output's add held, the units admitted at once reach the engine's four per slot and no
 // more, however many more are ready, and the unit-work places stay at two per slot.

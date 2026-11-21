@@ -982,10 +982,14 @@ would keep a ready unit from its work while the daemon takes the build's outputs
 
 Every output that waits for that room is bounded instead, a run's, a node's and both of a fused
 pair's alike, by admission. A unit takes it before its place for unit work, in the same order, and
-keeps it until its output has room. Admission is four times the slots, so the outputs started and
-not done are at most twice what unit work alone allowed. A fused pair's codegen unit takes two in
-one grant, its own and its metadata unit's, which goes to the metadata unit with the files it
-releases: pairs that each held one while they waited for a second could hold every admission.
+keeps it until its output has room, a wait that's a span of the unit's own, `output-wait`, from its
+ask to the room's grant: it's on no chain, since the adder's batch carries the wait to whatever
+reads the output, so it changes no critical path, but it tells an admission held by a parked output
+apart from one held by a unit doing nothing. Admission is four times the slots, so the outputs
+started and not done are at most twice what unit work alone allowed. A fused pair's codegen unit
+takes two in one grant, its own and its metadata unit's, which goes to the metadata unit with the
+files it releases: pairs that each held one while they waited for a second could hold every
+admission.
 
 A place for unit work is also granted only while the build's outputs waiting for room are under
 the room's own size. That gate is part of the grant: a unit it holds back keeps its place in the
@@ -1232,7 +1236,9 @@ unheld, and any add still in flight become pending. In one transaction the outpu
 the state database with a pending row for each path, the NAR hash and references it was addressed
 with; then the build's run directories move whole into a directory of the build's own under
 Shikumi's state, one rename for each filesystem they're on. Each run's keep and publish go to the
-owner too, with its key's lock. The build names its set, starts the owner and returns:
+owner too, with its key's lock. Each keep and each publish the owner makes is a span of the run's in
+the owner's trace, under the run's output's name, ending as the key's lock goes, so when a key came
+free reads against the next build's seeds. The build names its set, starts the owner and returns:
 
 - **What's pending.** A unit's output, as its program left it. A source an output refers to that
   the build hadn't added yet, read from the tree the Rust backend keeps it as. A warm session's
@@ -1937,11 +1943,11 @@ Its lifetime rules, each with a test that drives it:
 | Serialized declarations `shikumi.declarations` | JSON with a schema, `declarations.schema.json` version 1.0 | declaration layer | the checker |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 8.0 | core | benchmarks, profiling tools |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 9.0 | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 11.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 12.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work |
-| Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 3.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's |
+| Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 4.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement |
 
 A contract changes only through a reviewed design change, by a version bump its schema records. Eight

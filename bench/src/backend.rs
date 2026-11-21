@@ -1288,7 +1288,7 @@ mod tests {
             list(pending)
         };
         format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":8,\"minor\":0}},\"started_at_unix_ms\":0,\"started_at_monotonic_ns\":0}}\n\
+            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":9,\"minor\":0}},\"started_at_unix_ms\":0,\"started_at_monotonic_ns\":0}}\n\
              {{\"kind\":\"build\",\"source_bytes_sent\":0,\"output_bytes_sent\":{output_bytes},\"reused\":null,\"added\":{},\"pending\":{pending},\"memory\":null}}\n",
             list(added)
         )
@@ -1424,7 +1424,7 @@ mod tests {
     fn lines(started_ms: u64, run: &str) -> Vec<Line> {
         let monotonic = started_ms * 1_000_000;
         let text = format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":8,\"minor\":0}},\
+            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":9,\"minor\":0}},\
              \"started_at_unix_ms\":{started_ms},\"started_at_monotonic_ns\":{monotonic}}}\n\
              {{\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
              \"released\":[{{\"kind\":\"start\"}}]}}\n\
@@ -1504,7 +1504,7 @@ mod tests {
     #[test]
     fn a_release_part_way_through_a_compile_survives_the_placing() {
         let lines = shikumi_trace::read(
-            "{\"kind\":\"header\",\"schema_version\":{\"major\":8,\"minor\":0},\
+            "{\"kind\":\"header\",\"schema_version\":{\"major\":9,\"minor\":0},\
              \"started_at_unix_ms\":1000,\"started_at_monotonic_ns\":1000000000}\n\
              {\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
              \"released\":[{\"kind\":\"start\"}]}\n\

@@ -1875,6 +1875,11 @@ impl WarmDir {
 }
 
 impl HandedKeep {
+    /// the name of the run's output, which its unit's spans go by in the owner's trace.
+    pub(crate) fn name(&self) -> &StoreName {
+        &self.name
+    }
+
     /// how many command-line arguments [`HandedKeep::args`] gives.
     pub const ARGS: usize = KEEP_FIELDS.len();
 
@@ -1990,6 +1995,11 @@ pub(crate) struct Publish {
 }
 
 impl Publish {
+    /// the name of the run's output, as [`HandedKeep::name`] gives it.
+    pub(crate) fn name(&self) -> &StoreName {
+        &self.name
+    }
+
     /// publishes the session kept in the slot through [`publish_snapshot`], under the key's lock,
     /// taken again and held throughout, and only while the session holds to the stats its keep
     /// recorded. its NAR is read twice, once to hash it and once as it streams to the store, so

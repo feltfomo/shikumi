@@ -17,7 +17,7 @@ use shikumi_trace::{Activity, Critical, Resource, Step};
 
 use crate::record::{Candidate, Commit, Fixture, RunIdentity, Scenario, Selection, Stretch};
 
-contract_version!(CargoPathVersion, 3, 0);
+contract_version!(CargoPathVersion, 4, 0);
 
 /// the report's resolution: it writes seconds to two decimals.
 pub const RESOLUTION_NS: u64 = 10_000_000;

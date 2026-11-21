@@ -1128,7 +1128,7 @@ Every candidate's and every backend's speed claims are measured with the same fi
   never reads, whose rebuilt output is byte-identical. It runs with incremental compilation on and
   off, and builds
   the target selection it's given with the Cargo command `shikumi build` plans that selection from.
-- **The result record.** One JSON line per measured build, in a published schema at version 11.0, so
+- **The result record.** One JSON line per measured build, in a published schema at version 12.0, so
   comparing a candidate with the baseline is a join on the record's fields. Each record names the
   commit that measured it, which run of its campaign it came from and, for a candidate with build
   slots, how many; one without them is refused. A Rust build names its target selection, and rows
@@ -1207,7 +1207,7 @@ Every candidate's and every backend's speed claims are measured with the same fi
   no critical path, since Cargo writes no per-unit timing unless it's asked to, which changes the
   command the bar times. With `--cargo-paths`, each timed round builds Cargo's side again, untimed
   and with `--timings`, in a copy of its own that follows the timed one's, and appends Cargo's
-  critical path for each build in a published schema at version 3.0: rustc's runs, waits for a job
+  critical path for each build in a published schema at version 4.0: rustc's runs, waits for a job
   slot while every job ran a rustc, and what Cargo's report doesn't name, to its 10 ms resolution,
   beside the timed walls and never in them. A row whose path crosses a compile that didn't say when its compiler ran isn't
   measured. Each Shikumi build a run timed has rows of its own, named by its package's and

@@ -774,6 +774,11 @@
           "const": "output-add"
         },
         {
+          "description": "a unit's output waiting for the build's room for outputs, from its ask to the room's\ngrant, once its process is done. it's on no chain: the batch the adder makes room with\ncarries the wait to whatever reads the output.",
+          "type": "string",
+          "const": "output-wait"
+        },
+        {
           "description": "writing the root manifest and registering its root.",
           "type": "string",
           "const": "rooting"
@@ -834,7 +839,7 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 8
+          "const": 9
         },
         "minor": {
           "const": 0
