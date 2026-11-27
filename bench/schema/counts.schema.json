@@ -421,7 +421,7 @@
           "const": "derivation-per-unit"
         },
         {
-          "description": "the executor runs the compiler in a sandbox it owns and adds outputs by content.",
+          "description": "the executor runs the compiler in a sandbox it owns and keeps its outputs in Shikumi's\ncache, addressed by content.",
           "type": "string",
           "const": "owned-sandbox"
         },
@@ -597,7 +597,7 @@
           "const": "identical-output-edit"
         },
         {
-          "description": "after the edits above, a build after a private function is added to the leaf's edited\nfile, straight after a build after another was, with no pause between: whatever the\nsecond waits for of the first's late adds is in its wall.",
+          "description": "after the edits above, a build after a private function is added to the leaf's edited\nfile, straight after a build after another was, with no pause between: whatever the\nsecond waits for of the first's owner is in its wall.",
           "type": "string",
           "const": "back-to-back-leaf-edit"
         },

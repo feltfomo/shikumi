@@ -2,7 +2,7 @@
 //! macro, and a member with a binary and an integration test, planned with the real toolchain.
 //! planning needs no store; building the plan needs its sources on disk in a real store.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use shikumi_derivation::{Sha256, StoreDir, StorePath};
@@ -436,6 +436,60 @@ fn no_unit_is_given_rustc_bootstrap() {
 // rust-project.json names every library and the member's binary, with a member's roots on disk,
 // a build script's cfg, variables and OUT_DIR from what its run recorded, a proc macro's library
 // from its unit's output, and each crate's direct dependencies by the names the code uses.
+// a proc macro whose copy is on a filesystem that runs no programs, as a memory root mounted
+// `noexec` is, is named in the model at a copy of its dylib under the worktree, said by name, since
+// an editor loads it as code; one whose filesystem runs programs is named at its stable name.
+#[test]
+fn a_proc_macro_where_programs_dont_run_is_modelled_at_a_copy() {
+    let world = World::new();
+    let plan = runtime().block_on(world.plan());
+    let outputs: Vec<StorePath> = (0..plan.units().len())
+        .map(|unit| {
+            StorePath::from_base_name(&format!("{:0>32}-{}", unit % 10, plan.units()[unit].name))
+                .unwrap()
+        })
+        .collect();
+    let named_dir = world.directory.path().join("named");
+    let (mut names, mut copies) = (BTreeMap::new(), BTreeMap::new());
+    for output in &outputs {
+        let named = named_dir.join(output.base_name());
+        std::fs::create_dir_all(&named).unwrap();
+        std::fs::write(named.join("libderive.so"), "dylib").unwrap();
+        names.insert(output.clone(), named.clone());
+        copies.insert(output.clone(), named);
+    }
+    let (placed, warnings) =
+        shikumi_rust::place_proc_macros(&plan, &outputs, (&names, &copies), |_| false);
+    assert_eq!(placed.len(), 1, "{placed:?}");
+    let (output, dir) = placed.iter().next().unwrap();
+    let copy = dir.join("libderive.so");
+    assert!(
+        copy.symlink_metadata().unwrap().is_file(),
+        "{} isn't a copy",
+        copy.display()
+    );
+    assert_eq!(std::fs::read(&copy).unwrap(), b"dylib");
+    assert!(
+        dir.starts_with(
+            world
+                .directory
+                .path()
+                .join("ws")
+                .join(".shikumi")
+                .join("proc-macros")
+        )
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("runs no programs"), "{}", warnings[0]);
+    assert!(names.contains_key(output));
+    let (placed, warnings) =
+        shikumi_rust::place_proc_macros(&plan, &outputs, (&names, &copies), |_| true);
+    assert!(
+        placed.is_empty() && warnings.is_empty(),
+        "{placed:?} {warnings:?}"
+    );
+}
+
 #[test]
 fn rust_project_json_carries_each_crate_s_build_facts() {
     let world = World::new();
@@ -447,11 +501,12 @@ fn rust_project_json_carries_each_crate_s_build_facts() {
         })
         .collect();
     let read = |_: &Path| Ok("cfg\tgenerated\nenv\tANSWER_FILE=answer.rs\n".to_owned());
+    let dir = shikumi_derivation::StoreDir::default();
     let project = shikumi_rust::rust_project(
         &plan,
         &outputs,
-        Path::new("/sysroot"),
-        Path::new("/sysroot-src"),
+        (Path::new("/sysroot"), Path::new("/sysroot-src")),
+        |output: &StorePath| dir.display(output),
         read,
     )
     .unwrap();

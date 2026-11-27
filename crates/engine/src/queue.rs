@@ -1,11 +1,10 @@
-//! a bounded resource, such as the engine's build slots, granted by priority, and the [`Gate`]s a
-//! grant can wait on beside its free units. what a grant promises and why, a gate's included, is
-//! in docs/explanation/architecture.md, under Early cutoff; this file holds how it's kept.
+//! a bounded resource, such as the engine's build slots, granted by priority. what a grant
+//! promises and why is in docs/explanation/architecture.md, under Early cutoff; this file holds how
+//! it's kept.
 //!
-//! the state is one heap of ungated waiters and a heap per gate, in a slab whose slots carry a
-//! generation, all under one lock. a grant is sent to its waiter as the permit itself, so a waiter
-//! dropped once granted gives it back as it drops, and an ask dropped before its grant runs a pass
-//! on its way out, since it may have been the waiter that stopped one.
+//! the state is one heap of waiters under one lock. a grant is sent to its waiter as the permit
+//! itself, so a waiter dropped once granted gives it back as it drops, and an ask dropped before
+//! its grant runs a pass on its way out, since it may have been the waiter that stopped one.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
@@ -19,9 +18,8 @@ use tokio::sync::oneshot;
 /// build a unit whose process has exited before one that hasn't, then the unit with the most work
 /// still depending on it, then the unit's place in its plan, so equal claims are settled the same
 /// way every time. within one build and stage that's the critical chain first. across builds it
-/// orders only the waiters: an earlier build's waiter its gate lets in is granted before a later
-/// build's, but units a build already holds, such as admissions its units keep while their gate is
-/// closed, aren't taken back for another.
+/// orders only the waiters: an earlier build's waiter is granted before a later build's, but units
+/// a build already holds aren't taken back for another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Priority {
     /// the order the asking build started in, among the engine's builds and confirmations.
@@ -63,14 +61,14 @@ pub(crate) enum Stage {
 /// and while its process runs, and taken again as the process exits, at [`Stage::Finishing`].
 #[derive(Debug)]
 pub(crate) struct Place<'t> {
-    claim: GatedClaim<'t>,
+    claim: Claim<'t>,
     holder: Holder<'t>,
     held: Option<Held<'t, Permit>>,
 }
 
 impl<'t> Place<'t> {
-    /// takes the place through `claim` for `holder`, as [`GatedClaim::take`] does.
-    pub(crate) async fn take(claim: GatedClaim<'t>, chain: &mut Chain, holder: Holder<'t>) -> Self {
+    /// takes the place through `claim` for `holder`, as [`Claim::take`] does.
+    pub(crate) async fn take(claim: Claim<'t>, chain: &mut Chain, holder: Holder<'t>) -> Self {
         let held = claim.take(Resource::UnitWork, chain, holder).await;
         Self {
             claim,
@@ -84,41 +82,25 @@ impl<'t> Place<'t> {
         drop(self.held.take());
     }
 
-    /// takes the place again at `stage`, if it isn't held. at [`Stage::Starting`] it's gated as
-    /// its first take was; at [`Stage::Finishing`] it isn't, since the gate holds back new work
-    /// while the build's outputs wait for room, and a unit whose process has exited has its output
-    /// already: holding it back from queueing would only keep that output from the adder.
+    /// takes the place again at `stage`, if it isn't held.
     pub(crate) async fn take_again(&mut self, stage: Stage, chain: &mut Chain) {
         if self.held.is_some() {
             return;
         }
-        let priority = Priority {
-            stage,
-            ..self.claim.priority
+        let claim = Claim {
+            priority: Priority {
+                stage,
+                ..self.claim.priority
+            },
+            ..self.claim
         };
-        let held = match stage {
-            Stage::Starting => {
-                let claim = GatedClaim {
-                    priority,
-                    ..self.claim
-                };
-                claim.take(Resource::UnitWork, chain, self.holder).await
-            }
-            Stage::Finishing => {
-                let claim = Claim {
-                    queue: &self.claim.gate.queue,
-                    priority,
-                };
-                claim.take(Resource::UnitWork, chain, self.holder).await
-            }
-        };
-        self.held = Some(held);
+        self.held = Some(claim.take(Resource::UnitWork, chain, self.holder).await);
     }
 }
 
 /// a unit's admission, as docs/explanation/architecture.md says under Early cutoff: taken before
 /// its place for unit work, and given back as its process exits, or as its own work ends for a
-/// unit that runs none, so an output waiting for the build's room holds none of it.
+/// unit that runs none.
 #[derive(Debug)]
 pub(crate) struct Admission<'t> {
     claim: Claim<'t>,
@@ -216,231 +198,13 @@ impl Claim<'_> {
         chain: &mut Chain,
         holder: Holder<'t>,
     ) -> Held<'t, Permit> {
-        take(
-            self.queue,
-            self.priority,
-            units,
-            None,
-            resource,
-            chain,
-            holder,
-        )
-        .await
-    }
-}
-
-/// a claim on one unit of a gate's queue, granted only while the gate is open, made through the
-/// gate so it can't name another queue's.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GatedClaim<'a> {
-    gate: &'a Gate,
-    priority: Priority,
-    /// what a wait the gate causes is charged to.
-    charged: Resource,
-}
-
-impl GatedClaim<'_> {
-    /// takes one unit for `holder`, as [`Claim::take`] does. a wait the gate held back is
-    /// charged to the gate's resource from the moment a unit was free for the waiter while the
-    /// gate was closed, as docs/explanation/architecture.md says under Early cutoff.
-    pub(crate) async fn take<'t>(
-        self,
-        resource: Resource,
-        chain: &mut Chain,
-        holder: Holder<'t>,
-    ) -> Held<'t, Permit> {
-        take(
-            &self.gate.queue,
-            self.priority,
-            NonZeroUsize::MIN,
-            Some((self.gate.key, self.charged)),
-            resource,
-            chain,
-            holder,
-        )
-        .await
-    }
-}
-
-async fn take<'t>(
-    queue: &Arc<Queue>,
-    priority: Priority,
-    units: NonZeroUsize,
-    gate: Option<(GateKey, Resource)>,
-    resource: Resource,
-    chain: &mut Chain,
-    holder: Holder<'t>,
-) -> Held<'t, Permit> {
-    // read through the trace, so an ask and a grant on the build's runtime thread carry its
-    // counters; the moment a unit was held back for is a bare reading, made by whoever freed it.
-    let asked = holder.trace.now();
-    let Granted { permit, held_back } = queue
-        .acquire(priority, units, gate.map(|(key, _)| key))
-        .await;
-    let granted = holder.trace.now();
-    match held_back.zip(gate) {
-        Some((held_back, (_, charged))) => {
-            chain.queued(resource, asked, held_back);
-            chain.queued(charged, held_back, granted);
-        }
-        None => chain.queued(resource, asked, granted),
-    }
-    holder.held(permit, resource, granted.ns())
-}
-
-/// a bound on one queue's grants beside its free units, as docs/explanation/architecture.md says
-/// under Early cutoff: a handle on its slot in the queue's state, which holds its count and its
-/// waiters' heap, so both change only under the queue's lock.
-#[derive(Debug)]
-pub(crate) struct Gate {
-    queue: Arc<Queue>,
-    key: GateKey,
-}
-
-impl Gate {
-    /// a gate on `queue`'s grants, open while its count is under `limit`.
-    pub(crate) fn new(queue: &Arc<Queue>, limit: u64) -> Self {
-        let mut state = queue.lock();
-        let opened = GateState {
-            count: 0,
-            limit,
-            waiting: BinaryHeap::new(),
-            held: Vec::new(),
-            joined: false,
-            least: None,
-        };
-        let slot = match state.vacant.pop() {
-            Some(slot) => slot,
-            None => {
-                state.gates.push(Slot {
-                    generation: 0,
-                    gate: None,
-                });
-                state.gates.len() - 1
-            }
-        };
-        let entry = &mut state.gates[slot];
-        entry.gate = Some(opened);
-        let key = GateKey {
-            slot,
-            generation: entry.generation,
-        };
-        drop(state);
-        Self {
-            queue: Arc::clone(queue),
-            key,
-        }
-    }
-
-    /// a claim on one of the gate's queue's units for `priority`, whose wait the gate causes is
-    /// charged to `charged`.
-    pub(crate) fn claim(&self, priority: Priority, charged: Resource) -> GatedClaim<'_> {
-        GatedClaim {
-            gate: self,
-            priority,
-            charged,
-        }
-    }
-
-    /// adds `by` to the count, which holds the gate's waiters back from the next grant on.
-    pub(crate) fn raise(&self, by: u64) {
-        let mut state = self.queue.lock();
-        state.gate_mut(self.key).count += by;
-    }
-
-    /// takes `by` off the count, and grants the queue's free units to the waiters it opened for,
-    /// in their priority's order. it runs from a parked output's `drop`, so it takes the lock as
-    /// a drop does.
-    pub(crate) fn lower(&self, by: u64) {
-        let mut state = self.queue.lock_in_drop();
-        if let Some(gate) = state.gate(self.key) {
-            gate.count -= by;
-        }
-        Queue::grant(&self.queue, &mut state);
-    }
-}
-
-impl Drop for Gate {
-    /// frees the gate's slot. a gated ask borrows its gate until it's granted or dropped, so every
-    /// waiter still in the slot's heap is one already given up, and goes with it.
-    fn drop(&mut self) {
-        let mut state = self.queue.lock_in_drop();
-        let entry = &mut state.gates[self.key.slot];
-        if entry.generation == self.key.generation {
-            entry.gate = None;
-            entry.generation += 1;
-            state.vacant.push(self.key.slot);
-        }
-    }
-}
-
-/// a gate's place in its queue's state; the generation tells a gate from one before it in the
-/// same slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct GateKey {
-    slot: usize,
-    generation: u64,
-}
-
-#[derive(Debug)]
-struct Slot {
-    generation: u64,
-    gate: Option<GateState>,
-}
-
-#[derive(Debug)]
-struct GateState {
-    count: u64,
-    limit: u64,
-    waiting: BinaryHeap<Waiter>,
-    /// the passes that found the gate closed over waiters while units were free, oldest first:
-    /// what a waiter's wait is charged to the gate from, read once at its grant. a pass is kept
-    /// only when it reached a waiter: its reach falls below the gate's top. a reach below the
-    /// gate's least urgent waiter is kept as reaching all of them, and one between two of the
-    /// gate's waiters as it is. with no join since the last kept pass, one is kept only when it
-    /// reached past it, so the log never grows with releases that reach none or no further. how
-    /// short it stays rests on a claim about the engine, which the queue doesn't check: every
-    /// unit-work claim a unit makes for its setup is gated, by its build's own gate, the claims a
-    /// build makes ungated rank above its gated ones, and another build's waiters rank wholly
-    /// above or below a build's.
-    held: Vec<HeldBack>,
-    /// whether a waiter joined since the last pass that held its waiters back.
-    joined: bool,
-    /// the least urgent waiter that joined since the heap was last empty: a pass that reached
-    /// past it reached every waiter the gate has, however much further it went.
-    least: Option<Rank>,
-}
-
-impl GateState {
-    fn open(&self) -> bool {
-        self.count < self.limit
-    }
-}
-
-/// a pass that found a closed gate's waiters held back while units were free, at `at_ns`: units
-/// were free for every waiter more urgent than `reached`, the last waiter the pass granted or
-/// stopped at, and for every waiter at all when it's none, since units were left over.
-#[derive(Debug, Clone, Copy)]
-struct HeldBack {
-    at_ns: u64,
-    reached: Option<Rank>,
-}
-
-/// when `waiter` was first held back by its gate while a unit was free for it, from the gate's
-/// log of `held`.
-fn held_back(held: &[HeldBack], waiter: &Waiter) -> Option<u64> {
-    held.get(waiter.held_from..)?
-        .iter()
-        .find(|pass| pass.reached.is_none_or(|reached| waiter.rank > reached))
-        .map(|pass| pass.at_ns)
-}
-
-/// whether a pass that reached past `last` reached every waiter one that reached past `new` did.
-fn covers(last: Option<Rank>, new: Option<Rank>) -> bool {
-    match (last, new) {
-        (None, _) => true,
-        (Some(_), None) => false,
-        (Some(last), Some(new)) => last <= new,
+        // read through the trace, so an ask and a grant on the build's runtime thread carry its
+        // counters.
+        let asked = holder.trace.now();
+        let permit = self.queue.acquire(self.priority, units).await;
+        let granted = holder.trace.now();
+        chain.queued(resource, asked, granted);
+        holder.held(permit, resource, granted.ns())
     }
 }
 
@@ -544,27 +308,10 @@ pub(crate) struct Queue {
 #[derive(Debug)]
 struct State {
     free: usize,
-    ungated: BinaryHeap<Waiter>,
-    gates: Vec<Slot>,
-    vacant: Vec<usize>,
+    waiting: BinaryHeap<Waiter>,
     /// how many waiters have asked, which orders waiters of equal priority by when they asked.
     asked: u64,
     visits: Visits,
-}
-
-impl State {
-    /// the gate `key` names, while it's live.
-    fn gate(&mut self, key: GateKey) -> Option<&mut GateState> {
-        let entry = self.gates.get_mut(key.slot)?;
-        entry
-            .gate
-            .as_mut()
-            .filter(|_| entry.generation == key.generation)
-    }
-
-    fn gate_mut(&mut self, key: GateKey) -> &mut GateState {
-        self.gate(key).expect("a live gate's slot holds it")
-    }
 }
 
 /// how many waiters the queue's passes have popped, which the tests read to hold a pass to the
@@ -606,9 +353,7 @@ impl PartialOrd for Rank {
 struct Waiter {
     rank: Rank,
     units: usize,
-    grant: oneshot::Sender<Granted>,
-    /// the first of its gate's held-back passes that came after it joined.
-    held_from: usize,
+    grant: oneshot::Sender<Permit>,
 }
 
 impl PartialEq for Waiter {
@@ -629,13 +374,6 @@ impl PartialOrd for Waiter {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
-}
-
-/// units granted to a waiter, and when its gate first held it back, if it did.
-#[derive(Debug)]
-struct Granted {
-    permit: Permit,
-    held_back: Option<u64>,
 }
 
 /// units of the resource, given back when it's dropped.
@@ -702,9 +440,7 @@ impl Queue {
             count,
             state: Mutex::new(State {
                 free: count,
-                ungated: BinaryHeap::new(),
-                gates: Vec::new(),
-                vacant: Vec::new(),
+                waiting: BinaryHeap::new(),
                 asked: 0,
                 visits: Visits::default(),
             }),
@@ -727,17 +463,10 @@ impl Queue {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// `units` of the resource for `priority`, granted together, and only while the gate `gate`
-    /// names, if any, is open: at once if they're free and no waiter they'd pass can be granted,
-    /// otherwise once every more urgent waiter has had what it asked for. it says when the gate
-    /// first held them back while they were free, if it did. dropping the future gives up its
-    /// place.
-    async fn acquire(
-        self: &Arc<Self>,
-        priority: Priority,
-        units: NonZeroUsize,
-        gate: Option<GateKey>,
-    ) -> Granted {
+    /// `units` of the resource for `priority`, granted together: at once if they're free and no
+    /// waiter they'd pass can be granted, otherwise once every more urgent waiter has had what it
+    /// asked for. dropping the future gives up its place.
+    async fn acquire(self: &Arc<Self>, priority: Priority, units: NonZeroUsize) -> Permit {
         assert!(
             units.get() <= self.count,
             "{units} units asked of a queue of {}",
@@ -758,22 +487,11 @@ impl Queue {
                 priority,
                 asked: state.asked,
             };
-            let mut waiter = Waiter {
+            state.waiting.push(Waiter {
                 rank,
                 units: units.get(),
                 grant,
-                held_from: 0,
-            };
-            match gate {
-                None => state.ungated.push(waiter),
-                Some(key) => {
-                    let gate = state.gate_mut(key);
-                    gate.joined = true;
-                    gate.least = Some(gate.least.map_or(rank, |least| least.min(rank)));
-                    waiter.held_from = gate.held.len();
-                    gate.waiting.push(waiter);
-                }
-            }
+            });
             Self::grant(self, &mut state);
             granted
         };
@@ -784,118 +502,32 @@ impl Queue {
         granted
     }
 
-    /// grants the free units to the waiters, most urgent first, looking only at the tops of the
-    /// ungated heap and of the open gates' heaps; the first waiter that asks for more than are
-    /// free stops the pass, so no waiter less urgent takes them meanwhile. a closed gate's
-    /// waiters are left where they are, and the pass is kept in the gate's log only as that log
-    /// says, so a release costs one look per gate, not per waiter.
+    /// grants the free units to the waiters, most urgent first; the first waiter that asks for
+    /// more than are free stops the pass, so no waiter less urgent takes them meanwhile.
     fn grant(queue: &Arc<Self>, state: &mut State) {
-        if state.free == 0 {
-            return;
-        }
         let State {
             free,
-            ungated,
-            gates,
+            waiting,
             visits,
             ..
         } = state;
-        let mut last = None;
-        let reached = loop {
-            if *free == 0 {
-                break last;
+        while *free > 0 && top(waiting, visits).is_some() {
+            if waiting.peek().expect("the pass found a waiter").units > *free {
+                break;
             }
-            let mut best = top(ungated, visits).map(|rank| (rank, None));
-            for (slot, entry) in gates.iter_mut().enumerate() {
-                let Some(gate) = entry.gate.as_mut().filter(|gate| gate.open()) else {
-                    continue;
-                };
-                if let Some(rank) = top(&mut gate.waiting, visits)
-                    && best.is_none_or(|(most, _)| rank > most)
-                {
-                    best = Some((rank, Some(slot)));
-                }
-            }
-            let Some((rank, source)) = best else {
-                break None;
-            };
-            let heap = match source {
-                None => &mut *ungated,
-                Some(slot) => {
-                    &mut gates[slot]
-                        .gate
-                        .as_mut()
-                        .expect("the pass chose a live gate")
-                        .waiting
-                }
-            };
-            if heap.peek().expect("the pass chose a waiter").units > *free {
-                break Some(rank);
-            }
-            let waiter = heap.pop().expect("the pass chose a waiter");
+            let waiter = waiting.pop().expect("the pass found a waiter");
             visits.one();
-            let held_back = match source {
-                None => None,
-                Some(slot) => {
-                    let gate = gates[slot]
-                        .gate
-                        .as_mut()
-                        .expect("the pass chose a live gate");
-                    let held_back = held_back(&gate.held, &waiter);
-                    if gate.waiting.is_empty() {
-                        gate.held.clear();
-                        gate.least = None;
-                    }
-                    held_back
-                }
-            };
             *free -= waiter.units;
-            let granted = Granted {
-                permit: Permit {
-                    queue: Some(Arc::clone(queue)),
-                    units: waiter.units,
-                },
-                held_back,
+            let permit = Permit {
+                queue: Some(Arc::clone(queue)),
+                units: waiter.units,
             };
             // the waiter gave up its place since it was checked; its permit mustn't give the
             // units back through a lock this pass holds.
-            if let Err(mut lost) = waiter.grant.send(granted) {
-                lost.permit.queue = None;
+            if let Err(mut lost) = waiter.grant.send(permit) {
+                lost.queue = None;
                 *free += waiter.units;
             }
-            last = Some(rank);
-        };
-        let mut now = None;
-        for entry in gates.iter_mut() {
-            let Some(gate) = entry.gate.as_mut() else {
-                continue;
-            };
-            if gate.open() {
-                continue;
-            }
-            // a reach at or above the gate's top waiter reached none of them. the top changes
-            // while the gate is closed only by a join, which the next kept pass is checked against.
-            let Some(top) = gate.waiting.peek().map(|waiter| waiter.rank) else {
-                continue;
-            };
-            if reached.is_some_and(|reached| reached >= top) {
-                continue;
-            }
-            let reached =
-                reached.filter(|reached| gate.least.is_none_or(|least| *reached >= least));
-            if !gate.joined
-                && gate
-                    .held
-                    .last()
-                    .is_some_and(|logged| covers(logged.reached, reached))
-            {
-                continue;
-            }
-            gate.held.push(HeldBack {
-                at_ns: *now.get_or_insert_with(monotonic_ns),
-                reached,
-            });
-            gate.joined = false;
         }
     }
 }
@@ -924,31 +556,9 @@ mod tests {
         }
     }
 
-    /// one unit of `queue` for `priority`, through no gate.
+    /// one unit of `queue` for `priority`.
     async fn one(queue: &Arc<Queue>, priority: Priority) -> Permit {
-        queue
-            .acquire(priority, NonZeroUsize::MIN, None)
-            .await
-            .permit
-    }
-
-    /// one unit of `gate`'s queue for `priority`, through the gate.
-    async fn gated(gate: &Gate, priority: Priority) -> Granted {
-        gate.queue
-            .acquire(priority, NonZeroUsize::MIN, Some(gate.key))
-            .await
-    }
-
-    /// the waiters `queue`'s passes have popped since the last call.
-    fn visits(queue: &Queue) -> usize {
-        std::mem::take(&mut queue.lock().visits.0)
-    }
-
-    /// a closed gate on `queue`: its limit of one is reached.
-    fn closed(queue: &Arc<Queue>) -> Gate {
-        let gate = Gate::new(queue, 1);
-        gate.raise(1);
-        gate
+        queue.acquire(priority, NonZeroUsize::MIN).await
     }
 
     // a free unit goes to the most urgent waiter, whenever it asked: the taller unit of the same
@@ -1008,7 +618,7 @@ mod tests {
         let queue = Queue::new(2);
         let held = poll_once(&mut Box::pin(one(&queue, priority(1, 1, 0)))).unwrap();
         let both = NonZeroUsize::new(2).expect("two isn't zero");
-        let mut pair = Box::pin(queue.acquire(priority(1, 5, 1), both, None));
+        let mut pair = Box::pin(queue.acquire(priority(1, 5, 1), both));
         assert!(poll_once(&mut pair).is_none());
         let mut single = Box::pin(one(&queue, priority(1, 1, 2)));
         assert!(
@@ -1023,99 +633,6 @@ mod tests {
         drop(held);
     }
 
-    // waiters held back by a closed gate keep their places in priority order, so when the gate
-    // opens the free unit goes to the most urgent of them, and each one given back to the next,
-    // in the same order a gate-free queue would grant them, each charged to the gate from when
-    // the unit was free for it.
-    #[test]
-    fn a_gate_that_opens_grants_its_waiters_in_priority_order() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let queue = Queue::new(1);
-            let gate = Arc::new(closed(&queue));
-            let order = Arc::new(Mutex::new(Vec::new()));
-            let mut waiting = tokio::task::JoinSet::new();
-            for (name, priority) in [
-                ("leaf", priority(1, 1, 1)),
-                ("later build", priority(2, 9, 0)),
-                ("chain", priority(1, 5, 2)),
-            ] {
-                let (gate, order) = (Arc::clone(&gate), Arc::clone(&order));
-                waiting.spawn(async move {
-                    let Granted { permit, held_back } = gated(&gate, priority).await;
-                    order.lock().unwrap().push((name, held_back.is_some()));
-                    drop(permit);
-                });
-                tokio::task::yield_now().await;
-            }
-            assert!(
-                order.lock().unwrap().is_empty(),
-                "a closed gate granted a unit"
-            );
-            assert_eq!(
-                queue.lock().free,
-                1,
-                "a waiter held back took the free unit"
-            );
-            gate.lower(1);
-            while waiting.join_next().await.is_some() {}
-            assert_eq!(
-                *order.lock().unwrap(),
-                [("chain", true), ("leaf", true), ("later build", true)]
-            );
-        });
-    }
-
-    // a waiter on a closed gate keeps its place in priority order among the gate's waiters,
-    // rather than going to the back when it's passed over. the count taken down with no pass, as
-    // a lowering's subtraction alone would leave it, then a less urgent waiter on the same gate
-    // asking: the grant its ask runs goes to the more urgent waiter already there.
-    #[test]
-    fn a_gated_waiter_keeps_its_place_while_its_gate_is_closed() {
-        let queue = Queue::new(1);
-        let gate = closed(&queue);
-        let mut urgent = Box::pin(gated(&gate, priority(1, 5, 0)));
-        assert!(
-            poll_once(&mut urgent).is_none(),
-            "a closed gate granted a unit"
-        );
-        queue.lock().gate_mut(gate.key).count -= 1;
-        let mut later = Box::pin(gated(&gate, priority(1, 1, 1)));
-        assert!(
-            poll_once(&mut later).is_none(),
-            "a less urgent waiter took the unit ahead of one already waiting on its gate"
-        );
-        assert!(
-            poll_once(&mut urgent).is_some(),
-            "the waiter already on the gate wasn't granted the free unit"
-        );
-    }
-
-    // a closed gate holds back only its own waiters: with the most urgent waiter on a closed gate,
-    // a less urgent ungated waiter and a less urgent one on an open gate are granted the free
-    // units. it's what keeps one build's full room from stalling another build's work.
-    #[test]
-    fn a_closed_gate_at_the_head_holds_back_only_its_own_waiters() {
-        let queue = Queue::new(2);
-        let shut = closed(&queue);
-        let open = Gate::new(&queue, 1);
-        let mut first = Box::pin(gated(&shut, priority(1, 9, 0)));
-        assert!(
-            poll_once(&mut first).is_none(),
-            "a closed gate granted a unit"
-        );
-        assert!(
-            poll_once(&mut Box::pin(one(&queue, priority(2, 1, 0)))).is_some(),
-            "an ungated waiter was held behind a closed gate's"
-        );
-        assert!(
-            poll_once(&mut Box::pin(gated(&open, priority(2, 1, 1)))).is_some(),
-            "an open gate's waiter was held behind a closed gate's"
-        );
-    }
-
     // a waiter asking for several units holds none of them until all are free, and nobody less
     // urgent takes one meanwhile, so it can't wait forever behind smaller asks. a queue of two
     // with one held, a waiter asking for both, and a less urgent one asking for one.
@@ -1125,7 +642,7 @@ mod tests {
         let held = poll_once(&mut Box::pin(one(&queue, priority(1, 1, 0))))
             .expect("a free unit is granted at once");
         let both = NonZeroUsize::new(2).expect("two isn't zero");
-        let mut pair = Box::pin(queue.acquire(priority(1, 5, 1), both, None));
+        let mut pair = Box::pin(queue.acquire(priority(1, 5, 1), both));
         assert!(
             poll_once(&mut pair).is_none(),
             "two units were granted with one free"
@@ -1137,7 +654,7 @@ mod tests {
         );
         drop(held);
         let pair = poll_once(&mut pair).expect("both units went to the waiter that asked for two");
-        assert_eq!(pair.permit.units, 2);
+        assert_eq!(pair.units, 2);
         assert!(poll_once(&mut single).is_none());
         drop(pair);
         assert!(
@@ -1146,113 +663,13 @@ mod tests {
         );
     }
 
-    // an earlier build's closed gate with many waiters at the head: each release grants a later
-    // build's ungated waiter and pops that one waiter, never the closed gate's.
-    #[test]
-    fn a_release_past_a_closed_gate_looks_at_none_of_its_waiters() {
-        let queue = Queue::new(2);
-        let held: Vec<Permit> = (0..2)
-            .map(|unit| poll_once(&mut Box::pin(one(&queue, priority(2, 1, unit)))).unwrap())
-            .collect();
-        let shut = closed(&queue);
-        let mut early: Vec<_> = (0..64)
-            .map(|unit| Box::pin(gated(&shut, priority(1, 1, unit))))
-            .collect();
-        for waiter in &mut early {
-            assert!(poll_once(waiter).is_none());
-        }
-        let mut late: Vec<_> = (0..2)
-            .map(|unit| Box::pin(one(&queue, priority(2, 1, 2 + unit))))
-            .collect();
-        for waiter in &mut late {
-            assert!(poll_once(waiter).is_none());
-        }
-        visits(&queue);
-        for permit in held {
-            drop(permit);
-            assert_eq!(
-                visits(&queue),
-                1,
-                "a release looked at more than the waiter it granted"
-            );
-        }
-        assert!(late.iter_mut().all(|waiter| poll_once(waiter).is_some()));
-        assert_eq!(
-            queue.lock().gate_mut(shut.key).held.len(),
-            1,
-            "the closed gate's log grew with the releases, though each reached all its waiters"
-        );
-    }
-
-    // one build whose room is full: every waiter is on its closed gate, so a release grants
-    // nothing and pops no waiter, however many wait.
-    #[test]
-    fn a_release_with_only_a_closed_gate_waiting_looks_at_none_of_them() {
-        let queue = Queue::new(2);
-        let held: Vec<Permit> = (0..2)
-            .map(|unit| poll_once(&mut Box::pin(one(&queue, priority(1, 1, unit)))).unwrap())
-            .collect();
-        let shut = closed(&queue);
-        let mut waiting: Vec<_> = (0..64)
-            .map(|unit| Box::pin(gated(&shut, priority(1, 1, 2 + unit))))
-            .collect();
-        for waiter in &mut waiting {
-            assert!(poll_once(waiter).is_none());
-        }
-        visits(&queue);
-        for permit in held {
-            drop(permit);
-            assert_eq!(
-                visits(&queue),
-                0,
-                "a release looked at a closed gate's waiters"
-            );
-        }
-        assert!(waiting.iter_mut().all(|waiter| poll_once(waiter).is_none()));
-    }
-
-    // an earlier build granting down its own waiters past a later build's closed gate: no release
-    // reaches the closed gate's waiters, so none is logged on it, however many releases there are.
-    #[test]
-    fn releases_that_reach_none_of_a_closed_gate_s_waiters_leave_its_log_alone() {
-        let queue = Queue::new(4);
-        let held: Vec<Permit> = (0..4)
-            .map(|unit| poll_once(&mut Box::pin(one(&queue, priority(1, 1, unit)))).unwrap())
-            .collect();
-        let shut = closed(&queue);
-        let mut late: Vec<_> = (0..64)
-            .map(|unit| Box::pin(gated(&shut, priority(2, 1, unit))))
-            .collect();
-        for waiter in &mut late {
-            assert!(poll_once(waiter).is_none());
-        }
-        let mut early: Vec<_> = (0..4)
-            .map(|unit| Box::pin(one(&queue, priority(1, 1, 4 + unit))))
-            .collect();
-        for waiter in &mut early {
-            assert!(poll_once(waiter).is_none());
-        }
-        drop(held);
-        let granted: Vec<Permit> = early
-            .iter_mut()
-            .map(|waiter| poll_once(waiter).expect("a unit freed went past the closed gate"))
-            .collect();
-        assert!(
-            queue.lock().gate_mut(shut.key).held.is_empty(),
-            "releases that reached none of the closed gate's waiters were logged on it"
-        );
-        drop(granted);
-    }
-
     // a panic while the queue's lock is held poisons it, and the drops that take the lock then run
     // as a panic unwinds, where a second panic aborts with no cause named. they recover the guard:
-    // a permit, an ask given up before its grant, a parked output's lowering and a gate all run
-    // after such a panic.
+    // a permit and an ask given up before its grant both run after such a panic.
     #[test]
     fn a_panic_under_the_queue_s_lock_leaves_its_drops_working() {
         let queue = Queue::new(1);
         let held = poll_once(&mut Box::pin(one(&queue, priority(1, 1, 0)))).unwrap();
-        let gate = closed(&queue);
         let mut asking = Box::pin(one(&queue, priority(1, 1, 1)));
         assert!(poll_once(&mut asking).is_none());
         let poisoner = Arc::clone(&queue);
@@ -1264,41 +681,10 @@ mod tests {
         assert!(poisoned.is_err() && queue.state.is_poisoned());
         drop(asking);
         drop(held);
-        // a parked output's drop lowers its gate.
-        gate.lower(1);
-        drop(gate);
         assert_eq!(
             queue.lock_in_drop().free,
             1,
             "a unit given back after the panic was lost"
-        );
-    }
-
-    // what a gate held a waiter back for starts when a unit was first free for it while the gate
-    // was closed: not before it asked, and not while more urgent waiters had every free unit. two
-    // units held, a waiter on a closed gate, and a more urgent ungated one: the first unit freed
-    // goes to the ungated waiter, so the gate's wait starts only with the second.
-    #[test]
-    fn a_gated_wait_is_charged_from_when_a_unit_was_free_for_the_waiter() {
-        let queue = Queue::new(2);
-        let first = poll_once(&mut Box::pin(one(&queue, priority(1, 1, 0)))).unwrap();
-        let second = poll_once(&mut Box::pin(one(&queue, priority(1, 1, 1)))).unwrap();
-        let shut = closed(&queue);
-        let mut waiter = Box::pin(gated(&shut, priority(2, 1, 0)));
-        assert!(poll_once(&mut waiter).is_none());
-        let mut urgent = Box::pin(one(&queue, priority(1, 9, 2)));
-        assert!(poll_once(&mut urgent).is_none());
-        drop(first);
-        let _urgent = poll_once(&mut urgent).expect("the free unit skipped the urgent waiter");
-        let before_free = monotonic_ns();
-        drop(second);
-        let after_free = monotonic_ns();
-        shut.lower(1);
-        let Granted { held_back, .. } = poll_once(&mut waiter).expect("the gate opened");
-        let held_back = held_back.expect("the gate held the waiter back while a unit was free");
-        assert!(
-            (before_free..=after_free).contains(&held_back),
-            "the gate's wait didn't start when a unit was first free for its waiter"
         );
     }
 

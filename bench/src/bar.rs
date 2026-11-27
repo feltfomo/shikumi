@@ -1157,7 +1157,6 @@ async fn measure_round(
                         crates: &round.prefixes,
                         iteration: number,
                         counted,
-                        lead: lead.as_deref(),
                     };
                     let row = backend::row(
                         &shikumi[at],

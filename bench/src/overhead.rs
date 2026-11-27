@@ -432,7 +432,10 @@ async fn command(
                 work_dir: shikumi_engine::WorkPlace::on_disk(work.join("engine")),
                 slots: overhead.slots,
                 choice: setup.choice,
-                queued: shikumi_engine::QUEUED,
+                cache: shikumi_engine::Cache {
+                    dir: shikumi_state::CacheDir::new(work.join("cache")),
+                    handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
+                },
                 sessions: None,
             },
         )
@@ -478,7 +481,11 @@ async fn command(
             output_bytes_sent: built.units.iter().map(|unit| unit.sent).sum(),
             reused: None,
             added: Vec::new(),
-            pending: None,
+            handed: None,
+            copied: None,
+            installed: None,
+            held: Vec::new(),
+            rooted: Vec::new(),
         });
         let trust = store.trust().await.map_err(|e| e.to_string())?;
         drop(engine);

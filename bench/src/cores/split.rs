@@ -1,6 +1,6 @@
 //! the time rule a measured job is held to: its wall split into the builds it times, the owner
 //! waits after them, the lead builds their scenarios need first, and everything else, which mustn't
-//! outgrow the timed builds and owner waits together.
+//! outgrow those three together.
 
 use std::fmt;
 
@@ -14,7 +14,8 @@ pub enum Measured {
     /// the wait after a timed Shikumi build for its ingest owner to finish what the build handed
     /// it: Shikumi's own work, which a user waits for, so it counts with the timed builds.
     OwnerWait,
-    /// an untimed build a back-to-back scenario runs before its timed one.
+    /// an untimed build a back-to-back scenario runs before its timed one. a lead, cold or warm, is
+    /// part of what its row measures, so it counts with the timed builds.
     Lead,
 }
 
@@ -64,9 +65,10 @@ impl TimeSplit {
         }
     }
 
-    /// the rule: everything else the job does is no more than its timed builds and owner waits.
+    /// the rule: everything else the job does is no more than its timed builds, owner waits and
+    /// lead builds.
     pub fn holds(&self) -> bool {
-        self.rest_ns <= self.timed_ns + self.owner_wait_ns
+        self.rest_ns <= self.timed_ns + self.owner_wait_ns + self.lead_ns
     }
 }
 
@@ -104,10 +106,10 @@ impl fmt::Display for TimeSplit {
             part(self.lead_ns),
             part(self.rest_ns),
             if self.holds() {
-                "everything else is within the timed builds and owner waits"
+                "everything else is within the timed builds, owner waits and lead builds"
             } else {
-                "everything else is more than the timed builds and owner waits, which the rule \
-                 refuses"
+                "everything else is more than the timed builds, owner waits and lead builds, which \
+                 the rule refuses"
             }
         )
     }
@@ -150,9 +152,8 @@ mod tests {
         TimeSplit::of(&plan.record())
     }
 
-    // a job whose wall outside its timed builds, owner waits and lead builds outgrows its timed
-    // builds and owner waits fails the rule, by the split it prints; one whose rest stays under
-    // them passes.
+    // a job whose wall outside its timed builds, owner waits and lead builds outgrows all three
+    // fails the rule, by the split it prints; one whose rest stays under them passes.
     #[test]
     fn a_job_whose_untimed_part_outgrows_its_timed_builds_fails_the_rule() {
         let slow = planted(900, 100);
@@ -171,7 +172,7 @@ mod tests {
             slow.to_string(),
             "time rule: the job 2.10 s, timed builds 0.40 s (19.0%), owner waits 0.10 s (4.8%), \
              lead builds 0.30 s (14.3%), everything else 1.30 s (61.9%): everything else is more \
-             than the timed builds and owner waits, which the rule refuses"
+             than the timed builds, owner waits and lead builds, which the rule refuses"
         );
         let fast = planted(1600, 100);
         assert_eq!((fast.timed_ns, fast.rest_ns), (1100 * MS, 600 * MS));
@@ -190,6 +191,31 @@ mod tests {
         );
         assert!(split.rest_ns > split.timed_ns);
         assert!(split.holds(), "{split}");
+    }
+
+    // a row's lead build, cold or warm, is part of what the row measures: a cold lead that takes
+    // longer than the timed build after it leaves a job whose rest outgrows the timed build and
+    // its owner wait, and that job passes, while a rest past the lead as well is still refused.
+    #[test]
+    fn a_cold_lead_counts_with_the_timed_builds_it_leads() {
+        let cold_lead = planted(700, 100);
+        assert_eq!(
+            (
+                cold_lead.timed_ns,
+                cold_lead.owner_wait_ns,
+                cold_lead.lead_ns,
+                cold_lead.rest_ns
+            ),
+            (200 * MS, 100 * MS, 300 * MS, 1500 * MS)
+        );
+        assert!(!cold_lead.holds(), "{cold_lead}");
+        let within = planted(1200, 100);
+        assert_eq!(
+            (within.timed_ns, within.lead_ns, within.rest_ns),
+            (700 * MS, 300 * MS, 1000 * MS)
+        );
+        assert!(within.rest_ns > within.timed_ns + within.owner_wait_ns);
+        assert!(within.holds(), "{within}");
     }
 
     // a timed build marked twice over the same wall, as overlapping steps, counts its wall once.

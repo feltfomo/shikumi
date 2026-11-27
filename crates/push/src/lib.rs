@@ -376,6 +376,7 @@ mod tests {
                     nar_hash,
                     redistribution,
                     family: None,
+                    home: shikumi_state::Home::Store,
                 },
             };
             self.database

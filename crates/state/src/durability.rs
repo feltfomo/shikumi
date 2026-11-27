@@ -60,11 +60,15 @@ kinds! {
     ExpireWarm => Lossy,
     /// warm paths the store lost.
     ForgetWarm => Lossy,
-    /// an output a build returned before its add landed, with the staged copy the add reads: lost,
-    /// the staged copy has no owner and the add never happens, so it waits for the disk.
-    Pending => Synchronous,
-    /// pending outputs whose adds landed: lost, an add is tried again on a path already valid.
-    ForgetPending => Lossy,
+    /// an output's records forgotten, or its home changed to the store, by eviction: it changes
+    /// provenance records, so it waits for the disk.
+    Evict => Synchronous,
+    /// where the cache holds a path, and its landing: lost, a record would name the cache as a
+    /// home whose copy no row says where to find, or a front-tier copy the owner already removed,
+    /// so it waits for the disk.
+    Cached => Synchronous,
+    /// the worktrees eviction reads: lost, a worktree registers again at its next build.
+    Worktrees => Lossy,
 }
 
 /// whether a commit waits for the disk before its writers hear it committed.
@@ -103,6 +107,7 @@ mod tests {
                 nar_hash: Sha256::from_bytes([1; 32]),
                 redistribution: Redistribution::Allowed,
                 family: Some(family()),
+                home: crate::Home::Cache,
             },
         }
     }
@@ -136,20 +141,21 @@ mod tests {
             Kind::TouchWarm => write.touch_warm(&[path("out")], 1),
             Kind::ExpireWarm => write.expire_warm(2).map(drop),
             Kind::ForgetWarm => write.forget_warm(&[path("out")]),
-            Kind::Pending => write.record_pending(
-                std::path::Path::new("/w"),
-                &[crate::Pending {
-                    path: path("pending"),
-                    nar_hash: Sha256::from_bytes([1; 32]),
-                    nar_size: 1,
-                    references: Vec::new(),
-                    staged: crate::Staged::Output(std::path::PathBuf::from("/staged")),
-                    held: true,
-                }],
-            ),
-            Kind::ForgetPending => {
-                write.forget_pending(std::path::Path::new("/w"), &[path("pending")])
-            }
+            Kind::Evict => write.forget_outputs(&[path("out")]),
+            Kind::Cached => write.record_cached(&[crate::Cached {
+                path: path("cached"),
+                kind: crate::CachedKind::Output,
+                nar_hash: Sha256::from_bytes([1; 32]),
+                bytes: 1,
+                references: Vec::new(),
+                stats: crate::CopyStats::of(std::path::Path::new(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/Cargo.toml"
+                )))
+                .unwrap(),
+                front: None,
+            }]),
+            Kind::Worktrees => write.register_worktree(std::path::Path::new("/w")),
         }
     }
 

@@ -4,9 +4,8 @@
 //! recent use, takes whatever expired and nothing else roots.
 //!
 //! a refresh expires old entries, checks the rest are still valid, and writes the next generation
-//! of the manifest. the same check retires the action index's rows whose output the store doesn't
-//! have. what it costs, and why it belongs to an eviction pass rather than to every build, is in
-//! docs/explanation/architecture.md, under Scale.
+//! of the manifest. what it costs, and why it belongs to an eviction pass rather than to every
+//! build, is in docs/explanation/architecture.md, under Scale.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -98,7 +97,9 @@ impl WarmManifest {
 
     /// drops what expired by `now_ms` and what the store no longer holds, and roots the rest as
     /// the manifest's next generation. the action index's rows whose output the store no longer
-    /// holds go too; the rest stay, unrooted, since only a hit makes an output warm.
+    /// holds go too; the rest stay, unrooted, since only a hit makes an output warm. the store is
+    /// asked only about paths whose home is the store: a path Shikumi's cache is home to stays,
+    /// unrooted, and goes only when the cache evicts it.
     pub async fn refresh<T: StoreTransport>(
         &self,
         store: &T,
@@ -114,10 +115,33 @@ impl WarmManifest {
             .database
             .write_blocking(move |write| write.expire_warm(cutoff))
             .await?;
-        let (warm, actions) = self
+        let (warm, actions, cache_homed) = self
             .database
-            .read_blocking(|read| Ok((read.warm_paths()?, read.action_entries()?)))
+            .read_blocking(|read| {
+                let (warm, actions) = (read.warm_paths()?, read.action_entries()?);
+                let paths: BTreeSet<StorePath> = warm
+                    .iter()
+                    .chain(actions.iter().map(|(_, output)| output))
+                    .cloned()
+                    .collect();
+                let paths: Vec<StorePath> = paths.into_iter().collect();
+                let cache_homed: BTreeSet<StorePath> = read
+                    .homes(&paths)?
+                    .into_iter()
+                    .filter(|(_, home)| matches!(home, shikumi_state::Homed::Cache(_)))
+                    .map(|(path, _)| path)
+                    .collect();
+                Ok((warm, actions, cache_homed))
+            })
             .await?;
+        let warm: Vec<StorePath> = warm
+            .into_iter()
+            .filter(|path| !cache_homed.contains(path))
+            .collect();
+        let actions: Vec<(StorePath, StorePath)> = actions
+            .into_iter()
+            .filter(|(_, output)| !cache_homed.contains(output))
+            .collect();
         // one validity call answers for both. held, not just checked: a warm output no worktree
         // roots could otherwise be collected between this answer and the root naming it below.
         let asked: Vec<StorePath> = warm
@@ -277,6 +301,69 @@ mod tests {
             !store.holds(&valid),
             "the warm manifest rooted an output nothing hit"
         );
+    }
+
+    // an action whose output's home is Shikumi's cache isn't the store's to answer for: a refresh
+    // asks the store nothing about it and keeps its row, which only the cache's eviction drops,
+    // while a row whose store-homed output is gone still goes.
+    #[test]
+    fn a_cache_homed_row_survives_refresh() {
+        let state = tempfile::tempdir().unwrap();
+        let state = StateDir::new(state.path());
+        let database = Database::open(&state.database()).unwrap();
+        let warm = WarmManifest::new(database.clone(), &state, Duration::from_secs(10 * 60));
+        let store = MemoryStore::default();
+        let dir = StoreDir::default();
+        let derivation = |name: &str| {
+            StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}.drv"))
+                .unwrap()
+        };
+        let (cached, lost) = (
+            StorePath::from_base_name("1mdqa9w1p6cmli6976v4wi0sw9r4p5pr-cached").unwrap(),
+            StorePath::from_base_name("2mdqa9w1p6cmli6976v4wi0sw9r4p5pr-lost").unwrap(),
+        );
+        let record = |path: &StorePath, home| shikumi_state::OutputRecord {
+            path: path.clone(),
+            facts: shikumi_state::Facts {
+                provenance: shikumi_state::Provenance::Asserted,
+                nar_hash: shikumi_derivation::Sha256::from_bytes([1; 32]),
+                redistribution: shikumi_state::Redistribution::Allowed,
+                family: None,
+                home,
+            },
+        };
+        let records = [
+            record(&cached, shikumi_state::Home::Cache),
+            record(&lost, shikumi_state::Home::Store),
+        ];
+        let entries = [
+            (derivation("cached"), cached.clone()),
+            (derivation("lost"), lost.clone()),
+        ];
+        database
+            .write(move |write| {
+                write.record_outputs(&records)?;
+                write.record_actions(&entries)
+            })
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let held = store.calls(shikumi_transport::Operation::Hold);
+        let refreshed = runtime
+            .block_on(warm.refresh(&store, &dir, MINUTE))
+            .unwrap();
+        assert_eq!(refreshed.stale_actions, 1, "the store-homed row stayed");
+        let found = database
+            .read(|read| read.actions(&[derivation("cached"), derivation("lost")]))
+            .unwrap();
+        assert_eq!(
+            found,
+            std::collections::HashMap::from([(derivation("cached"), cached.clone())]),
+            "a cache-homed row was forgotten"
+        );
+        assert!(store.calls(shikumi_transport::Operation::Hold) > held);
     }
 
     // a recently hit output no worktree roots, found valid by a refresh and collected by another

@@ -65,16 +65,16 @@ impl Parks {
                     let Some(from) = parked.take() else {
                         continue;
                     };
-                    // the adder's arm just after names the input the wake let it take.
+                    // the gatherer's arm just after names the input the wake let it take.
                     let taken = wakes[index + 1..]
                         .iter()
                         .take_while(|(next, ..)| *next <= at + WAKE_NAMED_NS)
-                        .find(|(_, next, ..)| adder(*next))
+                        .find(|(_, next, ..)| gatherer(*next))
                         .map(|(_, next, ..)| next.as_str());
                     let woke = woke_named(source, by, site);
                     let named = match taken {
                         Some(arm) => format!("{woke}, then {arm}"),
-                        None => format!("{woke}, no adder arm within 1 ms"),
+                        None => format!("{woke}, no gatherer arm within 1 ms"),
                     };
                     parks.closed.push(Park {
                         from,
@@ -111,17 +111,15 @@ impl Parks {
     }
 }
 
-/// how soon after an unpark the adder has to take an input for the wake to be named by it.
+/// how soon after an unpark the gatherer has to take an input for the wake to be named by it.
 const WAKE_NAMED_NS: u64 = 1_000_000;
 
-fn adder(source: WakeSource) -> bool {
+fn gatherer(source: WakeSource) -> bool {
     match source {
-        WakeSource::AdderArrival
-        | WakeSource::AdderDone
-        | WakeSource::AdderNeed
-        | WakeSource::AdderRoom
-        | WakeSource::AdderJoined
-        | WakeSource::AdderStop => true,
+        WakeSource::GathererArrival
+        | WakeSource::GathererDone
+        | WakeSource::GathererNeed
+        | WakeSource::GathererStop => true,
         WakeSource::Park | WakeSource::Woke | WakeSource::Ready | WakeSource::Unmeasured => false,
     }
 }
@@ -168,7 +166,7 @@ mod tests {
             parts,
             [
                 (
-                    Part::Parked("woke, no adder arm within 1 ms".to_owned()),
+                    Part::Parked("woke, no gatherer arm within 1 ms".to_owned()),
                     20 * MS
                 ),
                 (Part::NotObserved(Unobserved::NotParkedNoCpu), 10 * MS),
@@ -199,7 +197,7 @@ mod tests {
             parts,
             [
                 (
-                    Part::Parked("ready, no adder arm within 1 ms".to_owned()),
+                    Part::Parked("ready, no gatherer arm within 1 ms".to_owned()),
                     20 * MS
                 ),
                 (Part::NotObserved(Unobserved::NotParkedNoCpu), 40 * MS),
@@ -244,13 +242,13 @@ mod tests {
             parts,
             [
                 (
-                    "parked, woke by blocking from crates/engine/src/ingest.rs:312, no adder arm \
+                    "parked, woke by blocking from crates/engine/src/ingest.rs:312, no gatherer arm \
                      within 1 ms"
                         .to_owned(),
                     20 * MS
                 ),
                 (
-                    "parked, woke by pool from crates/engine/src/closure.rs:40, no adder arm \
+                    "parked, woke by pool from crates/engine/src/closure.rs:40, no gatherer arm \
                      within 1 ms"
                         .to_owned(),
                     10 * MS
@@ -300,19 +298,19 @@ mod tests {
             parts,
             [
                 (
-                    "parked, woke by blocking from crates/engine/src/ingest.rs:312, no adder arm \
+                    "parked, woke by blocking from crates/engine/src/ingest.rs:312, no gatherer arm \
                      within 1 ms"
                         .to_owned(),
                     10 * MS
                 ),
                 (
-                    "parked, woke by blocking, no adder arm within 1 ms, while waiting for the \
+                    "parked, woke by blocking, no gatherer arm within 1 ms, while waiting for the \
                      lock /state/ingest.lock"
                         .to_owned(),
                     10 * MS
                 ),
                 (
-                    "parked, woke by driver, no adder arm within 1 ms".to_owned(),
+                    "parked, woke by driver, no gatherer arm within 1 ms".to_owned(),
                     10 * MS
                 ),
                 (

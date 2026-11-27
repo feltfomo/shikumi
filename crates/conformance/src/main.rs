@@ -9,11 +9,10 @@
 
 mod cases;
 mod cutoff;
-mod dropped;
 mod engine;
-mod late;
 mod memory;
 mod netzero;
+mod owner;
 mod probes;
 mod push;
 mod report;
@@ -464,8 +463,6 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             .await?;
             watch::step("windows");
             windows::run(store.clone(), &context, report).await?;
-            watch::step("late-refusal");
-            late::refusal(store.clone(), &context, report).await?;
             watch::step("net-zero");
             // the CLI holds nothing open between invocations, so there's nothing to close.
             netzero::run(store, |_| async { Ok(()) }, &context, report).await?;
@@ -519,10 +516,6 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             }
             watch::step("windows");
             windows::run(engines.clone(), &context, report).await?;
-            watch::step("late-refusal");
-            late::refusal(engines.clone(), &context, report).await?;
-            watch::step("dropped-add");
-            dropped::run(engines.clone(), &context, report).await?;
             let local = engines.local();
             Arc::try_unwrap(engines)
                 .expect("the engine cases have dropped their engines")
@@ -547,15 +540,11 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 netzero::run(builds, close, &context, report).await?;
                 // the Rust backend's whole build talks to the daemon's socket itself.
                 if args.transport == Transport::Socket {
-                    watch::step("late-unplaced");
                     let toolchain = rust_toolchain(&args, &dir)?;
-                    late::unplaced(&context, &toolchain, &args.socket, report).await?;
-                    watch::step("late-window");
-                    late::window(&context, &toolchain, &args.socket, report).await?;
-                    watch::step("late-ownerless");
-                    late::ownerless(&context, &toolchain, &args.socket, report).await?;
-                    watch::step("late-printed");
-                    late::printed(&context, &toolchain, &args.socket, report).await?;
+                    watch::step("owner-window");
+                    owner::window(&context, &toolchain, &args.socket, report).await?;
+                    watch::step("owner-ownerless");
+                    owner::ownerless(&context, &toolchain, &args.socket, report).await?;
                     watch::step("memory");
                     memory::run(&context, report).await?;
                 }
@@ -636,10 +625,10 @@ fn main() -> ExitCode {
         == Some(std::ffi::OsStr::new(shikumi_rust::cli::INGEST))
     {
         let ingest = Ingest::parse_from(std::env::args_os().skip(1));
-        if late::killed(&ingest.args.worktree) {
+        if owner::killed(&ingest.args.worktree) {
             return ExitCode::SUCCESS;
         }
-        if let Err(error) = late::held_back(&ingest.args.worktree) {
+        if let Err(error) = owner::held_back(&ingest.args.worktree) {
             eprintln!("shikumi-conformance: {error}");
             return ExitCode::from(2);
         }

@@ -228,7 +228,7 @@ enum CoresCommand {
         about = concat!(
             "Print a record's time rule, the job's wall as its timed builds, its owner waits, its ",
             "lead builds and everything else, as `cores read` prints it first, and fail when ",
-            "everything else is more than the timed builds and owner waits"
+            "everything else is more than the timed builds, owner waits and lead builds"
         )
     )]
     Check {
@@ -576,6 +576,38 @@ enum BarCommand {
             default_value = "perf"
         )]
         perf: PathBuf,
+    },
+    #[command(
+        about = concat!(
+            "Sum each of a job's Shikumi builds' tool time by how its units ran: the executor, and in ",
+            "the owned sandbox whether a unit was fused with its pair and seeded from a session, ",
+            "beside the build's memory word, from the job's records and kept traces"
+        )
+    )]
+    Units {
+        #[arg(help = "The job's records file, as the bar wrote it", long)]
+        records: PathBuf,
+        #[arg(
+            help = "The directory the job kept its builds' traces in, its --traces",
+            long
+        )]
+        traces: PathBuf,
+    },
+    #[command(
+        about = concat!(
+            "Check each of a job's Shikumi builds kept its outputs off the store, from the job's ",
+            "records and kept traces: no output bytes sent, no cached output added, and no ",
+            "executable copied where the memory root runs programs; fails when one is broken"
+        )
+    )]
+    Structure {
+        #[arg(help = "The job's records file, as the bar wrote it", long)]
+        records: PathBuf,
+        #[arg(
+            help = "The directory the job kept its builds' traces in, its --traces",
+            long
+        )]
+        traces: PathBuf,
     },
     #[command(
         about = concat!(
@@ -1135,21 +1167,25 @@ fn verdict(
     Ok(())
 }
 
-fn late(
-    records: &Path,
-    traces: &Path,
-    files: Option<shikumi_bench::late::CaptureFiles>,
-) -> Result<(), String> {
+/// every record of a job's records file, as the bar wrote them.
+fn read_records(records: &Path) -> Result<Vec<Record>, String> {
     let text =
         fs::read_to_string(records).map_err(|e| format!("reading {}: {e}", records.display()))?;
-    let records = text
-        .lines()
+    text.lines()
         .enumerate()
         .map(|(index, line)| {
             Record::from_json_line(line)
                 .map_err(|e| format!("{}:{}: {e}", records.display(), index + 1))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect()
+}
+
+fn late(
+    records: &Path,
+    traces: &Path,
+    files: Option<shikumi_bench::late::CaptureFiles>,
+) -> Result<(), String> {
+    let records = read_records(records)?;
     let started = std::time::Instant::now();
     let (builds, capture) = shikumi_bench::late::read_job(&records, traces, files.as_ref())?;
     // on stderr, so the breakdown on stdout stays the same for the same job however long it took.
@@ -1327,6 +1363,22 @@ fn bar(command: BarCommand) -> Result<(), String> {
         print!("{}", shikumi_bench::late::render_owner(&counted));
         return Ok(());
     }
+    if let BarCommand::Structure { records, traces } = command {
+        let records = read_records(&records)?;
+        let builds = shikumi_bench::structure::read_job(&records, &traces)?;
+        print!("{}", shikumi_bench::structure::render(&builds));
+        return if shikumi_bench::structure::held(&builds) {
+            Ok(())
+        } else {
+            Err("a structural check is broken; the builds that broke it are named above".to_owned())
+        };
+    }
+    if let BarCommand::Units { records, traces } = command {
+        let records = read_records(&records)?;
+        let builds = shikumi_bench::units::read_job(&records, &traces)?;
+        print!("{}", shikumi_bench::units::render(&builds));
+        return Ok(());
+    }
     if let BarCommand::Late {
         records,
         traces,
@@ -1388,7 +1440,10 @@ fn bar(command: BarCommand) -> Result<(), String> {
             };
             (bar, fixture)
         }
-        BarCommand::Late { .. } | BarCommand::Owner { .. } => {
+        BarCommand::Late { .. }
+        | BarCommand::Owner { .. }
+        | BarCommand::Structure { .. }
+        | BarCommand::Units { .. } => {
             unreachable!("a breakdown returns before the measured path")
         }
     };

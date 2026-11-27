@@ -31,8 +31,8 @@ pub use wake::{Waking, Watched, watch_wakes, watch_wakes_then};
 contract_version!(
     /// the trace contract's version.
     TraceVersion,
-    12,
-    6,
+    13,
+    0,
     reads_minors_from = 0
 );
 
@@ -132,7 +132,7 @@ pub enum Line {
     /// the build failed, and what it added to the store before it stopped: a trace has this or a
     /// build line, never both.
     Failed(FailedLine),
-    /// a moment the build's runtime thread parked or came back, and what woke it, or its adder
+    /// a moment the build's runtime thread parked or came back, and what woke it, or its gatherer
     /// took an input, in the order they happened, before the build or failed line.
     Wake(WakeLine),
     /// a wait for a lock file's lock that another holder had, in the order the waits ended, before
@@ -143,19 +143,17 @@ pub enum Line {
 
 shikumi_contract::closed_set! {
     /// what a wake line marks: the build's runtime thread parking and coming back, which its
-    /// runtime's park and unpark hooks record, and which of the adder's inputs it took, which the
-    /// adder records as it takes one.
+    /// runtime's park and unpark hooks record, and which of the gatherer's inputs it took, which
+    /// the gatherer records as it takes one.
     WakeSource {
         Park = "park": "the runtime thread is about to park, with no task it can run",
         Woke = "woke": "the runtime thread came back from a park in which it blocked: the kernel counted a voluntary switch of the thread while it was parked",
         Ready = "ready": "the runtime thread came back from a park without blocking: the runtime had work pending, or its driver had events ready at once",
         Unmeasured = "unmeasured": "the runtime thread came back from a park, on a platform whose kernel doesn't say whether it blocked",
-        AdderArrival = "adder-arrival": "the adder took owned outputs the units sent",
-        AdderDone = "adder-done": "the adder took the units' end: every unit is done, so what it held for after the compilers can go",
-        AdderNeed = "adder-need": "the adder took a derivation build's ask for the outputs it reads",
-        AdderRoom = "adder-room": "the adder took an output's ask for the build's room",
-        AdderJoined = "adder-joined": "the adder took the end of a batch's hold and add",
-        AdderStop = "adder-stop": "the adder took the build's stop",
+        GathererArrival = "gatherer-arrival": "the gatherer took owned outputs the units sent",
+        GathererDone = "gatherer-done": "the gatherer took the units' end: every unit is done, so what it held for after the compilers goes to the cache",
+        GathererNeed = "gatherer-need": "the gatherer took a derivation build's ask for the outputs it reads, which it publishes",
+        GathererStop = "gatherer-stop": "the gatherer took the build's stop",
     }
 }
 
@@ -166,12 +164,10 @@ impl WakeSource {
         match self {
             Self::Woke | Self::Ready | Self::Unmeasured => true,
             Self::Park
-            | Self::AdderArrival
-            | Self::AdderDone
-            | Self::AdderNeed
-            | Self::AdderRoom
-            | Self::AdderJoined
-            | Self::AdderStop => false,
+            | Self::GathererArrival
+            | Self::GathererDone
+            | Self::GathererNeed
+            | Self::GathererStop => false,
         }
     }
 }
@@ -790,7 +786,6 @@ shikumi_contract::closed_set! {
         RunDirectory = "run-directory": "making the run's directory in the build's staging",
         SlotChoice = "slot-choice": "choosing the free slot nearest the unit's closure",
         OutputDirectory = "output-directory": "making the output's directory on disk",
-        SessionLend = "session-lend": "lending the unit's session into its output",
         Entries = "entries": "working out the view's entries against the slot's last run",
         SlotProcess = "slot-process": "the slot's process being there for the run, started if new",
         Plan = "plan": "working out the run's binds against the last run's",
@@ -847,30 +842,69 @@ pub struct BuildLine {
     #[serde(deserialize_with = "Option::deserialize")]
     pub reused: Option<u64>,
     /// every store path the build added to the store, as absolute paths in sorted order: the
-    /// sources and derivations it sent, the outputs it added or had built, its snapshots and its
-    /// roots' generation. the trace fills it from what its build recorded with [`Trace::added`],
-    /// so whoever made the paths can delete them once nothing needs them.
+    /// sources and derivations it sent, the outputs it published or had built, and its roots'
+    /// generation. the trace fills it from what its build recorded with [`Trace::added`], so
+    /// whoever made the paths can delete them once nothing needs them.
     pub added: Vec<String>,
-    /// the paths the build returned before their adds landed, as absolute paths in sorted order,
-    /// which the worktree's ingest owner adds and its own trace names once it has. null for a
-    /// build that waited for every add, and absent from a trace written before builds handed
-    /// any over.
-    #[serde(default)]
-    pub pending: Option<Pending>,
+    /// every store path a hold of the build's own named, as absolute paths in sorted order: its
+    /// walk's, which a unit's own hold isn't. the trace fills it from what its build recorded with
+    /// [`Trace::held`].
+    pub held: Vec<String>,
+    /// every store path a generation write rooted, its store part, as absolute paths in sorted
+    /// order, whether the build or its owner wrote it. the trace fills it from what was recorded
+    /// with [`Trace::rooted`].
+    pub rooted: Vec<String>,
+    /// the outputs the build handed to Shikumi's cache, by the store paths they're addressed
+    /// with, as absolute paths in sorted order: in the cache, never in the store unless something
+    /// asked the store for them. null for a build that handed none over.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub handed: Option<Handed>,
+    /// what an owner copied into the cache's disk tier, by the NAR bytes of the outputs and of
+    /// the session snapshots it landed; null for a build, which copies nothing there.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub copied: Option<Copied>,
+    /// how the build placed its executables under the worktree's `bin`; null for one that placed
+    /// none, and for an owner.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub installed: Option<Installed>,
     /// where the build's work was, and why; null for a build that placed no work of its own, such
     /// as one without a worktree.
     #[serde(deserialize_with = "Option::deserialize")]
     pub memory: Option<Memory>,
 }
 
-/// the paths a build returned before their adds landed: at least one, as absolute paths in sorted
-/// order. a build that handed none over says null.
+/// how a build placed its executables: each place is a link to its output's stable name, made now
+/// or already there, or a copy, made only where the filesystem its output's copy is on runs no
+/// programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Installed {
+    pub linked: u32,
+    /// places that were the link already, left as they were.
+    pub kept: u32,
+    pub copied: u32,
+    /// whether the user's memory root's filesystem runs programs; null where there's no memory
+    /// root or its mount couldn't be read.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub memory_runs_programs: Option<bool>,
+}
+
+/// what an owner landed in the cache's disk tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Copied {
+    pub output_bytes: u64,
+    pub snapshot_bytes: u64,
+}
+
+/// the outputs a build handed to the cache: at least one, as absolute paths in sorted order. a
+/// build that handed none over says null.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "Vec<String>", into = "Vec<String>")]
 #[schemars(transform = at_least_one)]
-pub struct Pending(Vec<String>);
+pub struct Handed(Vec<String>);
 
-impl Pending {
+impl Handed {
     /// `paths` sorted, or none for none.
     pub fn of(paths: impl IntoIterator<Item = String>) -> Option<Self> {
         let mut paths: Vec<String> = paths.into_iter().collect();
@@ -883,25 +917,25 @@ impl Pending {
     }
 }
 
-impl TryFrom<Vec<String>> for Pending {
+impl TryFrom<Vec<String>> for Handed {
     type Error = ContractError;
 
     fn try_from(paths: Vec<String>) -> Result<Self, Self::Error> {
         if paths.is_empty() {
             return Err(ContractError::new(
-                "a build's pending paths are null where it handed none over, never empty",
+                "a build's handed outputs are null where it handed none over, never empty",
             ));
         }
         if !paths.is_sorted() {
-            return Err(ContractError::new("a build's pending paths aren't sorted"));
+            return Err(ContractError::new("a build's handed outputs aren't sorted"));
         }
         Ok(Self(paths))
     }
 }
 
-impl From<Pending> for Vec<String> {
-    fn from(pending: Pending) -> Self {
-        pending.0
+impl From<Handed> for Vec<String> {
+    fn from(handed: Handed) -> Self {
+        handed.0
     }
 }
 
@@ -1092,6 +1126,10 @@ pub struct Trace {
     recorded: Mutex<Recorded>,
     /// apart from `recorded`, so marking a wake, on whichever thread fires it, takes no lock.
     woken: Arc<wake::Woken>,
+    /// apart from `recorded` too: the runtime thread records a wake at every park and unpark, and
+    /// a pool thread descheduled while it holds `recorded` for a hold or a span would hold the
+    /// runtime thread there with it.
+    wakes: Mutex<WakeLog>,
     locks: LockWaits,
 }
 
@@ -1110,7 +1148,13 @@ struct Recorded {
     build: Option<BuildLine>,
     failed: bool,
     added: std::collections::BTreeSet<String>,
+    held: std::collections::BTreeSet<String>,
+    rooted: std::collections::BTreeSet<String>,
     before_start: Option<Step>,
+}
+
+#[derive(Debug, Default)]
+struct WakeLog {
     /// each wake, its time already an offset, in the order recorded.
     wakes: Vec<WakeLine>,
     /// set once the trace is finished, after which a wake is no longer recorded: the runtime's hooks
@@ -1210,6 +1254,7 @@ impl Trace {
             started_at_unix_ms: unix_ms(),
             recorded: Mutex::default(),
             woken: Arc::default(),
+            wakes: Mutex::default(),
             locks: LockWaits {
                 start_ns,
                 log: Arc::default(),
@@ -1442,9 +1487,9 @@ impl Trace {
         let Some(at_ns) = monotonic_ns().checked_sub(self.start_ns) else {
             return;
         };
-        let mut recorded = self.recorded();
-        if !recorded.closed {
-            recorded.wakes.push(WakeLine {
+        let mut log = self.wakes.lock().expect("no panic holds a trace's wakes");
+        if !log.closed {
+            log.wakes.push(WakeLine {
                 source,
                 at_ns,
                 by,
@@ -1469,6 +1514,17 @@ impl Trace {
         self.recorded().added.extend(paths);
     }
 
+    /// records store paths a hold of the build's own named: the one its walk makes for what it
+    /// found and its inputs, which a unit's own hold isn't.
+    pub fn held(&self, paths: impl IntoIterator<Item = String>) {
+        self.recorded().held.extend(paths);
+    }
+
+    /// records store paths a generation write rooted: its store part, whoever writes it.
+    pub fn rooted(&self, paths: impl IntoIterator<Item = String>) {
+        self.recorded().rooted.extend(paths);
+    }
+
     /// records what the whole build sent and reused.
     pub fn build(&self, build: BuildLine) {
         self.recorded().build = Some(build);
@@ -1484,11 +1540,11 @@ impl Trace {
     /// recorded, so a failed build's caller can finish it while a task it stopped still holds a
     /// handle.
     pub fn finish(&self) -> Result<Finished, TraceError> {
-        let recorded = {
-            let mut recorded = self.recorded();
-            let taken = std::mem::take(&mut *recorded);
-            recorded.closed = true;
-            taken
+        let recorded = std::mem::take(&mut *self.recorded());
+        let wakes = {
+            let mut log = self.wakes.lock().expect("no panic holds a trace's wakes");
+            log.closed = true;
+            std::mem::take(&mut log.wakes)
         };
         let lock_waits = {
             let mut log = self.locks.log();
@@ -1558,7 +1614,7 @@ impl Trace {
                     }
                 })
                 .collect(),
-            wakes: recorded.wakes,
+            wakes,
             lock_waits,
             end: match (recorded.failed, recorded.build) {
                 (true, _) => Some(End::Failed(FailedLine {
@@ -1566,6 +1622,8 @@ impl Trace {
                 })),
                 (false, Some(build)) => Some(End::Built(BuildLine {
                     added: recorded.added.into_iter().collect(),
+                    held: recorded.held.into_iter().collect(),
+                    rooted: recorded.rooted.into_iter().collect(),
                     ..build
                 })),
                 (false, None) => None,
@@ -1785,7 +1843,11 @@ mod tests {
                 output_bytes_sent: 2,
                 reused: Some(3),
                 added: vec!["/nix/store/00000000000000000000000000000000-a".to_owned()],
-                pending: Pending::of(["/nix/store/00000000000000000000000000000000-b".to_owned()]),
+                handed: Handed::of(["/nix/store/00000000000000000000000000000000-b".to_owned()]),
+                copied: None,
+                installed: None,
+                held: Vec::new(),
+                rooted: Vec::new(),
             }),
             Line::Failed(FailedLine {
                 added: vec!["/nix/store/00000000000000000000000000000000-a".to_owned()],
@@ -1989,7 +2051,7 @@ mod tests {
         assert_eq!(woken, named);
     }
 
-    // only an unpark says what woke the thread; a park or an adder's line saying it is refused,
+    // only an unpark says what woke the thread; a park or a gatherer's line saying it is refused,
     // and an unpark that doesn't is one a 12.0 trace wrote, which reads.
     #[test]
     fn only_an_unpark_line_says_what_woke_it() {
@@ -2087,9 +2149,9 @@ mod tests {
     #[test]
     fn a_wake_after_the_trace_is_finished_is_left_out() {
         let trace = Trace::start();
-        trace.wake(WakeSource::AdderArrival);
+        trace.wake(WakeSource::GathererArrival);
         let first = trace.finish().unwrap();
-        trace.wake(WakeSource::AdderDone);
+        trace.wake(WakeSource::GathererDone);
         let second = trace.finish().unwrap();
         assert_eq!(
             first
@@ -2097,9 +2159,35 @@ mod tests {
                 .iter()
                 .map(|wake| wake.source)
                 .collect::<Vec<_>>(),
-            vec![WakeSource::AdderArrival]
+            vec![WakeSource::GathererArrival]
         );
         assert!(second.wakes.is_empty(), "{:?}", second.wakes);
+    }
+
+    // the runtime thread records a wake at every park and unpark, and a pool thread holding the
+    // recorder's lock for a hold or a span, descheduled under a loaded machine, once kept it there
+    // 9.487 ms, which the bench then read as the build's own lateness.
+    #[test]
+    fn a_wake_is_recorded_while_another_thread_holds_the_recorders_lock() {
+        let trace = Arc::new(Trace::start());
+        let held = trace.recorded();
+        let (sent, received) = std::sync::mpsc::channel();
+        let waker = std::thread::spawn({
+            let trace = Arc::clone(&trace);
+            move || {
+                trace.wake(WakeSource::Park);
+                sent.send(()).unwrap();
+            }
+        });
+        let recorded = received.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        waker.join().unwrap();
+        assert!(
+            recorded.is_ok(),
+            "a wake waited for the lock spans and holds are recorded under"
+        );
+        let wakes = trace.finish().unwrap().wakes;
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
     }
 
     // wake lines come before the build's line, which every reader takes as the trace's last, and
@@ -2115,7 +2203,11 @@ mod tests {
             output_bytes_sent: 0,
             reused: None,
             added: Vec::new(),
-            pending: None,
+            handed: None,
+            copied: None,
+            installed: None,
+            held: Vec::new(),
+            rooted: Vec::new(),
             memory: None,
         });
         let mut bytes = Vec::new();
@@ -2201,7 +2293,11 @@ mod tests {
             output_bytes_sent: 0,
             reused: None,
             added: Vec::new(),
-            pending: None,
+            handed: None,
+            copied: None,
+            installed: None,
+            held: Vec::new(),
+            rooted: Vec::new(),
         };
         trace.build(line.clone());
         trace.unit(&unit, Outcome::Reused);
@@ -2291,7 +2387,7 @@ mod tests {
         let header = header();
         let build = concat!(
             r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"#,
-            r#""reused":null,"added":[],"memory":"used"}"#
+            r#""reused":null,"added":[],"handed":null,"copied":null,"installed":null,"held":[],"rooted":[],"memory":"used"}"#
         );
         let failed = r#"{"kind":"failed","added":[]}"#;
         let released = |start: u64, end: u64, released: &str| {
@@ -2334,7 +2430,7 @@ mod tests {
             // where a build's work was is said, null where it placed none, never left out.
             format!(
                 "{header}\n{}",
-                r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"reused":null,"added":[]}"#
+                r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"reused":null,"added":[],"handed":null,"copied":null,"installed":null,"held":[],"rooted":[]}"#
             ),
             format!(
                 "{header}\n{}",
@@ -2412,7 +2508,11 @@ mod tests {
             output_bytes_sent: 0,
             reused: None,
             added: Vec::new(),
-            pending: None,
+            handed: None,
+            copied: None,
+            installed: None,
+            held: Vec::new(),
+            rooted: Vec::new(),
         });
         trace.failed();
         let finished = trace.finish().unwrap();
@@ -2577,15 +2677,15 @@ mod tests {
         ] {
             let error = read(&document).expect_err(version).to_string();
             assert!(
-                error.contains(&format!("{version} is not one this contract reads")),
+                error.contains(&format!("{version} is not the supported version")),
                 "{version}: {error}"
             );
         }
     }
 
-    // a span says the runtime thread's counters at its start and end, which never fall; one from
-    // a 12.4 trace, which says nothing of them, reads with none, as does one whose writer read
-    // its start or end elsewhere and wrote null.
+    // a span says the runtime thread's counters at its start and end, which never fall; one that
+    // says nothing of them reads with none, as does one whose writer read its start or end
+    // elsewhere and wrote null.
     #[test]
     fn a_span_s_runtime_thread_counters_are_optional_and_never_fall() {
         let header = header();
@@ -2611,11 +2711,7 @@ mod tests {
             (2, 5)
         );
         assert_eq!(counters(&span(r#","runtime_thread":null"#)), None);
-        let older = header.replace(
-            &format!(r#""minor":{}"#, TraceVersion::MINOR),
-            r#""minor":4"#,
-        );
-        assert_ne!(older, header);
+        let older = header.clone();
         let old = read(&format!(
             r#"{older}
 {{"kind":"span","step":"state","unit":null,"start_ns":1,"end_ns":2,"released":[{{"kind":"start"}}]}}"#
@@ -2629,9 +2725,9 @@ mod tests {
         assert!(refused.contains("which one thread's never do"), "{refused}");
     }
 
-    // a queue says the runtime thread's counters at its ask and its grant; one from a 12.5 trace,
-    // which says nothing of them, reads with none, as does one whose writer asked or was granted
-    // elsewhere and wrote null.
+    // a queue says the runtime thread's counters at its ask and its grant; one that says nothing
+    // of them reads with none, as does one whose writer asked or was granted elsewhere and wrote
+    // null.
     #[test]
     fn a_queue_s_runtime_thread_counters_are_optional() {
         let header = header();
@@ -2667,11 +2763,7 @@ mod tests {
                 None
             )
         );
-        let older = header.replace(
-            &format!(r#""minor":{}"#, TraceVersion::MINOR),
-            r#""minor":5"#,
-        );
-        assert_ne!(older, header);
+        let older = header.clone();
         assert_eq!(readings(&older, ""), (None, None));
     }
 
@@ -2766,11 +2858,11 @@ mod tests {
     // a build that handed nothing over says null; an empty list is refused, as is an unsorted one.
     #[test]
     fn pending_paths_are_null_or_some_in_order() {
-        assert_eq!(Pending::of(Vec::new()), None);
-        let refused = |text: &str| serde_json::from_str::<Pending>(text).is_err();
+        assert_eq!(Handed::of(Vec::new()), None);
+        let refused = |text: &str| serde_json::from_str::<Handed>(text).is_err();
         assert!(refused("[]"));
         assert!(refused(r#"["/nix/store/b", "/nix/store/a"]"#));
-        let read: Pending = serde_json::from_str(r#"["/nix/store/a", "/nix/store/b"]"#).unwrap();
+        let read: Handed = serde_json::from_str(r#"["/nix/store/a", "/nix/store/b"]"#).unwrap();
         assert_eq!(read.paths(), ["/nix/store/a", "/nix/store/b"]);
     }
 }

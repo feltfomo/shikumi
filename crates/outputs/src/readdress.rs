@@ -278,6 +278,7 @@ mod tests {
                     nar_hash: Sha256::digest(&nar),
                     redistribution,
                     family: None,
+                    home: shikumi_state::Home::Store,
                 },
             };
             self.database

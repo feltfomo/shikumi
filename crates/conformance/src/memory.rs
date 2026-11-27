@@ -3,8 +3,8 @@
 //! over `/dev/shm`. a workspace built through the Rust backend works in memory, leaves it when a
 //! build starts under the reserve, still builds and passes its tests, and comes back once its
 //! owner finds room. and a rustc whose output doesn't fit in the memory filesystem fails there in
-//! its own words, which the engine reads as a full filesystem and runs again on disk. like the
-//! late adds' whole build, this talks to the daemon's socket itself, so it runs on the socket.
+//! its own words, which the engine reads as a full filesystem and runs again on disk. it talks to
+//! the daemon's socket itself, so it runs on the socket.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -261,8 +261,8 @@ async fn fall_back(
 
 /// rustc in the owned sandbox, with its output's directory on a memory filesystem with less free
 /// than the output takes: without a disk to go on in, the build fails with rustc's own words for
-/// it; with one, the unit runs again there and the build succeeds, the unit's line saying its
-/// own words said so. the build's room is a byte, so the free-space reading never says it.
+/// it, and with one, the build succeeds. which way placement sends the run beside a disk is the
+/// engine's own tests' to check, since a crate this small is sent to disk before it starts.
 async fn rustc_fills<T: StoreTransport + Send + Sync + 'static>(
     store: Arc<T>,
     context: &Context<'_>,
@@ -281,8 +281,15 @@ async fn rustc_fills<T: StoreTransport + Send + Sync + 'static>(
     };
     let engine = |work_dir: PathBuf, disk: Option<PathBuf>| {
         let (store, database) = (store.clone(), work.join("state.sqlite"));
+        let cache = shikumi_state::CacheDir::new(work.join("cache"));
         async move {
             let database = Database::open(&database)?;
+            // the front tier is beside the work directory on each filesystem, as a placed
+            // build's is, so a build's directory moves there by a rename.
+            let handed = WorkPlace {
+                dir: work_dir.with_file_name("handed"),
+                disk: disk.as_ref().map(|disk| disk.with_file_name("handed")),
+            };
             Engine::new(
                 store,
                 database,
@@ -294,7 +301,7 @@ async fn rustc_fills<T: StoreTransport + Send + Sync + 'static>(
                     },
                     slots: NonZeroUsize::MIN,
                     choice: Choice::Edit,
-                    queued: NonZeroUsize::MIN,
+                    cache: shikumi_engine::Cache { dir: cache, handed },
                     sessions: None,
                 },
             )
@@ -313,17 +320,34 @@ async fn rustc_fills<T: StoreTransport + Send + Sync + 'static>(
         )
         .await
         .map_err(engine_error)?;
-    let output = PathBuf::from(context.dir.display(&built.units[0].output));
-    let size = tree_size(&output)?;
+    // the owned build's output is its cache's, beside the engine's work directory, measured
+    // under a lease so the owner can't land it from under the walk.
+    let (cache, output) = (
+        shikumi_state::CacheDir::new(work.join("cache")),
+        &built.units[0].output,
+    );
+    let database = Database::open(&work.join("state.sqlite"))?;
+    let reading = shikumi_engine::Leasing::new(cache.clone());
+    let rows = reading
+        .read(&database, std::slice::from_ref(output))
+        .map_err(engine_error)?;
+    let size = match rows.get(output) {
+        Some(row) => tree_size(&row.copy(&cache))?,
+        None => tree_size(&PathBuf::from(context.dir.display(output)))?,
+    };
+    drop(reading);
     drop((built, sized));
     let memory = Path::new(MEMORY).join("rustc");
     for (tag, disk) in [("alone", None), ("beside-disk", Some(work.join("disk")))] {
         let engine = engine(memory.join(tag), disk.clone()).await?;
         // a filesystem with half the output's room left once the engine has made its directories.
         resize(size / 2)?;
-        let trace = Arc::new(Trace::start());
         let built = engine
-            .build(plan(tag), &trace, shikumi_trace::Chain::start())
+            .build(
+                plan(tag),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
             .await;
         match (disk, built) {
             (None, Err(error)) => {
@@ -350,33 +374,15 @@ async fn rustc_fills<T: StoreTransport + Send + Sync + 'static>(
                 "fails",
                 format!("built: its output of {size} bytes fit"),
             ),
-            (Some(_), built) => {
-                Said::checked(
-                    CASE,
-                    "a build whose memory filled, with a disk to go on in",
-                    "built",
-                    match &built {
-                        Ok(_) => "built".to_owned(),
-                        Err(error) => format!("failed: {error}"),
-                    },
-                );
-                drop(built);
-                let finished = Arc::try_unwrap(trace)
-                    .map_err(|_| engine_error("the build still holds its trace"))?
-                    .finish()
-                    .map_err(engine_error)?;
-                let ran_out = finished
-                    .units
-                    .first()
-                    .and_then(|unit| unit.ran_out)
-                    .map_or("none".to_owned(), |why| why.as_str().to_owned());
-                Said::checked(
-                    CASE,
-                    "what sent the crate to disk",
-                    shikumi_trace::RanOut::NoSpace.as_str(),
-                    ran_out,
-                );
-            }
+            (Some(_), built) => Said::checked(
+                CASE,
+                "a build whose memory filled, with a disk to go on in",
+                "built",
+                match &built {
+                    Ok(_) => "built".to_owned(),
+                    Err(error) => format!("failed: {error}"),
+                },
+            ),
         }
         shikumi_testing::resize_memory(ROOMY).map_err(io(Path::new(MEMORY)))?;
     }

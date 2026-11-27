@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use shikumi_bench::fixture::rust_workspace::{Percent, RustWorkspace, RustWorkspaceParams};
@@ -148,13 +148,34 @@ async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
             work_dir: shikumi_engine::WorkPlace::on_disk(work.join("work")),
             slots: std::num::NonZeroUsize::new(4).expect("four isn't zero"),
             choice,
-            queued: shikumi_engine::QUEUED,
+            cache: shikumi_engine::Cache {
+                dir: shikumi_state::CacheDir::new(work.join("cache")),
+                handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
+            },
             sessions,
         },
     )
     .await
     .map_err(engine_error)?;
     Ok(engine)
+}
+
+/// where each of `built`'s outputs is, in plan order: its stable name in the cache for an output
+/// an owned build made, whose engine worked under `work`, and the store otherwise.
+fn located<H>(
+    built: &shikumi_engine::Built<H>,
+    work: &Path,
+    context: &Context<'_>,
+) -> Result<Vec<PathBuf>, HarnessError> {
+    let cache = shikumi_state::CacheDir::new(work.join("cache"));
+    built
+        .units
+        .iter()
+        .map(|unit| match built.cached.get(&unit.output) {
+            Some(row) => shikumi_engine::name_in_cache(&cache, row).map_err(io(cache.root())),
+            None => Ok(PathBuf::from(context.dir.display(&unit.output))),
+        })
+        .collect()
 }
 
 /// what each unit that reads nodes is given beside its direct libraries, both ways it's worked
@@ -320,14 +341,12 @@ async fn withheld<T: StoreTransport + Send + Sync + 'static>(
 /// reports its exit.
 async fn run_tests(
     plan: &RustPlan,
-    outputs: &[shikumi_derivation::StorePath],
-    context: &Context<'_>,
+    outputs: &[PathBuf],
     case: &str,
     report: &mut Report,
 ) -> Result<(), HarnessError> {
     for executable in plan.executables().filter(|executable| executable.test) {
-        let program =
-            Path::new(&context.dir.display(&outputs[executable.unit])).join(executable.file);
+        let program = outputs[executable.unit].join(executable.file);
         let status = tokio::process::Command::new(&program)
             .current_dir(executable.directory)
             .stdout(std::process::Stdio::null())
@@ -392,7 +411,13 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         );
     }
     let outputs: Vec<_> = built.units.iter().map(|unit| unit.output.clone()).collect();
-    run_tests(&plan, &outputs, context, "rust-linked-runs", report).await?;
+    run_tests(
+        &plan,
+        &located(&built, &work, context)?,
+        "rust-linked-runs",
+        report,
+    )
+    .await?;
     given(&plan, &outputs, context, report)?;
     withheld(&store, &work, &plan, report).await?;
     report.push(
@@ -439,6 +464,17 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     // codegen unit's process and runs nothing itself, and a build script's run keeps no session.
     let metadata: std::collections::BTreeSet<usize> =
         edited.pairs().iter().map(|pair| pair.metadata).collect();
+    // the owned build's outputs are its cache's, read at their stable names.
+    let cache = shikumi_state::CacheDir::new(work.join("owned").join("cache"));
+    let named: HashMap<StorePath, PathBuf> = seeded
+        .cached
+        .iter()
+        .map(|(path, row)| {
+            shikumi_engine::name_in_cache(&cache, row)
+                .map(|named| (path.clone(), named))
+                .map_err(io(cache.root()))
+        })
+        .collect::<Result<_, _>>()?;
     let mut keeping = 0;
     for (unit, produced) in seeded.units.iter().enumerate() {
         if metadata.contains(&unit)
@@ -452,9 +488,13 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
             .map(|&input| seeded.units[input].output.clone())
             .collect();
         let action = edited.action(unit, &inputs).map_err(engine_error)?;
+        // the owned build's outputs are its cache's, read where it holds them.
         if edited
             .warm(unit, &inputs, &action, &Default::default(), &|path| {
-                std::path::PathBuf::from(context.dir.display(path))
+                named
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from(context.dir.display(path)))
             })
             .is_some()
         {
@@ -485,12 +525,13 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
             |_| false,
         );
     }
-    let outputs: Vec<_> = seeded
-        .units
-        .iter()
-        .map(|unit| unit.output.clone())
-        .collect();
-    run_tests(&edited, &outputs, context, "rust-seeded-runs", report).await?;
+    run_tests(
+        &edited,
+        &located(&seeded, &work.join("owned"), context)?,
+        "rust-seeded-runs",
+        report,
+    )
+    .await?;
     drop(edited);
     // a file no compile and no build script reads, beside the scripted crate's sources: it's in
     // the package's source, so every action of the package changes, and each unit is found
@@ -513,8 +554,13 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         "none",
         ran(&unread, &again, |name| !name.ends_with("-test-runtime")),
     );
-    let outputs: Vec<_> = again.units.iter().map(|unit| unit.output.clone()).collect();
-    run_tests(&unread, &outputs, context, "rust-reads-runs", report).await?;
+    run_tests(
+        &unread,
+        &located(&again, &work.join("owned"), context)?,
+        "rust-reads-runs",
+        report,
+    )
+    .await?;
     drop(unread);
     // the scripted crate's source edited again: its compiles run, and its build script, which
     // declares it reads only `build.rs`, doesn't.
@@ -710,8 +756,24 @@ fn reads_its_package_at_run_time() {
 }
 "#;
 
-/// the name of the workspace's first crate, in name order.
+/// the name of the workspace's first crate, in name order: the hub every other crate reaches.
 pub(crate) fn first_crate(root: &Path) -> Result<String, HarnessError> {
+    crate_names(root)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| HarnessError::Usage("the workspace has no crates".to_owned()))
+}
+
+/// the name of the workspace's last crate, in name order, which no crate depends on, since a
+/// generated crate depends only on crates of lower index.
+pub(crate) fn top_crate(root: &Path) -> Result<String, HarnessError> {
+    crate_names(root)?
+        .pop()
+        .ok_or_else(|| HarnessError::Usage("the workspace has no crates".to_owned()))
+}
+
+/// the workspace's crates' names, sorted.
+fn crate_names(root: &Path) -> Result<Vec<String>, HarnessError> {
     let crates = root.join("crates");
     let mut names: Vec<String> = std::fs::read_dir(&crates)
         .map_err(io(&crates))?
@@ -719,10 +781,7 @@ pub(crate) fn first_crate(root: &Path) -> Result<String, HarnessError> {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    names
-        .into_iter()
-        .next()
-        .ok_or_else(|| HarnessError::Usage("the workspace has no crates".to_owned()))
+    Ok(names)
 }
 
 /// each generated crate's `src/lib.rs`.

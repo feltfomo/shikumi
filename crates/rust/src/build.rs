@@ -1,10 +1,11 @@
-//! a workspace built from start to finish, which `shikumi build` runs: planned, then built by the
-//! engine, which roots the outputs in the workspace's next root generation before the build's
-//! hold goes, or hands them to the worktree's ingest owner with what keeps them until it roots
-//! them, so nothing the build made is collectable in between. what the command does while it
-//! connects, when it connects at all, how it hands its last adds to the worktree's ingest owner,
-//! and where its work is placed are in docs/explanation/architecture.md, under Language backends,
-//! Execution and The memory root.
+//! a workspace built from start to finish, which `shikumi build` runs: planned, built by the
+//! engine, which hands what its units made to Shikumi's cache, then handed back to the caller,
+//! its executables placed and its project model written at their outputs' stable names, and its
+//! runs' keeps and any generation that asks the store left to the worktree's ingest owner, with
+//! the hold that keeps the store's part of it until the owner roots it. what the command does
+//! while it connects, when it connects at all, what it hands the owner and where its work is
+//! placed are in docs/explanation/architecture.md, under Language backends, Execution, Shikumi's
+//! cache and The memory root.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
@@ -62,11 +63,11 @@ pub struct Report {
     pub source_bytes: u64,
     /// NAR bytes of the units' outputs sent to the store.
     pub output_bytes: u64,
-    /// the generation that roots the build's outputs; none for a build that handed paths over to
-    /// an owner it started, which writes the generation once they're in the store.
+    /// the generation that roots the build's outputs; none for a build that named one for the
+    /// owner it started to write through the store.
     pub generation: Option<Generation>,
-    /// how many paths the build handed the worktree's ingest owner.
-    pub pending: usize,
+    /// how many outputs the build handed the cache.
+    pub handed: usize,
     /// whether the build seeded incremental sessions, and why not when it didn't.
     pub seeding: Seeding,
     /// what went wrong with warm state, which cost speed and failed nothing.
@@ -250,24 +251,26 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     // made once the plan is, and once the state is open, which the join above waits for too.
     let mut made = Chain::after(span);
     made.wait_for(opened);
-    // the user's build lock comes first, past a chunk of the memory root's upkeep if one holds
-    // it, which is a wait of its own.
+    // the user's build lock comes first, past a chunk of the upkeep if one holds it, which is a
+    // wait of its own: in the memory root where there is one, else in the cache.
+    let cache = shikumi_state::CacheDir::for_user().map_err(RustError::State)?;
     let asked = trace.now();
-    let building = shikumi_parallel::blocking(|| {
-        shikumi_state::memory::Root::find()
-            .map(|root| root.building().map(|building| (root, building)))
-            .transpose()
+    let building = shikumi_parallel::blocking({
+        let cache = cache.clone();
+        move || {
+            let root = shikumi_state::memory::Root::find();
+            let building = shikumi_state::memory::Locks::of(root.as_ref(), &cache).building()?;
+            Ok::<_, std::io::Error>((root, building))
+        }
     })
     .await
     .map_err(|source| {
         RustError::State(shikumi_state::StateError::Io {
-            path: PathBuf::from(shikumi_state::memory::MOUNT),
+            path: cache.root().to_owned(),
             source,
         })
     })?;
-    if building.is_some() {
-        made.queued(Resource::MemoryUpkeep, asked, trace.now());
-    }
+    made.queued(Resource::MemoryUpkeep, asked, trace.now());
     let sessions = sessions_dir(plan.root());
     let placing = async {
         let placed = place(building, state, sessions.clone(), trace.lock_waits()).await?;
@@ -279,7 +282,10 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                 work_dir: work_place(&placed.work, |dirs| &dirs.engine),
                 slots: request.slots,
                 choice: request.choice,
-                queued: shikumi_engine::QUEUED,
+                cache: shikumi_engine::Cache {
+                    dir: cache.clone(),
+                    handed: work_place(&placed.work, |dirs| &dirs.handed),
+                },
                 sessions: Some(sessions.clone()),
             },
         )
@@ -291,30 +297,30 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     let (placed, (engine, fallback)) = trace
         .time_step(&mut made, Step::SandboxSetup, None, placing)
         .await?;
-    // a project model names output paths for an editor to read once the build has returned, so a
-    // build asked for one waits for its adds rather than reporting a path that isn't present.
-    let late = request
-        .owner
-        .as_ref()
-        .filter(|_| request.rust_project.is_none())
-        .map(|_| shikumi_engine::Late {
-            pending: work_place(&placed.work, |dirs| &dirs.pending),
-        });
     let rooting = Rooting {
         generations: Generations::for_worktree(plan.root(), request.keep),
         cached: planned == Planned::Cached,
-        late,
+        owner: request.owner.is_some(),
         interrupt: request.interrupt.clone(),
     };
+    // the worktree's kept generations are what eviction leaves alone.
+    let registering = rooting.generations.dir().to_owned();
+    database
+        .write_blocking(move |write| write.register_worktree(&registering))
+        .await
+        .map_err(RustError::State)?;
     let mut built = engine
         .build_rooted(plan.clone(), trace, made, &rooting)
         .await
         .map_err(RustError::Engine)?;
     let returned = trace.now();
     let mut generation = built.rooted_by.written().cloned();
+    // the worktree's owner keeps the runs' sessions, writes a generation the build named for it,
+    // and lands what the build handed the cache, so a build that handed anything starts one.
+    let handed = built.cached.values().any(|row| row.front.is_some());
     let keeps = match std::mem::replace(&mut built.rooted_by, RootedBy::Nothing) {
-        RootedBy::Owner { keeps } => Some(keeps),
-        RootedBy::Nothing | RootedBy::Generation(_) => None,
+        RootedBy::Owner { keeps, .. } => Some(keeps),
+        RootedBy::Nothing | RootedBy::Generation(_) => handed.then(Vec::new),
     };
     let ran = built
         .units
@@ -339,42 +345,41 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         reused: None,
         // the trace fills it from what the engine recorded adding.
         added: Vec::new(),
-        pending: shikumi_trace::Pending::of(built.pending.keys().map(|path| dir.display(path))),
+        handed: shikumi_trace::Handed::of(
+            built
+                .cached
+                .values()
+                .filter(|row| row.front.is_some())
+                .map(|row| dir.display(&row.path)),
+        ),
+        copied: None,
+        installed: None,
+        held: Vec::new(),
+        rooted: Vec::new(),
     };
     trace.step(&mut built.chain, Step::Results, None, returned, trace.now());
-    let root_printed = {
-        let (store, dir, generations) = (&*store, &dir, &rooting.generations);
-        move |printed: BTreeSet<StorePath>, mut chain: Chain| async move {
-            let rooted = (&**trace, &mut chain);
-            let rooted = shikumi_engine::root_printed(store, dir, generations, printed, rooted)
-                .await
-                .map_err(RustError::Engine);
-            (rooted, chain)
-        }
-    };
     let back = hand_back(
         Made {
             plan: &plan,
             dir: &dir,
             outputs,
-            pending: &built.pending,
+            cached: &built.cached,
+            cache: &cache,
             rust_project: request.rust_project.as_deref(),
             toolchain: &request.toolchain,
-            keeps,
         },
         (trace, &mut built.chain),
-        root_printed,
     )
     .await;
     let HandedBack {
         projected,
         host_variables,
         executables,
+        installed,
         mut warnings,
-        owner,
-        rooted,
     } = back;
-    rooted?;
+    line.installed = installed;
+    let owner = keeps;
     let mut reused = built.reused;
     let mut owner_keeps = 0;
     if let Some(keeps) = owner {
@@ -383,6 +388,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
             store: &store,
             database: &database,
             generations: &rooting.generations,
+            cache: &cache,
         };
         let count = keeps.len();
         // the build's hold keeps everything a pending path refers to until the worktree's owner
@@ -423,7 +429,11 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     let mut spent = std::mem::take(&mut built.spent);
     spent.keep(plan);
     Ok(Report {
-        pending: built.pending.len(),
+        handed: built
+            .cached
+            .values()
+            .filter(|row| row.front.is_some())
+            .count(),
         printed,
         seeding,
         warnings,
@@ -450,11 +460,12 @@ struct Made<'a> {
     plan: &'a Arc<RustPlan>,
     dir: &'a StoreDir,
     outputs: Vec<StorePath>,
-    pending: &'a BTreeMap<StorePath, PathBuf>,
+    /// the cache's rows of the outputs it's home to, which are read where the cache holds them
+    /// and named by their stable names.
+    cached: &'a BTreeMap<StorePath, shikumi_state::Cached>,
+    cache: &'a shikumi_state::CacheDir,
     rust_project: Option<&'a Path>,
     toolchain: &'a Toolchain,
-    /// the runs' keeps, for a build that hands its last adds to the worktree's owner.
-    keeps: Option<Vec<shikumi_engine::HandedKeep>>,
 }
 
 /// what a build works out from what it made, between the engine's return and the hand-over to
@@ -464,44 +475,25 @@ struct HandedBack {
     projected: Result<(), RustError>,
     host_variables: Vec<HostVariable>,
     executables: Vec<Built>,
+    installed: Option<shikumi_trace::Installed>,
     warnings: Vec<String>,
-    /// the runs' keeps, for the owner, once what the build printed is rooted until the owner's
-    /// generation roots it.
-    owner: Option<Vec<shikumi_engine::HandedKeep>>,
-    /// how rooting what the build printed went, for a build with keeps for the owner.
-    rooted: Result<(), RustError>,
 }
 
-/// the project model where `made` asks for one, the caller's variables its programs read, its
-/// executables, installed where they can be, and, for a build with keeps for the owner, what it
-/// printed rooted by `root_printed`. each step is a span on `chain`, the build's, the install
-/// beside the others, and the work after them all is `results`.
-async fn hand_back<R, Rooted>(
-    made: Made<'_>,
-    (trace, chain): (&Trace, &mut Chain),
-    root_printed: R,
-) -> HandedBack
-where
-    R: FnOnce(BTreeSet<StorePath>, Chain) -> Rooted,
-    Rooted: Future<Output = (Result<(), RustError>, Chain)>,
-{
+/// the project model where `made` asks for one, the caller's variables its programs read, and its
+/// executables, installed where they can be. each step is a span on `chain`, the build's, the
+/// install beside the others, and the work after them all is `results`. everything outside the
+/// build that names an output the cache is home to names its stable name, made here for each such
+/// output, so a path an editor or a person holds never comes to mean other bytes.
+async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> HandedBack {
     let Made {
         plan,
         dir,
         outputs,
-        pending,
+        cached,
+        cache,
         rust_project,
         toolchain,
-        keeps,
     } = made;
-    // the steps that read what the build made read a pending output's staged copy, and none of
-    // their failures returns before the pending paths are handed over, so nothing the build
-    // recorded is left without an owner.
-    let pending = Arc::new(pending.clone());
-    let on_disk = {
-        let (pending, dir) = (pending.clone(), dir.clone());
-        move |path: &Path| staged(&dir, &pending, path)
-    };
     let bin = bin_dir(plan.root());
     let places: Vec<(Executable<'_>, PathBuf)> = plan
         .executables()
@@ -510,20 +502,60 @@ where
             (executable, at)
         })
         .collect();
-    // installing only links from the staged copies the engine left, which the steps beside it
-    // only read, and writes only under `bin`, which nothing beside it reads, so it starts as soon
-    // as the engine returns. what has to wait for it is the owner, which removes a staged copy
-    // once it has added it, and its caller hands over only once this returns.
+    // the outputs a person or an editor is given: the executables', and every one where the
+    // project model names them.
+    let given: BTreeSet<StorePath> = places
+        .iter()
+        .map(|(executable, _)| outputs[executable.unit].clone())
+        .chain(outputs.iter().filter(|_| rust_project.is_some()).cloned())
+        .filter(|output| cached.contains_key(output))
+        .collect();
+    let naming = {
+        let rows: Vec<shikumi_state::Cached> =
+            given.iter().map(|output| cached[output].clone()).collect();
+        let cache = cache.clone();
+        shikumi_parallel::batch::side_by_side(rows, install_width(), move |row| {
+            shikumi_engine::name_in_cache(&cache, &row)
+                .map(|named| (row.path.clone(), named))
+                .map_err(|error| format!("naming {} in the cache: {error}", row.path))
+        })
+    };
+    let (mut names, mut warnings) = (BTreeMap::new(), Vec::new());
+    for named in trace.time_step(chain, Step::Naming, None, naming).await {
+        match named {
+            Ok((path, named)) => {
+                names.insert(path, named);
+            }
+            Err(warning) => warnings.push(warning),
+        }
+    }
+    let names = Arc::new(names);
+    // what a step reads of an output is read where its bytes are: the cache's copy for one the
+    // cache is home to, the store otherwise.
+    let copies: Arc<BTreeMap<StorePath, PathBuf>> = Arc::new(
+        cached
+            .iter()
+            .map(|(path, row)| (path.clone(), row.copy(cache)))
+            .collect(),
+    );
+    let on_disk = {
+        let (copies, dir) = (copies.clone(), dir.clone());
+        move |path: &Path| located(&dir, &copies, path)
+    };
     let mut installed_on = chain.clone();
     let installing = async {
-        let installing: Vec<(PathBuf, PathBuf)> = places
+        let installing: Vec<(PathBuf, PathBuf, bool)> = places
             .iter()
             .filter_map(|(executable, at)| {
-                let staged = pending.get(&outputs[executable.unit])?;
-                Some((staged.join(executable.file), at.clone()))
+                let output = &outputs[executable.unit];
+                let named = names.get(output)?;
+                let runs = copies
+                    .get(output)
+                    .is_none_or(|copy| shikumi_state::memory::executes_on(copy).unwrap_or(true));
+                Some((named.join(executable.file), at.clone(), runs))
             })
             .collect();
-        let installed = install_all(bin, installing, install_width());
+        let installed = install_all(installing, install_width());
         trace
             .time_step(&mut installed_on, Step::Install, None, installed)
             .await
@@ -537,24 +569,37 @@ where
                     let (plan, outputs, dir) = (plan.clone(), outputs.clone(), dir.clone());
                     let sysroot = PathBuf::from(dir.display(&toolchain.rustc));
                     let library = PathBuf::from(dir.display(&toolchain.library_source));
-                    let on_disk = on_disk.clone();
+                    let (names, copies, on_disk) = (names.clone(), copies.clone(), on_disk.clone());
                     let path = path.to_owned();
                     move || {
-                        let project =
-                            crate::rust_project(&plan, &outputs, &sysroot, &library, |path| {
-                                std::fs::read_to_string(on_disk(path))
-                            })?;
+                        let (dylibs, warnings) =
+                            crate::place_proc_macros(&plan, &outputs, (&names, &copies), |copy| {
+                                shikumi_state::memory::executes_on(copy).unwrap_or(true)
+                            });
+                        let named =
+                            |output: &StorePath| match dylibs.get(output).or(names.get(output)) {
+                                Some(named) => named.to_string_lossy().into_owned(),
+                                None => dir.display(output),
+                            };
+                        let project = crate::rust_project(
+                            &plan,
+                            &outputs,
+                            (&sysroot, &library),
+                            named,
+                            |path| std::fs::read_to_string(on_disk(path)),
+                        )?;
                         let mut json = serde_json::to_string_pretty(&project)
                             .expect("a JSON value serializes");
                         json.push('\n');
-                        std::fs::write(&path, json).map_err(RustError::io(&path))
+                        std::fs::write(&path, json).map_err(RustError::io(&path))?;
+                        Ok(warnings)
                     }
                 });
                 trace
                     .time_step(chain, Step::ProjectModel, None, modelling)
                     .await
             }
-            None => Ok(()),
+            None => Ok(Vec::new()),
         };
         // the plan reads each run's directives off disk, small files read one at a time; the
         // caller's environment is asked only whether a name is set, so a value that isn't UTF-8
@@ -574,36 +619,24 @@ where
             .time_step(chain, Step::CallerVariables, None, naming)
             .await
             .expect("naming the caller's variables doesn't panic");
-        let Some(keeps) = keeps else {
-            return (projected, host_variables, None, Ok(()));
-        };
-        // what the build prints at a store path that's in the store: each executable whose output
-        // isn't pending, and every output where the model names them. a pending executable is
-        // printed at its place in the worktree, or, where installing it failed, at a store path
-        // the owner's generation roots once it's added.
-        let named_by_project = rust_project.is_some() && projected.is_ok();
-        let printed = places
-            .iter()
-            .map(|(executable, _)| &outputs[executable.unit])
-            .chain(outputs.iter().filter(|_| named_by_project))
-            .filter(|output| !pending.contains_key(*output))
-            .cloned()
-            .collect();
-        let (rooted, rooted_on) = root_printed(printed, chain.clone()).await;
-        *chain = rooted_on;
-        (projected, host_variables, Some(keeps), rooted)
+        (projected, host_variables)
     };
-    let ((installed, warnings), (projected, host_variables, owner, rooted)) =
+    let ((installed, installed_warnings), (projected, host_variables)) =
         tokio::join!(installing, ending);
+    warnings.extend(installed_warnings);
+    let projected = projected.map(|copied| warnings.extend(copied));
     chain.join(&installed_on);
     let installed_at = trace.now();
     let executables = places
         .into_iter()
         .map(|(executable, at)| {
-            let path = if installed.contains(&at) {
+            let output = &outputs[executable.unit];
+            let path = if installed.contains_key(&at) {
                 at
+            } else if let Some(named) = names.get(output) {
+                named.join(executable.file)
             } else {
-                Path::new(&dir.display(&outputs[executable.unit])).join(executable.file)
+                Path::new(&dir.display(output)).join(executable.file)
             };
             Built {
                 test: executable.test,
@@ -619,22 +652,29 @@ where
         projected,
         host_variables,
         executables,
+        installed: installed_line(&installed),
         warnings,
-        owner,
-        rooted,
     }
 }
 
-/// where a worktree's executables whose outputs were handed over are, by package: each a link to
-/// its staged copy, which the build replaces by rename, so a program running from here keeps the
-/// file it started from.
-pub(crate) fn bin_dir(root: &Path) -> PathBuf {
-    root.join(".shikumi").join("bin")
+/// what a build says of a file it placed at `at` by copy rather than by a link to its stable name.
+pub(crate) fn copied(at: &Path) -> String {
+    format!(
+        "{} is a copy: the filesystem its output is on runs no programs",
+        at.display()
+    )
 }
 
-/// where `path` is on disk: under a pending output's staged copy for a path in that output, and
-/// at itself otherwise.
-fn staged(dir: &StoreDir, pending: &BTreeMap<StorePath, PathBuf>, path: &Path) -> PathBuf {
+/// where a worktree's executables are, by package: each a link to the stable name of its output
+/// in the cache, which the build replaces by rename only where it names another output, so a
+/// program running from here keeps the file it started from.
+pub(crate) fn bin_dir(root: &Path) -> PathBuf {
+    shikumi_outputs::worktree_dir(root).join("bin")
+}
+
+/// where `path` is on disk: under the cache's copy for a path in an output the cache is home to,
+/// and at itself otherwise.
+fn located(dir: &StoreDir, copies: &BTreeMap<StorePath, PathBuf>, path: &Path) -> PathBuf {
     let Ok(inside) = path.strip_prefix(dir.as_str()) else {
         return path.to_owned();
     };
@@ -644,29 +684,29 @@ fn staged(dir: &StoreDir, pending: &BTreeMap<StorePath, PathBuf>, path: &Path) -
     };
     match StorePath::from_base_name(base)
         .ok()
-        .and_then(|output| pending.get(&output))
+        .and_then(|output| copies.get(&output))
     {
         Some(copy) => copy.join(parts.as_path()),
         None => path.to_owned(),
     }
 }
 
-/// puts each executable of `installing` at its place under the worktree's `bin`, `width` at once,
-/// and removes whatever an earlier build left there that this one didn't put, so it holds this
-/// build's pending executables only. it gives the places it filled, and what went wrong, its
-/// warnings in `installing`'s order, which leaves an executable at its store path and fails
-/// nothing.
+/// puts each executable of `installing` at its place under the worktree's `bin`, `width` at once:
+/// a link to its file under its output's stable name, unless the place is that link already, or a
+/// copy where the copy behind the name is on a filesystem that runs no programs, said by name. it
+/// gives the places it filled, each with how, and what went wrong, its warnings in `installing`'s
+/// order, which leaves an executable at its stable name and fails nothing. it prunes nothing: a
+/// place is only ever replaced, by a rename.
 async fn install_all(
-    bin: PathBuf,
-    installing: Vec<(PathBuf, PathBuf)>,
+    installing: Vec<(PathBuf, PathBuf, bool)>,
     width: NonZeroUsize,
-) -> (BTreeSet<PathBuf>, Vec<String>) {
+) -> (BTreeMap<PathBuf, Placed>, Vec<String>) {
     // each package's directory is made once, before its executables go in side by side: made by
-    // each copy, every one's mkdir takes the parent directory's lock before it finds the directory
-    // there, and the copies queue on that lock.
+    // each install, every one's mkdir takes the parent directory's lock before it finds the
+    // directory there, and the installs queue on that lock.
     let dirs: BTreeSet<PathBuf> = installing
         .iter()
-        .map(|(_, at)| package_dir(at).to_owned())
+        .map(|(_, at, _)| package_dir(at).to_owned())
         .collect();
     let unmade: Arc<BTreeMap<PathBuf, String>> = Arc::new(
         shikumi_parallel::blocking(move || {
@@ -679,86 +719,82 @@ async fn install_all(
         })
         .await,
     );
-    let placed = shikumi_parallel::batch::side_by_side(installing, width, move |(staged, at)| {
-        let placed = match unmade.get(package_dir(&at)) {
-            Some(error) => Err(format!("making its directory: {error}")),
-            None => install(&staged, &at).map_err(|error| error.to_string()),
-        };
-        placed.map(|()| at.clone()).map_err(|error| {
-            format!(
-                "{} isn't at {}, only in the store once it's added: {error}",
-                staged.display(),
-                at.display()
-            )
+    let placed =
+        shikumi_parallel::batch::side_by_side(installing, width, move |(named, at, runs)| {
+            let placed = match unmade.get(package_dir(&at)) {
+                Some(error) => Err(format!("making its directory: {error}")),
+                None => install(&named, &at, runs).map_err(|error| error.to_string()),
+            };
+            placed.map(|placed| (at.clone(), placed)).map_err(|error| {
+                format!(
+                    "{} isn't at {}, only at its stable name: {error}",
+                    named.display(),
+                    at.display()
+                )
+            })
         })
-    })
-    .await;
-    let (mut installed, mut warnings) = (BTreeSet::new(), Vec::new());
+        .await;
+    let (mut installed, mut warnings) = (BTreeMap::new(), Vec::new());
     for placed in placed {
         match placed {
-            Ok(at) => {
-                installed.insert(at);
+            Ok((at, placed)) => {
+                if placed == Placed::Copied {
+                    warnings.push(copied(&at));
+                }
+                installed.insert(at, placed);
             }
             Err(warning) => warnings.push(warning),
         }
     }
-    let (pruned, installed) = shikumi_parallel::blocking(move || {
-        let pruned = prune(&bin, &installed).map_err(|error| {
-            format!(
-                "removing earlier builds' executables from {}: {error}",
-                bin.display()
-            )
-        });
-        (pruned, installed)
-    })
-    .await;
-    warnings.extend(pruned.err());
     (installed, warnings)
 }
 
-/// how many executables go in at once: the process's limit on its cores, `--cores`. a build whose
-/// work is in the memory root copies every executable, the kernel's work, each waiting on nothing
-/// of the others'.
+/// how [`install`] placed an executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Placed {
+    Linked,
+    /// the place was the link already.
+    Kept,
+    Copied,
+}
+
+/// what the trace says of `installed`, with whether the user's memory root's filesystem runs
+/// programs, which is all a copy is ever made for.
+fn installed_line(installed: &BTreeMap<PathBuf, Placed>) -> Option<shikumi_trace::Installed> {
+    if installed.is_empty() {
+        return None;
+    }
+    let count = |of: Placed| {
+        u32::try_from(installed.values().filter(|placed| **placed == of).count())
+            .unwrap_or(u32::MAX)
+    };
+    Some(shikumi_trace::Installed {
+        linked: count(Placed::Linked),
+        kept: count(Placed::Kept),
+        copied: count(Placed::Copied),
+        memory_runs_programs: shikumi_state::memory::Root::find()
+            .and_then(|root| shikumi_state::memory::executes_on(root.dir())),
+    })
+}
+
+/// how many executables go in at once: the process's limit on its cores, `--cores`. each link or
+/// copy is the kernel's work, waiting on nothing of the others'.
 fn install_width() -> NonZeroUsize {
     NonZeroUsize::new(shikumi_parallel::threads()).unwrap_or(NonZeroUsize::MIN)
 }
 
-/// removes everything under `bin` that isn't one of `kept`, and every package directory left
-/// empty.
-fn prune(bin: &Path, kept: &BTreeSet<PathBuf>) -> std::io::Result<()> {
-    let packages = match std::fs::read_dir(bin) {
-        Ok(packages) => packages,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for package in packages {
-        let package = package?;
-        if !package.file_type()?.is_dir() {
-            std::fs::remove_file(package.path())?;
-            continue;
-        }
-        let package = package.path();
-        let mut left = false;
-        for file in std::fs::read_dir(&package)? {
-            let file = file?.path();
-            if kept.contains(&file) {
-                left = true;
-            } else {
-                std::fs::remove_file(&file)?;
-            }
-        }
-        if !left {
-            std::fs::remove_dir(&package)?;
-        }
+/// puts the executable `named`, a file under its output's stable name, at `at`: a link to it, or,
+/// where `runs` says the filesystem behind the name runs no programs, a copy of it, made under a
+/// temporary name beside it and renamed over whatever an earlier build left there, never written
+/// in place. a place that's already the link to `named`, or the copy of it an earlier build made
+/// and nothing has changed since, is left as it is.
+pub(crate) fn install(named: &Path, at: &Path, runs: bool) -> std::io::Result<Placed> {
+    if runs && std::fs::read_link(at).is_ok_and(|target| target == named) {
+        return Ok(Placed::Kept);
     }
-    Ok(())
-}
-
-/// puts the executable `staged` at `at`: a hard link made under a temporary name beside it, or a
-/// copy where the two are on different filesystems, renamed over whatever an earlier build left
-/// there, never written in place, in its package's directory, which [`install_all`] has made. the
-/// link keeps the bytes once the owner has added the output and removed its staged copy.
-fn install(staged: &Path, at: &Path) -> std::io::Result<()> {
+    if !runs && copied_from(at).is_some_and(|from| from == named) {
+        return Ok(Placed::Kept);
+    }
     let dir = package_dir(at);
     let file = at
         .file_name()
@@ -770,13 +806,61 @@ fn install(staged: &Path, at: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
-    match std::fs::hard_link(staged, &temporary) {
-        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
-            std::fs::copy(staged, &temporary).map(drop)?
-        }
-        linked => linked?,
+    if runs {
+        std::os::unix::fs::symlink(named, &temporary)?;
+    } else {
+        std::fs::copy(named, &temporary)?;
     }
-    std::fs::rename(&temporary, at)
+    std::fs::rename(&temporary, at)?;
+    if runs {
+        return Ok(Placed::Linked);
+    }
+    record_copy(named, at)?;
+    Ok(Placed::Copied)
+}
+
+/// beside a copied place, which stable name it was copied from and how the place statted once
+/// copied: a stable name is its output's content address, so a place that still stats as its
+/// copy did holds that output's bytes.
+fn copy_record(at: &Path) -> PathBuf {
+    let file = at
+        .file_name()
+        .expect("an executable's place names its file")
+        .to_string_lossy();
+    package_dir(at).join(format!(".{file}.copied"))
+}
+
+/// how a place stats, as its copy's record keeps it: any write or replacement moves one of these.
+fn place_stats(at: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(at)?;
+    Ok(format!(
+        "{} {} {} {} {}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    ))
+}
+
+/// writes `at`'s copy record, naming `named`, by a rename, so a reader never sees half of one.
+fn record_copy(named: &Path, at: &Path) -> std::io::Result<()> {
+    let record = copy_record(at);
+    let temporary = record.with_extension(format!("copied-{}", std::process::id()));
+    std::fs::write(
+        &temporary,
+        format!("{}\n{}\n", named.display(), place_stats(at)?),
+    )?;
+    std::fs::rename(&temporary, &record)
+}
+
+/// the stable name the copy at `at` was made from, if its record says so and the place still
+/// stats as it did once copied.
+fn copied_from(at: &Path) -> Option<PathBuf> {
+    let record = std::fs::read_to_string(copy_record(at)).ok()?;
+    let (from, stats) = record.split_once('\n')?;
+    (stats.trim_end() == place_stats(at).ok()?).then(|| PathBuf::from(from))
 }
 
 /// the directory an executable's place is in, its package's.
@@ -791,6 +875,7 @@ struct Handing<'a> {
     store: &'a Arc<WorkerStore>,
     database: &'a Database,
     generations: &'a Generations,
+    cache: &'a shikumi_state::CacheDir,
 }
 
 /// hands the worktree's ingest owner what the build left it, the paths it left pending and its
@@ -849,21 +934,18 @@ async fn hand_to_owner(
             }
         }
     }
-    let state = StateDir::for_user().map_err(RustError::State)?;
-    let pending = shikumi_state::memory::every_work(&state)
-        .into_iter()
-        .map(|work| work.pending)
-        .collect();
     let mut owner = shikumi_engine::Owner::hold(
         handing.store.clone(),
         handing.database.clone(),
         StoreDir::default(),
-        handing.generations.dir(),
-        pending,
+        (handing.generations.dir(), handing.cache.clone()),
+        shikumi_transport::WorkerHold::default(),
     )
     .await
     .map_err(RustError::Engine)?;
-    let kept = owner.keep_runs(keeps, trace).await;
+    let kept = owner
+        .keep_runs(keeps, shikumi_state::memory::Root::find(), trace)
+        .await;
     let mut chain = Chain::start();
     let ingested = owner
         .run(trace, &mut chain)
@@ -1073,19 +1155,21 @@ pub(crate) fn set_aside_in(root: &Path) -> Vec<PathBuf> {
     parents
 }
 
-/// places a build of the worktree whose sessions directory is `sessions`, under `state`, holding
-/// the user's build lock `building` where there's a memory root, a wait for the root's own lock
-/// recorded in `waits`.
+/// places a build of the worktree whose sessions directory is `sessions`, under `state`, in the
+/// memory root if there is one, holding the user's build lock `building`, a wait for the root's
+/// own lock recorded in `waits`.
 async fn place(
-    building: Option<(shikumi_state::memory::Root, shikumi_state::memory::Building)>,
+    (root, building): (
+        Option<shikumi_state::memory::Root>,
+        shikumi_state::memory::Building,
+    ),
     state: StateDir,
     sessions: PathBuf,
     waits: &shikumi_trace::LockWaits,
 ) -> Result<shikumi_state::memory::Placed, RustError> {
     let (at, on_wait) = (sessions.clone(), waits.on_wait());
     shikumi_parallel::blocking(move || {
-        let (root, building) = building.unzip();
-        shikumi_state::memory::place(root.as_ref().zip(building), &state, &sessions, on_wait)
+        shikumi_state::memory::place((root.as_ref(), building), &state, &sessions, on_wait)
     })
     .await
     .map_err(|source| RustError::State(shikumi_state::StateError::Io { path: at, source }))
@@ -1314,14 +1398,15 @@ mod tests {
     }
 
     /// a planned one-binary package in a workspace under `directory`, with a made-up output for
-    /// each unit and the binary's output staged as a pending one's would be.
+    /// each unit and the binary's output in the cache's front tier as a handed one's would be.
     struct App {
         runtime: tokio::runtime::Runtime,
         dir: StoreDir,
         toolchain: Toolchain,
         plan: Arc<RustPlan>,
         outputs: Vec<StorePath>,
-        pending: BTreeMap<StorePath, PathBuf>,
+        cached: BTreeMap<StorePath, shikumi_state::Cached>,
+        cache: shikumi_state::CacheDir,
         /// where the binary is installed.
         installed: PathBuf,
     }
@@ -1372,32 +1457,42 @@ mod tests {
             let installed = bin_dir(plan.root())
                 .join(executable.package)
                 .join(executable.file);
-            let pending = BTreeMap::from([(outputs[executable.unit].clone(), staged)]);
+            let output = outputs[executable.unit].clone();
+            let row = shikumi_state::Cached {
+                path: output.clone(),
+                kind: shikumi_state::CachedKind::Output,
+                nar_hash: shikumi_derivation::Sha256::from_bytes([0; 32]),
+                bytes: 0,
+                references: Vec::new(),
+                stats: shikumi_state::CopyStats::of(&staged).unwrap(),
+                front: Some(staged),
+            };
+            let cached = BTreeMap::from([(output, row)]);
             Self {
                 runtime,
                 dir,
                 toolchain,
                 plan,
                 outputs,
-                pending,
+                cached,
+                cache: shikumi_state::CacheDir::new(directory.join("cache")),
                 installed,
             }
         }
 
         fn made<'a>(
             &'a self,
-            pending: &'a BTreeMap<StorePath, PathBuf>,
+            cached: &'a BTreeMap<StorePath, shikumi_state::Cached>,
             rust_project: Option<&'a Path>,
-            keeps: Option<Vec<shikumi_engine::HandedKeep>>,
         ) -> Made<'a> {
             Made {
                 plan: &self.plan,
                 dir: &self.dir,
                 outputs: self.outputs.clone(),
-                pending,
+                cached,
+                cache: &self.cache,
                 rust_project,
                 toolchain: &self.toolchain,
-                keeps,
             }
         }
     }
@@ -1430,52 +1525,38 @@ mod tests {
     }
 
     // between the engine's return and the hand-over to the owner, each stretch of the build's own
-    // work is a span on its chain: the model, the caller's variables and the rooting of what it
-    // printed one after the other, the install beside them, and the results after all of them;
-    // for a build that writes the project model, installs an executable and hands its adds to an
-    // owner, which gets what the build printed rooted, and for one that does none of that.
+    // work is a span on its chain: the model and the caller's variables one after the other, the
+    // install beside them, and the results after all of them; for a build that writes the project
+    // model and installs an executable from the cache, and for one that does neither.
     #[test]
     fn a_build_s_work_after_the_engine_returns_is_spans_in_order() {
         let directory = tempfile::tempdir().unwrap();
         let app = App::new(directory.path());
         let model = directory.path().join("rust-project.json");
         let both = [
+            Step::Naming,
             Step::ProjectModel,
             Step::CallerVariables,
-            Step::Rooting,
             Step::Install,
             Step::Results,
         ];
-        let neither = [Step::CallerVariables, Step::Install, Step::Results];
+        let neither = [
+            Step::Naming,
+            Step::CallerVariables,
+            Step::Install,
+            Step::Results,
+        ];
         let empty = BTreeMap::new();
         let builds = [
-            (&app.pending, Some(model.as_path()), &both[..]),
+            (&app.cached, Some(model.as_path()), &both[..]),
             (&empty, None, &neither[..]),
         ];
-        for (pending, rust_project, steps) in builds {
+        for (cached, rust_project, steps) in builds {
             let trace = Trace::start();
             let mut chain = Chain::start();
-            let made = app.made(pending, rust_project, rust_project.map(|_| Vec::new()));
-            // a model names every output, and what's pending isn't in the store to root.
-            let named: BTreeSet<StorePath> = (app.outputs.iter())
-                .filter(|output| !pending.contains_key(*output))
-                .cloned()
-                .collect();
-            let rooting = |printed: BTreeSet<StorePath>, mut chain: Chain| {
-                let trace = &trace;
-                async move {
-                    assert_eq!(printed, named);
-                    let at = shikumi_trace::monotonic_ns();
-                    trace.step(&mut chain, Step::Rooting, None, at, at);
-                    (Ok(()), chain)
-                }
-            };
-            let back = app
-                .runtime
-                .block_on(hand_back(made, (&trace, &mut chain), rooting));
-            assert_eq!(back.owner.is_some(), rust_project.is_some());
+            let made = app.made(cached, rust_project);
+            let back = app.runtime.block_on(hand_back(made, (&trace, &mut chain)));
             assert!(back.projected.is_ok(), "{:?}", back.projected);
-            assert!(back.rooted.is_ok(), "{:?}", back.rooted);
             assert!(
                 rust_project.is_none_or(Path::exists),
                 "the model wasn't written"
@@ -1484,7 +1565,7 @@ mod tests {
                 .executables
                 .iter()
                 .any(|built| built.path == app.installed);
-            assert_eq!(placed, !pending.is_empty(), "{:?}", back.executables);
+            assert_eq!(placed, !cached.is_empty(), "{:?}", back.executables);
             let spans = spans_of(&trace);
             let mut named: Vec<Step> = spans.iter().map(shikumi_trace::Span::step).collect();
             let mut steps = steps.to_vec();
@@ -1505,78 +1586,9 @@ mod tests {
         }
     }
 
-    // installing doesn't wait for the end work beside it: with the rooting of what the build
-    // printed held until the executable is in its place, the build still places it, and the
-    // install's span starts before the held rooting's ends. a build that installed only once the
-    // rooting was done would never place it, and the guard turns that hang into this failure.
-    #[test]
-    fn installing_goes_on_while_rooting_what_was_printed_is_held() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = App::new(directory.path());
-        let events = std::sync::Mutex::new(Vec::new());
-        let (release, held) = tokio::sync::oneshot::channel::<()>();
-        let trace = Trace::start();
-        let mut chain = Chain::start();
-        let made = app.made(&app.pending, None, Some(Vec::new()));
-        let rooting = |_: BTreeSet<StorePath>, mut chain: Chain| {
-            let (trace, events) = (&trace, &events);
-            async move {
-                let holding = async {
-                    events.lock().unwrap().push("rooting held");
-                    held.await.expect("the watcher releases the rooting");
-                    events.lock().unwrap().push("rooting released");
-                };
-                trace
-                    .time_step(&mut chain, Step::Rooting, None, holding)
-                    .await;
-                (Ok(()), chain)
-            }
-        };
-        let watching = async {
-            while !app.installed.exists() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            events.lock().unwrap().push("installed");
-            release.send(()).expect("the rooting waits for its release");
-        };
-        let handing = async {
-            let (back, ()) = tokio::join!(hand_back(made, (&trace, &mut chain), rooting), watching);
-            back
-        };
-        let guarded = async { tokio::time::timeout(Duration::from_secs(30), handing).await };
-        let back = app.runtime.block_on(guarded).unwrap_or_else(|_| {
-            panic!(
-                "the executable wasn't installed while the rooting of what was printed was \
-                 held: {:?}",
-                events.lock().unwrap()
-            )
-        });
-        assert!(back.rooted.is_ok(), "{:?}", back.rooted);
-        assert!(back.warnings.is_empty(), "{:?}", back.warnings);
-        assert!(
-            back.executables
-                .iter()
-                .any(|built| built.path == app.installed),
-            "{:?}",
-            back.executables
-        );
-        let events = events.into_inner().unwrap();
-        let at = |event| events.iter().position(|seen| *seen == event).unwrap();
-        assert!(at("installed") < at("rooting released"), "{events:?}");
-        let spans = spans_of(&trace);
-        let (install, rooting) = (
-            span_of(&spans, Step::Install),
-            span_of(&spans, Step::Rooting),
-        );
-        assert!(
-            install.start_ns() < rooting.end_ns(),
-            "{install:?} {rooting:?}"
-        );
-    }
-
     // a program running from its stable place in the worktree goes on running when the next
-    // build puts a new one there: the new file is linked in beside it and renamed over it, never
-    // written in place, which a running program's file refuses.
+    // build puts a new one there: the new link is made beside it and renamed over it, never
+    // written in place, so the running program keeps the file it started from.
     #[test]
     fn replacing_a_running_executable_doesn_t_disturb_it() {
         let directory = tempfile::tempdir().unwrap();
@@ -1596,15 +1608,45 @@ mod tests {
         let at = bin_dir(directory.path()).join("package").join("sleep");
         // [`install_all`] makes a package's directory before its executables go in.
         std::fs::create_dir_all(package_dir(&at)).unwrap();
-        install(&first, &at).unwrap();
+        install(&first, &at, true).unwrap();
         let mut running = std::process::Command::new(&at).arg("2").spawn().unwrap();
-        install(&second, &at)
+        install(&second, &at, true)
             .unwrap_or_else(|error| panic!("the next build couldn't replace it: {error}"));
         let ended = running.wait().unwrap();
         assert!(
             ended.success(),
             "the running program was disturbed: {ended}"
         );
+        assert_eq!(std::fs::read(&at).unwrap(), std::fs::read(&second).unwrap());
+    }
+
+    // where the memory filesystem runs no programs, a place that holds the copy an earlier build
+    // made of the same stable name is kept, so a no-op copies nothing; a place changed since, or
+    // copied from another name, is copied again.
+    #[test]
+    fn a_copy_of_the_same_stable_name_is_kept_and_a_changed_one_copied_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let named = |name: &str, bytes: &str| {
+            let named = directory.path().join(name);
+            std::fs::write(&named, bytes).unwrap();
+            named
+        };
+        let (first, second) = (
+            named("first", "#!/bin/sh\nexit 0\n"),
+            named("second", "#!/bin/sh\nexit 1\n"),
+        );
+        let at = bin_dir(directory.path()).join("package").join("tool");
+        std::fs::create_dir_all(package_dir(&at)).unwrap();
+        assert_eq!(install(&first, &at, false).unwrap(), Placed::Copied);
+        assert_eq!(
+            install(&first, &at, false).unwrap(),
+            Placed::Kept,
+            "the same stable name was copied again"
+        );
+        std::fs::write(&at, "edited").unwrap();
+        assert_eq!(install(&first, &at, false).unwrap(), Placed::Copied);
+        assert_eq!(std::fs::read(&at).unwrap(), std::fs::read(&first).unwrap());
+        assert_eq!(install(&second, &at, false).unwrap(), Placed::Copied);
         assert_eq!(std::fs::read(&at).unwrap(), std::fs::read(&second).unwrap());
     }
 
@@ -1993,14 +2035,16 @@ mod tests {
     }
 
     // an executable that can't be put in the worktree stays at its store path and fails nothing,
-    // since the build's outputs are handed over whatever happens here; and the worktree's place
-    // for them keeps this build's only, earlier ones' removed.
+    // since the build's outputs are handed over whatever happens here; one whose place is the
+    // link it would make already is left as it is, and nothing an earlier build left is pruned.
     #[test]
-    fn installing_keeps_this_build_s_executables_and_a_failure_fails_nothing() {
+    fn installing_places_only_what_changed_and_a_failure_fails_nothing() {
+        use std::os::unix::fs::MetadataExt;
         let directory = tempfile::tempdir().unwrap();
         let bin = bin_dir(directory.path());
-        let staged = directory.path().join("staged");
-        std::fs::write(&staged, "new").unwrap();
+        let named = directory.path().join("named").join("tool");
+        std::fs::create_dir_all(named.parent().unwrap()).unwrap();
+        std::fs::write(&named, "new").unwrap();
         let old = bin.join("gone").join("old");
         std::fs::create_dir_all(old.parent().unwrap()).unwrap();
         std::fs::write(&old, "old").unwrap();
@@ -2011,68 +2055,75 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let (installed, warnings) = runtime.block_on(install_all(
-            bin.clone(),
-            vec![(staged.clone(), kept.clone()), (staged, blocked.clone())],
-            NonZeroUsize::new(2).unwrap(),
-        ));
-        assert_eq!(installed, BTreeSet::from([kept.clone()]));
+        let installing = vec![
+            (named.clone(), kept.clone(), true),
+            (named.clone(), blocked.clone(), true),
+        ];
+        let (installed, warnings) =
+            runtime.block_on(install_all(installing, NonZeroUsize::new(2).unwrap()));
+        assert_eq!(
+            installed.keys().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from([kept.clone()])
+        );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains(&blocked.display().to_string()));
+        assert_eq!(std::fs::read_link(&kept).unwrap(), named);
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "new");
-        assert!(!old.exists() && !old.parent().unwrap().exists());
-        assert!(!bin.join("blocked").exists());
+        assert!(old.exists(), "an earlier build's executable was pruned");
+        let linked = std::fs::symlink_metadata(&kept).unwrap();
+        runtime.block_on(install_all(
+            vec![(named.clone(), kept.clone(), true)],
+            NonZeroUsize::MIN,
+        ));
+        let again = std::fs::symlink_metadata(&kept).unwrap();
+        assert_eq!(
+            (linked.ino(), linked.ctime(), linked.ctime_nsec()),
+            (again.ino(), again.ctime(), again.ctime_nsec()),
+            "a place that was already the link was made again"
+        );
     }
 
-    // a staged executable on another filesystem than the worktree's, as the memory root is, can't
-    // be linked, so each is copied: its own file, with its bytes. two of a package's executables
-    // go in beside each other without one's temporary taking the other's place.
+    // an executable whose output is on a filesystem that runs no programs, as a memory root
+    // mounted `noexec` is, is placed by copy, and the build says so by name; one whose output's
+    // filesystem runs programs is a link to its stable name.
     #[test]
-    fn installing_across_filesystems_copies_every_executable() {
+    fn installing_where_programs_dont_run_copies_and_says_so() {
         use std::os::unix::fs::MetadataExt;
-        let memory = Path::new(shikumi_testing::MEMORY);
-        assert!(
-            memory.is_dir(),
-            "the test needs {}, a tmpfs",
-            memory.display()
-        );
-        let staging = tempfile::tempdir_in(memory).unwrap();
-        let worktree = tempfile::tempdir().unwrap();
-        assert_ne!(
-            staging.path().metadata().unwrap().dev(),
-            worktree.path().metadata().unwrap().dev(),
-            "the test needs {} and the temporary directory on different filesystems",
-            memory.display()
-        );
-        let bin = bin_dir(worktree.path());
-        let installing: Vec<(PathBuf, PathBuf)> = [
-            ("one", "tool"),
-            ("one", "tests"),
-            ("two", "tool"),
-            ("three", "tests"),
-        ]
-        .iter()
-        .map(|(package, file)| {
-            let staged = staging.path().join(format!("{package}-{file}"));
-            std::fs::write(&staged, format!("{package} {file}")).unwrap();
-            (staged, bin.join(package).join(file))
-        })
-        .collect();
+        let directory = tempfile::tempdir().unwrap();
+        let bin = bin_dir(directory.path());
+        let named = directory.path().join("named");
+        std::fs::create_dir_all(&named).unwrap();
+        let installing: Vec<(PathBuf, PathBuf, bool)> = [("one", "tool"), ("two", "tests")]
+            .iter()
+            .map(|(package, file)| {
+                let at = named.join(format!("{package}-{file}"));
+                std::fs::write(&at, format!("{package} {file}")).unwrap();
+                (at, bin.join(package).join(file), false)
+            })
+            .collect();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let width = NonZeroUsize::new(4).unwrap();
-        let (installed, warnings) = runtime.block_on(install_all(bin, installing.clone(), width));
-        assert!(warnings.is_empty(), "{warnings:?}");
-        for (staged, at) in &installing {
-            assert!(installed.contains(at), "{} wasn't installed", at.display());
-            assert_eq!(std::fs::read(at).unwrap(), std::fs::read(staged).unwrap());
-            let (placed, from) = (at.metadata().unwrap(), staged.metadata().unwrap());
+        let (installed, warnings) = runtime.block_on(install_all(
+            installing.clone(),
+            NonZeroUsize::new(2).unwrap(),
+        ));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        for ((from, at, _), warning) in installing.iter().zip(&warnings) {
+            assert_eq!(
+                installed.get(at),
+                Some(&Placed::Copied),
+                "{} wasn't installed",
+                at.display()
+            );
+            assert!(warning.contains("runs no programs"), "{warning}");
+            let (placed, source) = (at.symlink_metadata().unwrap(), from.metadata().unwrap());
             assert!(
-                placed.ino() != from.ino() && placed.nlink() == 1,
+                placed.is_file() && placed.ino() != source.ino(),
                 "{} isn't a copy of its own",
                 at.display()
             );
+            assert_eq!(std::fs::read(at).unwrap(), std::fs::read(from).unwrap());
         }
     }
 }

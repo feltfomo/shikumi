@@ -152,6 +152,7 @@ mod tests {
                 nar_hash: Sha256::from_bytes([1; 32]),
                 redistribution: Redistribution::Allowed,
                 family: None,
+                home: crate::Home::Store,
             },
         };
         let records = vec![

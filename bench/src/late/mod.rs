@@ -20,7 +20,7 @@ mod thread;
 mod wakes;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_trace::{Late, Line};
@@ -37,7 +37,7 @@ pub use self::render::render;
 pub use self::script::{Switch, scan};
 pub use self::thread::Thread;
 pub use self::wakes::Wakes;
-use crate::record::{Mechanism, Record};
+use crate::record::Record;
 
 /// one build's late steps broken down, with the record it belongs to.
 #[derive(Debug, Clone)]
@@ -102,30 +102,15 @@ pub fn read_job(
 /// `record`'s kept trace and its late steps, or none for Cargo's record or one whose trace the job
 /// didn't keep.
 fn trace_of(record: &Record, traces: &Path) -> Result<Option<Traced>, String> {
-    if record.candidate().mechanism == Mechanism::Cargo {
-        return Ok(None);
-    }
-    let Some(built) = record.built() else {
+    let Some(crate::traces::Kept {
+        path,
+        candidate,
+        version,
+        lines,
+    }) = crate::traces::kept(record, traces)?
+    else {
         return Ok(None);
     };
-    let candidate = built.name();
-    let path = PathBuf::from(format!(
-        "{}.jsonl",
-        crate::bar::kept_as(
-            traces,
-            false,
-            record.iteration(),
-            record.scenario(),
-            &candidate
-        )
-    ));
-    if !path.exists() {
-        return Ok(None);
-    }
-    let text =
-        std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let (version, lines) =
-        crate::traces::read(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let start_ns = lines
         .iter()
         .find_map(|line| match line {
@@ -262,6 +247,8 @@ fn runtime_thread(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::late::fixtures::{MS, late, switch};
 
@@ -297,7 +284,7 @@ mod tests {
             .iter()
             .map(|(part, ns)| (part.to_string(), *ns))
             .collect();
-        let woke = "parked, woke by blocking from crates/engine/src/ingest.rs:312, no adder arm \
+        let woke = "parked, woke by blocking from crates/engine/src/ingest.rs:312, no gatherer arm \
                     within 1 ms";
         assert_eq!(
             parts,
@@ -310,60 +297,6 @@ mod tests {
             ]
         );
         assert_eq!(broken.remainder_ns, 0);
-    }
-
-    // a 12.4 trace, written before spans said their runtime thread's counters, reads as it did:
-    // its late step's parts are what its wake lines give, and its scheduler split says that its
-    // trace's version records none.
-    #[test]
-    fn a_trace_without_counters_reads_as_before_and_splits_nothing() {
-        let trace = concat!(
-            r#"{"kind":"header","schema_version":{"major":12,"minor":4},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#,
-            "\n",
-            r#"{"kind":"span","step":"state","unit":null,"start_ns":0,"end_ns":10000000,"released":[{"kind":"start"}]}"#,
-            "\n",
-            r#"{"kind":"span","step":"state","unit":null,"start_ns":30000000,"end_ns":31000000,"released":[{"kind":"after","span":0}]}"#,
-            "\n",
-            r#"{"kind":"wake","source":"park","at_ns":12000000,"by":null,"site":null}"#,
-            "\n",
-            r#"{"kind":"wake","source":"woke","at_ns":30000000,"by":"thread","site":null}"#,
-            "\n",
-        );
-        let (version, lines) = crate::traces::read(trace).unwrap();
-        let spans = crate::steps::spans(&lines);
-        let build = Traced {
-            row: "cold".to_owned(),
-            candidate: "c".to_owned(),
-            round: 0,
-            late: shikumi_trace::past_bound(&spans),
-            counted: version.counts_scheduling(),
-            lines,
-            start_ns: 0,
-            end_ns: 31 * MS,
-        };
-        let [broken] = break_down(&build.late, &observed_of(&build, None))
-            .try_into()
-            .expect("one late step");
-        let parts: Vec<(String, u64)> = broken
-            .parts
-            .iter()
-            .map(|(part, ns)| (part.to_string(), *ns))
-            .collect();
-        assert_eq!(
-            parts,
-            [
-                (
-                    "parked, woke by thread, no adder arm within 1 ms".to_owned(),
-                    18 * MS
-                ),
-                (
-                    "not observed: not parked, and no switch records of its CPU".to_owned(),
-                    2 * MS
-                ),
-            ]
-        );
-        assert_eq!(broken.remainder_ns, 0);
-        assert_eq!(broken.cpu, cpu::Cpu::NotRecorded(cpu::Unsplit::Version));
     }
 
     // a stack capture perf couldn't read is that capture's not-observed part: a thread left with

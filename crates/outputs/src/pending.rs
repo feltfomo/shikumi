@@ -2,10 +2,11 @@
 //! generations, `pending`; who writes it, and when, is in docs/explanation/architecture.md, under
 //! Execution. every write of it is whole, and none is synced: the records it names are the state
 //! database's, which keeps its own commits, and a file an unclean end of the system leaves torn
-//! is read as a build that began recording paths and never said what it roots.
+//! is read as a build that never said what it roots.
 //!
 //! the file says the keep count the build was given, then, once the build has said what it roots,
-//! `outputs` and `snapshots`, each followed by a listing as the generations' snapshot listings are.
+//! `outputs`, `snapshots` and `local`, each followed by a listing as the generations' snapshot
+//! listings are. a file from before the cache has no `local` listing, and nothing in it was local.
 
 use std::io;
 use std::num::NonZeroUsize;
@@ -19,6 +20,7 @@ const KEEP: &str = "keep ";
 /// the lines that start the outputs' and the snapshots' listings.
 const OUTPUTS: &str = "outputs";
 const SNAPSHOTS: &str = "snapshots";
+const LOCAL: &str = "local";
 
 /// what a worktree's generations directory says is on its way.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,8 +68,9 @@ impl Generations {
     fn write_pending(&self, pending: &PendingGeneration) -> io::Result<()> {
         let mut text = format!("{KEEP}{}\n", pending.keep);
         if let Some(rooted) = &pending.rooted {
-            text.push_str(&format!("{OUTPUTS}\n{}", list(&rooted.outputs)));
-            text.push_str(&format!("{SNAPSHOTS}\n{}", list(&rooted.snapshots)));
+            text.push_str(&format!("{OUTPUTS}\n{}", list(rooted.outputs())));
+            text.push_str(&format!("{SNAPSHOTS}\n{}", list(rooted.snapshots())));
+            text.push_str(&format!("{LOCAL}\n{}", list(rooted.local())));
         }
         std::fs::create_dir_all(self.dir())?;
         replace(&self.dir().join(PENDING), text.as_bytes()).map_err(io::Error::other)
@@ -112,10 +115,15 @@ fn parse(bytes: &[u8]) -> Option<PendingGeneration> {
         [] => None,
         [OUTPUTS, rest @ ..] => {
             let at = rest.iter().position(|line| *line == SNAPSHOTS)?;
-            Some(Rooted {
-                outputs: listed(rest[..at].iter().copied()).ok()?,
-                snapshots: listed(rest[at + 1..].iter().copied()).ok()?,
-            })
+            let (snapshots, local) = match rest[at + 1..].iter().position(|line| *line == LOCAL) {
+                Some(local) => (&rest[at + 1..at + 1 + local], &rest[at + 2 + local..]),
+                None => (&rest[at + 1..], &[][..]),
+            };
+            Some(Rooted::listed(
+                listed(rest[..at].iter().copied()).ok()?,
+                listed(snapshots.iter().copied()).ok()?,
+                listed(local.iter().copied()).ok()?,
+            ))
         }
         _ => return None,
     };
@@ -148,10 +156,11 @@ mod tests {
         assert!(generations.has_pending());
         let begun = PendingGeneration { keep, rooted: None };
         assert_eq!(generations.pending().unwrap(), Some(begun));
-        let rooted = Rooted {
-            outputs: BTreeSet::from([path("a"), path("b")]),
-            snapshots: BTreeSet::from([path("snapshot")]),
-        };
+        let rooted = Rooted::listed(
+            BTreeSet::from([path("a"), path("b")]),
+            BTreeSet::from([path("snapshot")]),
+            BTreeSet::from([path("b")]),
+        );
         generations.record_pending(&rooted).unwrap();
         // a later begin changes nothing the build said.
         generations.begin_pending().unwrap();
@@ -165,16 +174,32 @@ mod tests {
         generations.clear_pending().unwrap();
     }
 
+    // the local outputs of a set a build named for its owner are kept from eviction as a written
+    // generation's are, so a build's just-made outputs are safe before its owner writes them.
+    #[test]
+    fn a_set_named_for_the_owner_keeps_its_local_outputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let generations = Generations::new(directory.path().join("roots"), NonZeroUsize::MIN);
+        let rooted = Rooted::listed(
+            BTreeSet::from([path("stored"), path("local")]),
+            BTreeSet::new(),
+            BTreeSet::from([path("local")]),
+        );
+        generations.record_pending(&rooted).unwrap();
+        assert_eq!(
+            generations.kept_local(),
+            BTreeSet::from([path("local")]),
+            "a just-made output named for the owner can be evicted"
+        );
+    }
+
     // a handover's writes of the pending file and the generations' lists are whole and never
     // synced, counted from every call they make.
     #[test]
     fn writing_what_s_pending_syncs_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let generations = Generations::new(directory.path().join("roots"), NonZeroUsize::MIN);
-        let rooted = Rooted {
-            outputs: BTreeSet::from([path("a")]),
-            snapshots: BTreeSet::new(),
-        };
+        let rooted = Rooted::in_store(BTreeSet::from([path("a")]));
         let ((), counts) = shikumi_sandbox::count::count(|| {
             generations.begin_pending().unwrap();
             generations.record_pending(&rooted).unwrap();
@@ -193,10 +218,7 @@ mod tests {
         let keep = NonZeroUsize::new(2).unwrap();
         let generations = Generations::new(directory.path().join("roots"), keep);
         generations
-            .record_pending(&Rooted {
-                outputs: BTreeSet::from([path("a")]),
-                snapshots: BTreeSet::new(),
-            })
+            .record_pending(&Rooted::in_store(BTreeSet::from([path("a")])))
             .unwrap();
         let file = directory.path().join("roots").join(PENDING);
         for torn in [&b""[..], &[0u8; 64][..], &b"keep 2\noutputs\n0mdq"[..]] {

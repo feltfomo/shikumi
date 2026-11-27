@@ -1179,7 +1179,11 @@ mod tests {
             output_bytes_sent: 0,
             reused: None,
             added: Vec::new(),
-            pending: None,
+            handed: None,
+            copied: None,
+            installed: None,
+            held: Vec::new(),
+            rooted: Vec::new(),
         });
     }
 
@@ -1252,7 +1256,7 @@ mod tests {
         let sessions = worktree.join(".shikumi/roots/sessions");
         drop(
             place(
-                Some((&root, root.building().unwrap())),
+                (Some(&root), root.building().unwrap()),
                 &state,
                 &sessions,
                 |_| {},
@@ -1681,7 +1685,7 @@ mod tests {
         std::fs::create_dir_all(state.root()).unwrap();
         let sessions = job.join("ws/.shikumi/roots/sessions");
         let placed = place(
-            Some((&root, root.building().unwrap())),
+            (Some(&root), root.building().unwrap()),
             &state,
             &sessions,
             |_| {},

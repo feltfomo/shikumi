@@ -473,7 +473,7 @@ mod tests {
                 "<std::thread::local::LocalKey<tokio::runtime::context::Context>>::with::<\
                  tokio::runtime::context::set_scheduler<shikumi_rust::build::Report>>"
                     .to_owned(),
-                "<shikumi_engine::schedule::Adder>::run".to_owned(),
+                "<shikumi_engine::schedule::Gatherer>::run".to_owned(),
                 "shikumi_rust::cli::run".to_owned(),
             ],
             cpu: None,
@@ -492,7 +492,7 @@ mod tests {
             parts,
             [(
                 Part::Running(Frame::Shikumi(
-                    "<shikumi_engine::schedule::Adder>::run".to_owned()
+                    "<shikumi_engine::schedule::Gatherer>::run".to_owned()
                 )),
                 40 * MS
             )]
@@ -560,8 +560,8 @@ mod tests {
             ..switch(7, 0, at_ms, &[])
         };
         let ran = [
-            sample(15, &["memcpy", "<shikumi_engine::schedule::Adder>::run"]),
-            sample(25, &["<shikumi_engine::schedule::Adder>::run"]),
+            sample(15, &["memcpy", "<shikumi_engine::schedule::Gatherer>::run"]),
+            sample(25, &["<shikumi_engine::schedule::Gatherer>::run"]),
             sample(35, &["<hashbrown::raw::RawTable<u64>>::reserve_rehash"]),
         ];
         let observed = Observed {
@@ -572,8 +572,8 @@ mod tests {
             counts: false,
         };
         let broken = &break_down(&[late(10, 70)], &observed)[0];
-        let adder = Part::Running(Frame::Ran(
-            "<shikumi_engine::schedule::Adder>::run".to_owned(),
+        let gatherer = Part::Running(Frame::Ran(
+            "<shikumi_engine::schedule::Gatherer>::run".to_owned(),
         ));
         let rehash = Part::Running(Frame::RanOutside(
             "<hashbrown::raw::RawTable<u64>>::reserve_rehash".to_owned(),
@@ -583,13 +583,13 @@ mod tests {
         assert_eq!(
             parts,
             [
-                (adder.clone(), 20 * MS),
+                (gatherer.clone(), 20 * MS),
                 (rehash.clone(), 20 * MS),
                 (none, 10 * MS),
                 (Part::Off("futex_wait".to_owned()), 10 * MS),
             ]
         );
-        assert_eq!(broken.samples.get(&adder), Some(&2));
+        assert_eq!(broken.samples.get(&gatherer), Some(&2));
         assert_eq!(broken.samples.get(&rehash), Some(&1));
         assert_eq!(broken.remainder_ns, 0);
     }
@@ -616,7 +616,7 @@ mod tests {
             ..switch(7, 0, 50, &[])
         }];
         let ran = [Switch {
-            user: vec!["<shikumi_engine::schedule::Adder>::run".to_owned()],
+            user: vec!["<shikumi_engine::schedule::Gatherer>::run".to_owned()],
             cpu: None,
             ..switch(7, 0, 45, &[])
         }];
@@ -638,7 +638,7 @@ mod tests {
             [
                 (
                     Part::Running(Frame::Ran(
-                        "<shikumi_engine::schedule::Adder>::run".to_owned()
+                        "<shikumi_engine::schedule::Gatherer>::run".to_owned()
                     )),
                     10 * MS
                 ),

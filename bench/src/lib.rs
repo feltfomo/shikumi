@@ -17,9 +17,12 @@ pub mod overhead;
 pub mod perf_data;
 pub mod placement;
 pub mod record;
+pub mod retired;
 pub mod steps;
 pub mod store;
+pub mod structure;
 pub mod traces;
+pub mod units;
 pub mod verdict;
 
 mod rng;

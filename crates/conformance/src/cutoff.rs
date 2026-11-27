@@ -178,6 +178,7 @@ async fn record_built(database: &Database, infos: &[PathInfo]) -> Result<(), Har
                 nar_hash: info.nar_hash,
                 redistribution: Redistribution::Allowed,
                 family: None,
+                home: shikumi_state::Home::Store,
             },
         })
         .collect();

@@ -19,8 +19,7 @@ shikumi_contract::closed_set! {
     Placeable {
         RunDirectories = "run-directories":
             "the engine's directory, its runs' outputs and slot views' roots among them, with the \
-             handover's pending directory, which shares its filesystem so an output moves there \
-             by a rename",
+             cache's front tier, which shares its filesystem so an output moves there by a rename",
         Sessions = "sessions": "the worktree's incremental sessions",
         State = "state": "the per-user state database, with its write-ahead log beside it",
     }
@@ -68,7 +67,7 @@ impl Placement {
         match what {
             Placeable::RunDirectories => vec![
                 (dir.engine(), "engine".to_owned()),
-                (dir.pending(), "pending".to_owned()),
+                (dir.handed(), "handed".to_owned()),
             ],
             Placeable::Sessions => vec![(shikumi_rust::sessions_dir(root), "sessions".to_owned())],
             // SQLite follows the database's link and keeps its log and shared memory beside the
@@ -216,6 +215,7 @@ mod tests {
                 nar_hash: shikumi_derivation::Sha256::from_bytes([1; 32]),
                 redistribution: shikumi_state::Redistribution::Allowed,
                 family: None,
+                home: shikumi_state::Home::Store,
             },
         };
         database

@@ -37,23 +37,19 @@ shikumi_contract::closed_set! {
         /// slot is held only for its process's run.
         BuildSlot = "build-slot",
         /// the engine's room for units' work around their processes' runs, outside any build slot:
-        /// seeding, setting up, waiting for inputs and addressing and queueing outputs. a unit whose
-        /// output waits for the build's output room gives its place back first.
+        /// seeding, setting up, waiting for inputs and addressing and queueing outputs.
         UnitWork = "unit-work",
-        /// the engine's bound on outputs started and not yet done, every one waiting for the build's
-        /// output room included, which a unit takes before its unit-work place: one for a run's or a
-        /// node's output, two for a fused pair's.
+        /// the engine's bound on outputs started and not yet past their processes, which a unit
+        /// takes before its unit-work place: one for a run's or a node's output, two for a fused
+        /// pair's.
         Admission = "admission",
         /// the build's quiet: while any of its units' processes runs, Shikumi does no file work of
         /// its own that can wait, so such work queues for the last one to end.
         Quiet = "quiet",
-        /// the build's room for the owned outputs it holds until its units are done.
-        OutputRoom = "output-room",
         /// the lock on one key's warm session in the worktree.
         SessionLock = "session-lock",
-        /// the worktree's ingest owner, adding what an earlier build in it returned before its adds
-        /// landed, which a build waits for before it reads the worktree's generations, and for one
-        /// chunk of its adds before its units start.
+        /// the worktree's ingest lock, which one writer of its generations at a time holds: a build
+        /// writing its own, or an owner writing one a build named for it.
         Ingest = "ingest",
         /// the user's memory root's upkeep, which a build waits for one chunk of before it places its
         /// work.
@@ -550,8 +546,9 @@ impl Activity {
             | Step::SetAside
             | Step::ProjectModel
             | Step::CallerVariables
+            | Step::Naming
             | Step::Install
-            | Step::Eviction => Self::FileWork,
+            | Step::RootingFiles => Self::FileWork,
             Step::OutputAdd if build => Self::Daemon,
             Step::OutputAdd => Self::FileWork,
             Step::Connect
@@ -569,8 +566,6 @@ impl Activity {
             | Step::DrvSynthesis
             | Step::ReadsKey
             | Step::Results => Self::Compute,
-            // a holder whose output waits for room runs nothing of its own.
-            Step::OutputWait => Self::Idle,
         }
     }
 

@@ -9,6 +9,11 @@ use shikumi_derivation::StorePath;
 use crate::StateError;
 use crate::database::{Read, Write};
 
+/// how near a recorded use stands for a later one: the cache's eviction ranks outputs by their
+/// last use, and two used within a day of each other rank alike, so a build that reuses outputs
+/// used in the last day writes nothing for them.
+const USE_GRAIN_MS: i64 = 24 * 60 * 60 * 1000;
+
 impl Write<'_> {
     /// marks each output as used at `now_ms`, in milliseconds since the Unix epoch. a time
     /// earlier than the one recorded keeps the later, since commands' clocks can disagree.
@@ -70,6 +75,41 @@ impl Read<'_> {
             .map_err(self.fail("list warm outputs"))?;
         rows.map(|row| self.warm_path(row.map_err(self.fail("read a warm output"))?))
             .collect()
+    }
+
+    /// which of `paths` have no use recorded within [`USE_GRAIN_MS`] of `now_ms`: the ones a build
+    /// that reused them records a use for.
+    pub fn stale_uses(
+        &self,
+        paths: &[StorePath],
+        now_ms: i64,
+    ) -> Result<Vec<StorePath>, StateError> {
+        let mut stale = Vec::new();
+        for path in paths {
+            if self
+                .last_used(path)?
+                .is_none_or(|used| now_ms.saturating_sub(used) >= USE_GRAIN_MS)
+            {
+                stale.push(path.clone());
+            }
+        }
+        Ok(stale)
+    }
+
+    /// `path`'s last-used time, if the warm manifest has one.
+    pub fn last_used(&self, path: &StorePath) -> Result<Option<i64>, StateError> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT last_used_ms FROM warm WHERE path = ?1")
+            .map_err(self.fail("prepare a warm output's read"))?;
+        let mut rows = statement
+            .query([path.base_name()])
+            .map_err(self.fail("read a warm output"))?;
+        rows.next()
+            .map_err(self.fail("read a warm output"))?
+            .map(|row| row.get(0))
+            .transpose()
+            .map_err(self.fail("read a warm output's time"))
     }
 
     /// every output in the warm manifest, in path order, with its last-used time.

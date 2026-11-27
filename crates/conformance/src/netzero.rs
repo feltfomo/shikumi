@@ -69,7 +69,11 @@ async fn added<T: StoreTransport + Send + Sync + 'static>(
         output_bytes_sent: 0,
         reused: None,
         added: Vec::new(),
-        pending: None,
+        handed: None,
+        copied: None,
+        installed: None,
+        held: Vec::new(),
+        rooted: Vec::new(),
         memory: None,
     });
     let finished = Arc::into_inner(trace)

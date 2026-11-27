@@ -22,9 +22,7 @@ pub use reads::{
     SOURCE_READS, normalize, read_source_reads, relative, relative_within, source_reads,
 };
 pub use rlib::{RlibError, canonicalize, canonicalize_file};
-pub use session::{
-    READS, SESSION_IN_OUTPUT, env_reads, place_output, record_env_reads, session_dir, unsuited,
-};
+pub use session::{READS, env_reads, place_output, record_env_reads, unsuited};
 
 /// when set, the builder stands in for the rustc it names: it runs that rustc with the same
 /// arguments and without RUSTC_BOOTSTRAP. a planning cargo that needs RUSTC_BOOTSTRAP for its own

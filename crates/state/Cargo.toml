@@ -14,11 +14,14 @@ rustix.workspace = true
 shikumi-contract.workspace = true
 shikumi-derivation.workspace = true
 shikumi-parallel.workspace = true
+shikumi-stat.workspace = true
+shikumi-tree.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
 shikumi-testing.workspace = true
-shikumi-tree.workspace = true
 tempfile.workspace = true
 
 [lints]

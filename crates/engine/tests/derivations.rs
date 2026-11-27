@@ -77,7 +77,7 @@ fn cost(length: usize) -> (u64, usize) {
                 work_dir: WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::new(4).unwrap(),
                 choice: Choice::Derivations,
-                queued: shikumi_engine::QUEUED,
+                cache: cache_beside(directory.path()),
                 sessions: None,
             },
         )
@@ -167,7 +167,7 @@ fn late_steps(blocked: Option<std::time::Duration>) -> Vec<shikumi_trace::Late> 
                 work_dir: WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::new(4).unwrap(),
                 choice: Choice::Derivations,
-                queued: shikumi_engine::QUEUED,
+                cache: cache_beside(directory.path()),
                 sessions: None,
             },
         )
@@ -237,7 +237,7 @@ fn a_collection_between_a_unit_s_steps_takes_nothing_the_unit_needs() {
                 work_dir: WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::new(1).unwrap(),
                 choice: Choice::Derivations,
-                queued: shikumi_engine::QUEUED,
+                cache: cache_beside(directory.path()),
                 sessions: None,
             },
         )
@@ -294,7 +294,7 @@ fn built_with(slots: usize, store: MemoryStore) -> (BTreeSet<StorePath>, BTreeSe
                 work_dir: WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::new(slots).unwrap(),
                 choice: Choice::Derivations,
-                queued: shikumi_engine::QUEUED,
+                cache: cache_beside(directory.path()),
                 sessions: None,
             },
         )
@@ -368,7 +368,7 @@ fn a_second_build_on_one_engine_reads_no_span_of_the_first_s_trace() {
                 work_dir: WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::MIN,
                 choice: Choice::Derivations,
-                queued: shikumi_engine::QUEUED,
+                cache: cache_beside(directory.path()),
                 sessions: None,
             },
         )
@@ -445,7 +445,7 @@ fn confirmations_side_by_side_take_a_build_slot_each() {
                 work_dir: WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::MIN,
                 choice: Choice::Derivations,
-                queued: shikumi_engine::QUEUED,
+                cache: cache_beside(directory.path()),
                 sessions: None,
             },
         )
@@ -498,7 +498,7 @@ fn added_by(store: &Arc<MemoryStore>) -> Vec<String> {
                 work_dir: WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice: Choice::Derivations,
-                queued: shikumi_engine::QUEUED,
+                cache: cache_beside(directory.path()),
                 sessions: None,
             },
         )
@@ -519,7 +519,11 @@ fn added_by(store: &Arc<MemoryStore>) -> Vec<String> {
             output_bytes_sent: 0,
             reused: None,
             added: Vec::new(),
-            pending: None,
+            handed: None,
+            copied: None,
+            installed: None,
+            held: Vec::new(),
+            rooted: Vec::new(),
         });
         Arc::into_inner(trace)
             .unwrap()
@@ -546,4 +550,12 @@ fn a_path_the_store_already_held_isnt_named_as_added() {
     let first = added_by(&store);
     assert!(!first.is_empty(), "the first build added nothing");
     assert_eq!(added_by(&store), Vec::<String>::new());
+}
+
+/// a cache for an engine whose work directory is under `base`, beside it.
+fn cache_beside(base: &std::path::Path) -> shikumi_engine::Cache {
+    shikumi_engine::Cache {
+        dir: shikumi_state::CacheDir::new(base.join("cache")),
+        handed: shikumi_engine::WorkPlace::on_disk(base.join("handed")),
+    }
 }

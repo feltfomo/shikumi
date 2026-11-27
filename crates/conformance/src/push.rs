@@ -56,6 +56,7 @@ pub(crate) async fn run<T: StoreTransport>(
                 nar_hash: infos[0].nar_hash,
                 redistribution: Redistribution::Allowed,
                 family: None,
+                home: shikumi_state::Home::Store,
             },
         },
         // an output a sandbox built, recorded as one Shikumi's own sandbox produced would be.
@@ -66,6 +67,7 @@ pub(crate) async fn run<T: StoreTransport>(
                 nar_hash: infos[1].nar_hash,
                 redistribution: Redistribution::Allowed,
                 family: None,
+                home: shikumi_state::Home::Store,
             },
         },
     ];

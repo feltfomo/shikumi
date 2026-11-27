@@ -1,12 +1,10 @@
 //! a plan's inputs into the store: the ones a build's hold found missing are added or built
-//! before any unit runs, so every unit finds what it reads valid and held, apart from an added
-//! input the owned sandbox shows its units from a tree on disk, which the adder adds once
-//! something kept refers to it.
+//! before any unit reads them, so every unit finds what it reads valid and held.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
-use shikumi_derivation::{StoreDerivation, StorePath};
+use shikumi_derivation::{StoreDerivation, StoreDir, StorePath};
 use shikumi_trace::{Chain, Step, Trace};
 use shikumi_transport::{BuildTarget, SourceNar, StoreTransport};
 
@@ -76,19 +74,11 @@ pub(crate) async fn place<T: StoreTransport>(
     let mut missing: Vec<&StoreDerivation> = Vec::new();
     for input in inputs {
         match input {
-            Input::Added {
-                address,
-                nar_size,
-                nar,
-                ..
-            } => {
+            Input::Added { address, .. } => {
                 if !valid.contains(address.path()) && !on_disk.contains_key(address.path()) {
-                    sent += nar_size;
-                    adds.push(SourceNar {
-                        address: address.clone(),
-                        nar_size: *nar_size,
-                        nar: nar(),
-                    });
+                    let source = nar_of(input).expect("an added input has a NAR");
+                    sent += source.nar_size;
+                    adds.push(source);
                 }
             }
             Input::Fetched(drv) => {
@@ -135,6 +125,53 @@ pub(crate) async fn place<T: StoreTransport>(
     *chain = added;
     chain.join(&fetched);
     Ok(sent)
+}
+
+/// adds the inputs at `shown`, by their place in `inputs`: the added inputs the owned sandbox
+/// shows its units from disk that the build's hold found missing. an output can name one, as a
+/// test executable names its package through `CARGO_MANIFEST_DIR`, and a program run right after
+/// the build reads it in the store. so the build adds them in one request before any unit runs,
+/// as a step of its own: what it sends follows the edit, not what the build makes. returns the
+/// NAR bytes it sent.
+pub(crate) async fn add_shown<T: StoreTransport>(
+    store: &T,
+    dir: &StoreDir,
+    inputs: &[Input],
+    shown: &[usize],
+    trace: &Trace,
+    chain: &mut Chain,
+) -> Result<u64, EngineError> {
+    let adds: Vec<SourceNar> = shown.iter().filter_map(|&at| nar_of(&inputs[at])).collect();
+    if adds.is_empty() {
+        return Ok(0);
+    }
+    let sent = adds.iter().map(|source| source.nar_size).sum();
+    let paths: Vec<StorePath> = adds
+        .iter()
+        .map(|source| source.address.path().clone())
+        .collect();
+    trace
+        .time_step(chain, Step::SourceAdd, None, store.add_sources(adds))
+        .await?;
+    crate::added(trace, dir, &paths);
+    Ok(sent)
+}
+
+/// what adds `input` to the store, if it's an added one.
+fn nar_of(input: &Input) -> Option<SourceNar> {
+    match input {
+        Input::Added {
+            address,
+            nar_size,
+            nar,
+            ..
+        } => Some(SourceNar {
+            address: address.clone(),
+            nar_size: *nar_size,
+            nar: nar(),
+        }),
+        Input::Fetched(_) => None,
+    }
 }
 
 /// a fetch's one output.

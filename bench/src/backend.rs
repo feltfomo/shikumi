@@ -146,9 +146,6 @@ pub(crate) struct Job<'a> {
     /// whether the build's calls are counted, which slows them, so its record's times are no
     /// measurement.
     pub(crate) counted: bool,
-    /// a back-to-back row's first build's trace, whose worktree owner may still be adding when
-    /// this build hands its paths over, and add them too.
-    pub(crate) lead: Option<&'a Path>,
 }
 
 /// which units' outputs, in one worktree's builds so far, a run that started from an earlier
@@ -368,7 +365,7 @@ pub(crate) async fn row(
     let sent = build_line(&lines)
         .ok_or_else(|| "the build's trace doesn't say what it sent".to_owned())?;
     let mut added = sent.added.clone();
-    let owned = owners_for(job.trace, job.lead, sent, nar_sizes).await?;
+    let owned = owner_added(job.trace).await?;
     let owner_reused = owned.reused.filter(|_| version.owner_has_reused());
     added.extend(owned.added);
     parts.next(Part::Outputs);
@@ -520,7 +517,6 @@ pub async fn measure(
             crates: &crates,
             iteration,
             counted: false,
-            lead: None,
         };
         let mut ran = crate::store::Ran {
             worktrees: vec![root.clone()],
@@ -764,8 +760,8 @@ async fn owner_waited(
 
 /// the build of a back-to-back row that goes first: the owned sandbox's build of the workspace at
 /// `root`, untimed, writing its trace to `trace`, and not waiting for its worktree's owner, whose
-/// late adds the timed build after it meets. [`added_by`] names what it added once the timed
-/// build's wait is over.
+/// work the timed build after it meets. [`added_by`] names what it added once the timed build's
+/// wait is over.
 pub(crate) async fn lead(
     backend: &Shikumi,
     root: &Path,
@@ -933,6 +929,13 @@ fn state_home(state: &Path) -> Result<PathBuf, String> {
     std::path::absolute(state).map_err(|e| format!("finding where {} is: {e}", state.display()))
 }
 
+/// the `XDG_CACHE_HOME` a build whose state is `state` is given, inside its state, so the outputs
+/// its Shikumi's cache keeps are the job's, go with the job's trees, and never meet the user's own
+/// cache or another candidate's.
+fn cache_home(state: &Path) -> Result<PathBuf, String> {
+    Ok(state_home(state)?.join("cache"))
+}
+
 /// the `shikumi build` command [`run`] runs.
 fn command(
     backend: &Shikumi,
@@ -954,7 +957,8 @@ fn command(
     command
         .arg("build")
         .args(invocation.args())
-        .env("XDG_STATE_HOME", state_home(state)?);
+        .env("XDG_STATE_HOME", state_home(state)?)
+        .env("XDG_CACHE_HOME", cache_home(state)?);
     if let Some(home) = &backend.cargo_home {
         command.env("CARGO_HOME", home);
     }
@@ -991,9 +995,9 @@ pub(crate) async fn traced(
 }
 
 /// waits, once a build's command has returned and outside its timer, until the worktree at
-/// `root` has nothing on its way to the store: its ingest owner has added what the build handed
-/// it, or, with no owner at work, the wait has done the owner's work. so no late add overlaps the
-/// next measurement. it gives how long that took.
+/// `root` has no owner at work: its ingest owner has done what the build handed it, or, with no
+/// owner at work, the wait has done the owner's work. so no owner's work overlaps the next
+/// measurement. it gives how long that took.
 async fn wait_for_owner(
     backend: &Shikumi,
     root: &Path,
@@ -1014,6 +1018,7 @@ async fn wait_for_owner(
         .arg(shikumi_rust::cli::INGEST)
         .args(invocation.args())
         .env("XDG_STATE_HOME", state_home(state)?)
+        .env("XDG_CACHE_HOME", cache_home(state)?)
         .output()
         .await
         .map_err(|e| format!("running {}: {e}", backend.shikumi.display()))?;
@@ -1056,71 +1061,6 @@ async fn owner_added(trace: &Path) -> Result<Owned, String> {
         }
     }
     Ok(owned)
-}
-
-/// what the owners of the build whose trace is `trace`, with its line `line`, added and sent for
-/// it: its own owner's, and, after a back-to-back row's first build at `lead`, what that build's
-/// owner added of this build's pending paths, by their NAR sizes from `sizes`. an owner adds every
-/// pending path of its worktree, so a first build's owner still at work when this build hands over
-/// adds this build's paths too, and this build's own owner then finds them added.
-async fn owners_for<S, F>(
-    trace: &Path,
-    lead: Option<&Path>,
-    line: &shikumi_trace::BuildLine,
-    sizes: S,
-) -> Result<Owned, String>
-where
-    S: FnOnce(Vec<String>) -> F,
-    F: std::future::Future<Output = Result<u64, String>>,
-{
-    let mut owned = owner_added(trace).await?;
-    let (Some(lead), Some(pending)) = (lead, &line.pending) else {
-        return Ok(owned);
-    };
-    let first: std::collections::HashSet<String> =
-        owner_added(lead).await?.added.into_iter().collect();
-    let handed_on: Vec<String> = pending
-        .paths()
-        .iter()
-        .filter(|path| first.contains(*path))
-        .cloned()
-        .collect();
-    owned.output_bytes += sizes(handed_on).await?;
-    Ok(owned)
-}
-
-/// the NAR sizes of `paths` together, as the store recorded them.
-async fn nar_sizes(paths: Vec<String>) -> Result<u64, String> {
-    if paths.is_empty() {
-        return Ok(0);
-    }
-    let output = tokio::process::Command::new("nix")
-        .args(["path-info", "--json"])
-        .args(&paths)
-        .output()
-        .await
-        .map_err(|e| format!("running nix path-info: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "nix path-info: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    let infos: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("reading nix path-info's JSON: {e}"))?;
-    // a map by path from Nix 2.19 and Lix, a list of objects before.
-    let each: Vec<&serde_json::Value> = match &infos {
-        serde_json::Value::Object(map) => map.values().collect(),
-        serde_json::Value::Array(list) => list.iter().collect(),
-        _ => Vec::new(),
-    };
-    each.iter()
-        .map(|info| {
-            info.get("narSize")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| format!("nix path-info gave no NAR size in {info}"))
-        })
-        .sum()
 }
 
 /// what a build's ingest owner added and sent, and the work products the sessions it kept for
@@ -1408,61 +1348,45 @@ mod tests {
         )
     }
 
-    /// a trace of one build line that sent `output_bytes`, added `added` and handed `pending` over.
-    fn trace_with(output_bytes: u64, added: &[&str], pending: &[&str]) -> String {
-        let list = |paths: &[&str]| serde_json::to_string(paths).unwrap();
-        let pending = if pending.is_empty() {
-            "null".to_owned()
-        } else {
-            list(pending)
-        };
-        format!(
-            "{}\n\
-             {{\"kind\":\"build\",\"source_bytes_sent\":0,\"output_bytes_sent\":{output_bytes},\"reused\":null,\"added\":{},\"pending\":{pending},\"memory\":null}}\n",
-            header(0, 0),
-            list(added)
-        )
-    }
-
-    // a back-to-back row's first build's owner, still adding when the timed build hands its paths
-    // over, adds them too, and the timed build's own owner finds nothing left: the timed row
-    // counts what the first owner sent of its paths, by their NAR sizes, and no more of what that
-    // owner sent, so a fresh build's bytes aren't read as a warm store's zero.
+    // a build the bench runs keeps Shikumi's cache inside its own state, so the outputs it caches
+    // are the job's, go with the job's trees, and never meet the user's own cache.
     #[test]
-    fn a_first_build_s_owner_adding_the_timed_build_s_paths_counts_for_the_timed_row() {
+    fn a_build_keeps_its_cache_inside_its_state() {
         let directory = tempfile::tempdir().unwrap();
-        let path = |name: &str| format!("/nix/store/{}-{name}", "a".repeat(32));
-        let (lead_own, timed_handed, timed_own) = (path("lead"), path("handed"), path("own"));
-        let lead = directory.path().join("lead.jsonl");
-        let timed = directory.path().join("timed.jsonl");
-        std::fs::write(&lead, trace_with(0, &[], &[&lead_own])).unwrap();
-        std::fs::write(
-            shikumi_rust::OwnerTrace::Started.of(&lead),
-            trace_with(3_000, &[&lead_own, &timed_handed], &[]),
-        )
-        .unwrap();
-        std::fs::write(&timed, trace_with(0, &[], &[&timed_handed, &timed_own])).unwrap();
-        std::fs::write(
-            shikumi_rust::OwnerTrace::Started.of(&timed),
-            trace_with(500, &[&timed_own], &[]),
-        )
-        .unwrap();
-        let text = std::fs::read_to_string(&timed).unwrap();
-        let lines = shikumi_trace::read(&text).unwrap();
-        let line = build_line(&lines).unwrap();
-        let sizes = |paths: Vec<String>| {
-            let handed = timed_handed.clone();
-            async move {
-                assert_eq!(paths, [handed], "sized other paths than the ones handed on");
-                Ok(2_000)
-            }
+        let state = directory.path().join("state-0");
+        let backend = Shikumi {
+            selection: Selection::Default,
+            shikumi: PathBuf::from("shikumi"),
+            toolchain: directory.path().join("toolchain"),
+            slots: NonZeroUsize::MIN,
+            socket: PathBuf::from("/nix/var/nix/daemon-socket/socket"),
+            cargo_home: None,
+            machine: crate::measure::machine(None).unwrap(),
+            environment: NixEnvironment::Host,
+            run: crate::record::RunIdentity {
+                commit: crate::record::Commit::new("3a0bd5a0b432f2d07237e04e4c460cdd7939ce6d")
+                    .unwrap(),
+                repetition: 0,
+                built: None,
+                placement: None,
+            },
         };
-        let owned = shikumi_testing::runtime()
-            .block_on(owners_for(&timed, Some(&lead), line, sizes))
-            .unwrap();
+        let command = command(
+            &backend,
+            directory.path(),
+            Executor::OwnedSandbox,
+            &state,
+            None,
+        )
+        .unwrap();
+        let env: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .map(|(name, value)| (name.to_owned(), value.map(ToOwned::to_owned)))
+            .collect();
         assert_eq!(
-            owned.output_bytes, 2_500,
-            "the timed row doesn't count what the first build's owner sent of its paths"
+            env.get(std::ffi::OsStr::new("XDG_CACHE_HOME")),
+            Some(&Some(state.join("cache").into_os_string())),
+            "{env:?}"
         );
     }
 
@@ -1599,7 +1523,7 @@ mod tests {
         let connect = steps
             .buckets
             .iter()
-            .find(|b| b.step == shikumi_trace::Step::Connect);
+            .find(|b| b.step == shikumi_trace::Step::Connect.into());
         assert_eq!(connect.unwrap().first_start_ns, 3_000_000);
         let (trace, _, _) = rebuild(
             &lines(1_000, OWNED),
@@ -1621,7 +1545,7 @@ mod tests {
         let (_, path) = waits(&lines, before_ns, timed.wall_time_ns, Default::default());
         let spent = |on| {
             path.iter()
-                .find(|stretch| stretch.on == on)
+                .find(|stretch| stretch.on == crate::retired::OnPath::Current(on))
                 .map_or(0, |stretch| stretch.ns)
         };
         assert_eq!(spent(shikumi_trace::Critical::Startup), 3_000_000);
@@ -1743,7 +1667,11 @@ mod tests {
             output_bytes_sent: 1,
             reused: None,
             added: Vec::new(),
-            pending: None,
+            handed: None,
+            copied: None,
+            installed: None,
+            held: Vec::new(),
+            rooted: Vec::new(),
             memory: None,
         };
         lines.push(Line::Build(keeps_none.clone()));
@@ -1775,7 +1703,11 @@ mod tests {
             output_bytes_sent: 1,
             reused: Some(4),
             added: Vec::new(),
-            pending: None,
+            handed: None,
+            copied: None,
+            installed: None,
+            held: Vec::new(),
+            rooted: Vec::new(),
             memory: None,
         }));
         for (owner, reused) in [(Some(3), 7), (None, 4)] {

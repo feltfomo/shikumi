@@ -1,8 +1,8 @@
 //! `shikumi build`, which builds a Cargo workspace's units and roots them in the workspace. by
 //! default it builds what `cargo build` builds; `--tests` and `--all-targets` select as Cargo's
 //! flags of those names do. `shikumi ingest`, hidden, is the worktree's ingest owner a build
-//! starts to add what it returned before the store had it, and with `--wait` what waits for that;
-//! its last work is the user's memory root's upkeep.
+//! starts to keep its runs' sessions and write the generation it left, and with `--wait` what
+//! waits for that; its last work is the user's memory root's upkeep and the cache's eviction.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -222,7 +222,7 @@ pub fn ingest(
             .block_on(shikumi_engine::running(&generations))
             .map_err(RustError::Engine)?;
         remove_set_aside(&set_aside, err)?;
-        keep_memory(&args.worktree, err)?;
+        keep_memory(&args.worktree, None, err)?;
         drop(running);
         return Ok(());
     }
@@ -245,20 +245,22 @@ pub fn ingest(
     ));
     let state = shikumi_state::StateDir::for_user().map_err(RustError::State)?;
     let database = shikumi_state::Database::open(&state.database()).map_err(RustError::State)?;
-    let pending = shikumi_state::memory::every_work(&state)
-        .into_iter()
-        .map(|work| work.pending)
-        .collect();
+    let cache = shikumi_state::CacheDir::for_user().map_err(RustError::State)?;
     let trace = std::sync::Arc::new(Trace::start());
     let handed_keeps = !keeps.is_empty();
     let (ingested, kept) = runtime.block_on(async {
-        let mut owner =
-            shikumi_engine::Owner::hold(store, database, dir, generations.dir(), pending)
-                .await
-                .map_err(RustError::Engine)?;
-        // the owner holds what the build's hold held now, so the build's connections can go.
-        drop(hold_sockets);
-        let kept = owner.keep_runs(keeps, &trace).await;
+        let mut owner = shikumi_engine::Owner::hold(
+            store.clone(),
+            database.clone(),
+            dir,
+            (generations.dir(), cache.clone()),
+            shikumi_transport::WorkerHold::default(),
+        )
+        .await
+        .map_err(RustError::Engine)?;
+        let kept = owner
+            .keep_runs(keeps, shikumi_state::memory::Root::find(), &trace)
+            .await;
         let mut chain = Chain::start();
         let ingested = owner
             .run(&trace, &mut chain)
@@ -266,31 +268,75 @@ pub fn ingest(
             .map_err(RustError::Engine)?;
         Ok::<_, RustError>((ingested, kept))
     })?;
+    // the owner's own hold has what the build's held, and has rooted it, so the build's
+    // connections can go.
+    drop(hold_sockets);
     for warning in &kept.warnings {
         writeln!(err, "{warning}").map_err(RustError::Print)?;
-    }
-    for discarded in &ingested.added.discarded {
-        writeln!(err, "{discarded}").map_err(RustError::Print)?;
     }
     if handed_keeps {
         writeln!(out, "{} {HANDED_REUSE}", kept.reused).map_err(RustError::Print)?;
     }
-    // written while the owner still has the worktree's lock, which `ingested` keeps.
+    let snapshot_bytes = ingested.snapshot_bytes;
+    let running = ingested.into_running();
+    remove_set_aside(&set_aside, err)?;
+    // what builds kept pending before Shikumi's cache goes where what builds set aside does.
+    if let Err(error) =
+        shikumi_state::memory::remove_retired(shikumi_state::memory::Root::find().as_ref(), &state)
+    {
+        writeln!(
+            err,
+            "removing the copies builds kept pending before the cache: {error}"
+        )
+        .map_err(RustError::Print)?;
+    }
+    let handed: Vec<std::path::PathBuf> = shikumi_state::memory::every_work(&state)
+        .into_iter()
+        .map(|work| work.handed)
+        .collect();
+    // what eviction lets go is chosen first, asking the store which it holds; the upkeep then
+    // lets each go in its lane, last. a plan that fails costs this owner its eviction, never the
+    // landing that follows: a later owner plans again.
+    let (evicting, past_bound) = match runtime.block_on(shikumi_engine::plan_eviction(
+        &*store, &database, &cache, None,
+    )) {
+        Ok(planned) => planned,
+        Err(error) => (
+            Vec::new(),
+            vec![format!("planning the cache's eviction: {error}")],
+        ),
+    };
+    for warning in &past_bound {
+        writeln!(err, "{warning}").map_err(RustError::Print)?;
+    }
+    let caching = shikumi_engine::Caching {
+        dir: &cache,
+        database: &database,
+        handed: &handed,
+        evicting: &evicting,
+    };
+    let landed_bytes = keep_memory(&args.worktree, Some(caching), err)?;
+    // written while the owner still has the worktree's running lock, so a wait for its owners
+    // reads it whole.
     if let Some(path) = &args.trace {
         trace.build(BuildLine {
             memory: None,
-            source_bytes_sent: ingested.added.source_bytes,
-            output_bytes_sent: ingested.added.output_bytes,
+            source_bytes_sent: 0,
+            output_bytes_sent: 0,
             reused: handed_keeps.then_some(kept.reused),
             // the trace fills it from what the owner recorded adding.
             added: Vec::new(),
-            pending: None,
+            handed: None,
+            installed: None,
+            held: Vec::new(),
+            rooted: Vec::new(),
+            copied: Some(shikumi_trace::Copied {
+                output_bytes: landed_bytes,
+                snapshot_bytes,
+            }),
         });
         runtime.block_on(crate::build::write_trace(&trace, path))?;
     }
-    let running = ingested.into_running();
-    remove_set_aside(&set_aside, err)?;
-    keep_memory(&args.worktree, err)?;
     drop(running);
     Ok(())
 }
@@ -373,14 +419,27 @@ pub(crate) fn read_keeps(mut file: std::fs::File) -> io::Result<Vec<OsString>> {
         .collect())
 }
 
-/// keeps the user's memory root for the worktree at `worktree`, as its owner's last work, while it
-/// still holds the worktree's running lock, so a wait for the worktree's owners waits for it too;
-/// what went wrong goes to `err` and fails nothing.
-fn keep_memory(worktree: &std::path::Path, err: &mut impl Write) -> Result<(), RustError> {
-    for warning in shikumi_engine::upkeep(&crate::build::sessions_dir(worktree)) {
+/// keeps the user's memory root for the worktree at `worktree`, and lands and sweeps `caching`'s
+/// cache, as its owner's last work, while it still holds the worktree's running lock, so a wait
+/// for the worktree's owners waits for it too; what went wrong goes to `err` and fails nothing.
+/// returns the NAR bytes it landed.
+fn keep_memory(
+    worktree: &std::path::Path,
+    caching: Option<shikumi_engine::Caching<'_>>,
+    err: &mut impl Write,
+) -> Result<u64, RustError> {
+    let sessions = crate::build::sessions_dir(worktree);
+    let (warnings, landed) = match caching {
+        Some(caching) => {
+            let upkept = shikumi_engine::upkeep(&sessions, caching);
+            (upkept.warnings, upkept.landed_bytes)
+        }
+        None => (shikumi_engine::upkeep_memory(&sessions), 0),
+    };
+    for warning in warnings {
         writeln!(err, "{warning}").map_err(RustError::Print)?;
     }
-    Ok(())
+    Ok(landed)
 }
 
 /// removes what builds set aside in each of `parents`, saying on `err` what went wrong: a tree
@@ -658,8 +717,8 @@ fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Resul
     let rooted = match &report.generation {
         Some(generation) => format!("rooted as {}", generation.link.display()),
         None => format!(
-            "{} paths on their way to the store, which the worktree's ingest owner adds and roots",
-            report.pending
+            "{} outputs handed to the cache, and a generation the worktree's ingest owner writes",
+            report.handed
         ),
     };
     writeln!(
@@ -921,7 +980,7 @@ mod tests {
                 number: 1,
                 link: PathBuf::from("/w/.shikumi/roots/generation-1"),
             }),
-            pending: 0,
+            handed: 0,
             seeding: crate::Seeding::Supported,
             warnings: Vec::new(),
             unwatched,

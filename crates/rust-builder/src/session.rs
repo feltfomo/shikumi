@@ -9,7 +9,7 @@
 //! recent other (`rustc_incremental/src/persist/load.rs` 197-205, `persist/fs.rs` 296-350 and
 //! 590-866, `all_except_most_recent`). so a crate keeps two sessions at most, and nothing here
 //! removes one: rustc's deletion happens inside its own run, after the engine checked the session
-//! it lent and before it keeps the one rustc left.
+//! it bound and before it keeps the one rustc left.
 
 use std::fs;
 use std::io;
@@ -85,26 +85,6 @@ pub fn place_output(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// the name, inside a compile's output, the owned sandbox lends the run its incremental session
-/// under, for the length of the run; the engine takes it back out before anything reads the
-/// output. no file rustc writes has this name.
-pub const SESSION_IN_OUTPUT: &str = ".shikumi-session";
-
-/// where a compile writing its output at `out` keeps its incremental session: the one lent in its
-/// output, if the action gives it a session and one was lent, so rustc's work, its links into the
-/// session and the moves into the output are on the output's one mount; otherwise `given`, the
-/// fixed path a derivation's build keeps one at, which goes with the build. rustc's incremental
-/// directory is untracked (rustc 1.99.0 `rustc_session/src/options.rs`, `incremental`), and a
-/// session is found by crate name and id inside it (`rustc_incremental/src/persist/fs.rs`,
-/// `crate_path`), so where the directory is costs no reuse.
-pub fn session_dir(out: &Path, given: Option<&str>) -> Option<String> {
-    let lent = out.join(SESSION_IN_OUTPUT);
-    match given {
-        Some(_) if lent.is_dir() => Some(lent.to_string_lossy().into_owned()),
-        given => given.map(str::to_owned),
-    }
-}
-
 /// writes the compile's environment reads, from its dep-info, beside its sessions in `dir`.
 pub fn record_env_reads(dir: &Path, dep_info: &str) -> io::Result<()> {
     fs::write(dir.join(READS), env_reads(dep_info))
@@ -155,21 +135,6 @@ mod tests {
                 .ino(),
             inode
         );
-    }
-
-    // a compile keeps its session where it was lent one, inside its output; a compile given no
-    // session keeps none, even with one lent; one lent nothing keeps the path its action gives.
-    #[test]
-    fn a_compile_keeps_its_session_where_it_was_lent_one_and_only_when_it_keeps_one() {
-        let directory = tempfile::tempdir().unwrap();
-        let out = directory.path().join("out");
-        fs::create_dir(&out).unwrap();
-        let given = Some("/build/incremental");
-        assert_eq!(session_dir(&out, given).as_deref(), given);
-        fs::create_dir(out.join(SESSION_IN_OUTPUT)).unwrap();
-        let lent = out.join(SESSION_IN_OUTPUT).to_string_lossy().into_owned();
-        assert_eq!(session_dir(&out, given), Some(lent));
-        assert_eq!(session_dir(&out, None), None);
     }
 
     #[test]

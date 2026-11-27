@@ -6,32 +6,34 @@
 //! root is its unpacked crate in the store. what a build script gave, its `OUT_DIR`, cfgs and
 //! variables, and each proc macro's library come from a finished build's outputs.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use shikumi_derivation::StorePath;
+use shikumi_engine::Plan;
 use shikumi_rust_builder::{DIRECTIVES, Directive, OUT_DIR};
 
 use crate::RustError;
 use crate::plan::{PkgSource, RustPlan};
 
 /// the project model for `plan`, given each unit's output, in plan order, the sysroot and its
-/// library's sources, which rust-analyzer reads `std` from, and how to read a file a build script
-/// run recorded, at its path.
+/// library's sources, which rust-analyzer reads `std` from, the path the model names each output
+/// at, which for one in Shikumi's cache is its stable name, and how to read a file a build script
+/// run recorded, at that path.
 pub fn rust_project(
     plan: &RustPlan,
     outputs: &[StorePath],
-    sysroot: &Path,
-    sysroot_src: &Path,
+    (sysroot, sysroot_src): (&Path, &Path),
+    named: impl Fn(&StorePath) -> String,
     read: impl Fn(&Path) -> std::io::Result<String>,
 ) -> Result<Value, RustError> {
-    let dir = plan.dir();
     let mut crates = Vec::with_capacity(plan.crates.len());
     for krate in &plan.crates {
         let pkg = &plan.packages[krate.pkg];
         let root = match &pkg.source {
             PkgSource::Store { .. } => pkg.disk.to_string_lossy().into_owned(),
-            PkgSource::Unit(unit) => dir.display(&outputs[*unit]),
+            PkgSource::Unit(unit) => named(&outputs[*unit]),
         };
         let mut cfg: Vec<String> = krate
             .features
@@ -46,7 +48,7 @@ pub fn rust_project(
         env.insert("CARGO_MANIFEST_DIR".to_owned(), Value::String(root.clone()));
         let mut include = vec![Value::String(root.clone())];
         if let Some(run) = krate.run {
-            let at = dir.display(&outputs[run]);
+            let at = named(&outputs[run]);
             let file = Path::new(&at).join(DIRECTIVES);
             let text = read(&file).map_err(RustError::io(&file))?;
             let directives = shikumi_rust_builder::read(&text, &at)
@@ -83,9 +85,9 @@ pub fn rust_project(
         if let Some(unit) = krate.proc_macro {
             entry["is_proc_macro"] = Value::Bool(true);
             entry["proc_macro_dylib_path"] = Value::String(format!(
-                "{}/lib{}.so",
-                dir.display(&outputs[unit]),
-                krate.target.crate_name
+                "{}/{}",
+                named(&outputs[unit]),
+                crate::plan::proc_macro_file(&krate.target.crate_name)
             ));
         }
         crates.push(entry);
@@ -95,4 +97,49 @@ pub fn rust_project(
         "sysroot_src": sysroot_src,
         "crates": crates,
     }))
+}
+
+/// where the project model names each proc macro whose copy, at `copies`, is on a filesystem that
+/// `runs` says runs no programs: a directory under the worktree's `.shikumi/proc-macros/`, one per
+/// unit, holding a copy of its dylib taken from its stable name in `names`, since an editor loads
+/// the dylib as code. each copy is said by name in the warnings, beside any that couldn't be made,
+/// whose proc macro the model names at its stable name.
+pub fn place_proc_macros(
+    plan: &RustPlan,
+    outputs: &[StorePath],
+    (names, copies): (&BTreeMap<StorePath, PathBuf>, &BTreeMap<StorePath, PathBuf>),
+    runs: impl Fn(&Path) -> bool,
+) -> (BTreeMap<StorePath, PathBuf>, Vec<String>) {
+    let (mut placed, mut warnings) = (BTreeMap::new(), Vec::new());
+    for krate in &plan.crates {
+        let Some(unit) = krate.proc_macro else {
+            continue;
+        };
+        let output = &outputs[unit];
+        let (Some(named), Some(copy)) = (names.get(output), copies.get(output)) else {
+            continue;
+        };
+        if runs(copy) {
+            continue;
+        }
+        let file = crate::plan::proc_macro_file(&krate.target.crate_name);
+        let dir = shikumi_outputs::worktree_dir(plan.root())
+            .join("proc-macros")
+            .join(&plan.units()[unit].name);
+        let at = dir.join(&file);
+        match std::fs::create_dir_all(&dir)
+            .and_then(|()| crate::build::install(&named.join(&file), &at, false))
+        {
+            Ok(_) => {
+                warnings.push(crate::build::copied(&at));
+                placed.insert(output.clone(), dir);
+            }
+            Err(error) => warnings.push(format!(
+                "{}'s proc macro isn't at {}, only at its stable name: {error}",
+                plan.units()[unit].name,
+                at.display()
+            )),
+        }
+    }
+    (placed, warnings)
 }

@@ -127,7 +127,7 @@ impl Plan for Chained {
         std::thread::sleep(asked.takes);
         Some(Warm {
             key: Sha256::from_bytes([7; 32]),
-            in_output: PathBuf::from(".session"),
+            bound_at: PathBuf::from("/build/incremental"),
             reads: PathBuf::from("reads"),
             env: env.clone(),
         })
@@ -186,48 +186,6 @@ impl Drop for Releasing {
     }
 }
 
-/// every thread of the data-parallel pool, held by a planted job each until let go.
-struct PoolHeld {
-    held: Arc<(Mutex<(usize, bool)>, Condvar)>,
-}
-
-impl PoolHeld {
-    /// plants a holder on each of the pool's threads and returns once every one holds its thread.
-    fn hold() -> Self {
-        let threads = shikumi_parallel::threads();
-        let held: Arc<(Mutex<(usize, bool)>, Condvar)> = Arc::default();
-        for _ in 0..threads {
-            let held = held.clone();
-            shikumi_parallel::rayon::spawn(move || {
-                let (state, changed) = &*held;
-                let mut state = state.lock().unwrap();
-                state.0 += 1;
-                changed.notify_all();
-                while !state.1 {
-                    state = changed.wait(state).unwrap();
-                }
-            });
-        }
-        assert!(
-            within(Duration::from_secs(30), || held.0.lock().unwrap().0
-                == threads),
-            "the planted holders never held every thread of the pool"
-        );
-        Self { held }
-    }
-}
-
-impl Drop for PoolHeld {
-    fn drop(&mut self) {
-        let (state, changed) = &*self.held;
-        state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .1 = true;
-        changed.notify_all();
-    }
-}
-
 struct World {
     directory: tempfile::TempDir,
     store: Store,
@@ -248,9 +206,9 @@ impl World {
         Chained::new(&self.store, scripts)
     }
 
-    /// an engine in the owned sandbox whose builds may keep `queued` bytes of outputs waiting for
-    /// the store, keeping warm sessions in the world's sessions directory if `sessions` says so.
-    async fn engine(&self, queued: NonZeroUsize, sessions: bool) -> Engine<MemoryStore> {
+    /// an engine in the owned sandbox, keeping warm sessions in the world's sessions directory if
+    /// `sessions` says so.
+    async fn engine(&self, sessions: bool) -> Engine<MemoryStore> {
         let (engine, fallback) = Engine::new(
             self.store.shared(),
             self.database.clone(),
@@ -259,7 +217,12 @@ impl World {
                 work_dir: shikumi_engine::WorkPlace::on_disk(self.directory.path().join("work")),
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice: Choice::Edit,
-                queued,
+                cache: shikumi_engine::Cache {
+                    dir: shikumi_state::CacheDir::new(self.directory.path().join("cache")),
+                    handed: shikumi_engine::WorkPlace::on_disk(
+                        self.directory.path().join("handed"),
+                    ),
+                },
                 sessions: sessions.then(|| self.directory.path().join("sessions")),
             },
         )
@@ -269,8 +232,7 @@ impl World {
         engine
     }
 
-    /// where a rooted build in the world roots, with a pending directory of the world's own to
-    /// hand what it hasn't added to.
+    /// where a rooted build in the world roots, which may leave an owner its runs' keeps.
     fn handing(&self) -> Rooting {
         Rooting {
             generations: shikumi_outputs::Generations::for_worktree(
@@ -278,9 +240,7 @@ impl World {
                 NonZeroUsize::new(2).unwrap(),
             ),
             cached: false,
-            late: Some(shikumi_engine::Late {
-                pending: shikumi_engine::WorkPlace::on_disk(self.directory.path().join("pending")),
-            }),
+            owner: true,
             interrupt: None,
         }
     }
@@ -297,8 +257,8 @@ fn waited_on(path: &Path) -> bool {
         .any(|line| line.contains("->") && line.contains(&inode))
 }
 
-// a build whose hand-over waits for the worktree's ingest lock, which another build's owner
-// holds, names that wait on the hand-over's own step as a queue for ingest, granted once the
+// a build whose generation write waits for the worktree's ingest lock, which another build's
+// owner holds, names that wait on the write's own step as a queue for ingest, granted once the
 // holder let go: the step starts when the lock is granted, not when the units were done.
 #[test]
 fn a_hand_over_held_up_by_another_s_ingest_lock_names_the_wait() {
@@ -338,7 +298,7 @@ fn a_hand_over_held_up_by_another_s_ingest_lock_names_the_wait() {
             let_go_ns
         });
         let built = runtime().block_on(async {
-            let engine = world.engine(shikumi_engine::QUEUED, false).await;
+            let engine = world.engine(false).await;
             engine
                 .build_rooted(plan, &trace, Chain::start(), &rooting)
                 .await
@@ -347,16 +307,16 @@ fn a_hand_over_held_up_by_another_s_ingest_lock_names_the_wait() {
         (built, holding.join().unwrap())
     });
     assert_eq!(
-        built.pending.len(),
+        built.cached.len(),
         2,
-        "the build didn't hand its outputs over, so the test can't fail"
+        "the build didn't hand its outputs to the cache, so the test can't fail"
     );
     let finished = Arc::into_inner(trace).unwrap().finish().unwrap();
     let start = finished.header.started_at_monotonic_ns;
     let granted: Vec<u64> = finished
         .spans
         .iter()
-        .filter(|span| span.step() == Step::State && span.unit().is_none())
+        .filter(|span| span.step() == Step::RootingFiles && span.unit().is_none())
         .flat_map(|span| {
             span.released()
                 .iter()
@@ -373,69 +333,55 @@ fn a_hand_over_held_up_by_another_s_ingest_lock_names_the_wait() {
     assert_eq!(
         granted.len(),
         1,
-        "the hand-over's step named no wait for the worktree's ingest lock"
+        "the generation's write named no wait for the worktree's ingest lock"
     );
     assert!(
         start + granted[0] >= let_go_ns,
-        "the hand-over named an ingest grant before the planted holder let go"
+        "the generation's write named an ingest grant before the planted holder let go"
     );
 }
 
-// a build's hand-over runs beside the free of its spent warm directories and the give-back of its
-// leftovers: with every thread of the data-parallel pool, which the free runs on, held by planted
-// jobs from before the units are done, the hand-over still starts, and waits for the worktree's
-// ingest lock another holds.
+// a build whose generation is files alone asks the store nothing for it, so its trace names no
+// `rooting` step, which a reader counts as the daemon's: working out what the generation roots is
+// the build's own work, and the write is `rooting-files`.
 #[test]
-fn a_held_up_free_doesnt_hold_up_the_hand_over() {
+fn a_generation_written_by_files_alone_names_no_store_rooting() {
     let world = World::new();
-    let token = format!("shikumi-handing-beside-a-held-free-{}", std::process::id());
-    let waiting = format!(
-        "{}{{bb}} mkdir $out; {{bb}} cat {{input}}/lib > $out/bin",
-        programs::waiting(&token)
-    );
-    let plan = Arc::new(world.chained(&["{bb} mkdir $out; echo lib > $out/lib", &waiting]));
+    let plan = Arc::new(world.chained(&[
+        "{bb} mkdir $out; echo lib > $out/lib",
+        "{bb} mkdir $out; {bb} cat {input}/lib > $out/bin",
+    ]));
     let rooting = world.handing();
-    std::fs::create_dir_all(rooting.generations.dir()).unwrap();
-    let lock = rooting.generations.dir().join("ingest.lock");
     let trace = Arc::new(Trace::start());
-    let built = std::thread::scope(|scope| {
-        let holding = scope.spawn(|| {
-            assert!(
-                within(Duration::from_secs(60), || programs::program(&token)
-                    .is_some()),
-                "the waiting unit never ran"
-            );
-            let holder = std::fs::File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&lock)
-                .unwrap();
-            holder.lock().unwrap();
-            let pool = PoolHeld::hold();
-            programs::let_go(&token);
-            let waited = within(Duration::from_secs(60), || waited_on(&lock));
-            drop(pool);
-            drop(holder);
-            assert!(
-                waited,
-                "the hand-over didn't start while the free beside it couldn't run"
-            );
-        });
-        let built = runtime().block_on(async {
-            let engine = world.engine(shikumi_engine::QUEUED, false).await;
-            engine
-                .build_rooted(plan, &trace, Chain::start(), &rooting)
-                .await
-                .unwrap()
-        });
-        holding.join().unwrap();
-        built
+    let built = runtime().block_on(async {
+        let engine = world.engine(false).await;
+        engine
+            .build_rooted(plan, &trace, Chain::start(), &rooting)
+            .await
+            .unwrap()
     });
     assert_eq!(
-        built.pending.len(),
+        built.cached.len(),
         2,
-        "the build didn't hand its outputs over, so the test can't fail"
+        "the build didn't hand its outputs to the cache, so its store part isn't empty"
+    );
+    let finished = Arc::into_inner(trace).unwrap().finish().unwrap();
+    let steps = |step: Step| {
+        finished
+            .spans
+            .iter()
+            .filter(|span| span.step() == step && span.unit().is_none())
+            .count()
+    };
+    assert_eq!(
+        steps(Step::RootingFiles),
+        1,
+        "the build didn't write its generation by files alone, so the test can't fail"
+    );
+    assert_eq!(
+        steps(Step::Rooting),
+        0,
+        "a build that asked the store nothing for its generation named a rooting step"
     );
 }
 
@@ -462,7 +408,7 @@ fn a_unit_failing_while_another_s_warm_state_is_worked_out_fails_the_build() {
     // dropped before the runtime, whose drop waits for the held job.
     let _released = Releasing(stall);
     let built = runtime.block_on(async {
-        let engine = world.engine(shikumi_engine::QUEUED, false).await;
+        let engine = world.engine(false).await;
         engine
             .build(plan, &Arc::new(Trace::start()), Chain::start())
             .await
@@ -471,50 +417,6 @@ fn a_unit_failing_while_another_s_warm_state_is_worked_out_fails_the_build() {
     assert!(
         built.is_err(),
         "the build whose unit exited with 1 didn't fail"
-    );
-}
-
-// a build that hands over and whose last unit's output finds the room full holds nothing back
-// once nothing is left to compile: the room is given back, so the output waits for no add of the
-// outputs ahead of it, and every output goes to the worktree's owner in the hand-over's one write.
-// the room fits the first output under its high mark, so nothing is added while the second
-// compiles, and not both.
-#[test]
-fn once_nothing_is_left_to_compile_a_wait_for_room_adds_nothing() {
-    let world = World::new();
-    let plan = Arc::new(world.chained(&[
-        "{bb} mkdir $out; {bb} seq 1 300 > $out/lib",
-        "{bb} mkdir $out; {bb} cat {input}/lib > /dev/null; {bb} seq 1 900 > $out/bin",
-    ]));
-    let rooting = world.handing();
-    let trace = Arc::new(Trace::start());
-    let built = runtime().block_on(async {
-        let engine = world.engine(NonZeroUsize::new(4096).unwrap(), false).await;
-        engine
-            .build_rooted(plan, &trace, Chain::start(), &rooting)
-            .await
-            .unwrap()
-    });
-    let spans = Arc::into_inner(trace).unwrap().finish().unwrap().spans;
-    assert!(
-        spans
-            .iter()
-            .any(|span| span.step() == Step::OutputWait && span.unit().is_some()),
-        "no output waited for room, so the test can't fail"
-    );
-    let outputs: Vec<_> = built.units.iter().map(|unit| unit.output.clone()).collect();
-    assert!(
-        outputs
-            .iter()
-            .all(|output| built.pending.contains_key(output)),
-        "an output the room held back was added rather than handed over: {:?} of {outputs:?}",
-        built.pending.keys().collect::<Vec<_>>()
-    );
-    assert!(
-        !spans
-            .iter()
-            .any(|span| span.step() == Step::OutputAdd && span.unit().is_none()),
-        "the adder added a batch after the units were done"
     );
 }
 
@@ -535,7 +437,7 @@ fn a_unit_s_seeding_starts_before_its_backend_says_what_its_warm_state_is() {
     );
     let trace = Arc::new(Trace::start());
     runtime().block_on(async {
-        let engine = world.engine(shikumi_engine::QUEUED, true).await;
+        let engine = world.engine(true).await;
         engine.build(plan, &trace, Chain::start()).await.unwrap();
     });
     let asked_ns = asked
@@ -560,102 +462,6 @@ fn a_unit_s_seeding_starts_before_its_backend_says_what_its_warm_state_is() {
     );
 }
 
-// a batch ready while the adder's last write holds the database's writer names that write as the
-// holder of its wait, with when the hold began and ended. the writer is held from outside while
-// that write runs, and let go only once `d` runs, which reads `c` and so starts only once `c`'s
-// output has gone to the adder: in KiB against a room of 2048, whose high mark is 1024, `b`'s
-// arrival takes `a` (700 of 1100) into a batch whose write waits for the held writer, and `c`
-// (800), built meanwhile, fits the room and arrives while that write runs, taking what's held past
-// the mark again. `d` waits until that batch's write is asked for, so the build still has a unit to
-// run when the batch forms.
-#[test]
-fn a_batch_waiting_for_the_write_lock_names_the_write_that_held_it() {
-    const KIB: u64 = 1 << 10;
-    let world = World::new();
-    let output =
-        |kib: u32| format!("{{bb}} dd if=/dev/urandom of=$out bs={KIB} count={kib} 2>/dev/null");
-    let id = std::process::id();
-    let (b, d) = (
-        format!("shikumi-write-holder-b-{id}"),
-        format!("shikumi-write-holder-d-{id}"),
-    );
-    let plan = Arc::new(world.chained(&[
-        &output(700),
-        &format!("{}{}", programs::waiting(&b), output(400)),
-        &output(800),
-        &format!("{}echo d > $out", programs::waiting(&d)),
-    ]));
-    let database = world.database.clone();
-    let holding = std::thread::spawn(move || {
-        assert!(
-            within(Duration::from_secs(60), || programs::program(&b).is_some()),
-            "`b` never started"
-        );
-        let (writer, reader) = (database.clone(), d.clone());
-        let held_from = database
-            .write(move |_| {
-                let held_from = writer.writes();
-                programs::let_go(&b);
-                assert!(
-                    within(Duration::from_secs(60), || programs::program(&reader)
-                        .is_some()),
-                    "`d` never started while the writer was held"
-                );
-                Ok::<u64, shikumi_state::StateError>(held_from)
-            })
-            .unwrap();
-        // the write held up and the one `c`'s arrival asked for.
-        let asked = within(Duration::from_secs(60), || {
-            database.writes() >= held_from + 2
-        });
-        programs::let_go(&d);
-        assert!(
-            asked,
-            "the adder never wrote the batch `c`'s arrival formed"
-        );
-    });
-    let trace = Arc::new(Trace::start());
-    runtime().block_on(async {
-        let engine = world
-            .engine(NonZeroUsize::new((2 * 1024 * KIB) as usize).unwrap(), false)
-            .await;
-        engine.build(plan, &trace, Chain::start()).await.unwrap();
-    });
-    holding.join().unwrap();
-    let spans = Arc::into_inner(trace).unwrap().finish().unwrap().spans;
-    let named: Vec<(usize, u64, u64)> = spans
-        .iter()
-        .filter(|span| span.step() == Step::State && span.unit().is_none())
-        .flat_map(|span| {
-            span.released().iter().filter_map(|release| match *release {
-                Release::HeldBy {
-                    resource: Resource::WriteLock,
-                    span,
-                    start_ns,
-                    end_ns,
-                } => Some((span.index(), start_ns, end_ns)),
-                _ => None,
-            })
-        })
-        .collect();
-    assert!(
-        !named.is_empty(),
-        "no batch that waited for the write lock named the write that held it"
-    );
-    for (holder, start_ns, end_ns) in named {
-        let held = &spans[holder];
-        assert!(
-            held.step() == Step::State && held.unit().is_none(),
-            "a wait for the write lock named {held:?}, which is no write of the adder's"
-        );
-        assert_eq!(
-            (start_ns, end_ns),
-            (held.start_ns(), held.end_ns()),
-            "the hold named isn't the holding write's"
-        );
-    }
-}
-
 // every step the build's runtime thread times itself carries that thread's scheduler counters at
 // both its ends, which the late rule reads to take a wait for a CPU off a late start: a step
 // timed by a bare clock reading on that thread would be judged as if it never waited for one.
@@ -669,7 +475,7 @@ fn a_build_s_runtime_thread_steps_carry_its_counters() {
     let trace = Arc::new(Trace::start());
     runtime().block_on(async {
         let _waking = trace.waking();
-        let engine = world.engine(shikumi_engine::QUEUED, false).await;
+        let engine = world.engine(false).await;
         engine.build(plan, &trace, Chain::start()).await.unwrap();
     });
     let spans = Arc::into_inner(trace).unwrap().finish().unwrap().spans;
@@ -718,7 +524,7 @@ fn a_build_s_queues_on_its_runtime_thread_carry_its_counters() {
     let trace = Arc::new(Trace::start());
     runtime().block_on(async {
         let _waking = trace.waking();
-        let engine = world.engine(shikumi_engine::QUEUED, false).await;
+        let engine = world.engine(false).await;
         engine.build(plan, &trace, Chain::start()).await.unwrap();
     });
     let spans = Arc::into_inner(trace).unwrap().finish().unwrap().spans;

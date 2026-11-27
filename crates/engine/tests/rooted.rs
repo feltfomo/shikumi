@@ -141,7 +141,7 @@ impl World {
                 NonZeroUsize::new(2).unwrap(),
             ),
             cached: true,
-            late: None,
+            owner: false,
             interrupt: None,
         };
         Self {
@@ -187,7 +187,7 @@ impl World {
                     ),
                     slots: NonZeroUsize::new(2).unwrap(),
                     choice: Choice::Derivations,
-                    queued: shikumi_engine::QUEUED,
+                    cache: cache_beside(self.directory.path()),
                     sessions: None,
                 },
             )
@@ -302,8 +302,8 @@ fn a_no_op_through_the_store_asks_it_once() {
 }
 
 // what a build makes of its hold's answer, a pass over every unit, is a step of its own, so the
-// steps after the hold, such as rooting, wait on it, and nothing they waited for goes unrecorded
-// on the runtime's thread.
+// steps after the hold, such as the generation's write, wait on it, and nothing they waited for
+// goes unrecorded on the runtime's thread.
 #[test]
 fn what_follows_the_hold_waits_for_a_step_that_records_the_hold_s_answer() {
     let world = World::new();
@@ -326,19 +326,23 @@ fn what_follows_the_hold_waits_for_a_step_that_records_the_hold_s_answer() {
             .position(|span| span.step() == step && span.unit().is_none())
             .unwrap_or_else(|| panic!("the build recorded no {step:?} step"))
     };
-    let (hold, rooting) = (
+    let (hold, writing) = (
         at(shikumi_trace::Step::Hold),
-        at(shikumi_trace::Step::Rooting),
+        at(shikumi_trace::Step::RootingFiles),
     );
     assert!(
-        !spans[rooting].after().any(|span| span.index() == hold),
-        "rooting names the hold itself as what released it, so the work between went unrecorded"
+        !spans[writing].after().any(|span| span.index() == hold),
+        "the generation's write names the hold itself as what released it, so the work between \
+         went unrecorded"
     );
-    let answered = waited::on(spans, rooting).into_iter().any(|span| {
+    let answered = waited::on(spans, writing).into_iter().any(|span| {
         spans[span].step() == shikumi_trace::Step::State
             && spans[span].start_ns() >= spans[hold].end_ns()
     });
-    assert!(answered, "rooting waits for no state step after the hold");
+    assert!(
+        answered,
+        "the generation's write waits for no state step after the hold"
+    );
     assert_eq!(late::far(spans), Vec::new());
 }
 
@@ -360,4 +364,12 @@ fn an_edited_source_is_added_by_the_engine_before_its_unit_runs() {
             .iter()
             .all(|unit| matches!(unit.outcome, Outcome::Ran { .. }))
     );
+}
+
+/// a cache for an engine whose work directory is under `base`, beside it.
+fn cache_beside(base: &std::path::Path) -> shikumi_engine::Cache {
+    shikumi_engine::Cache {
+        dir: shikumi_state::CacheDir::new(base.join("cache")),
+        handed: shikumi_engine::WorkPlace::on_disk(base.join("handed")),
+    }
 }

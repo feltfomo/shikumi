@@ -56,12 +56,10 @@ pub struct Warm {
     /// everything that makes one run's directory unusable for another, digested by the backend:
     /// two units with one key may seed each other.
     pub key: Sha256,
-    /// the name, inside the unit's output, the owned sandbox lends the program the directory
-    /// under for its run: the directory is renamed there before the program starts and back
-    /// before anything reads the output, so the program's work in it and its moves into the
-    /// output are on one filesystem. a program that finds nothing there, as under a derivation,
-    /// keeps its own.
-    pub in_output: PathBuf,
+    /// where in the sandbox the program finds the directory: the owned sandbox binds it there,
+    /// writable, for the run, inside a scratch directory of the run's own. under a derivation the
+    /// program finds an empty directory there, which goes with its build.
+    pub bound_at: PathBuf,
     /// the file, inside the directory, where a run that finished records what it read, in the
     /// backend's words; a run that left none, as one stopped part way through, left nothing worth
     /// keeping.
@@ -112,10 +110,10 @@ pub enum Input {
     /// added by content, from the NAR `nar` gives, which has to be the one `address` was
     /// computed from, `nar_size` bytes long.
     ///
-    /// with a `tree`, the owned sandbox shows its units the tree, and the build adds the input
-    /// only once an output that refers to it is added, so a build that changes it sends none of
-    /// it unless something keeps it. a derivation reads its inputs from the store, so a build of
-    /// derivations adds it before any unit runs, as it does an input without one.
+    /// with a `tree`, the owned sandbox shows its units the tree, and the build still adds the
+    /// input at its start if the store lacks it, since an output can name it. a derivation reads
+    /// its inputs from the store, so a build of derivations adds it before any unit runs too, as
+    /// it does an input without one.
     Added {
         address: SourceAddress,
         nar_size: u64,

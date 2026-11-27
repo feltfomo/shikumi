@@ -89,13 +89,11 @@ impl Plan for Large {
 
 const OUTPUT: usize = 32 << 20;
 
-// the store held in memory keeps its own copy of what's added, so what matters is what the build
-// held beyond that: an output read whole to be hashed and scanned, then sent from that copy, puts
-// a second output in memory beside the store's. the store here keeps nothing on disk, as the other
-// engine tests' store does: no unit reads another's output, and writing a path out would add
-// allocations the count would take for the build's.
+// an output read whole to be hashed and scanned puts the whole output in memory; addressed as it
+// streams, and handed to the cache where it was written, it never is. the store here keeps
+// nothing on disk, as the other engine tests' store does: no unit reads another's output.
 #[test]
-fn an_output_is_addressed_and_added_without_being_held_whole() {
+fn an_output_is_addressed_and_handed_over_without_being_held_whole() {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
     let dir = StoreDir::default();
@@ -121,7 +119,7 @@ fn an_output_is_addressed_and_added_without_being_held_whole() {
                 work_dir: shikumi_engine::WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::MIN,
                 choice: Choice::Edit,
-                queued: shikumi_engine::QUEUED,
+                cache: cache_beside(directory.path()),
                 sessions: None,
             },
         )
@@ -142,12 +140,21 @@ fn an_output_is_addressed_and_added_without_being_held_whole() {
         drop(built);
         (PEAK.load(Ordering::Relaxed) - after, after - before)
     });
+    // the output goes to the cache, not the store, so nothing of it stays in memory.
     assert!(
-        held >= OUTPUT as isize,
-        "the store held in memory kept {held} bytes of a {OUTPUT}-byte output's NAR"
+        held < (OUTPUT / 4) as isize,
+        "the build kept {held} bytes of a {OUTPUT}-byte output in memory after it returned"
     );
     assert!(
         above < (OUTPUT / 4) as isize,
         "building a {OUTPUT}-byte output held {above} bytes beyond the store's copy"
     );
+}
+
+/// a cache for an engine whose work directory is under `base`, beside it.
+fn cache_beside(base: &std::path::Path) -> shikumi_engine::Cache {
+    shikumi_engine::Cache {
+        dir: shikumi_state::CacheDir::new(base.join("cache")),
+        handed: shikumi_engine::WorkPlace::on_disk(base.join("handed")),
+    }
 }

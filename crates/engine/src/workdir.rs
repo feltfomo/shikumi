@@ -23,9 +23,6 @@ pub mod layout {
     pub const STAGING: &str = "staging";
     /// an engine's jobserver's name, in its directory, is this and its number.
     pub const JOBSERVER: &str = "jobserver-";
-    /// in a run directory, beside its output, the record of a session lent to that output from
-    /// its key's slot.
-    pub const SESSION_LENT: &str = ".session-lent";
     /// where a build that returned sets its run directories aside, in the work directory, and
     /// the lock their remover holds.
     pub use crate::aside::{SET_ASIDE, SET_ASIDE_LOCK};
@@ -101,9 +98,8 @@ impl WorkDir {
     }
 
     /// claims a directory of this engine's own in the work directory `root`, under a name no
-    /// other engine has, with its lock taken, then removes what engines that have ended left,
-    /// calling `ended` with each one's directory before it goes.
-    pub(crate) fn claim_in(root: &Path, mut ended: impl FnMut(&Path)) -> io::Result<Self> {
+    /// other engine has, with its lock taken, then removes what engines that have ended left.
+    pub(crate) fn claim_in(root: &Path) -> io::Result<Self> {
         let engines = root.join(ENGINES);
         std::fs::create_dir_all(&engines)?;
         let (name, lock_path, lock) = loop {
@@ -129,9 +125,7 @@ impl WorkDir {
                 _lock: lock,
             }),
         };
-        sweep(&engines, &name, |ended_name| {
-            ended(&engines.join(ended_name))
-        });
+        sweep(&engines, &name, |_| {});
         Ok(work)
     }
 }
@@ -234,7 +228,7 @@ mod tests {
     #[test]
     fn a_claim_let_go_takes_its_directory_and_lock() {
         let directory = tempfile::tempdir().unwrap();
-        let work = WorkDir::claim_in(directory.path(), |_| {}).unwrap();
+        let work = WorkDir::claim_in(directory.path()).unwrap();
         std::fs::create_dir_all(work.build_dir(0).join("0/out")).unwrap();
         let held = work.claim();
         drop(work);

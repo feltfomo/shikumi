@@ -375,7 +375,7 @@ mod tests {
     use crate::late::script::Switch;
 
     // a late step over a known stretch before the capture began, a known stretch on its CPU whose
-    // stack names a Shikumi frame, and a known park the trace says the adder's arrival ended:
+    // stack names a Shikumi frame, and a known park the trace says the gatherer's arrival ended:
     // each is its part, at its length, and nothing is left over.
     #[test]
     fn a_planted_late_step_comes_out_as_its_measured_parts() {
@@ -393,7 +393,7 @@ mod tests {
         let stacks = [Switch {
             user: vec![
                 "epoll_wait".to_owned(),
-                "<shikumi_engine::schedule::Adder>::run".to_owned(),
+                "<shikumi_engine::schedule::Gatherer>::run".to_owned(),
             ],
             cpu: None,
             ..switch(7, 0, 50, &[])
@@ -401,7 +401,7 @@ mod tests {
         let lines = [
             wake(50, WakeSource::Park),
             wake(100, WakeSource::Woke),
-            wake(100, WakeSource::AdderArrival),
+            wake(100, WakeSource::GathererArrival),
         ];
         let observed = Observed {
             parks: Parks::of(&lines, 200 * MS),
@@ -417,11 +417,14 @@ mod tests {
             [
                 (
                     Part::Running(Frame::Shikumi(
-                        "<shikumi_engine::schedule::Adder>::run".to_owned()
+                        "<shikumi_engine::schedule::Gatherer>::run".to_owned()
                     )),
                     30 * MS
                 ),
-                (Part::Parked("woke, then adder-arrival".to_owned()), 50 * MS),
+                (
+                    Part::Parked("woke, then gatherer-arrival".to_owned()),
+                    50 * MS
+                ),
                 (Part::NotObserved(Unobserved::OutsideCapture), 20 * MS),
             ]
         );

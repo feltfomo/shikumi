@@ -1,9 +1,9 @@
 //! the per-user state database: the one file where every Shikumi command on a machine keeps the
 //! state they share, and the only code that opens it. provenance records, the action index and the
-//! source-reads index, the warm manifest's last-used times, the store snapshots of warm state and
-//! the outputs pending their adds live here, and the memo table and the format cache will. it
-//! isn't a contract, since no other program reads it, but its schema is versioned with migrations
-//! so a newer Shikumi opens an older database.
+//! source-reads index, the warm manifest's last-used times, the store snapshots of warm state, the
+//! index of Shikumi's own cache and the worktrees it keeps outputs for live here, and the memo
+//! table and the format cache will. it isn't a contract, since no other program reads it, but its
+//! schema is versioned with migrations so a newer Shikumi opens an older database.
 //!
 //! every access is a transaction, writes under the write lock from their start, so concurrent
 //! commands in different worktrees never lose each other's writes. a process's writes go through
@@ -11,13 +11,13 @@
 //! async code uses the `_blocking` forms, which wait without holding a runtime thread.
 
 mod actions;
+mod cache;
 mod commit;
 mod database;
 mod durability;
 mod error;
 pub mod lock;
 pub mod memory;
-mod pending;
 mod provenance;
 mod reads;
 mod schema;
@@ -27,10 +27,10 @@ mod warm;
 
 use std::path::{Path, PathBuf};
 
+pub use cache::{CacheDir, Cached, CachedCopy, CachedKind, CopyStats, Homed};
 pub use database::{Contention, Database, Read, Write};
 pub use error::StateError;
-pub use pending::{Pending, Staged};
-pub use provenance::{Confirmation, Facts, OutputRecord, Redistribution};
+pub use provenance::{Confirmation, Facts, Home, OutputRecord, Redistribution};
 pub use reads::{Recorded, SourceReads};
 pub use shikumi_contract::{Family, Provenance};
 pub use snapshots::{Shareable, Snapshot};
@@ -95,9 +95,16 @@ impl StateDir {
         self.0.join("roots").join("warm")
     }
 
-    /// where a build moves what it hands its worktree's ingest owner to add: beside the engine's
-    /// run directories, on their filesystem, so an output moves here by a rename.
-    pub fn pending(&self) -> PathBuf {
+    /// where a build moves what it hands the cache's owner to land: beside the engine's run
+    /// directories, on their filesystem, so an output moves here by a rename. this is the front
+    /// tier on disk; the memory root has one of its own.
+    pub fn handed(&self) -> PathBuf {
+        self.0.join("handed")
+    }
+
+    /// where builds kept their outputs' copies pending the store's adds before Shikumi's cache:
+    /// nothing writes or reads it any more, and the owner removes what's left of it.
+    pub fn retired_pending(&self) -> PathBuf {
         self.0.join("pending")
     }
 }

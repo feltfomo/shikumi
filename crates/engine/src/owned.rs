@@ -1,11 +1,12 @@
 //! the owned sandbox as an executor: a unit's program runs in one of the build's slots, in
 //! Shikumi's own sandbox, seeing exactly what a daemon's Linux sandbox would show the action's
-//! derivation's builder, and its output is addressed by content and added to the store, asserted
-//! as docs/explanation/architecture.md says under Provenance. what a run sees, its slot's view and
-//! what bounds the view are there too, under Execution.
+//! derivation's builder, and its output is addressed by content and kept in Shikumi's cache,
+//! asserted as docs/explanation/architecture.md says under Provenance. what a run sees, its
+//! slot's view and what bounds the view are there too, under Execution.
 //!
-//! [`Staging`] owns the run directories outputs are written in, and where a dependent binds an
-//! output from until the store has it. when each directory goes is under Execution too. it also
+//! [`Staging`] owns the run directories outputs are written in, where a dependent binds an output
+//! from, and the move of those that staged an output into the cache's front tier. when each
+//! directory goes is under Execution too. it also
 //! places each run, in the engine's work directory or, once the memory filesystem that's on has
 //! filled, on disk, and says whether a run that failed there did so for want of room, as
 //! docs/explanation/architecture.md says under The memory root.
@@ -32,7 +33,7 @@ use tokio::sync::oneshot;
 use crate::closure::Closure;
 use crate::jobserver::{self, Jobserver};
 use crate::queue::Holder;
-use crate::warm::{Loan, WarmDir, WarmStore};
+use crate::warm::{WarmDir, WarmStore};
 use crate::workdir::{Claim, WorkDir};
 use crate::{Core, EngineError};
 
@@ -159,15 +160,15 @@ pub(crate) struct Release {
     pub(crate) admitted: crate::queue::Share,
 }
 
-/// an owned unit's output, addressed, and where its bytes are on disk until the adder streams
-/// them to the store, so no output is ever whole in memory.
+/// an owned unit's output, addressed, and where its bytes are on disk, which its run directory
+/// keeps until the build hands it to the cache.
 #[derive(Debug)]
 pub(crate) struct Staged {
     pub(crate) address: SourceAddress,
     pub(crate) nar_hash: Sha256,
     pub(crate) nar_size: u64,
-    /// the output as the program wrote it, in a run directory the staging keeps until the output
-    /// is in the store.
+    /// the output as the program wrote it, in a run directory the staging keeps until it's handed
+    /// over.
     pub(crate) written: PathBuf,
 }
 
@@ -180,12 +181,10 @@ impl Owned {
         mut warm: WarmStore,
         tokens: usize,
     ) -> std::io::Result<Self> {
-        // a run killed while its session was lent to its output left the session in an ended
-        // engine's run directory, which claiming the work directory removes, so it's taken home
-        // to its slot first. the one on disk is claimed with it before any unit starts, so the
-        // sweep of ended engines' leftovers there is file work at the build's start, never beside
-        // a compiler.
-        let work = work.try_map(|dir| WorkDir::claim_in(dir, crate::warm::recover_lent))?;
+        // the one on disk is claimed with the one in memory before any unit starts, so the sweep
+        // of ended engines' leftovers there is file work at the build's start, never beside a
+        // compiler.
+        let work = work.try_map(|dir| WorkDir::claim_in(dir))?;
         warm.work_in(work.map(|dir| dir.own("warm")));
         warm.make_dirs()?;
         Ok(Self {
@@ -519,20 +518,21 @@ impl Slots {
 /// worktree's ingest owner to remove, and one that fails or is dropped removes what's left as it
 /// goes. the plan's inputs kept on disk are shown from their trees, which the plan keeps, never
 /// removed here.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Staging {
     state: Mutex<StagingState>,
     on_disk: Arc<HashMap<StorePath, PathBuf>>,
+    /// the build's one lease on the cache's copies, which keeps every copy a row in `cached` names
+    /// until the build's units are done.
+    leasing: Arc<crate::cache::Leasing>,
+    /// the cache's rows of the outputs the build found whose home is the cache and whose copies
+    /// hold, at its walk or since: where units bind them from, and what the build's result names.
+    cached: Mutex<HashMap<StorePath, shikumi_state::Cached>>,
     /// the build's directories, for a build on the owned sandbox.
     dirs: Option<crate::WorkPlace<BuildDir>>,
     /// whether the memory filesystem filled during the build: every run that starts after goes
     /// to disk. it's the build's alone, so the next build decides afresh.
     filled: std::sync::atomic::AtomicBool,
-    /// the build's room for the outputs it holds, in bytes: a memory filesystem with less than
-    /// this free can't hold what the build may keep in its run directories there, so a run that
-    /// starts then goes to disk, and a run that fails then is taken to have failed for want of
-    /// room.
-    room: u64,
     /// the claims on the work directories the run directories are in, held by their removal
     /// when the staging is dropped, so each engine directory goes after them.
     claim: Vec<Arc<Claim>>,
@@ -562,22 +562,10 @@ struct Run {
     /// the output staged from it and where it is inside `dir`, once the program wrote one and it
     /// was addressed; [`StagingState::outputs`] names this run for that path for as long.
     staged: Option<(StorePath, PathBuf)>,
+    /// whether a publish put the output in the store, which a unit built as a derivation reads it
+    /// from.
     added: bool,
-    /// running units binding the output now.
-    leases: usize,
     placement: Placement,
-    /// whether the build made room by adding the output and wants its directory gone, which it
-    /// is once no running unit binds it.
-    evicted: bool,
-    /// a warm session lent to the run's output, and that output, until it's taken back: a run
-    /// directory that goes before then takes it home first, so a dropped build loses none.
-    loan: Option<(Loan, PathBuf)>,
-}
-
-/// the staged outputs one run binds, given back when it ends.
-#[derive(Debug, Default)]
-pub(crate) struct Lease {
-    runs: Vec<u64>,
 }
 
 /// what staging a run's output did.
@@ -590,8 +578,8 @@ enum Stage {
     Same { kept: PathBuf },
 }
 
-/// where outputs' bytes are on disk: a staged output's in its run directory, every other's in the
-/// store.
+/// where outputs' bytes are on disk: a staged output's in its run directory, a cached one's where
+/// the cache holds it, every other's in the store.
 #[derive(Debug)]
 pub(crate) struct OnDisk {
     staged: HashMap<StorePath, PathBuf>,
@@ -616,6 +604,21 @@ pub(crate) enum Placement {
     Disk,
 }
 
+/// the most free space a memory filesystem keeps for a run's directory, and the share of the
+/// filesystem's size it keeps where that's less: with less free, a run that starts goes to disk,
+/// and a run that fails is taken to have failed for want of room. a run's output and its
+/// program's scratch are what it holds, so this is a generous run's worth, not a bound on what
+/// the build keeps there.
+const RUN_ROOM: u64 = 256 << 20;
+const RUN_ROOM_SHARE: u64 = 2;
+
+/// whether the memory filesystem the work directory `work` is on has less free than a run's
+/// room, none where it can't be read.
+fn short_of_room(work: &Path) -> Option<bool> {
+    let room = shikumi_state::memory::room_at(work)?;
+    Some(room.free < RUN_ROOM.min(room.size / RUN_ROOM_SHARE))
+}
+
 /// what the C library calls `ENOSPC` in the C locale, which every program in the owned sandbox
 /// runs in: the sandbox's environment names no locale and its view holds no locale data, and
 /// rustc never sets one. it's how a compiler's error says it ran out of room, glibc's
@@ -624,12 +627,11 @@ pub const NO_SPACE: &str = "No space left on device";
 
 impl Staging {
     /// the run directories of a build on `owned`, or of one that runs nothing in the owned
-    /// sandbox, beside the plan's inputs kept `on_disk`, with `room` bytes for the outputs the
-    /// build holds.
+    /// sandbox, beside the plan's inputs kept `on_disk`, with the build's lease on the cache.
     pub(crate) fn new(
         owned: Option<&Owned>,
         on_disk: Arc<HashMap<StorePath, PathBuf>>,
-        room: u64,
+        leasing: Arc<crate::cache::Leasing>,
     ) -> Self {
         let dirs = owned.map(|owned| {
             let number = owned.next.fetch_add(1, Ordering::Relaxed);
@@ -641,9 +643,10 @@ impl Staging {
         Self {
             state: Mutex::default(),
             on_disk,
+            leasing,
+            cached: Mutex::default(),
             dirs,
             filled: std::sync::atomic::AtomicBool::new(false),
-            room,
             claim: owned
                 .map(|owned| owned.work.iter().map(WorkDir::claim).collect())
                 .unwrap_or_default(),
@@ -652,7 +655,7 @@ impl Staging {
     }
 
     /// where the next run goes: on disk once the memory filesystem has filled, or once it has
-    /// less free than the build's room, which fills it for the rest of the build; in the work
+    /// less free than a run's room, which fills it for the rest of the build; in the work
     /// directory otherwise, and always for a build whose work directory isn't in memory.
     pub(crate) fn placement(&self) -> Placement {
         let Some(work) = self.in_memory() else {
@@ -661,8 +664,8 @@ impl Staging {
         if self.filled() {
             return Placement::Disk;
         }
-        match shikumi_state::memory::free_on(work) {
-            Some(free) if free < self.room => {
+        match short_of_room(work) {
+            Some(true) => {
                 self.fill();
                 Placement::Disk
             }
@@ -689,7 +692,7 @@ impl Staging {
     }
 
     /// what says `error`, a run's in the memory filesystem, failed for want of room there: its
-    /// own words, or less free than the build's room as it failed. none for a build whose work
+    /// own words, or less free than a run's room as it failed. none for a build whose work
     /// directory isn't in memory. a compile error a run would have hit anyway, caught by the
     /// second, costs a run on disk that fails the same way.
     pub(crate) fn ran_out(&self, error: &EngineError) -> Option<shikumi_trace::RanOut> {
@@ -697,25 +700,18 @@ impl Staging {
         if names_no_space(error) {
             return Some(shikumi_trace::RanOut::NoSpace);
         }
-        shikumi_state::memory::free_on(work)
-            .filter(|free| *free < self.room)
+        short_of_room(work)
+            .filter(|short| *short)
             .map(|_| shikumi_trace::RanOut::FreeSpace)
     }
 
     /// sets the build's directory aside whole, every run directory in it, for a remover off every
     /// unit's path: one rename, on the build's return, once nothing it ran reads the directory.
-    /// a session still lent to a run's output, which only a run whose program never ended leaves,
-    /// is taken home first.
     pub(crate) fn set_aside(&self) -> std::io::Result<()> {
         let Some(dirs) = &self.dirs else {
             return Ok(());
         };
         let mut state = self.lock();
-        for run in state.runs.values_mut() {
-            if let Some((loan, output)) = run.loan.take() {
-                loan.take_back(&output)?;
-            }
-        }
         crate::aside::set_aside(&dirs.dir.root, &dirs.dir.dir)?;
         if let Some(disk) = &dirs.disk
             && disk.dir.exists()
@@ -753,125 +749,68 @@ impl Staging {
                 dir: dir.clone(),
                 staged: None,
                 added: false,
-                leases: 0,
                 placement,
-                evicted: false,
-                loan: None,
             },
         );
         dir
     }
 
-    /// records that a run's warm session is lent to its output `output`, before it's moved
-    /// there, so whatever removes the run's directory takes it home.
-    fn lend(&self, number: u64, loan: &Loan, output: &Path) {
-        if let Some(run) = self.lock().runs.get_mut(&number) {
-            run.loan = Some((loan.clone(), output.to_owned()));
-        }
+    /// the build's lease, which every read of the cache's rows the build makes adds to.
+    pub(crate) fn leasing(&self) -> Arc<crate::cache::Leasing> {
+        Arc::clone(&self.leasing)
     }
 
-    /// the session lent to a run's output, for whoever takes it home once its program has ended.
-    fn returned(&self, number: u64) -> Option<(Loan, PathBuf)> {
-        self.lock()
-            .runs
-            .get_mut(&number)
-            .and_then(|run| run.loan.take())
+    fn rows(&self) -> std::sync::MutexGuard<'_, HashMap<StorePath, shikumi_state::Cached>> {
+        self.cached
+            .lock()
+            .expect("no panic holds the build's cached rows")
     }
 
-    /// where each of `paths` is on disk, in the store `dir` unless it's staged: a staged output is
-    /// read from its run directory, which stays as long as the build does.
+    /// adds `rows`, read under the build's lease, to the outputs the build binds from the cache.
+    pub(crate) fn cache(&self, rows: HashMap<StorePath, shikumi_state::Cached>) {
+        self.rows().extend(rows);
+    }
+
+    /// the cache's row of `path`, if the build found it there.
+    pub(crate) fn cached(&self, path: &StorePath) -> Option<shikumi_state::Cached> {
+        self.rows().get(path).cloned()
+    }
+
+    /// the rows of every output the build found in the cache, once its units are done, and the
+    /// lease on their copies let go, since nothing binds them any more.
+    pub(crate) fn take_cached(&self) -> HashMap<StorePath, shikumi_state::Cached> {
+        let rows = std::mem::take(&mut *self.rows());
+        self.leasing.release();
+        rows
+    }
+
+    /// where each of `paths` is on disk, in the store `dir` unless it's staged or cached: a staged
+    /// output is read from its run directory, which stays as long as the build does, and a cached
+    /// one from the copy its lease keeps.
     pub(crate) fn located<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a StorePath>,
         dir: &StoreDir,
     ) -> OnDisk {
         let state = self.lock();
+        let cached = self.rows();
         let staged = paths
             .into_iter()
             .filter_map(|path| {
-                let at = state
-                    .staged_at(path)
-                    .map(|(_, output)| output)
-                    .or_else(|| self.on_disk.get(path))?;
-                Some((path.clone(), at.clone()))
+                let at = match state.staged_at(path) {
+                    Some((_, output)) => output.clone(),
+                    None => match cached.get(path) {
+                        Some(row) => row.copy(self.leasing.cache()),
+                        None => self.on_disk.get(path)?.clone(),
+                    },
+                };
+                Some((path.clone(), at))
             })
             .collect();
         OnDisk {
             staged,
             dir: dir.clone(),
         }
-    }
-
-    /// where each of `paths` is on disk, as [`Staging::located`] says, and a lease on each staged
-    /// one for a running unit that binds them, given back once its run has ended: a directory the
-    /// build makes room by removing goes only once no running unit binds it.
-    pub(crate) fn lease<'a>(
-        &self,
-        paths: impl IntoIterator<Item = &'a StorePath>,
-        dir: &StoreDir,
-    ) -> (OnDisk, Lease) {
-        let mut state = self.lock();
-        let mut staged = HashMap::new();
-        let mut lease = Lease::default();
-        for path in paths {
-            let Some((number, output)) = state
-                .staged_at(path)
-                .map(|(number, output)| (number, output.clone()))
-            else {
-                if let Some(tree) = self.on_disk.get(path) {
-                    staged.insert(path.clone(), tree.clone());
-                }
-                continue;
-            };
-            state
-                .runs
-                .get_mut(&number)
-                .expect("a staged output's run is kept")
-                .leases += 1;
-            lease.runs.push(number);
-            staged.insert(path.clone(), output);
-        }
-        let on_disk = OnDisk {
-            staged,
-            dir: dir.clone(),
-        };
-        (on_disk, lease)
-    }
-
-    /// gives a lease back, and returns the directories of evicted outputs no running unit binds
-    /// now.
-    pub(crate) fn release(&self, lease: Lease) -> Vec<PathBuf> {
-        let mut state = self.lock();
-        let mut gone = Vec::new();
-        for number in lease.runs {
-            let run = state.runs.get_mut(&number).expect("a leased run is kept");
-            run.leases -= 1;
-            if run.evicted && run.leases == 0 {
-                gone.extend(state.retire(number));
-            }
-        }
-        gone
-    }
-
-    /// marks outputs the build added to make room as evicted, and returns the directories of
-    /// those no running unit binds now; a later reader binds them from the store.
-    pub(crate) fn evict<'a>(&self, paths: impl IntoIterator<Item = &'a StorePath>) -> Vec<PathBuf> {
-        let mut state = self.lock();
-        let mut gone = Vec::new();
-        for path in paths {
-            let Some(&number) = state.outputs.get(path) else {
-                continue;
-            };
-            let run = state
-                .runs
-                .get_mut(&number)
-                .expect("a staged output's run is kept");
-            run.evicted = true;
-            if run.leases == 0 {
-                gone.extend(state.retire(number));
-            }
-        }
-        gone
     }
 
     /// stages a run's output for the units that read it to bind. an output another run of the
@@ -932,12 +871,12 @@ impl Staging {
         self.landed.notify_waiters();
     }
 
-    /// where each of `paths` that's staged and not marked added is once [`Staging::hand_over`]
-    /// has moved the build's directory on its run's filesystem to the one `to` names for that
-    /// filesystem. a path the store took meanwhile, whose add landed as the build stopped it,
-    /// isn't handed over: it's in the store already. the build records each pending before it
-    /// calls [`Staging::hand_over`], so a crash between leaves a record whose bytes aren't there,
-    /// which the owner discards, never bytes no record names.
+    /// where each of `paths` that's staged is once [`Staging::hand_over`] has moved the build's
+    /// directory on its run's filesystem to the one `to` names for that filesystem. one a publish
+    /// put in the store is handed over too: its home is the cache, and the store's copy is an
+    /// export. the build leases the directories `to` names before it calls
+    /// [`Staging::hand_over`] and records the rows after, so a crash between leaves bytes no row
+    /// names, which the cache's sweep removes once the lease is gone.
     pub(crate) fn handable(
         &self,
         paths: &[StorePath],
@@ -952,9 +891,6 @@ impl Staging {
             .filter_map(|path| {
                 let (number, output) = state.staged_at(path)?;
                 let run = state.runs.get(&number)?;
-                if run.added {
-                    return None;
-                }
                 let inside = output
                     .strip_prefix(&dirs.at(run.placement).dir)
                     .expect("a run stages its outputs in its own directory, in the build's");
@@ -963,44 +899,42 @@ impl Staging {
             .collect()
     }
 
-    /// whether the build has a directory on disk, for a run that went there.
-    pub(crate) fn has_disk_dir(&self) -> bool {
-        self.dirs
-            .as_ref()
-            .and_then(|dirs| dirs.disk.as_ref())
-            .is_some_and(|disk| disk.dir.exists())
-    }
-
-    /// moves the build's directory on each filesystem to the one `to` names for it, whole, every
-    /// run directory in it, with one rename each, once every session lent to an output is home:
-    /// what's in them is the worktree's ingest owner's now, which removes them with its handing,
-    /// so the build sets nothing aside.
+    /// moves each run directory that staged an output to the one `to` names for its filesystem,
+    /// with one rename each, so the front tier holds what the cache's rows name and nothing a run
+    /// that failed or gave bytes another run staged first left; then sets the build's directory
+    /// aside with what's left in it, for its engine's remover.
     pub(crate) fn hand_over(&self, to: &crate::WorkPlace) -> Result<(), (PathBuf, std::io::Error)> {
         let Some(dirs) = &self.dirs else {
             return Ok(());
         };
         let mut state = self.lock();
-        for run in state.runs.values_mut() {
-            if let Some((loan, output)) = run.loan.take() {
-                loan.take_back(&output)
-                    .map_err(|error| (output.clone(), error))?;
-            }
+        for to in to.iter() {
+            std::fs::create_dir_all(to).map_err(|error| (to.clone(), error))?;
         }
-        let moving = [
-            Some((&dirs.dir.dir, &to.dir)),
-            dirs.disk
+        let StagingState { runs, outputs } = &mut *state;
+        for (&number, run) in runs.iter() {
+            // a run stages one output, which names the run that staged it first.
+            let first = run
+                .staged
                 .as_ref()
-                .zip(to.disk.as_ref())
-                .map(|(from, to)| (&from.dir, to)),
-        ];
-        for (from, to) in moving.into_iter().flatten() {
-            if !from.exists() {
+                .is_some_and(|(path, _)| outputs.get(path) == Some(&number));
+            if !first {
                 continue;
             }
-            std::fs::rename(from, to).map_err(|error| (from.clone(), error))?;
+            let into = to.at(run.placement).join(number.to_string());
+            std::fs::rename(&run.dir, &into).map_err(|error| (run.dir.clone(), error))?;
         }
         state.runs.clear();
         state.outputs.clear();
+        drop(state);
+        crate::aside::set_aside(&dirs.dir.root, &dirs.dir.dir)
+            .map_err(|error| (dirs.dir.dir.clone(), error))?;
+        if let Some(disk) = &dirs.disk
+            && disk.dir.exists()
+        {
+            crate::aside::set_aside(&disk.root, &disk.dir)
+                .map_err(|error| (disk.dir.clone(), error))?;
+        }
         Ok(())
     }
 }
@@ -1012,33 +946,17 @@ impl StagingState {
         let (_, output) = self.runs.get(&number)?.staged.as_ref()?;
         Some((number, output))
     }
-
-    fn retire(&mut self, number: u64) -> Option<PathBuf> {
-        let run = self.runs.remove(&number)?;
-        if let Some((path, _)) = run.staged {
-            self.outputs.remove(&path);
-        }
-        Some(run.dir)
-    }
 }
 
 impl Drop for Staging {
     fn drop(&mut self) {
         let state = self.state.get_mut().expect("no panic holds the staging");
-        let (mut dirs, mut loans) = (Vec::new(), Vec::new());
-        for (_, run) in state.runs.drain() {
-            dirs.push(run.dir);
-            loans.extend(run.loan);
-        }
+        let dirs: Vec<PathBuf> = state.runs.drain().map(|(_, run)| run.dir).collect();
         // only a build that failed or was dropped leaves directories here: one that returned set
         // its directory aside.
         if !dirs.is_empty() {
             let claim = std::mem::take(&mut self.claim);
             shikumi_sandbox::after_drop(move || {
-                // a session the build's warm leftovers find gone home is given back from there.
-                for (loan, output) in loans {
-                    let _ = loan.take_back(&output);
-                }
                 remove_dirs(&dirs);
                 drop(claim);
             });
@@ -1052,19 +970,6 @@ fn remove_dirs(dirs: &[PathBuf]) {
     for dir in dirs {
         let _ = shikumi_tree::remove_tree(dir);
     }
-}
-
-/// removes the run directories of outputs the build added to make room, on the blocking pool:
-/// the one removal a build makes while its units run, past its room, since running out of disk
-/// is worse than a slower compile. it says when the removal started and ended, by `trace`'s
-/// clock, for its caller's span, and with nothing to remove it does nothing and says nothing.
-pub(crate) async fn evicted(trace: &Trace, dirs: Vec<PathBuf>) -> Option<(Moment, Moment)> {
-    if dirs.is_empty() {
-        return None;
-    }
-    let start = trace.now();
-    blocking(move || remove_dirs(&dirs)).await;
-    Some((start, trace.now()))
 }
 
 impl Owned {
@@ -1222,20 +1127,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             });
         }
         step(SetupPart::OutputDirectory);
-        // the session goes inside the output for the run, so the program's work in it and its
-        // moves into the output are on the output's one mount, as they'd be in one directory.
-        if let Some(warm) = warm {
-            let (loan, output) = (warm.loan(), written.clone());
-            staging.lend(number, &loan, &output);
-            if let Err(source) = blocking(move || loan.lend(&output)).await {
-                return Err(EngineError::Io {
-                    path: warm.session(),
-                    source,
-                });
-            }
-        }
-        step(SetupPart::SessionLend);
-        let (sources, lease) = staging.lease(closure.iter(), dir);
+        let sources = staging.located(closure.iter(), dir);
         // the difference from the slot's last run grows with the closure and the named inputs,
         // so it's worked out off the runtime's thread.
         let (handed, sources, named, entries) = {
@@ -1252,8 +1144,17 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         };
         lent.handed = handed;
         step(SetupPart::Entries);
-        let mut binds = Vec::with_capacity(owned.devices.len() + 1);
+        let mut binds = Vec::with_capacity(owned.devices.len() + 2);
         binds.extend(owned.devices.iter().cloned());
+        // the session is shown where its program works in it, inside the run's own scratch, so
+        // nothing of the session's moves for the run and it stays on its own filesystem.
+        if let Some(warm) = warm {
+            binds.push(Bind {
+                source: warm.session(),
+                target: warm.bound_at().to_owned(),
+                writable: true,
+            });
+        }
         binds.push(Bind {
             source: jobserver.path().to_owned(),
             target: PathBuf::from(jobserver::IN_SANDBOX),
@@ -1415,16 +1316,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         };
         drop(token);
         drop(build_slot);
-        // admission bounds the units starting and running, not the outputs waiting for room,
-        // which the build's gate on new setups bounds: an output that kept its unit's admission
-        // while the adder made room would keep a ready unit from starting with nothing running.
+        // admission bounds the units starting and running, so it goes back as the process exits.
         admitted.give_back();
-        // the inputs' run directories go back as the process exits, before the wait for a place:
-        // one the adder evicted already gave its room back, so a unit holding it while it waits
-        // would keep more on disk than the room. the unit's run is recorded on its chain once
-        // it's addressed, so its removal of what was evicted under it is timed here and recorded
-        // after the run.
-        let eviction = evicted(trace, staging.release(lease)).await;
         // the wait for the place goes on the unit's chain once the run's own steps are recorded,
         // since they started before it.
         let mut retaken = Chain::of(Vec::new());
@@ -1438,14 +1331,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         let addressing_start = trace.now();
         // a slot whose run couldn't set up, or ended any other way than its program's, has ended,
         // and goes; one whose program failed is lent again.
-        // the session comes back out of the output however the run ended, once the output is the
-        // owner's again and before anything reads it.
-        let (output, loan) = (written.clone(), staging.returned(number));
-        let reclaimed = blocking(move || {
-            shikumi_tree::reclaim(&output)?;
-            loan.map_or(Ok(()), |(loan, output)| loan.take_back(&output))
-        })
-        .await;
+        // the output is the owner's again before anything reads it, however the run ended.
+        let output = written.clone();
+        let reclaimed = blocking(move || shikumi_tree::reclaim(&output)).await;
         let ran = match ran {
             Ok(ran) => {
                 if let Some(limit) = ran.unwatched {
@@ -1502,9 +1390,6 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                     let setup = (t.setup_start_ns, t.setup_end_ns);
                     trace.step(chain, Step::SandboxSetup, of, setup.0, setup.1);
                     trace.step(chain, action.work().step(), of, t.setup_end_ns, t.exit_ns);
-                    if let Some((start, end)) = eviction {
-                        trace.step(chain, Step::Eviction, of, start, end);
-                    }
                     if let Some(span) = handed_span {
                         chain.wait_for(span);
                     }
@@ -1939,7 +1824,7 @@ fn address(
 }
 
 /// stages a run's addressed output. an output another run already staged has the same bytes, so
-/// the adder reads the bytes from the one kept.
+/// the one kept is the one handed over.
 fn stage(staging: &Staging, number: u64, mut staged: Staged) -> Staged {
     let path = staged.address.path().clone();
     if let Stage::Same { kept } = staging.stage(number, path, staged.written.clone()) {
@@ -2125,12 +2010,51 @@ mod tests {
         assert_eq!(changed.added[0].source, PathBuf::from("/nix/store/y-lib"));
     }
 
+    // an output a publish put in the store is handed over as any other: its home stays the cache,
+    // whose row the hand-over makes from where it hands the run, and the store's copy is an
+    // export. a run that staged nothing new isn't handed.
+    #[test]
+    fn a_published_output_is_handed_over_as_the_cache_s() {
+        let mut staging = Staging::new(
+            None,
+            Arc::default(),
+            Arc::new(crate::cache::Leasing::new(shikumi_state::CacheDir::new(""))),
+        );
+        staging.dirs = Some(crate::WorkPlace::on_disk(BuildDir {
+            dir: PathBuf::from("/run"),
+            root: PathBuf::from("/"),
+        }));
+        let (a, b) = (path("a"), path("b"));
+        staging.begin(0, Placement::Work);
+        staging.begin(1, Placement::Work);
+        staging.begin(2, Placement::Work);
+        staging.stage(0, a.clone(), PathBuf::from("/run/0/a"));
+        staging.stage(1, b.clone(), PathBuf::from("/run/1/b"));
+        staging.stage(2, a.clone(), PathBuf::from("/run/2/a"));
+        staging.added([&a]);
+        let to = crate::WorkPlace::on_disk(PathBuf::from("/handed"));
+        let mut handed = staging.handable(&[a.clone(), b.clone()], &to);
+        handed.sort();
+        assert_eq!(
+            handed,
+            vec![
+                (a, PathBuf::from("/handed/0/a")),
+                (b, PathBuf::from("/handed/1/b")),
+            ],
+            "a published output was left without its cache row"
+        );
+    }
+
     // a staged output is read from its run directory by every reader, whether the store has it
     // yet or not, since no run directory goes while the build runs; one staged twice is read from
     // the first.
     #[test]
     fn a_staged_output_is_read_from_its_run_directory_until_the_build_returns() {
-        let mut staging = Staging::default();
+        let mut staging = Staging::new(
+            None,
+            Arc::default(),
+            Arc::new(crate::cache::Leasing::new(shikumi_state::CacheDir::new(""))),
+        );
         staging.dirs = Some(crate::WorkPlace::on_disk(BuildDir {
             dir: PathBuf::from("/run"),
             root: PathBuf::from("/"),
@@ -2162,7 +2086,11 @@ mod tests {
     fn a_returning_build_sets_its_run_directories_aside_whole() {
         let work = tempfile::tempdir().unwrap();
         let build = work.path().join("engines/e/staging/0");
-        let mut staging = Staging::default();
+        let mut staging = Staging::new(
+            None,
+            Arc::default(),
+            Arc::new(crate::cache::Leasing::new(shikumi_state::CacheDir::new(""))),
+        );
         staging.dirs = Some(crate::WorkPlace::on_disk(BuildDir {
             dir: build.clone(),
             root: work.path().to_owned(),
@@ -2256,7 +2184,7 @@ mod tests {
             .path()
             .join("work")
             .join(crate::workdir::layout::ENGINES);
-        let work = WorkDir::claim_in(&directory.path().join("work"), |_| {}).unwrap();
+        let work = WorkDir::claim_in(&directory.path().join("work")).unwrap();
         let view = View {
             target: PathBuf::from("/view"),
             size: std::num::NonZeroU64::new(64 << 20).unwrap(),
@@ -2356,7 +2284,7 @@ mod tests {
             .path()
             .join("work")
             .join(crate::workdir::layout::ENGINES);
-        let work = WorkDir::claim_in(&directory.path().join("work"), |_| {}).unwrap();
+        let work = WorkDir::claim_in(&directory.path().join("work")).unwrap();
         let sandbox = Sandbox::new(root);
         let started = Arc::new(Mutex::new(Vec::<String>::new()));
         let runtime = tokio::runtime::Builder::new_current_thread()

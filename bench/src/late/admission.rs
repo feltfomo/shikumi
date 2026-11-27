@@ -156,7 +156,11 @@ mod tests {
     const MS: u64 = 1_000_000;
 
     fn lines(text: &str) -> Vec<Line> {
-        let header = r#"{"kind":"header","schema_version":{"major":12,"minor":4},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
+        let header = format!(
+            r#"{{"kind":"header","schema_version":{{"major":{},"minor":{}}},"started_at_unix_ms":1,"started_at_monotonic_ns":1}}"#,
+            shikumi_trace::TraceVersion::MAJOR,
+            shikumi_trace::TraceVersion::MINOR
+        );
         shikumi_trace::read(&format!("{header}\n{text}")).unwrap()
     }
 

@@ -1,8 +1,8 @@
 //! `shikumi-rust-builder`, the program every Rust unit's action runs, under the owned sandbox or a
 //! daemon's alike, with the unit's output at `$out` and `/build` as its working directory.
 //!
-//! - `compile` runs rustc into a directory of its own inside the output, moves what it wrote into
-//!   place, and removes the rest. with `--stage metadata` it stops rustc once the `.rmeta` is
+//! - `compile` runs rustc in a work directory of its own, inside the output or, with a session,
+//!   inside the session, moves what it wrote into place, and removes the rest. with `--stage metadata` it stops rustc once the `.rmeta` is
 //!   written, keeping only that, which is how a derivation gives a crate's metadata on stable
 //!   rustc: the same command as the full compile, so the same crate hash, cut short. with `--stage
 //!   full` it lets rustc finish, and says [`shikumi_rust_builder::RELEASED`] once the `.rmeta` is
@@ -36,7 +36,7 @@ use shikumi_rust_builder::{
     AS_RUSTC, BuilderStep, Compile, DIRECTIVES, Directive, Kind, LinkTarget, Node, OUT_DIR,
     OUT_TOKEN, RELEASED, RunBuildScript, SEPARATOR, SOURCE, SOURCE_READS, Stage, TOOL_RAN,
     canonicalize_file, compile_env, envify, last_string, monotonic_ns, parse, place_output,
-    record_env_reads, recorded, relative_within, render, session_dir, source_reads,
+    record_env_reads, recorded, relative_within, render, source_reads,
 };
 
 /// where rustc writes, named the same for every build of a unit: rustc 1.99.0 hashes its
@@ -177,8 +177,7 @@ fn compile(
 ) -> Result<ExitCode, String> {
     let mut steps = Steps::default();
     steps.end(BuilderStep::Start);
-    let incremental = session_dir(out, compile.incremental.as_deref());
-    let incremental = incremental.as_deref();
+    let incremental = compile.incremental.as_deref();
     let (named, work) = work_dirs(out, cwd, compile.stage, incremental)?;
     steps.end(BuilderStep::WorkDirs);
     if let Some(source) = &compile.source {

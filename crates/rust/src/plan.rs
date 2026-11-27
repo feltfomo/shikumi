@@ -31,10 +31,10 @@ shikumi_contract::closed_set! {
     }
 }
 
-/// where in a unit's working directory rustc keeps an incremental session when its run isn't lent
-/// one in its output, as under a derivation, whose session goes with the build. the working
-/// directory is fixed, since rustc 1.99.0 hashes it into a session and drops one made under
-/// another (`working_dir` is a tracked option, `rustc_session/src/options.rs`).
+/// where in a unit's working directory rustc keeps an incremental session: the owned sandbox binds
+/// the unit's session there, and under a derivation it's an empty directory that goes with the
+/// build. the working directory is fixed, since rustc 1.99.0 hashes it into a session and drops one
+/// made under another (`working_dir` is a tracked option, `rustc_session/src/options.rs`).
 fn incremental_dir() -> String {
     format!("{BUILD_DIR}/incremental")
 }
@@ -231,6 +231,11 @@ enum LibraryKind {
     Metadata,
     Rlib,
     ProcMacro,
+}
+
+/// the file a proc macro's unit leaves, which a project model names for an editor to load.
+pub(crate) fn proc_macro_file(crate_name: &str) -> String {
+    library_file(crate_name, LibraryKind::ProcMacro)
 }
 
 /// the file a library's unit leaves, by what reads it.
@@ -1007,10 +1012,6 @@ impl RustPlan {
         found.into_iter().collect()
     }
 
-    pub(crate) fn dir(&self) -> &StoreDir {
-        &self.dir
-    }
-
     /// whether path packages keep incremental sessions, which seeding needs: only where units
     /// run at fixed paths.
     pub fn keeps_sessions(&self) -> bool {
@@ -1149,7 +1150,7 @@ impl Plan for RustPlan {
         }
         Some(Warm {
             key,
-            in_output: PathBuf::from(shikumi_rust_builder::SESSION_IN_OUTPUT),
+            bound_at: PathBuf::from(incremental_dir()),
             reads: PathBuf::from(shikumi_rust_builder::READS),
             env,
         })

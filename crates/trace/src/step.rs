@@ -40,14 +40,15 @@ shikumi_contract::closed_set! {
         Build = "build",
         /// re-adding built outputs at the content-addressed path their bytes give.
         Readdress = "readdress",
-        /// adding outputs an executor produced itself to the store by content.
+        /// adding outputs an executor produced itself to the store by content, where something
+        /// asks the store for them.
         OutputAdd = "output-add",
-        /// a unit's output waiting for the build's room for outputs, from its ask to the room's
-        /// grant, once its process is done. it's on no chain: the batch the adder makes room with
-        /// carries the wait to whatever reads the output.
-        OutputWait = "output-wait",
-        /// writing the root manifest and registering its root.
+        /// writing a generation by asking the store: adding its store tree's manifests and
+        /// registering its root, or holding the newest generation's to find it unchanged.
         Rooting = "rooting",
+        /// writing a generation by files alone: a link to the manifest the directory's root keeps
+        /// already, with its lists, or finding the newest generation is the same set.
+        RootingFiles = "rooting-files",
         /// setting up a build's run once its walk and holds are done: its fused pairs' ends, its
         /// jobserver and the state its units share, until its first unit can start.
         RunSetup = "run-setup",
@@ -67,13 +68,13 @@ shikumi_contract::closed_set! {
         SetAside = "set-aside",
         /// the build's own work on what it made, with nothing to wait for.
         Results = "results",
-        /// removing the run directories of outputs the build added to make room, once no running unit
-        /// binds them.
-        Eviction = "eviction",
         /// writing the project model an editor reads, where the build was asked for one.
         ProjectModel = "project-model",
         /// naming the caller's variables a build's programs read and weren't given.
         CallerVariables = "caller-variables",
+        /// giving the outputs the build hands back their stable names in Shikumi's cache, which
+        /// the executables' places and the project model name.
+        Naming = "naming",
         /// placing the build's executables where the person runs them.
         Install = "install",
         /// fetching paths from a binary cache into the store.

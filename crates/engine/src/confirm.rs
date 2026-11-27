@@ -58,16 +58,25 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
             )
             .await?
     };
-    // the daemon refuses a derivation whose input sources it lacks without naming them, and an
-    // edit build leaves a source unadded unless an output refers to it, so they're held here and
-    // a missing one is named.
+    // the daemon builds from what the store has, so each input source the store lacks that
+    // Shikumi's cache holds is published first, from its copy; the daemon refuses a derivation
+    // whose sources it lacks without naming them, so one nothing has is named here.
     let hold = T::Hold::default();
     let sources: Vec<StorePath> = drv.input_sources().iter().cloned().collect();
-    let valid = engine.store.hold(&hold, &sources).await?;
-    let missing: Vec<StorePath> = sources
-        .into_iter()
-        .filter(|path| !valid.contains(path))
-        .collect();
+    let (published, missing) = trace
+        .time_step(
+            &mut chain,
+            Step::OutputAdd,
+            Some(&unit),
+            crate::cache::publish(
+                &*engine.store,
+                (&engine.database, &engine.cache.dir, &engine.dir),
+                &hold,
+                sources,
+            ),
+        )
+        .await?;
+    crate::added(trace, &engine.dir, &published);
     if !missing.is_empty() {
         return Err(EngineError::Unadded {
             unit: unit.to_string(),

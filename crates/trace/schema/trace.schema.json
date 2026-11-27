@@ -166,11 +166,51 @@
       "type": "object",
       "properties": {
         "added": {
-          "description": "every store path the build added to the store, as absolute paths in sorted order: the\nsources and derivations it sent, the outputs it added or had built, its snapshots and its\nroots' generation. the trace fills it from what its build recorded with [`Trace::added`],\nso whoever made the paths can delete them once nothing needs them.",
+          "description": "every store path the build added to the store, as absolute paths in sorted order: the\nsources and derivations it sent, the outputs it published or had built, and its roots'\ngeneration. the trace fills it from what its build recorded with [`Trace::added`], so\nwhoever made the paths can delete them once nothing needs them.",
           "type": "array",
           "items": {
             "type": "string"
           }
+        },
+        "copied": {
+          "description": "what an owner copied into the cache's disk tier, by the NAR bytes of the outputs and of\nthe session snapshots it landed; null for a build, which copies nothing there.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Copied"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "handed": {
+          "description": "the outputs the build handed to Shikumi's cache, by the store paths they're addressed\nwith, as absolute paths in sorted order: in the cache, never in the store unless something\nasked the store for them. null for a build that handed none over.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Handed"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "held": {
+          "description": "every store path a hold of the build's own named, as absolute paths in sorted order: its\nwalk's, which a unit's own hold isn't. the trace fills it from what its build recorded with\n[`Trace::held`].",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "installed": {
+          "description": "how the build placed its executables under the worktree's `bin`; null for one that placed\nnone, and for an owner.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Installed"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "kind": {
           "type": "string",
@@ -193,18 +233,6 @@
           "format": "uint64",
           "minimum": 0
         },
-        "pending": {
-          "description": "the paths the build returned before their adds landed, as absolute paths in sorted order,\nwhich the worktree's ingest owner adds and its own trace names once it has. null for a\nbuild that waited for every add, and absent from a trace written before builds handed\nany over.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Pending"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
         "reused": {
           "description": "the work products in the sessions this run kept itself that rustc took from their seeds\nrather than made again, which is what shows a seed was used, not only given. a build that\nhands some runs' keeps to its worktree's owner counts the rest, and the owner's line counts\nthose, so the build reused the two counts' sum. null where this run keeps no sessions: a\nbuild that keeps none at all, and an owner handed no keeps.",
           "type": [
@@ -213,6 +241,13 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "rooted": {
+          "description": "every store path a generation write rooted, its store part, as absolute paths in sorted\norder, whether the build or its owner wrote it. the trace fills it from what was recorded\nwith [`Trace::rooted`].",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "source_bytes_sent": {
           "description": "NAR bytes of sources sent to the store.",
@@ -224,10 +259,15 @@
       "additionalProperties": false,
       "required": [
         "added",
+        "copied",
+        "handed",
+        "held",
+        "installed",
         "kind",
         "memory",
         "output_bytes_sent",
         "reused",
+        "rooted",
         "source_bytes_sent"
       ]
     },
@@ -253,7 +293,7 @@
       ]
     },
     {
-      "description": "a moment the build's runtime thread parked or came back, and what woke it, or its adder\ntook an input, in the order they happened, before the build or failed line.",
+      "description": "a moment the build's runtime thread parked or came back, and what woke it, or its gatherer\ntook an input, in the order they happened, before the build or failed line.",
       "type": "object",
       "properties": {
         "at_ns": {
@@ -336,6 +376,27 @@
     }
   ],
   "$defs": {
+    "Copied": {
+      "description": "what an owner landed in the cache's disk tier.",
+      "type": "object",
+      "properties": {
+        "output_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "snapshot_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "output_bytes",
+        "snapshot_bytes"
+      ]
+    },
     "Executor": {
       "description": "which executor ran a unit. a backend never sees this; the trace does, so a profile can tell\nthe two apart.",
       "oneOf": [
@@ -350,6 +411,14 @@
           "const": "derivation"
         }
       ]
+    },
+    "Handed": {
+      "description": "the outputs a build handed to the cache: at least one, as absolute paths in sorted order. a\nbuild that handed none over says null.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
     },
     "Hold": {
       "description": "one stretch a unit held a bounded resource for.",
@@ -384,6 +453,41 @@
         "resource",
         "start_ns",
         "thread"
+      ]
+    },
+    "Installed": {
+      "description": "how a build placed its executables: each place is a link to its output's stable name, made now\nor already there, or a copy, made only where the filesystem its output's copy is on runs no\nprograms.",
+      "type": "object",
+      "properties": {
+        "copied": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "kept": {
+          "description": "places that were the link already, left as they were.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "linked": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "memory_runs_programs": {
+          "description": "whether the user's memory root's filesystem runs programs; null where there's no memory\nroot or its mount couldn't be read.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "linked",
+        "kept",
+        "copied"
       ]
     },
     "Interval": {
@@ -527,14 +631,6 @@
         "start_ns",
         "end_ns"
       ]
-    },
-    "Pending": {
-      "description": "the paths a build returned before their adds landed: at least one, as absolute paths in sorted\norder. a build that handed none over says null.",
-      "type": "array",
-      "items": {
-        "type": "string"
-      },
-      "minItems": 1
     },
     "Provenance": {
       "description": "whether a sandboxed derivation produced an output from its declared inputs. the state database\nrecords it per output and the build trace reports it per unit, both from this one definition.",
@@ -736,12 +832,12 @@
           "const": "build-slot"
         },
         {
-          "description": "the engine's room for units' work around their processes' runs, outside any build slot:\nseeding, setting up, waiting for inputs and addressing and queueing outputs. a unit whose\noutput waits for the build's output room gives its place back first.",
+          "description": "the engine's room for units' work around their processes' runs, outside any build slot:\nseeding, setting up, waiting for inputs and addressing and queueing outputs.",
           "type": "string",
           "const": "unit-work"
         },
         {
-          "description": "the engine's bound on outputs started and not yet done, every one waiting for the build's\noutput room included, which a unit takes before its unit-work place: one for a run's or a\nnode's output, two for a fused pair's.",
+          "description": "the engine's bound on outputs started and not yet past their processes, which a unit\ntakes before its unit-work place: one for a run's or a node's output, two for a fused\npair's.",
           "type": "string",
           "const": "admission"
         },
@@ -751,17 +847,12 @@
           "const": "quiet"
         },
         {
-          "description": "the build's room for the owned outputs it holds until its units are done.",
-          "type": "string",
-          "const": "output-room"
-        },
-        {
           "description": "the lock on one key's warm session in the worktree.",
           "type": "string",
           "const": "session-lock"
         },
         {
-          "description": "the worktree's ingest owner, adding what an earlier build in it returned before its adds\nlanded, which a build waits for before it reads the worktree's generations, and for one\nchunk of its adds before its units start.",
+          "description": "the worktree's ingest lock, which one writer of its generations at a time holds: a build\nwriting its own, or an owner writing one a build named for it.",
           "type": "string",
           "const": "ingest"
         },
@@ -861,7 +952,6 @@
         "run-directory",
         "slot-choice",
         "output-directory",
-        "session-lend",
         "entries",
         "slot-process",
         "plan",
@@ -973,19 +1063,19 @@
           "const": "readdress"
         },
         {
-          "description": "adding outputs an executor produced itself to the store by content.",
+          "description": "adding outputs an executor produced itself to the store by content, where something\nasks the store for them.",
           "type": "string",
           "const": "output-add"
         },
         {
-          "description": "a unit's output waiting for the build's room for outputs, from its ask to the room's\ngrant, once its process is done. it's on no chain: the batch the adder makes room with\ncarries the wait to whatever reads the output.",
-          "type": "string",
-          "const": "output-wait"
-        },
-        {
-          "description": "writing the root manifest and registering its root.",
+          "description": "writing a generation by asking the store: adding its store tree's manifests and\nregistering its root, or holding the newest generation's to find it unchanged.",
           "type": "string",
           "const": "rooting"
+        },
+        {
+          "description": "writing a generation by files alone: a link to the manifest the directory's root keeps\nalready, with its lists, or finding the newest generation is the same set.",
+          "type": "string",
+          "const": "rooting-files"
         },
         {
           "description": "setting up a build's run once its walk and holds are done: its fused pairs' ends, its\njobserver and the state its units share, until its first unit can start.",
@@ -1028,11 +1118,6 @@
           "const": "results"
         },
         {
-          "description": "removing the run directories of outputs the build added to make room, once no running unit\nbinds them.",
-          "type": "string",
-          "const": "eviction"
-        },
-        {
           "description": "writing the project model an editor reads, where the build was asked for one.",
           "type": "string",
           "const": "project-model"
@@ -1041,6 +1126,11 @@
           "description": "naming the caller's variables a build's programs read and weren't given.",
           "type": "string",
           "const": "caller-variables"
+        },
+        {
+          "description": "giving the outputs the build hands back their stable names in Shikumi's cache, which\nthe executables' places and the project model name.",
+          "type": "string",
+          "const": "naming"
         },
         {
           "description": "placing the build's executables where the person runs them.",
@@ -1068,11 +1158,11 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 12
+          "const": 13
         },
         "minor": {
           "type": "integer",
-          "maximum": 6,
+          "maximum": 0,
           "minimum": 0
         }
       },
@@ -1124,19 +1214,17 @@
       ]
     },
     "WakeSource": {
-      "description": "what a wake line marks: the build's runtime thread parking and coming back, which its\nruntime's park and unpark hooks record, and which of the adder's inputs it took, which the\nadder records as it takes one.",
+      "description": "what a wake line marks: the build's runtime thread parking and coming back, which its\nruntime's park and unpark hooks record, and which of the gatherer's inputs it took, which\nthe gatherer records as it takes one.",
       "type": "string",
       "enum": [
         "park",
         "woke",
         "ready",
         "unmeasured",
-        "adder-arrival",
-        "adder-done",
-        "adder-need",
-        "adder-room",
-        "adder-joined",
-        "adder-stop"
+        "gatherer-arrival",
+        "gatherer-done",
+        "gatherer-need",
+        "gatherer-stop"
       ]
     },
     "WokenBy": {

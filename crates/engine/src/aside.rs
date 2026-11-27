@@ -8,25 +8,18 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// in a parent, the directory trees are set aside into.
 pub const SET_ASIDE: &str = ".set-aside";
 /// in a parent, the lock one remover holds at a time, which stays, one file per parent.
 pub const SET_ASIDE_LOCK: &str = ".set-aside.lock";
 
-static NEXT: AtomicU64 = AtomicU64::new(0);
-
 /// renames `path` into `parent`'s set-aside, under a name nothing else takes, making the directory
 /// where it isn't, as after a remover emptied and removed it; whether there was anything at
 /// `path`. `path` has to be on `parent`'s filesystem.
 pub(crate) fn set_aside(parent: &Path, path: &Path) -> io::Result<bool> {
     let aside = parent.join(SET_ASIDE);
-    let to = aside.join(format!(
-        "{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let to = aside.join(crate::unique_name(""));
     loop {
         match fs::rename(path, &to) {
             Ok(()) => return Ok(true),

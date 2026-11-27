@@ -947,11 +947,14 @@ dependencies = [
 name = "shikumi-state"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rusqlite",
  "rustix",
+ "serde_json",
  "shikumi-contract",
  "shikumi-derivation",
  "shikumi-parallel",
+ "shikumi-stat",
  "shikumi-testing",
  "shikumi-tree",
  "tempfile",

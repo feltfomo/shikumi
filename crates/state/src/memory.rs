@@ -1,12 +1,12 @@
-//! the user's memory root: the one place that decides whether a worktree's sessions and a build's
-//! run directories and pending copies are in memory or on the user's disk, makes them there, and
-//! keeps the record of every worktree that builds, which the root's upkeep reads. what the root
-//! is, what it may hold, and how it's placed in, bounded, swept and moved between is in
-//! docs/explanation/architecture.md, under The memory root.
+//! the user's memory root: the one place that decides whether a worktree's sessions, a build's
+//! run directories and the copies it hands the cache's front tier are in memory or on the user's
+//! disk, makes them there, and keeps the record of every worktree that builds, which the root's
+//! upkeep reads. what the root is, what it may hold, and how it's placed in, bounded, swept and
+//! moved between is in docs/explanation/architecture.md, under The memory root.
 //!
 //! every directory under the root has its record beside it, its name with [`RECORD`] after it:
 //! for a worktree's sessions, where they are, when a build of it last started and what its owner
-//! last measured; for run directories or pending copies, the state directory they work beside.
+//! last measured; for run directories or handed copies, the state directory they work beside.
 //! a worktree whose sessions are on disk keeps its record in the root too, alone, so its owner
 //! can move it back. a record is replaced whole by a rename, so a reader never sees half of one.
 
@@ -100,11 +100,11 @@ impl Room {
 }
 
 /// a build's two work directories: the engine's, for its run directories, and the one it moves
-/// what it hands the worktree's ingest owner into.
+/// what it hands the cache's owner into, the front tier's copies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dirs {
     pub engine: PathBuf,
-    pub pending: PathBuf,
+    pub handed: PathBuf,
 }
 
 /// where a build of a worktree works.
@@ -141,7 +141,61 @@ impl Work {
 #[derive(Debug)]
 pub struct Placed {
     pub work: Work,
-    _building: Option<Building>,
+    _building: Building,
+}
+
+/// where the user's build lock and upkeep lock are: under the memory root where there is one, at
+/// the path the user's uid fixes, so every build and owner of the user's finds the same ones, and
+/// otherwise in Shikumi's cache, whose landing is all an upkeep does then.
+#[derive(Debug, Clone, Copy)]
+pub enum Locks<'a> {
+    Root(&'a Root),
+    Cache(&'a crate::CacheDir),
+}
+
+impl Locks<'_> {
+    /// the memory root's where `root` is one, else `cache`'s.
+    pub fn of<'a>(root: Option<&'a Root>, cache: &'a crate::CacheDir) -> Locks<'a> {
+        match root {
+            Some(root) => Locks::Root(root),
+            None => Locks::Cache(cache),
+        }
+    }
+
+    /// the directory the locks are in, made if it isn't there.
+    fn dir(&self) -> io::Result<PathBuf> {
+        match self {
+            Self::Root(root) => Ok(root.dir.clone()),
+            Self::Cache(cache) => {
+                std::fs::create_dir_all(cache.root())?;
+                Ok(cache.root().to_owned())
+            }
+        }
+    }
+
+    /// the user's build lock, which builds share and the upkeep takes whole only for a step a
+    /// build could see half made.
+    pub fn building_turns(&self) -> Turns {
+        let dir = match self {
+            Self::Root(root) => root.dir.clone(),
+            Self::Cache(cache) => cache.root().to_owned(),
+        };
+        Turns::at(&dir.join(BUILDING))
+    }
+
+    /// the user's build lock, shared, past the upkeep's step that holds it, if one does: what a
+    /// build takes before it's placed. it blocks.
+    pub fn building(&self) -> io::Result<Building> {
+        self.dir()?;
+        self.building_turns().share().map(Building)
+    }
+
+    /// the user's upkeep lock, if no other upkeep holds it now: an owner that finds it held
+    /// leaves the work to the one that holds it, so one user's owners never land at once.
+    pub fn upkeep(&self) -> io::Result<Option<Upkeeping>> {
+        crate::lock::try_take(&self.dir()?.join(UPKEEP))
+            .map(|held| held.map(|held| Upkeeping { _held: held }))
+    }
 }
 
 /// the user's build lock, held shared, which every build of the user holds from its placement to
@@ -279,23 +333,14 @@ impl Root {
         crate::lock::take(&self.dir.join(LOCK), on_wait)
     }
 
-    /// the user's build lock, which builds share and the upkeep takes whole only for a step a
-    /// build could see half made.
+    /// the user's build lock, as [`Locks::building_turns`] gives it.
     pub fn building_turns(&self) -> Turns {
-        Turns::at(&self.dir.join(BUILDING))
+        Locks::Root(self).building_turns()
     }
 
-    /// the user's build lock, shared, past the upkeep's step that holds it, if one does: what a
-    /// build takes before it's placed. it blocks.
+    /// the user's build lock, shared, as [`Locks::building`] takes it.
     pub fn building(&self) -> io::Result<Building> {
-        self.building_turns().share().map(Building)
-    }
-
-    /// the root's upkeep lock, if no other upkeep holds it now: an owner that finds it held
-    /// leaves the work to the one that holds it.
-    pub fn upkeep(&self) -> io::Result<Option<Upkeeping>> {
-        crate::lock::try_take(&self.dir.join(UPKEEP))
-            .map(|held| held.map(|held| Upkeeping { _held: held }))
+        Locks::Root(self).building()
     }
 
     /// every record in the root, in no order. one that doesn't read is skipped: the next build
@@ -511,22 +556,22 @@ impl Root {
 /// under the reserve, if no other build of the user is running, its sessions lost as a restart
 /// loses them; and anything already on disk stays there until the upkeep moves it. a build that
 /// can't use memory works on disk, and says why.
-/// `root` comes with the root's build lock, which the build took first, since its wait for the
-/// upkeep is the build's to time. a wait for the root's own lock calls `on_wait` as
-/// [`crate::lock::take`] calls it, once for each.
+/// `building` is the user's build lock, which the build took first, since its wait for the
+/// upkeep is the build's to time, and holds until it returns, memory root or not. a wait for the
+/// root's own lock calls `on_wait` as [`crate::lock::take`] calls it, once for each.
 pub fn place<H: Held>(
-    root: Option<(&Root, Building)>,
+    (root, building): (Option<&Root>, Building),
     state: &StateDir,
     sessions: &Path,
     on_wait: impl FnOnce(&Path) -> H + Clone,
 ) -> io::Result<Placed> {
-    let room = root.as_ref().and_then(|(root, _)| root.room());
-    place_in(root, room, state, sessions, on_wait)
+    let room = root.and_then(Root::room);
+    place_in((root, building), room, state, sessions, on_wait)
 }
 
 /// [`place`] with what's free given.
 fn place_in<H: Held>(
-    root: Option<(&Root, Building)>,
+    (root, building): (Option<&Root>, Building),
     room: Option<Room>,
     state: &StateDir,
     sessions: &Path,
@@ -534,13 +579,13 @@ fn place_in<H: Held>(
 ) -> io::Result<Placed> {
     let on_disk = Dirs {
         engine: state.engine(),
-        pending: state.pending(),
+        handed: state.handed(),
     };
-    let Some((root, building)) = root else {
+    let Some(root) = root else {
         home_on_disk(sessions)?;
         return Ok(Placed {
             work: Work::NoRoot(on_disk),
-            _building: None,
+            _building: building,
         });
     };
     let roomy = room.is_some_and(|room| room.holds_reserve());
@@ -561,7 +606,7 @@ fn place_in<H: Held>(
         Kind::Disk(why) => Work::OnDisk(on_disk, why),
         Kind::Memory => {
             let memory = in_root(root, state);
-            for dir in [&memory.engine, &memory.pending] {
+            for dir in [&memory.engine, &memory.handed] {
                 let record = beside(dir, RECORD);
                 if !record.exists() {
                     make(dir)?;
@@ -576,7 +621,7 @@ fn place_in<H: Held>(
     };
     Ok(Placed {
         work,
-        _building: Some(building),
+        _building: building,
     })
 }
 
@@ -584,7 +629,7 @@ fn place_in<H: Held>(
 fn in_root(root: &Root, state: &StateDir) -> Dirs {
     Dirs {
         engine: root.dir.join(name(&state.engine())),
-        pending: root.dir.join(name(&state.pending())),
+        handed: root.dir.join(name(&state.handed())),
     }
 }
 
@@ -593,7 +638,7 @@ fn in_root(root: &Root, state: &StateDir) -> Dirs {
 pub fn every_work(state: &StateDir) -> Vec<Dirs> {
     let on_disk = Dirs {
         engine: state.engine(),
-        pending: state.pending(),
+        handed: state.handed(),
     };
     std::iter::once(on_disk)
         .chain(Root::find().map(|root| in_root(&root, state)))
@@ -697,7 +742,7 @@ fn record_build(root: &Root, sessions: &Path, roomy: bool) -> io::Result<Kind> {
 enum Recorded {
     /// a worktree's sessions.
     Sessions(Record),
-    /// run directories or pending copies that work beside the state directory at this path.
+    /// run directories or handed copies that work beside the state directory at this path.
     Beside(PathBuf),
 }
 
@@ -770,6 +815,20 @@ fn read_record(at: &Path) -> io::Result<Option<Recorded>> {
     })))
 }
 
+/// removes what `state`'s builds kept pending the store's adds before Shikumi's cache, beside the
+/// state directory and in `root`: nothing reads it since, and the copy in memory would hold its
+/// bytes until a reboot. what isn't there is nothing to remove.
+pub fn remove_retired(root: Option<&Root>, state: &StateDir) -> io::Result<()> {
+    let on_disk = state.retired_pending();
+    let in_memory = root.map(|root| root.dir.join(name(&on_disk)));
+    for at in std::iter::once(on_disk).chain(in_memory) {
+        if std::fs::symlink_metadata(&at).is_ok() {
+            shikumi_tree::remove_tree(&at)?;
+        }
+    }
+    Ok(())
+}
+
 /// a directory's name under the root: its path's hash, so two state directories or worktrees
 /// never share one, and what it's called, for whoever lists the root.
 fn name(disk: &Path) -> String {
@@ -821,12 +880,31 @@ fn in_memory(_: &rustix::fs::StatFs) -> bool {
 }
 
 fn filesystem(path: &Path) -> Option<Filesystem> {
-    let stat = rustix::fs::statfs(path).ok()?;
-    let block = u64::try_from(stat.f_bsize).ok()?;
+    let memory = in_memory(&rustix::fs::statfs(path).ok()?);
+    let space = space_at(path)?;
     Some(Filesystem {
-        memory: in_memory(&stat),
-        free: stat.f_bavail.saturating_mul(block),
-        size: stat.f_blocks.saturating_mul(block),
+        memory,
+        free: space.free,
+        size: space.size,
+    })
+}
+
+/// a filesystem's size and what's free on it, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space {
+    pub size: u64,
+    /// what an unprivileged writer may still use.
+    pub free: u64,
+}
+
+/// the size of the filesystem `path` is on and what's free there, none where it can't be read:
+/// the one read of a filesystem's room, which the memory root and the cache's bound share.
+/// `statvfs` counts blocks in its fragment size, which `statfs`'s block size needn't be.
+pub fn space_at(path: &Path) -> Option<Space> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    Some(Space {
+        size: stat.f_blocks.saturating_mul(stat.f_frsize),
+        free: stat.f_bavail.saturating_mul(stat.f_frsize),
     })
 }
 
@@ -841,6 +919,20 @@ pub fn room_at(path: &Path) -> Option<Room> {
         available,
         total,
     })
+}
+
+/// whether a program can run from the filesystem `path` is on, none where it can't be read: a
+/// link to an executable in the front tier runs only where it can, and elsewhere the executable is
+/// placed by copy.
+pub fn executes_on(path: &Path) -> Option<bool> {
+    rustix::fs::statvfs(path)
+        .ok()
+        .map(|stat| executes(stat.f_flag))
+}
+
+/// whether a filesystem mounted with `flags` runs programs.
+fn executes(flags: rustix::fs::StatVfsMountFlags) -> bool {
+    !flags.contains(rustix::fs::StatVfsMountFlags::NOEXEC)
 }
 
 /// bytes free on the filesystem `path` is on, none where it can't be read: what a build checks a
@@ -865,6 +957,71 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    /// what [`a_noexec_tmpfs_reads_as_one_that_runs_nothing`] runs as a process of its own.
+    const NOEXEC: &str = "SHIKUMI_STATE_NOEXEC";
+
+    // the flag alone decides: a mount that forbids execution places executables by copy, and
+    // one that doesn't by a link, whatever else it says.
+    #[test]
+    fn a_mount_flagged_noexec_runs_nothing_and_any_other_runs_programs() {
+        use rustix::fs::StatVfsMountFlags as Flags;
+        assert!(!executes(Flags::NOEXEC));
+        assert!(!executes(Flags::NOEXEC | Flags::NOSUID | Flags::NODEV));
+        assert!(executes(Flags::empty()));
+        assert!(executes(Flags::NOSUID | Flags::NODEV | Flags::RDONLY));
+    }
+
+    // the read is of the mount the path is on: a tmpfs mounted `MS_NOEXEC`, in a user and mount
+    // namespace this test's child gets before it execs this binary again, reads as running
+    // nothing, and the directory it's mounted over, before the mount, as running programs.
+    #[test]
+    fn a_noexec_tmpfs_reads_as_one_that_runs_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "memory::tests::reads_a_noexec_mount",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(NOEXEC, directory.path());
+        shikumi_testing::in_namespace(&mut command, None);
+        let output = command.output().unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            printed.contains("before: Some(true)") && printed.contains("noexec: Some(false)"),
+            "{printed}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// mounts a tmpfs `MS_NOEXEC` and prints what the read says before and after.
+    #[test]
+    #[ignore = "run by a_noexec_tmpfs_reads_as_one_that_runs_nothing alone"]
+    fn reads_a_noexec_mount() {
+        let Some(directory) = std::env::var_os(NOEXEC) else {
+            return;
+        };
+        let at = Path::new(&directory).join("front");
+        std::fs::create_dir_all(&at).unwrap();
+        println!("before: {:?}", executes_on(&at));
+        let target = std::ffi::CString::new(at.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: every string is NUL-terminated and lives across the call, and the data is null,
+        // which tmpfs takes as no options.
+        let mounted = unsafe {
+            libc::mount(
+                c"tmpfs".as_ptr(),
+                target.as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NOEXEC,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(mounted, 0, "{}", io::Error::last_os_error());
+        println!("noexec: {:?}", executes_on(&at));
+    }
 
     fn roomy() -> Room {
         Room {
@@ -900,6 +1057,27 @@ mod tests {
         assert!(just_over.lands(1000, 1000));
     }
 
+    // what builds kept pending the store's adds before Shikumi's cache, beside the state
+    // directory and in the memory root, goes, and a second removal finds nothing to do.
+    #[test]
+    fn what_builds_kept_pending_before_the_cache_is_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, state, _) = setup(directory.path());
+        let on_disk = state.retired_pending();
+        let in_memory = root.dir.join(name(&on_disk));
+        for dir in [&on_disk, &in_memory] {
+            std::fs::create_dir_all(dir.join("out")).unwrap();
+            std::fs::write(dir.join("out").join("lib.rlib"), "!<arch>\n").unwrap();
+        }
+        remove_retired(Some(&root), &state).unwrap();
+        assert!(!on_disk.exists(), "the pending copies on disk were left");
+        assert!(
+            !in_memory.exists(),
+            "the pending copies in memory were left"
+        );
+        remove_retired(Some(&root), &state).unwrap();
+    }
+
     /// a root in a directory of the test's own, which needn't be a memory filesystem, a state
     /// directory, and a worktree's sessions directory, none of them made.
     fn setup(directory: &Path) -> (Root, StateDir, PathBuf) {
@@ -921,7 +1099,7 @@ mod tests {
         sessions: &Path,
     ) -> io::Result<Placed> {
         place_in(
-            Some((root, root.building()?)),
+            (Some(root), root.building()?),
             room,
             state,
             sessions,
@@ -939,7 +1117,7 @@ mod tests {
     fn on_disk(state: &StateDir) -> Dirs {
         Dirs {
             engine: state.engine(),
-            pending: state.pending(),
+            handed: state.handed(),
         }
     }
 
@@ -978,7 +1156,7 @@ mod tests {
         );
         assert!(root.home_of(&sessions).is_dir());
         assert!(memory.engine.starts_with(&root.dir) && memory.engine.is_dir());
-        assert!(memory.pending.starts_with(&root.dir) && memory.pending.is_dir());
+        assert!(memory.handed.starts_with(&root.dir) && memory.handed.is_dir());
         assert_eq!(disk, &on_disk(&state));
         let recorded = record(&root, &sessions);
         assert_eq!(recorded.kind, Kind::Memory);
@@ -1059,7 +1237,9 @@ mod tests {
         let (_, state, sessions) = setup(directory.path());
         std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(directory.path().join("gone"), &sessions).unwrap();
-        let placed = place_in(None, None, &state, &sessions, |_| {}).unwrap();
+        let cache = crate::CacheDir::new(directory.path().join("cache"));
+        let building = Locks::Cache(&cache).building().unwrap();
+        let placed = place_in((None, building), None, &state, &sessions, |_| {}).unwrap();
         assert_eq!(placed.work, Work::NoRoot(on_disk(&state)));
         assert!(
             !std::fs::symlink_metadata(&sessions)
@@ -1119,7 +1299,8 @@ mod tests {
 
     /// the root's upkeep lock, which no other holder has in a test.
     fn upkeeping(root: &Root) -> Upkeeping {
-        root.upkeep()
+        Locks::Root(root)
+            .upkeep()
             .unwrap()
             .expect("nothing else holds a test root's upkeep")
     }

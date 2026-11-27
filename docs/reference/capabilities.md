@@ -528,9 +528,10 @@ shikumi.lock/toolchain/nixpkgs.jsonl
   that it was reused, and what let each step start: the steps whose data it needed, or the
   resource it queued for, and each resource a unit held and when. It also records each time the
   build's runtime thread parked and came back, whether it blocked and what woke it, and each
-  input the build's adder took. Its build line names every store path the build added: the sources and
-  derivations it sent, the outputs it added or had built, its snapshots and its roots'
-  generation, so whoever ran it can delete them once nothing needs them. A build that fails still
+  input the build's gatherer took. Its build line names every store path the build added: the
+  sources and derivations it sent, the outputs it published or had built, and its roots'
+  generation, so whoever ran it can delete them once nothing needs them. It also names the
+  outputs it handed Shikumi's cache. A build that fails still
   writes its trace, ending in a failed line that names what it added before it stopped, and a
   benchmark job deletes those as it deletes a finished build's. Traces are maintained
   product, not a debugging aid. The format is current:
@@ -594,7 +595,9 @@ shikumi.lock/toolchain/nixpkgs.jsonl
 | The descriptor table grown before the build's threads start, so no growth waits a grace period | Current, Linux; verified on NixOS only |
 | Room for a large workspace's open descriptors, its programs given back their own limit | Current, Linux; verified on NixOS only |
 | Working in the user's memory root, within its bound, on disk when it's short or full | Current, Linux; verified on NixOS only |
-| An owner's keeps at once, its publishes and adds off its compilers  | Current         |
+| A build that never waits on the store for what it made              | Current         |
+| Shikumi's cache: a front tier in memory, a disk tier, stable names and eviction | Current, Linux; verified on NixOS only |
+| An owner's keeps at once, its landing and eviction off every build  | Current         |
 | Every unit as a derivation on macOS                                 | Current, unverified on macOS |
 
 Two executors run the same actions, and a language backend never knows which one ran a unit.
@@ -609,22 +612,39 @@ Two executors run the same actions, and a language backend never knows which one
   slot only while its process runs, and a free slot goes to the unit with the most work still
   depending on it.
 - **Stopping a build.** The first Ctrl-C stops a build's compilers at once, then saves what it had
-  finished, its outputs, their records and the sessions they left, and the next build reuses them.
-  A second Ctrl-C ends it without saving: every unit's processes are killed, and the daemon stops
-  its builds and drops what the build held. A build killed outright, or by a power loss, loses only
-  its own unsaved work, and never leaves a record of an output the store doesn't have.
-- **Nothing written beside a compiler.** While a build's compilers run, Shikumi writes nothing of
-  its own beyond starting each unit and handing its output back: its store adds, state records, kept
-  sessions and removals wait until its units are done, apart from the adds that make room once its
-  held outputs pass half the build's room, which take its held outputs down to a quarter of it. A
-  worktree's ingest owner keeps the sessions an earlier build handed it as soon as it starts, beside
-  whatever compiles, so the next build seeds each from its key's slot. Then it publishes them, adds
-  what the build handed over, and sweeps what builds left, in bounded pieces, each only while none
-  of the worktree's compilers runs, the next build's included. A build that starts meanwhile waits
-  for one piece, and never more than the engine's `PATIENCE`: past that, a call the filesystem
-  stalls finishes beside the build's start, and the owner does nothing more until the build is done.
+  finished, handing its outputs to Shikumi's cache and keeping the sessions they left, and the next
+  build reuses them. A second Ctrl-C ends it without saving: every unit's processes are killed, and
+  the daemon stops its builds and drops what the build held. A build killed outright, or by a power
+  loss, loses only its own unsaved work, and never leaves a row naming an output whose bytes aren't
+  there.
+- **Never waiting on the store for what it made.** A build asks the daemon only about store paths:
+  its toolchain, its added inputs, its derivations, the outputs whose home is the store, and a
+  generation write whose store part changed. What the owned sandbox makes goes to Shikumi's cache,
+  read and written without the daemon, and reaches the store only when something asks the store for
+  it: a unit built as a derivation, for its inputs, or a confirmation. While a build's compilers
+  run, Shikumi writes nothing of its own beyond starting each unit and handing its output back; its
+  hand-over, state records and kept sessions wait until its units are done. A worktree's ingest
+  owner keeps the sessions an earlier build handed it as soon as it starts, beside whatever
+  compiles, so the next build seeds each from its key's slot, then writes their snapshots and the
+  generation the build left it.
+- **Shikumi's cache.** One per user, in two tiers: the front tier holds each build's outputs where
+  its runs left them, in the memory root when they ran there, and the disk tier, under
+  `$XDG_CACHE_HOME/shikumi`, holds copies the owner lands there, hashed and synced, and the
+  sessions' snapshots as files. Each output has a stable name there, which everything outside a build
+  names: an executable's place under `.shikumi/bin`, and the paths a project model lists. A copy is
+  checked against its recorded stats before a build binds it, a landing hashes what it copies, and a
+  seed hashes a snapshot as it unpacks it; a copy that fails is forgotten and its unit runs again.
+  A build leases what it reads, so the owner never releases a copy from under it, and two builds
+  that make one output leave one copy and one name. The disk tier is kept within a bound read from
+  the machine, the smaller of a tenth of its filesystem and half of what's free counting its own
+  bytes, least recently used first, never what a registered worktree's kept generations list; an
+  evicted output the store holds becomes the store's. A disk that fills leaves the rest in the front
+  tier, naming the filesystem, and fails nothing. Landing and eviction run only while none of the
+  user's builds does. A build's trace, and its owner's, name every store path the build added,
+  held and rooted, so a reader can check that no output whose home is the cache reached the store.
+  How it fits is in [the architecture](../explanation/architecture.md#shikumis-cache).
 - **The memory root.** On Linux a build works in `/dev/shm/shikumi-<uid>`, a directory of the
-  user's own on the memory filesystem: its run directories, the copies it hands its owner, and the
+  user's own on the memory filesystem: its run directories, the cache's front tier, and the
   worktree's incremental sessions, which keep their path in the worktree as a link. A worktree
   goes there when it first builds if 2 GiB are free on the memory filesystem and available on the
   machine, the reserve, and leaves as a build starts under the reserve with no other build of the
@@ -636,7 +656,10 @@ Two executors run the same actions, and a language backend never knows which one
   stops for a later owner once a build starts. It checks each file it copies before and after,
   and holds builds off only to make a move's target and to land it, a short step each. A run
   whose output doesn't fit in memory, which its own words or the free space left say, runs again
-  on disk, once, and the build's later runs go there too. A build's trace says where its work was, and why, in its build line's `memory`, and a unit
+  on disk, once, and the build's later runs go there too, their sessions staying in memory. Where
+  the memory filesystem forbids execution, executables and proc macros' dylibs are placed by copy,
+  said by name, and a place still holding the copy an earlier build made of the same output is
+  kept. A build's trace says where its work was, and why, in its build line's `memory`, and a unit
   that ran again on disk says why in its `ran_out`. The memory filesystem's presence, size and limits
   are verified on NixOS only; where `/dev/shm` isn't one, or is too small, builds work on disk. How
   it all fits is in [the architecture](../explanation/architecture.md#the-memory-root).
@@ -644,9 +667,8 @@ Two executors run the same actions, and a language backend never knows which one
   wait otherwise only for a resource that's full: every core busy, every pooled connection in use,
   the state database's write lock, a build slot, the room for unit work around a process, which a
   unit holds for its setup and for queueing its output and not while it waits for a slot or runs,
-  admission, which bounds the units started and still running, the build's room
-  for the outputs it holds, a session's lock, the build's quiet, which work held
-  until the last compiler ends queues for, one step or chunk of the worktree's owner's work, or
+  admission, which bounds the units started and still running, a session's lock, the build's
+  quiet, which work held until the last compiler ends queues for, the worktree's ingest lock, or
   one short step of the memory root's upkeep. Each step in a build's trace names what released it,
   and `shikumi-bench waits` names every step that started later than that allows once its
   runtime thread's wait for a CPU is taken off.
@@ -656,8 +678,8 @@ Two executors run the same actions, and a language backend never knows which one
   given; `shikumi ingest` sets its own. Under a hard limit of
   1024, or where raising it is refused, the build runs at the limit it was given; one that runs out
   there fails saying its limit, its hard limit and how to raise it.
-- **The owned sandbox.** Shikumi runs the unit's program itself and adds its output to the store by
-  content. A unit sees only its declared inputs and their closure, read-only, and the program sees
+- **The owned sandbox.** Shikumi runs the unit's program itself and keeps its output in Shikumi's
+  cache, addressed by content. A unit sees only its declared inputs and their closure, read-only, and the program sees
   what a daemon's Linux sandbox would show the unit's derivation: the same arguments, environment,
   output path, working directory, user and `/etc`, though not the daemon's empty list of
   supplementary groups, which an unprivileged sandbox can't drop. It has no network and gains no
@@ -671,10 +693,8 @@ Two executors run the same actions, and a language backend never knows which one
   output is built as a derivation, and the build says so. What a program writes in the store
   directory beside its output is kept in its slot's view, at most 64 MiB and an inode per KiB of
   that, and a program past either fails naming the bound it reached. A build keeps the outputs it
-  wrote until it returns, then hands them over, or sets them aside, for its worktree's ingest
-  owner to remove, so no removal runs beside a unit's compile; what they
-  take is bounded by the build's room, 256 MiB by default, past which the build adds its oldest
-  outputs and removes their directories as it goes, as
+  wrote until it returns, then hands them to the cache, and sets aside what's left for its engine's
+  remover, so no removal runs beside a unit's compile, as
   [the architecture](../explanation/architecture.md#execution) states. It needs unprivileged user
   namespaces and Linux 5.12 or later, and builds against the local daemon's store.
 - **Where the sandbox can't start**, every unit runs as a derivation, and Shikumi says which
@@ -753,15 +773,15 @@ The cut points are the ones known so far.
 
 `shikumi build` builds the workspace a `Cargo.toml` names, through the local daemon, and roots what
 it built in the workspace's next generation under `.shikumi/roots/`. Built in the owned sandbox, it
-returns once its units are done and their outputs usable, and the worktree's ingest owner, which
-it starts and hands what it holds across its exec, keeps and publishes its runs' sessions, adds
-its last outputs and writes the whole generation; the next build in the worktree waits only for
-the pending outputs and snapshots it reads, and `shikumi ingest --wait` waits for all of it. It
-counts the work products reused by the sessions it kept itself, and the owner counts those of the
-sessions it was handed, in its log and its trace. It prints each binary and test executable it
-made, with the
-package directory Cargo runs a test from, an executable whose output is still on its way at its
-stable place under `.shikumi/bin/`. It builds with the toolchain
+returns once its units are done and their outputs are in Shikumi's cache, and the worktree's
+ingest owner, which it starts and hands what it holds across its exec, keeps and publishes its
+runs' sessions, writes the generation where it changes what the store roots, and lands the cache's
+outputs on disk; the next build reads what the last one made from the cache straight away, and
+`shikumi ingest --wait` waits for all of it. It counts the work products reused by the sessions
+it kept itself, and the owner counts those of the sessions it was handed, in its log and its
+trace. It prints each binary and test executable it made, with the package directory Cargo runs
+a test from, at its stable place under `.shikumi/bin/`, a link to its output's stable name in the
+cache, made only where the place doesn't already name it. It builds with the toolchain
 the `shikumi` package ships, or the one `--toolchain` names. `--trace` writes the build's trace and
 `--rust-project` its `rust-project.json`. It selects targets as Cargo does:
 
@@ -842,10 +862,11 @@ tasks](#steps-verbs-and-tasks).
   builds, this reopens.
 - **macOS.** A compile there doesn't say what it read, so any change to its package's source
   builds it again.
-- **Sources kept on disk.** In the owned sandbox, a source an edit changed reaches the store only
-  once an output names it; a build of derivations, and any build off Linux, adds it first.
-  Builds of different selections keep each other's kept sources. Confirming an output whose
-  sources no build has added fails, naming them.
+- **Sources kept on disk.** In the owned sandbox, a unit reads a source an edit changed from its
+  tree, and the build adds the source to the store at its start, before any unit runs, so a
+  program that reads its package at run time finds it there; a build of derivations, and any build
+  off Linux, adds it first too. Builds of different selections keep each other's kept sources.
+  Confirming an output whose sources the store has lost fails, naming them.
 - **Generic supplier.** Verified for the toolchain the flake pins only. A toolchain set through
   `SHIKUMI_RUST_TOOLCHAIN` whose crate ids rustc derives differently still builds correctly, and
   an edit to a path package may then move a shared generic's supplier.
@@ -863,7 +884,7 @@ tasks](#steps-verbs-and-tasks).
 
 - **Seeded incremental state.** A dev build of a crate starts from the session an earlier compile
   of it left, so an edit reuses rustc's work inside the crate: the worktree's own latest session
-  first, and the latest store snapshot when the worktree has none. It runs on plain stable rustc,
+  first, and the latest snapshot when the worktree has none. It runs on plain stable rustc,
   with Cargo's codegen-unit count and the lld linker. There's no custom codegen driver.
   `shikumi build` says how many units it seeded and from where, when it doesn't seed and why, and
   what went wrong with a session, which costs speed and never fails a build. A crate whose build
@@ -871,7 +892,7 @@ tasks](#steps-verbs-and-tasks).
 - **Sessions are trusted input.** rustc doesn't verify its incremental cache, so only Shikumi
   produces sessions, a worktree's own is checked against the stats of its files recorded when it was
   kept, so a session written after it was kept, a file changed, added or removed, is a miss, and a
-  store snapshot against the hash the store recorded. Only one a sandboxed build produced from an
+  snapshot against the hash recorded with it, as it's unpacked. Only one a sandboxed build produced from an
   empty start may be shared. A session is used only for the same crate, toolchain, target, flags,
   features, cfgs and the environment variables the crate read; anything else is a miss.
 - **Warm-built outputs are asserted** and local. A seeded output is deterministic for its session
@@ -897,7 +918,9 @@ build tool Shikumi has replaced: `compile_commands.json` for clangd, `rust-proje
 rust-analyzer, and a project model for JVM IDEs. `rust-project.json` comes from a finished build,
 which `shikumi build --rust-project` writes, with
 a workspace member's crates rooted at its files on disk, the standard library from the toolchain's
-sources, and each build script's `OUT_DIR` and each proc macro's library from the build's outputs.
+sources, and each build script's `OUT_DIR` and each proc macro's library at their outputs' stable
+names in Shikumi's cache, so writing it waits for nothing; a proc macro whose copy is on a
+filesystem that runs no programs is named at a copy of its library under `.shikumi/proc-macros/`.
 
 ## Steps, verbs and tasks
 
@@ -1106,7 +1129,7 @@ left behind in the same work directory reads as such.
 The socket's VM has 4 GiB of memory, since the memory root's case runs only there and needs 2 GiB
 available, and the CLI's and `ssh-ng`'s have 2 GiB. Each VM prints its guest's memory peak beside its
 report. Each has a 1536 MiB disk, which holds the most a run keeps on it at once,
-its late cases' and Rust cases' work directories together, with room to spare. The VMs keep no core
+its Rust cases' work directories together, with room to spare. The VMs keep no core
 dumps: the CLI's wrong-address case has `nix copy` add a path that all four abort on, by design, and
 that process's core would fill the disk. The crash is still logged.
 The checks need KVM, so they don't run on macOS. The Determinate Nix build leaves out its wasm
@@ -1129,9 +1152,10 @@ Every candidate's and every backend's speed claims are measured with the same fi
   regenerated, so a record names the commit, a digest of the tree it built and, for each edit, the
   file, a digest of its contents and how many packages it rebuilds, which come from Cargo's own
   unit graph for the selection's command. A round builds the commit afresh with a salt of its own,
-  a `#[used]` static every package's `src/lib.rs` and `src/main.rs` ends with, so its sources and
-  every output that links them, binaries included, are new to the store; a workspace member the
-  salt doesn't reach is refused. Both candidates resolve registry crates offline from a Cargo home
+  an unnamed const and a `#[used]` static of the crate's own test build that every package's
+  `src/lib.rs` and `src/main.rs` ends with, so its sources and every output built from them,
+  binaries included, are new to the store while every binary links what it would unsalted; a
+  workspace member the salt doesn't reach is refused. Both candidates resolve registry crates offline from a Cargo home
   given with the checkout.
 - **An overhead fixture.** A graph of units whose builders do nothing but write their output, so a
   measurement of it is the floor cost an executor adds per unit: wide for throughput, a chain for
@@ -1209,7 +1233,7 @@ Every candidate's and every backend's speed claims are measured with the same fi
   candidate builds back to back twice for the leaf and twice for the hub: an item the workspace
   never had goes into the edit's file, a private function for the leaf and a public one for the
   hub, a build follows, another item goes in at once, and the timed build follows with no pause,
-  so its wall holds whatever it waits for of the first build's late adds. A Shikumi row records
+  so its wall holds whatever it waits for of the first build's owner. A Shikumi row records
   how long its worktree's owner was waited for after the build, outside its timer. Every row carries the
   job's and the machine's CPU over its window, and a round's records are written only once the round is measured
   whole. Once they are, the round's trees go, so does what its builds put in the user's memory
@@ -1284,6 +1308,19 @@ Every candidate's and every backend's speed claims are measured with the same fi
   remainder line, or why it isn't split, then, per build, each wait for
   admission on its critical path with the time a build slot sat free over it and the longest such
   stretch, and on stderr how long its reads took.
+- **What a build kept off the store.** `shikumi-bench bar structure` reads a job's `--records` and
+  the traces it kept, and checks each Shikumi build: it sent no unit output's bytes to the store,
+  added no output any build of the job handed Shikumi's cache, and placed no executable by copy
+  where the memory root's filesystem runs programs. It prints each check's builds held, broken and
+  not observed, names every broken one, and fails when one is. A trace names no hold's paths, so a
+  hold of a cached output isn't read, and it says so.
+- **Tool time by how units ran.** `shikumi-bench bar units` reads a job's `--records` and the
+  traces it kept, and sums each Shikumi build's units' tool intervals by how they ran: by
+  derivation, or in the owned sandbox fused with their pair or apart, seeded from a session or not.
+  Per row and candidate it prints the builds' memory words, then for each way a unit ran how many
+  builds ran one that way, its units and its tool seconds a build, median and range, and how many
+  of those units carried no tool interval. A tool interval that ends before it starts fails the
+  read, naming its unit.
 - **A capture's records counted.** `shikumi-bench perf-stats <file>...` counts each perf.data
   file's records by type on every core and writes, beside each as `<file>.stats.txt`, the totals
   `perf report --stats` prints, which perf counts on one thread. A file it can't count gets its
@@ -1302,7 +1339,7 @@ Every candidate's and every backend's speed claims are measured with the same fi
   `--shikumi` or `--toolchain` that isn't one of them, naming both, and writes them, the
   toolchain's builder and the digest of the checkout's diff into every record and count.
 - **Placed directories, a diagnostic.** `bar --place <directory>=<place>` moves one of Shikumi's
-  own directories for every round, `run-directories` (with the handover's pending directory),
+  own directories for every round, `run-directories` (with the cache's front tier),
   `sessions` or `state`, to a directory under the place given, such as a tmpfs, by a link made
   before the round's first build and removed at its end. The bench checks the state database's
   write-ahead log and shared memory land in the place. Every record and count names the
@@ -1368,9 +1405,10 @@ Every candidate's and every backend's speed claims are measured with the same fi
   it exits as the command did.
 - **Reading a run's CPU.** `cores read <file>` first prints the time rule's split: the job's wall
   as timed builds, owner waits, lead builds and everything else. An owner wait, the wait after a
-  timed Shikumi build for its ingest owner, is Shikumi's own work that a user waits for, so it
-  counts with the timed builds. `cores check <file>` prints the split and fails when everything
-  else is more than the timed builds and owner waits together. Then `cores read` sets exact totals beside sampled rows, each total
+  timed Shikumi build for its ingest owner, is Shikumi's own work that a user waits for, and a lead
+  build, cold or warm, is part of what its row measures, so both count with the timed builds.
+  `cores check <file>` prints the split and fails when everything else is more than the timed
+  builds, owner waits and lead builds together. Then `cores read` sets exact totals beside sampled rows, each total
   ending in a remainder of its own. The job's cgroup holds the command's process tree, counting
   only its processes listed inside the cgroup and outside every step's, the recorder, the
   cgroup's other processes, a row per counted step holding its cgroup's final read exactly, and

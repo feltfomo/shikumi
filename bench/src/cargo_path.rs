@@ -14,7 +14,7 @@ use shikumi_trace::{Activity, Critical, Resource, Step};
 
 use crate::record::{Candidate, Commit, Fixture, RunIdentity, Scenario, Selection, Stretch};
 
-contract_version!(CargoPathVersion, 5, 0);
+contract_version!(CargoPathVersion, 6, 0);
 
 /// the report's resolution: it writes seconds to two decimals, so every stretch of the path is to
 /// 10 ms.
@@ -100,7 +100,7 @@ impl CargoPath {
             critical_path: report
                 .path(wall_time_ns)
                 .into_iter()
-                .map(|(on, ns)| Stretch { on, ns })
+                .map(|(on, ns)| Stretch { on: on.into(), ns })
                 .collect(),
         })
     }

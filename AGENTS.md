@@ -93,13 +93,11 @@ builds every check in the flake's `checks` output for the current system:
   what that VM's daemon registers and reports. The runs also build the same actions
   through both of the engine's executors and compare their outputs, and check confirmation, the
   sandbox's fallback, Ctrl-C, and that a build's trace names exactly the store paths it added, so
-  deleting them leaves the store as it was. They also check that the daemon refuses a late add's
-  staged copy changed after it was recorded, and that a build whose executables can't be placed
-  still hands its late adds over, so a collection after it loses none of them. They hold a
-  collection in the window between a build's return and its owner's hold, which takes nothing the
-  build held, check that a collection after an owner killed before its hold takes nothing the
-  build printed, and check that a build whose owner can't start does the owner's work before it
-  returns. Each run ends by collecting garbage in its VM's store.
+  deleting them leaves the store as it was. Over the socket they hold a collection in the window
+  between a build's return and its owner's hold, which takes nothing the build reused from the
+  store, and check that a build whose owner can't start does the owner's work before it returns,
+  each beside a run with an owner planted to exit before its hold, whose reading has to differ.
+  Each run ends by collecting garbage in its VM's store.
   These checks exist only on Linux, and they need KVM: without `/dev/kvm` and the `kvm` system
   feature the builder refuses them. Each boots three VMs and builds its Nix if the cache lacks it;
   Determinate Nix is built from source.

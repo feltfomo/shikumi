@@ -201,7 +201,7 @@ mod tests {
         assert!(report.render().contains("0 checks, 0 failed, 1 notes"));
     }
 
-    // a late case's build that couldn't keep a session for want of room warns and still succeeds,
+    // a case's build that couldn't keep a session for want of room warns and still succeeds,
     // so only its warnings show it. one planted beside the case's own fails the check, naming it;
     // the case's own pass.
     #[test]

@@ -167,10 +167,10 @@ impl Row {
             .iter()
             .filter(|stretch| {
                 matches!(
-                    stretch.on,
-                    shikumi_trace::Critical::Step {
+                    stretch.on.current(),
+                    Some(shikumi_trace::Critical::Step {
                         step: shikumi_trace::Step::Compile | shikumi_trace::Step::Link
-                    }
+                    })
                 )
             })
             .map(|stretch| stretch.ns)
@@ -353,10 +353,12 @@ pub fn rows(measured: &[Measured], last: &[Measured]) -> Vec<Row> {
         // a compile or link on the path that didn't say when its tool ran can't be held to the
         // floor, so its row isn't measured either.
         let untimed = |one: &&Measured| {
-            one.path
-                .iter()
-                .flatten()
-                .any(|stretch| matches!(stretch.on, shikumi_trace::Critical::Untimed { .. }))
+            one.path.iter().flatten().any(|stretch| {
+                matches!(
+                    stretch.on.current(),
+                    Some(shikumi_trace::Critical::Untimed { .. })
+                )
+            })
         };
         if ours
             .iter()
@@ -513,7 +515,7 @@ fn side(rounds: &[&Measured]) -> Option<Side> {
 }
 
 /// the median of sorted values, the lower middle one of an even count.
-fn median(sorted: &[u64]) -> Option<u64> {
+pub(crate) fn median(sorted: &[u64]) -> Option<u64> {
     sorted.get(sorted.len().checked_sub(1)? / 2).copied()
 }
 
@@ -547,7 +549,20 @@ fn fixture_name(fixture: &Fixture) -> String {
 
 /// what a stretch of a critical path was spent on, as the verdict names it.
 fn named(stretch: &Stretch) -> String {
-    match stretch.on {
+    let on = match stretch.on {
+        crate::retired::OnPath::Current(on) => on,
+        crate::retired::OnPath::Retired(crate::retired::RetiredCritical::Step { step }) => {
+            return step.as_str().to_owned();
+        }
+        crate::retired::OnPath::Retired(crate::retired::RetiredCritical::Held {
+            resource,
+            activity,
+        }) => return format!("waiting for {} behind {activity}", resource.as_str()),
+        crate::retired::OnPath::Retired(crate::retired::RetiredCritical::Queued { resource }) => {
+            return format!("waiting for {} with no holder recorded", resource.as_str());
+        }
+    };
+    match on {
         shikumi_trace::Critical::Startup => "the command starting up".to_owned(),
         shikumi_trace::Critical::Step { step } => step.as_str().to_owned(),
         shikumi_trace::Critical::Tool { step } => format!("the tool of {}", step.as_str()),
@@ -691,9 +706,11 @@ pub fn render(rows: &[Row]) -> String {
             })
             .collect();
         if !gap.is_empty() {
-            let read = match row.path_read {
-                ReadRecord::CURRENT => String::new(),
-                older => format!(" (a {older} record: {})", older.meaning()),
+            let read = if row.path_read == ReadRecord::CURRENT {
+                String::new()
+            } else {
+                let older = row.path_read;
+                format!(" (a {older} record: {})", older.meaning())
             };
             gaps.push_str(&format!(
                 "- {named_row}: {} s above its {} s floor: {}{read}\n",
@@ -840,7 +857,7 @@ mod tests {
 
     fn stretch(on: Critical, ms: u64) -> Stretch {
         Stretch {
-            on,
+            on: on.into(),
             ns: ms * 1_000_000,
         }
     }
@@ -1119,7 +1136,7 @@ mod tests {
 
     // an older record's critical path charged its waits as its version did, so the gap read from
     // one says which version it was and what that version charged a wait to; a current record's
-    // says nothing more.
+    // says nothing more. a retired step on an older path is named as it was, and is a finding.
     #[test]
     fn a_gap_read_from_an_older_record_names_its_version() {
         let mut all = paired(&[100], &[200]);
@@ -1133,6 +1150,12 @@ mod tests {
         let current = render(&rows(&all, &[]));
         assert!(!current.contains("record:"), "{current}");
         all[0].read = ReadRecord::Fourteen;
+        all[0].path.as_mut().unwrap().push(Stretch {
+            on: crate::retired::OnPath::Retired(crate::retired::RetiredCritical::Step {
+                step: crate::retired::RetiredStep::Eviction,
+            }),
+            ns: 7_000_000,
+        });
         let older = render(&rows(&all, &[]));
         assert!(
             older.contains(&format!(
@@ -1140,6 +1163,10 @@ mod tests {
                 ReadRecord::Fourteen.meaning()
             )),
             "the gap from a 14.0 record didn't name its version: {older}"
+        );
+        assert!(
+            older.contains("eviction 7.000 ms, a finding"),
+            "the retired step wasn't named: {older}"
         );
     }
 
@@ -1329,7 +1356,7 @@ mod tests {
     #[test]
     fn a_late_step_fails_its_row_and_is_named() {
         let late = LateStep {
-            step: Step::Connect,
+            step: Step::Connect.into(),
             unit: None,
             what: shikumi_trace::Lateness::Started,
             by_ns: 40_000_000,
@@ -1361,7 +1388,7 @@ mod tests {
     #[test]
     fn a_row_is_late_only_by_what_its_steps_parked() {
         let step = |by_ms: u64, waited_ms: Option<u64>| LateStep {
-            step: Step::Connect,
+            step: Step::Connect.into(),
             unit: None,
             what: shikumi_trace::Lateness::Started,
             by_ns: by_ms * 1_000_000,

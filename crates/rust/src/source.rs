@@ -102,8 +102,11 @@ impl Files {
 /// 0.100.0 `CRATES_IO_INDEX`, `src/sources/registry/mod.rs`).
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
-/// where under a workspace's root its sources' caches live: the stat cache and the NAR hashes.
-const CACHES: &str = ".shikumi/sources";
+/// where a workspace's sources' caches live under its root `root`: the stat cache and the NAR
+/// hashes.
+fn caches(root: impl AsRef<Path>) -> PathBuf {
+    shikumi_outputs::worktree_dir(root.as_ref()).join("sources")
+}
 
 /// a package to read from disk.
 struct Wanted {
@@ -281,7 +284,7 @@ pub(crate) async fn scan(
         }
     }
     let root = metadata.workspace_root.clone();
-    let caches = root.join(CACHES);
+    let caches = caches(&root);
     let kept_in = caches.clone();
     // the stat cache needs nothing Git lists, and what each package wants needs nothing the stat
     // cache holds, so each starts as soon as its own input is there.
@@ -1035,7 +1038,7 @@ fn default_roots(package: &Path) -> Vec<PathBuf> {
 /// a path no stat cache is at, so loading one there starts empty; loading marks it used beside
 /// it, which goes nowhere for a directory that doesn't exist.
 fn nowhere(root: &Path) -> PathBuf {
-    root.join(CACHES).join("none").join("stat.json")
+    caches(root).join("none").join("stat.json")
 }
 
 #[cfg(test)]
@@ -1123,7 +1126,7 @@ mod tests {
         }];
         let listings = runtime().block_on(listings(root, &on_disk))?;
         let wanted = wanted_of(root, on_disk, &listings)?;
-        let caches = root.join(CACHES);
+        let caches = caches(root);
         std::fs::create_dir_all(&caches).unwrap();
         let cache = StatCache::<Scanner>::load(caches.join("stat.json"), &root.to_string_lossy());
         let (mut laid, fresh) = lay_out(root, &cache, wanted)?;
@@ -1373,7 +1376,7 @@ mod tests {
     /// rewrites the workspace's stat cache as if the run that hashed its files began a second from
     /// now, so every file the test wrote is older than it: a test can't set a file's ctime.
     fn aged(root: &Path) {
-        let path = root.join(CACHES).join("stat.json");
+        let path = caches(root).join("stat.json");
         let mut cache: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let later = SystemTime::now() + Duration::from_secs(1);
@@ -1474,7 +1477,7 @@ mod tests {
                 ("src/lib.rs", "pub fn f() {}\n"),
             ],
         );
-        let caches = root.join(CACHES);
+        let caches = caches(root);
         let addressed = |laid: Laid| {
             let nar = laid.nar().unwrap();
             let name = StoreName::new(laid.name.clone()).unwrap();
@@ -1509,7 +1512,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         write(root, &[("a/Cargo.toml", "[package]\n")]);
-        let caches = root.join(CACHES);
+        let caches = caches(root);
         std::fs::create_dir_all(&caches).unwrap();
         // 2^22 + 1 is above Linux's largest pid, so no process has it.
         let dead = caches.join(format!("nars.json.tmp-{}-0", (1 << 22) + 1));

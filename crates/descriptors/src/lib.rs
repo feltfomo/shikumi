@@ -185,9 +185,8 @@ pub fn ran_out(errno: i32) -> bool {
 }
 
 /// how many descriptors this process can hold open without its table growing: its soft limit, or
-/// the table [`grow_table`] grows, whichever is less. work that holds many open at once, such as
-/// an adder's locks, sizes itself from this.
-pub fn room() -> usize {
+/// the table [`grow_table`] grows, whichever is less, which is how far [`grow_table`] grows it.
+fn room() -> usize {
     let soft = Limit::now().soft.map_or(usize::MAX, |soft| {
         usize::try_from(soft).unwrap_or(usize::MAX)
     });

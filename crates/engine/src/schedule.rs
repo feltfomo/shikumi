@@ -1,12 +1,13 @@
-//! the dataflow schedule of one build: the walk, the run and the adder, and the shutdown every
-//! part of a build ends through. what each part does and why, and what it costs, is in
-//! docs/explanation/architecture.md, under Early cutoff, Execution, Provenance and Scale.
+//! the dataflow schedule of one build: the walk, the run, the gatherer that holds what the units
+//! made until they're done, the hand-over to Shikumi's cache, and the shutdown every part of a
+//! build ends through. what each part does and why, and what it costs, is in
+//! docs/explanation/architecture.md, under Early cutoff, Execution, Shikumi's cache, Provenance
+//! and Scale.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use shikumi_action::{Action, Family, Writes};
@@ -21,7 +22,7 @@ use shikumi_trace::{
     Chain, Moment, Outcome, Resource, Run, SpanId, Step, Trace, UnitName, WakeSource, monotonic_ns,
 };
 use shikumi_transport::{SourceNar, StoreTransport};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::jobserver::Jobserver;
@@ -32,7 +33,8 @@ use crate::{
     Asked, Built, Core, EngineError, Input, Node, Plan, Produced, RootedBy, Rooting, Seeds, Spent,
 };
 
-/// an owned unit's output on its way to the store.
+/// an owned unit's output, on its way to the cache, or to the store where a derivation's build
+/// reads it.
 struct Adding {
     /// the action index's entry the output is recorded under, with the output's family: none for
     /// a node, which no action made, so nothing records it and nothing confirms it.
@@ -41,12 +43,9 @@ struct Adding {
     /// what the run read of its source, under its unit's source-reads key, to record beside the
     /// output.
     reads: Option<(Sha256, String)>,
-    /// the output's share of the build's room, given back once the store has it, or once nothing
-    /// is left to compile, when the build's quiet takes it whole ([`Held::free_room`]).
-    room: Option<OwnedSemaphorePermit>,
-    /// what released the output: its run's last step, and the room it queued for.
+    /// what released the output: its run's last step.
     chain: Chain,
-    /// when it was sent to the adder, which then queues it behind the adder's last write.
+    /// when it was sent to the gatherer, from which it queues for the build's quiet.
     sent: Moment,
 }
 
@@ -377,13 +376,6 @@ struct Build<T: StoreTransport, P> {
     /// height, which together order its units' claims on the engine's build slots.
     started: u64,
     heights: Arc<[u32]>,
-    /// a permit per byte of owned outputs the build may keep waiting for the store.
-    room: Arc<Semaphore>,
-    /// the bytes of the build's outputs waiting for room, under which, up to the room's size, its
-    /// units are granted unit-work places.
-    parked: crate::queue::Gate,
-    /// the units of the run that may still start a process.
-    unsettled: Unsettled,
     /// the owned sandbox's pool of tokens, the engine's, which the build holds while it runs.
     jobserver: Option<Arc<Jobserver>>,
     /// whether each unit is a pair's metadata unit, whose program run alone stops part way and
@@ -408,9 +400,6 @@ struct Build<T: StoreTransport, P> {
     /// the paths the build adds or builds for its plan's inputs, which a unit reading one of them
     /// waits for before it runs, and nothing else does.
     placing: BTreeSet<StorePath>,
-    /// the plan's inputs kept on disk that the store lacked, by their place in the plan's inputs:
-    /// the adder adds one once an output that refers to it is added.
-    unadded: HashMap<StorePath, usize>,
     /// the inputs' placing, once it's done.
     placed: watch::Receiver<Option<Placed>>,
     /// what each unit's program printed when it succeeded, by unit.
@@ -424,54 +413,14 @@ struct Build<T: StoreTransport, P> {
     /// waits for them before it returns, so nothing still holds the build when it's taken apart.
     stopping: watch::Sender<bool>,
     /// outputs a unit built as a derivation reads, which the daemon's build reads from the store,
-    /// with the unit's chain: the adder adds these as they're asked for, as a batch the need
-    /// released.
+    /// with the unit's chain: the gatherer publishes these as they're asked for, the one store
+    /// work a build does while units run.
     needs: mpsc::Sender<Ask<Vec<StorePath>>>,
     /// set once the build is asked to stop, from its rooting.
     interrupt: Option<watch::Receiver<bool>>,
-    /// the bytes a unit's output needs that the room doesn't have: the adder makes room by adding
-    /// the oldest outputs it holds and removing their directories, as it does once what it holds
-    /// passes the room's high mark ([`room_marks`]). it's the room's exception to the rule against file
-    /// work beside a compiler, since a build waiting on nothing would never finish. each ask
-    /// carries the asking unit's chain, which the batch it forms waits for.
-    room_asks: mpsc::Sender<Ask<u64>>,
-    /// where the build hands its worktree what hasn't landed when its units are done: a build
-    /// that roots in a worktree, runs in the owned sandbox and was given a place for it.
+    /// what the build hands its worktree's owner: a build that roots in a worktree, runs in the
+    /// owned sandbox and may leave an owner its runs' keeps.
     handing: Option<crate::ingest::Handing>,
-    /// the generations of the worktree the build roots in, whose pending paths it reads once
-    /// they're added.
-    pending: Option<shikumi_outputs::Generations>,
-}
-
-/// the units of a build's run that may still start a process, which a wait for the build's room
-/// is for: each is settled once, as its output goes to the adder or as its task ends, whichever
-/// comes first, and a unit reused before the run starts never counts.
-struct Unsettled {
-    left: AtomicUsize,
-    settled: Box<[AtomicBool]>,
-}
-
-impl Unsettled {
-    fn new(done: &[Option<Done>]) -> Self {
-        Self {
-            left: AtomicUsize::new(done.iter().filter(|done| done.is_none()).count()),
-            settled: done
-                .iter()
-                .map(|done| AtomicBool::new(done.is_some()))
-                .collect(),
-        }
-    }
-
-    fn settle(&self, unit: usize) {
-        if !self.settled[unit].swap(true, Ordering::AcqRel) {
-            self.left.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
-    /// whether every unit of the run is settled: nothing compiles from here.
-    fn none_left(&self) -> bool {
-        self.left.load(Ordering::Acquire) == 0
-    }
 }
 
 /// why a part of a build ended before its work did.
@@ -518,6 +467,7 @@ enum Decided {
         walked: Vec<Option<Walked>>,
         chain: Chain,
         generation: shikumi_outputs::Generation,
+        homes: Homes,
     },
     Ask {
         walked: Vec<Option<Walked>>,
@@ -525,7 +475,71 @@ enum Decided {
         found: Vec<Option<StorePath>>,
         asked: Asked,
         roots: Roots,
+        homes: Homes,
     },
+}
+
+/// where the outputs a build found are kept: the cache's rows of those whose home is the cache and
+/// whose copies hold their stats, every path whose home is the cache whether its copy holds or
+/// not, and the lease the rows were read under, which keeps their copies.
+struct Homes {
+    cached: HashMap<StorePath, shikumi_state::Cached>,
+    cache_homed: HashSet<StorePath>,
+    leasing: Arc<crate::cache::Leasing>,
+}
+
+impl Homes {
+    /// where each usable cached output's copy is, as the guards stat it.
+    fn copies(&self) -> BTreeMap<StorePath, PathBuf> {
+        self.cached
+            .iter()
+            .map(|(path, row)| (path.clone(), row.copy(self.leasing.cache())))
+            .collect()
+    }
+}
+
+/// the homes of `paths`, as [`crate::cache::Leasing::homes`] resolves them under `leasing`, which
+/// keeps every copy the build found from being released from under it, then each row's copy
+/// checked against its stats on the pool, since a wide build reuses thousands.
+async fn homes<T>(
+    core: &Core<T>,
+    leasing: Arc<crate::cache::Leasing>,
+    paths: Vec<StorePath>,
+) -> Result<Homes, EngineError> {
+    if paths.is_empty() {
+        return Ok(Homes {
+            cached: HashMap::new(),
+            cache_homed: HashSet::new(),
+            leasing,
+        });
+    }
+    let database = core.database.clone();
+    let (homed, leasing) = shikumi_parallel::blocking(move || {
+        let homed = leasing.homes(&database, &paths)?;
+        Ok::<_, EngineError>((homed, leasing))
+    })
+    .await?;
+    let mut cache_homed = HashSet::new();
+    let mut rows = Vec::new();
+    for (path, homed) in homed {
+        if let shikumi_state::Homed::Cache(row) = homed {
+            rows.extend(row);
+            cache_homed.insert(path);
+        }
+    }
+    let cache = leasing.cache().clone();
+    let cached = shikumi_parallel::run(move || {
+        rows.into_par_iter()
+            .filter(|row| row.stats.hold(&row.copy(&cache)))
+            .map(|row| (row.path.clone(), row))
+            .collect::<HashMap<_, _>>()
+    })
+    .await;
+    Ok(Homes {
+        cached,
+        cache_homed,
+        leasing,
+    })
 }
 
 /// what the worktree's generations root, read for a build that asks the store: the paths the
@@ -544,9 +558,12 @@ struct Ready {
     chain: Chain,
 }
 
-/// a unit's output, and whether it rests on an output a lookup found through the source-reads
-/// index in this build: such an output stands for an action no sandbox ran, so whatever is built
-/// on it is asserted until a derivation of that action confirms it.
+/// who wrote a rooted build's generation: the build itself, or the owner it named its set for.
+enum Wrote {
+    Itself(shikumi_outputs::Generation),
+    Owner,
+}
+
 /// what a finished run left warm, set aside until every unit is done.
 struct LeftWarm {
     unit: usize,
@@ -558,6 +575,9 @@ struct LeftWarm {
     asked: Moment,
 }
 
+/// a unit's output, and whether it rests on an output a lookup found through the source-reads
+/// index in this build: such an output stands for an action no sandbox ran, so whatever is built
+/// on it is asserted until a derivation of that action confirms it.
 struct Done {
     produced: Produced,
     rests: bool,
@@ -566,7 +586,7 @@ struct Done {
     chain: Chain,
 }
 
-/// the most owned outputs waiting for the adder at once, however small.
+/// the most owned outputs waiting for the gatherer at once, however small.
 const ADDS: usize = 1024;
 
 pub(crate) async fn build<T, P>(
@@ -601,10 +621,6 @@ where
         partner[pair.codegen] = Some(pair.metadata);
     }
     let partner: Arc<[Option<usize>]> = partner.into();
-    // what settling a worktree's pending paths discarded, and the hold that keeps what it added
-    // until the build holds what it reads.
-    let settled = Mutex::new(Vec::new());
-    let settling = T::Hold::default();
     // the store is opened as soon as anything says the build will ask it: at once for a build
     // whose guards can't hold, and otherwise at the walk's first unit the index doesn't know,
     // while the walk goes on.
@@ -661,26 +677,29 @@ where
                 }),
             )
             .await;
-        // an output the walk found that an earlier build in the worktree returned before it
-        // landed is added now, so the guards and the store see it; nothing else pending is
-        // waited for. an input pending there needs no wait, since the build adds what the store
-        // lacks of its inputs itself.
-        if let Some(rooting) = rooting {
-            let wanted: BTreeSet<StorePath> = found.iter().flatten().cloned().collect();
-            let added = crate::ingest::settle(
-                &*core.store,
-                &core.database,
-                &core.dir,
-                &rooting.generations,
-                (&wanted, &settling),
-                (trace, &mut chain),
-            )
-            .await?;
-            settled
-                .lock()
-                .expect("no panic holds what settling discarded")
-                .extend(added.discarded.iter().map(ToString::to_string));
-        }
+        // where each found output's home is, and, for one the cache is home to, whether its
+        // copy holds: what decides whether the store is asked about it at all.
+        let homes = {
+            let mut wanted: Vec<StorePath> = found.iter().flatten().cloned().collect();
+            // the newest generation's snapshots may be the cache's too, which the guards stat
+            // where it holds them.
+            if let Some(rooting) = rooting {
+                let generations = rooting.generations.clone();
+                wanted.extend(shikumi_parallel::blocking(move || generations.snapshots()).await);
+            }
+            trace
+                .time_step(
+                    &mut chain,
+                    Step::State,
+                    None,
+                    homes(
+                        core,
+                        Arc::new(crate::cache::Leasing::new(core.cache.dir.clone())),
+                        wanted,
+                    ),
+                )
+                .await?
+        };
         let Some(rooting) = rooting else {
             let roots = Roots {
                 rooted: Vec::new(),
@@ -693,15 +712,16 @@ where
                 found,
                 asked: Asked::Store(None),
                 roots,
+                homes,
             });
         };
         let local = core.store.local_roots();
+        let copies = homes.copies();
         let guarding = rooting.generations.rooted(
             &core.dir,
             local,
             rooting.cached,
-            outputs,
-            &snapshot_names,
+            (outputs, &snapshot_names, &copies),
             trace.lock_waits().on_wait(),
         );
         let guard = match trace
@@ -713,6 +733,7 @@ where
                     walked,
                     chain,
                     generation,
+                    homes,
                 });
             }
             Err(guard) => guard,
@@ -739,12 +760,10 @@ where
                 had: rooted.1,
                 read,
             },
+            homes,
         })
     };
     let (decided, connected) = tokio::join!(deciding, connecting);
-    let settled = settled
-        .into_inner()
-        .expect("no panic holds what settling discarded");
     let (
         walked,
         mut chain,
@@ -755,15 +774,24 @@ where
             had,
             read,
         },
+        homes,
     ) = match decided? {
         Decided::Reused {
             walked,
             chain,
             generation,
+            homes,
         } => {
-            let mut built = reuse(core, &names, &graph, (walked, generation), trace, chain).await?;
+            let mut built = reuse(
+                core,
+                &names,
+                &graph,
+                (walked, generation, homes),
+                trace,
+                chain,
+            )
+            .await?;
             built.spent.keep(graph);
-            built.warnings.splice(0..0, settled);
             return Ok(built);
         }
         Decided::Ask {
@@ -772,7 +800,8 @@ where
             found,
             asked,
             roots,
-        } => (walked, chain, found, asked, roots),
+            homes,
+        } => (walked, chain, found, asked, roots, homes),
     };
     chain.join(&read);
     match connected? {
@@ -784,22 +813,26 @@ where
         }
     }
     let hold = Arc::new(T::Hold::default());
+    // only store paths: what the cache is home to is found by its row and a stat, never held.
     let named: Vec<StorePath> = {
         let mut named: Vec<StorePath> = found
             .iter()
             .flatten()
+            .chain(&had)
+            .filter(|path| !homes.cache_homed.contains(*path))
             .chain(crate::inputs::held(plan.inputs()))
             .chain(&rooted_before)
-            .chain(&had)
             .cloned()
             .collect();
         named.sort();
         named.dedup();
         named
     };
-    let valid = trace
+    trace.held(named.iter().map(|path| core.dir.display(path)));
+    let mut valid = trace
         .time_step(&mut chain, Step::Hold, None, core.store.hold(&hold, &named))
         .await?;
+    valid.extend(homes.cached.keys().cloned());
     // what the hold's answer makes of every unit and input is a pass over each, so it's the
     // pool's, as a state step of its own: on the runtime's one thread it would hold every step
     // there, with nothing recorded.
@@ -841,20 +874,25 @@ where
             )
             .await?
     };
-    // held from the run's setup until its units are done, so the worktree's owner adds nothing
-    // beside them: past one chunk of its adds, if it's adding, which the run's setup waited for.
-    let compiling = match rooting {
-        Some(rooting) => {
-            let asked = trace.now();
-            let held = crate::ingest::compiling(&rooting.generations).await?;
-            chain.queued(Resource::Ingest, asked, trace.now());
-            Some(held)
-        }
-        None => None,
-    };
-    // the reused records' refresh and the lost ones' forgetting are bookkeeping no unit reads, so
-    // they're written beside the run.
-    let bookkeeping = refresh(core, trace, &chain, refreshed, gone);
+    let shown_sent = crate::inputs::add_shown(
+        &*core.store,
+        &core.dir,
+        plan.inputs(),
+        &unadded,
+        trace,
+        &mut chain,
+    )
+    .await?;
+    // the reused records' refresh, the lost ones' forgetting and the cache's record of what was
+    // reused are bookkeeping no unit reads, so they're written beside the run.
+    let used: Vec<StorePath> = done
+        .iter()
+        .flatten()
+        .map(|done| &done.produced.output)
+        .filter(|output| homes.cached.contains_key(*output))
+        .cloned()
+        .collect();
+    let bookkeeping = refresh(core, trace, &chain, refreshed, gone, used);
     // setting up the run, from here until its units start, is a step of the build's own: no unit
     // can start before it ends, and nothing else names the time it takes.
     let setting_up = trace.now();
@@ -878,11 +916,10 @@ where
             }
         }
     }
-    // what's waiting is bounded by the room's bytes; the channel's own bound only caps how many
-    // small outputs wait at once.
-    let (adds, pending) = mpsc::channel(ADDS);
+    // the gatherer holds an entry per output until the units are done; the channel's bound only
+    // caps how many wait to be taken at once.
+    let (adds, made) = mpsc::channel(ADDS);
     let (needs, needed) = mpsc::channel(ADDS);
-    let (room_asks, asked_room) = mpsc::channel(ADDS);
     let jobserver = match &core.owned {
         Some(owned) => Some(owned.pool()?),
         None => None,
@@ -902,7 +939,7 @@ where
         partner,
         warm_left: Mutex::new(Vec::new()),
         warming: Mutex::new(JoinSet::new()),
-        warnings: Mutex::new(settled),
+        warnings: Mutex::new(Vec::new()),
         leftovers: crate::warm::Leftovers::new(),
         counts: crate::warm::Counts::default(),
         plan,
@@ -912,15 +949,11 @@ where
         staging: Staging::new(
             core.owned.as_ref(),
             Arc::clone(&on_disk),
-            u64::from(core.queued),
+            Arc::clone(&homes.leasing),
         ),
         slots: crate::owned::Slots::default(),
-        room: Arc::new(Semaphore::new(core.queued as usize)),
-        parked: crate::queue::Gate::new(&core.units, u64::from(core.queued)),
-        unsettled: Unsettled::new(&done),
         jobserver,
         placing,
-        unadded,
         placed,
         printed: Mutex::new(Vec::new()),
         refreshes: Mutex::new(Vec::new()),
@@ -928,20 +961,19 @@ where
         stopping: watch::channel(false).0,
         interrupt: rooting.and_then(|rooting| rooting.interrupt.clone()),
         needs,
-        room_asks,
-        pending: rooting.map(|rooting| rooting.generations.clone()),
         handing: match (rooting, &core.owned) {
             (
                 Some(Rooting {
-                    late: Some(late),
+                    owner: true,
                     generations,
                     ..
                 }),
                 Some(_),
-            ) => Some(crate::ingest::Handing::new(late, generations.clone())),
+            ) => Some(crate::ingest::Handing::new(generations.clone())),
             _ => None,
         },
     });
+    shared.take_cached(homes.cached);
     // the inputs the store lacks are added or built beside the units, which wait only where they
     // read one of them, so a unit's seeding overlaps the add.
     let placing = async {
@@ -982,11 +1014,7 @@ where
                 .await
                 .map_err(failing(0))
         },
-        async {
-            add(&shared, pending, (needed, asked_room))
-                .await
-                .map_err(failing(1))
-        },
+        async { gather(&shared, made, needed).await.map_err(failing(1)) },
         async {
             placing
                 .await
@@ -998,13 +1026,17 @@ where
                 .map_err(|error| failing(3)(Halt::Failed(error)))
         },
     );
-    drop(compiling);
     let filled = shared.staging.filled();
-    // a build asked to stop saved what its units finished: the adder added it, and the warm
-    // work below keeps what their runs left, before the build says it was interrupted.
+    // a build asked to stop saves what its units finished: the hand-over below gives it to the
+    // cache, and the warm work keeps what their runs left, before the build says it was
+    // interrupted.
+    let mut saved = None;
     let built = match (ran, added, placed, booked) {
         (Ok(ran), Ok(added), Ok(placed), Ok(booked)) => Ok((ran, added, placed, booked)),
-        (Err(Halt::Interrupted), Ok(_), Ok(_), Ok(_)) => Err(EngineError::Interrupted),
+        (Err(Halt::Interrupted), Ok(gathered), Ok(_), Ok(_)) => {
+            saved = Some(gathered);
+            Err(EngineError::Interrupted)
+        }
         (ran, added, placed, booked) => {
             let mut halts = [ran.err(), added.err(), placed.err(), booked.err()];
             let part = *first
@@ -1069,16 +1101,11 @@ where
         chain.join(&begun);
         shared.finish_warm(unit, warm, name, chain);
     }
-    if !keeps.is_empty()
-        && let Some(handing) = &shared.handing
-    {
-        handing.hand_keeps();
-    }
     // what's left of each handed warm directory grows with its unit's session, the files it was
     // seeded with among them, so it's freed on the data-parallel pool, starting now, beside the
-    // adder's last batches and the warm work: freed on the runtime's thread, a build's worth would
-    // hold those behind it. the leftovers go back only once it's freed, so one still placed goes
-    // to them as its drop says, while the build lives.
+    // hand-over and the warm work: freed on the runtime's thread, a build's worth would hold
+    // those behind it. the leftovers go back only once it's freed, so one still placed goes to
+    // them as its drop says, while the build lives.
     let freeing = shikumi_parallel::free(handed_warm);
     let mut warming = std::mem::take(
         &mut *shared
@@ -1101,89 +1128,103 @@ where
             }
         }
     }
-    // the leftovers go back once the handed warm directories are freed, since one still placed
-    // goes to them as it's dropped. neither touches what the hand-over reads, so both run beside
-    // it, and both have ended before the build is taken apart.
     let giving_back = async {
         freeing.await;
         shared.leftovers.give_back(&shared.warnings).await;
     };
-    // what the adder hadn't landed when the units were done goes to the worktree's owner, each
-    // output out of its run directory before the staging takes the directories away.
-    // it's a step of the build's records, which the tidy and the rooting wait for, after the
-    // adder's last records and the warm work.
+    // what the units made goes to the cache: recorded in one transaction, then moved whole into
+    // the front tier with one rename for each filesystem the build's run directories are on. a
+    // build that saved what it finished when it was asked to stop hands it over the same way.
+    // it's a step of the build's records, which the rooting waits for.
+    // what set the run directories aside waits for: the units, done, and what the gatherer
+    // published, which the build's own chain names only further on.
+    let aside_after = chain.clone();
     let handing_over = async {
+        if let Some(saved) = saved {
+            // the stopped run left no unit done to name, so its end is the wait for the
+            // build's quiet, which the hand-over is the first work after.
+            let mut released = aside_after.clone();
+            released.join(&saved.chain);
+            released.join(&warmed);
+            released.join_all(saved.made.iter().map(|adding| &adding.chain));
+            released.wait_for(set_up);
+            released.queued(Resource::Quiet, units_from, quiet);
+            let (handed, span) = trace
+                .time_async(
+                    Step::State,
+                    None,
+                    released.released(),
+                    hand_over(&shared, saved.made, &mut spent),
+                )
+                .await;
+            return (handed.and(Err(EngineError::Interrupted)), Some(span));
+        }
         match built {
-            Ok((done, mut added, source_bytes, booked)) if !added.unlanded.is_empty() => {
-                let handing = shared
-                    .handing
-                    .as_ref()
-                    .expect("only a build that hands over leaves adds unlanded");
-                let mut released = added.chain.clone();
-                released.join_all([&warmed, &begun]);
-                // the hand-over starts once it holds the worktree's ingest lock, so a wait for
-                // another build's hold on it releases the hand-over's span.
-                if let Err(error) = handing.begin((trace, &mut released)).await {
-                    return (Err(error), None);
+            Ok((done, mut gathered, source_bytes, booked)) if !gathered.made.is_empty() => {
+                // what each output's run released, and its wait for the build's quiet, which the
+                // hand-over is the first work of.
+                let mut released = gathered.chain.clone();
+                released.join(&warmed);
+                released.join_all(gathered.made.iter().map(|adding| &adding.chain));
+                if let Some(last) = gathered
+                    .made
+                    .iter()
+                    .map(|adding| adding.sent)
+                    .max_by_key(|sent| sent.ns())
+                {
+                    released.queued(Resource::Quiet, last, quiet);
                 }
-                let (unlanded, records) = (
-                    std::mem::take(&mut added.unlanded),
-                    std::mem::take(&mut added.records),
-                );
+                let made = std::mem::take(&mut gathered.made);
                 let (handed, span) = trace
                     .time_async(
                         Step::State,
                         None,
                         released.released(),
-                        hand_over(&shared, unlanded, records, &mut spent),
+                        hand_over(&shared, made, &mut spent),
                     )
                     .await;
                 (
-                    handed.map(|()| (done, added, source_bytes, booked)),
+                    handed.map(|rows| (done, gathered, source_bytes, booked, rows)),
                     Some(span),
                 )
             }
-            other => (other, None),
+            Ok((done, gathered, source_bytes, booked)) => {
+                // a build that made nothing hands nothing over; what's left of its run
+                // directories goes aside whole, off every unit's path, for its engine to remove.
+                let aside = shared.clone();
+                let mut after = aside_after;
+                after.join_all(
+                    std::iter::once(&gathered.chain).chain(done.iter().map(|done| &done.chain)),
+                );
+                let (set_aside, span) = trace
+                    .time_async(
+                        Step::SetAside,
+                        None,
+                        after.released(),
+                        shikumi_parallel::blocking(move || aside.staging.set_aside()),
+                    )
+                    .await;
+                if let Err(error) = set_aside {
+                    shared
+                        .warnings
+                        .lock()
+                        .expect("no panic holds the build's warnings")
+                        .push(format!(
+                            "setting the build's run directories aside: {error}"
+                        ));
+                }
+                (
+                    Ok((done, gathered, source_bytes, booked, BTreeMap::new())),
+                    Some(span),
+                )
+            }
+            Err(error) => (Err(error), None),
         }
     };
     let ((), (built, handed)) = tokio::join!(giving_back, handing_over);
     chain.join(&begun);
     if let Some(span) = handed {
         chain.wait_for(span);
-    }
-    let handed_over = handed.is_some() && built.is_ok();
-    // the run directories go aside whole, off every unit's path, for the worktree's ingest owner
-    // to remove, unless the handover took them; a failed build's go with its staging.
-    if let Ok((done, added, ..)) = &built
-        && !handed_over
-    {
-        let set_aside = {
-            let shared = shared.clone();
-            // it waits for the units to be done and their outputs added, which the build's own
-            // chain names only further on.
-            let mut aside = chain.clone();
-            aside
-                .join_all(std::iter::once(&added.chain).chain(done.iter().map(|done| &done.chain)));
-            let (set_aside, span) = trace
-                .time_async(
-                    Step::SetAside,
-                    None,
-                    aside.released(),
-                    shikumi_parallel::blocking(move || shared.staging.set_aside()),
-                )
-                .await;
-            chain.wait_for(span);
-            set_aside
-        };
-        if let Err(error) = set_aside {
-            shared
-                .warnings
-                .lock()
-                .expect("no panic holds the build's warnings")
-                .push(format!(
-                    "setting the build's run directories aside: {error}"
-                ));
-        }
     }
     // from here to the tidy and the rooting the build takes itself apart on this thread, with
     // nothing to wait for, as a span of its own.
@@ -1203,13 +1244,16 @@ where
         printed,
         refreshes,
         nodes,
-        unadded,
         placing,
         handing,
+        staging,
         ..
     } = Arc::into_inner(shared).expect("every task of the build has finished");
+    // the units are done, so nothing binds what the lease kept.
+    let found_cached = staging.take_cached();
+    drop(staging);
     // a pass over every unit to free, which the runtime's thread would pay before rooting.
-    spent.keep((nodes, unadded, placing));
+    spent.keep((nodes, placing));
     let refreshes = refreshes
         .into_inner()
         .expect("no panic holds the build's refreshes");
@@ -1223,16 +1267,15 @@ where
     let mut warnings = warnings
         .into_inner()
         .expect("no panic holds the build's warnings");
-    let (done, sent, source_bytes) = match built {
-        Ok((done, added, source_bytes, ())) => {
-            let Added {
+    let (done, sent, source_bytes, mut homed) = match built {
+        Ok((done, gathered, source_bytes, (), rows)) => {
+            let Gathered {
                 sent,
-                chain: added,
-                inputs_sent,
+                chain: published,
                 ..
-            } = added;
-            chain.join_all(std::iter::once(&added).chain(done.iter().map(|done| &done.chain)));
-            (done, sent, source_bytes + inputs_sent)
+            } = gathered;
+            chain.join_all(std::iter::once(&published).chain(done.iter().map(|done| &done.chain)));
+            (done, sent, source_bytes + shown_sent, rows)
         }
         Err(error) => {
             // the tidy bounds the sessions the warm work kept, as a build that succeeded does,
@@ -1261,19 +1304,25 @@ where
             produced.sent = *sent;
         }
     }
+    // the rows of the outputs the build found in the cache, beside those it handed over, are
+    // every unit output whose home is the cache.
+    for (path, row) in found_cached {
+        homed.entry(path).or_insert(row);
+    }
     // the sessions are tidied while the outputs are rooted, since neither reads the other.
     // the tidy bounds the sessions the warm work kept.
     chain.join(&warmed);
     trace.step(&mut chain, Step::Results, None, ending, trace.now());
     let tidied_after = chain.clone();
     let tidying = tidy(core, trace, &tidied_after, ran);
-    // a build that handed paths over names the whole set for the worktree's owner to write once
-    // the rest is in, and writes no generation itself: what it roots is the owner's to write,
-    // which holds the paths it names as it does. one that didn't writes the whole set here.
-    let handed = handing.as_ref().filter(|handing| handing.handed());
     // what the rooting names grows with the build's outputs and what the worktree held, so it's
-    // worked out on the pool, inside the rooting's own step; the units and the snapshots come
-    // back for the build's result.
+    // worked out on the pool, as the build's own work on its results: it asks the store nothing,
+    // and only a write through the store is a `rooting` step. the units and the snapshots come
+    // back for the build's result. a generation whose store part stays is written by files
+    // alone, here; one whose store part changed asks the store, which is the owner's work where
+    // the build may leave it one, and the build's own otherwise.
+    // every snapshot a build publishes is the cache's, beside the outputs it's home to.
+    let local: BTreeSet<StorePath> = homed.keys().chain(&snapshots).cloned().collect();
     let rooting = async {
         let Some(rooting) = rooting else {
             return Ok::<_, EngineError>((done, snapshots, None));
@@ -1288,8 +1337,13 @@ where
                 .into_iter()
                 .filter(|path| valid.contains(path))
                 .collect();
-            let live =
-                shikumi_outputs::Rooted::new(outputs, snapshots.clone(), &had, &snapshot_names);
+            let live = shikumi_outputs::Rooted::new(
+                outputs,
+                snapshots.clone(),
+                &had,
+                &snapshot_names,
+                |path| local.contains(path),
+            );
             let found: BTreeSet<StorePath> = rooted_before
                 .into_iter()
                 .filter(|path| valid.contains(path))
@@ -1297,19 +1351,8 @@ where
             (done, snapshots, live, found)
         });
         let mut rooted = chain.clone();
-        if let Some(handing) = handed {
-            // the build holds the worktree's ingest lock already.
-            let (done, snapshots) = trace
-                .time_step(&mut rooted, Step::Rooting, None, async {
-                    let (done, snapshots, live, _) = naming.await;
-                    handing.root(live).await?;
-                    Ok::<_, EngineError>((done, snapshots))
-                })
-                .await?;
-            return Ok((done, snapshots, Some((None, rooted))));
-        }
         let (done, snapshots, live, found) = trace
-            .time_step(&mut rooted, Step::Rooting, None, naming)
+            .time_step(&mut rooted, Step::Results, None, naming)
             .await;
         // a build whose handing began holds the worktree's ingest lock already, through another
         // open file, which a second take of the lock would wait on forever.
@@ -1319,21 +1362,59 @@ where
                 Some(crate::ingest::ingest_lock(&rooting.generations, (trace, &mut rooted)).await?)
             }
         };
-        let generation = crate::ingest::write_generation(
-            &*core.store,
-            &core.dir,
-            &rooting.generations,
-            (live, &found),
-            &hold,
-            (trace, &mut rooted),
-        )
-        .await?;
-        crate::ingest::supersede(&core.database, &rooting.generations).await?;
+        // a build that handed its runs' keeps to the owner leaves the generation to it too, so
+        // the snapshots the owner publishes for those runs go in it.
+        let by_files = if keeps.is_empty() {
+            trace.rooted(live.store_part().iter().map(|path| core.dir.display(path)));
+            trace
+                .time_step(
+                    &mut rooted,
+                    Step::RootingFiles,
+                    None,
+                    rooting.generations.write_rooted(
+                        &core.dir,
+                        &live,
+                        shikumi_outputs::Asking::<T>::Files,
+                        trace.lock_waits().on_wait(),
+                    ),
+                )
+                .await?
+        } else {
+            None
+        };
+        let wrote = match (by_files, &handing) {
+            (Some(written), _) => Wrote::Itself(written.generation),
+            (None, Some(handing)) => {
+                handing.root(live).await?;
+                Wrote::Owner
+            }
+            (None, None) => Wrote::Itself(
+                crate::ingest::write_generation(
+                    &*core.store,
+                    &core.dir,
+                    &rooting.generations,
+                    (live, &found),
+                    &hold,
+                    (trace, &mut rooted),
+                )
+                .await?,
+            ),
+        };
+        if matches!(wrote, Wrote::Itself(_)) {
+            crate::ingest::supersede(&rooting.generations).await?;
+        }
         drop(locked);
         spent.keep(found);
-        Ok((done, snapshots, Some((Some(generation), rooted))))
+        Ok((done, snapshots, Some((wrote, rooted))))
     };
-    let refreshing = refresh(core, trace, &tidied_after, refreshes, Vec::new());
+    let refreshing = refresh(
+        core,
+        trace,
+        &tidied_after,
+        refreshes,
+        Vec::new(),
+        Vec::new(),
+    );
     // the rooting is polled first, so its work is on the pool before the tidy's job is started:
     // a start finding no blocking thread idle makes one under the pool's lock, on this thread.
     let (rooted, tidied, refreshed) = tokio::join!(rooting, tidying, refreshing);
@@ -1342,12 +1423,18 @@ where
     let (done, snapshots, generation) = rooted?;
     let rooted_by = match generation {
         None => RootedBy::Nothing,
-        Some((written, rooted)) => {
+        Some((wrote, rooted)) => {
             chain = rooted;
-            match written {
-                Some(generation) => RootedBy::Generation(generation),
-                // only a build that hands over hands its runs' keeps, and it writes none.
-                None => RootedBy::Owner { keeps },
+            match wrote {
+                Wrote::Itself(generation) if keeps.is_empty() => RootedBy::Generation(generation),
+                Wrote::Itself(generation) => RootedBy::Owner {
+                    keeps,
+                    written: Some(generation),
+                },
+                Wrote::Owner => RootedBy::Owner {
+                    keeps,
+                    written: None,
+                },
             }
         }
     };
@@ -1362,9 +1449,7 @@ where
         asked,
         source_bytes,
         rooted_by,
-        pending: handing
-            .map(|handing| handing.recorded())
-            .unwrap_or_default(),
+        cached: homed,
         warnings,
         filled,
         seeds: Seeds {
@@ -1384,84 +1469,110 @@ where
     })
 }
 
-/// hands the worktree's owner what the adder hadn't landed: each output, in its run directory,
-/// which goes to the build's handing whole with every other run directory, and each input kept on
-/// disk, read from its kept tree. the outputs the adder handed over unrecorded are recorded with
-/// the pending rows, in one transaction, before any bytes move. [`crate::ingest::Handing::begin`]
-/// comes first. what it reads and builds that grows with the paths goes to `spent`.
+/// hands what the units made to the cache: the build's directory moves to the front tier under a
+/// lease on it, so the cache's sweep leaves it, and then each output's row, with the stats of its
+/// copy as its run left it, its provenance record homed in the cache, its action index entry and
+/// what its run read go in, in one transaction, so a row never names a copy that isn't there. a
+/// path whose row an earlier build left with a whole copy keeps that row, so two builds that make
+/// one output leave one copy, and each is given the copy that stays. a node is cached as its
+/// unit's output is, and recorded nowhere else, since no action made it. what it reads and builds
+/// that grows with the outputs goes to `spent`.
 async fn hand_over<T, P>(
     shared: &Arc<Build<T, P>>,
-    unlanded: Vec<(StorePath, Unlanded)>,
-    records: Records,
+    made: Vec<Adding>,
     spent: &mut Spent,
-) -> Result<(), EngineError>
+) -> Result<BTreeMap<StorePath, shikumi_state::Cached>, EngineError>
 where
     T: StoreTransport + Send + Sync + 'static,
     P: Plan,
 {
-    let handing = shared
-        .handing
-        .as_ref()
-        .expect("only a build that hands over leaves adds unlanded");
-    // the owner adds each path once what it refers to is in; ordering them grows with the paths
-    // and what they refer to.
-    let unlanded = shikumi_parallel::run(move || refers_first(unlanded)).await;
-    let outputs: Vec<StorePath> = unlanded
+    let core = &shared.core;
+    let name = crate::unique_name("");
+    let runs = core.cache.handed.join(&name);
+    let making = core.cache.handed.clone();
+    shikumi_parallel::blocking(move || making.iter().try_for_each(std::fs::create_dir_all))
+        .await
+        .map_err(|source| EngineError::Io {
+            path: core.cache.handed.dir.clone(),
+            source,
+        })?;
+    let outputs: Vec<StorePath> = made
         .iter()
-        .filter(|(_, claim)| claim.input.is_none())
-        .map(|(path, _)| path.clone())
+        .map(|adding| adding.staged.address.path().clone())
         .collect();
-    if shared.staging.has_disk_dir() {
-        handing.begin_on_disk(&shared.trace).await?;
-    }
-    let runs = handing.runs();
-    let handed = shared.staging.handable(&outputs, &runs);
-    let claims: HashMap<&StorePath, &Unlanded> =
-        unlanded.iter().map(|(path, claim)| (path, claim)).collect();
-    let pending = |path: StorePath, claim: &Unlanded, staged| shikumi_state::Pending {
-        path,
-        nar_hash: *claim.address.nar_hash(),
-        nar_size: claim.nar_size,
-        references: claim.address.references().iter().cloned().collect(),
-        staged,
-        held: claim.held,
-    };
-    let mut pending_rows = Vec::with_capacity(unlanded.len());
-    for (path, at) in &handed {
-        let claim = claims[path];
-        pending_rows.push(pending(
-            path.clone(),
-            claim,
-            shikumi_state::Staged::Output(at.clone()),
-        ));
-    }
-    for (path, claim) in &unlanded {
-        let Some(at) = claim.input else {
-            continue;
-        };
-        // only an input with a tree is ever left for an output to add.
-        if let Input::Added {
-            tree: Some(tree), ..
-        } = &shared.plan.inputs()[at]
-        {
-            let staged = shikumi_state::Staged::Source {
-                tree: tree.path().to_owned(),
-                lock: tree.lock().to_owned(),
-            };
-            pending_rows.push(pending(path.clone(), claim, staged));
-        }
-    }
-    drop(claims);
-    spent.keep((unlanded, outputs, handed));
-    handing
-        .record(&shared.core.database, pending_rows, move |write| {
-            records.write(write)
+    let handed: HashMap<StorePath, PathBuf> = shared
+        .staging
+        .handable(&outputs, &runs)
+        .into_iter()
+        .collect();
+    let mut made = made;
+    let records = Records::of(&mut made, shikumi_state::Home::Cache);
+    // each copy's stats walk its tree, and a build makes thousands, so they're the pool's.
+    let rows = shikumi_parallel::run(move || {
+        made.into_par_iter()
+            .filter_map(|adding| {
+                let path = adding.staged.address.path().clone();
+                let front = handed.get(&path)?.clone();
+                let stats = shikumi_state::CopyStats::of(&adding.staged.written);
+                Some(
+                    stats
+                        .map(|stats| shikumi_state::Cached {
+                            kind: shikumi_state::CachedKind::Output,
+                            nar_hash: adding.staged.nar_hash,
+                            bytes: adding.staged.nar_size,
+                            references: adding
+                                .staged
+                                .address
+                                .references()
+                                .iter()
+                                .cloned()
+                                .collect(),
+                            stats,
+                            front: Some(front),
+                            path,
+                        })
+                        .map_err(|source| EngineError::Io {
+                            path: adding.staged.written.clone(),
+                            source,
+                        }),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await?;
+    spent.keep(outputs);
+    let (cache, dirs) = (
+        core.cache.dir.clone(),
+        runs.iter().cloned().collect::<Vec<_>>(),
+    );
+    let handing = shikumi_parallel::blocking(move || crate::cache::lease_dirs(&cache, &dirs))
+        .await
+        .map_err(|source| EngineError::Io {
+            path: core.cache.dir.leases(),
+            source,
+        })?;
+    let moving = shared.clone();
+    shikumi_parallel::blocking(move || moving.staging.hand_over(&runs))
+        .await
+        .map_err(|(path, source)| EngineError::Io { path, source })?;
+    // the earlier rows' copies are statted before the write, which holds the user's database.
+    let (cache, database) = (core.cache.dir.clone(), core.database.clone());
+    let (holding, rows) = shikumi_parallel::blocking(move || {
+        crate::cache::holding_earlier(&cache, &database, &rows).map(|holding| (holding, rows))
+    })
+    .await?;
+    let rows = core
+        .database
+        .write_blocking(move |write| {
+            records.write(write)?;
+            let paths: Vec<StorePath> = rows.iter().map(|row| row.path.clone()).collect();
+            let rows = crate::cache::record_over(write, rows, &holding)?;
+            write.touch_warm(&paths, now_ms())?;
+            Ok(rows)
         })
         .await?;
-    let shared = shared.clone();
-    shikumi_parallel::blocking(move || shared.staging.hand_over(&runs))
-        .await
-        .map_err(|(path, source)| EngineError::Io { path, source })
+    drop(handing);
+    Ok(rows)
 }
 
 /// a build whose guards all held: every unit reuses what the walk found, which the worktree's
@@ -1472,7 +1583,7 @@ async fn reuse<T>(
     core: &Arc<Core<T>>,
     names: &[UnitName],
     graph: &Graph,
-    (walked, generation): (Vec<Option<Walked>>, shikumi_outputs::Generation),
+    (walked, generation, homes): (Vec<Option<Walked>>, shikumi_outputs::Generation, Homes),
     trace: &Trace,
     chain: Chain,
 ) -> Result<Built<T::Hold>, EngineError>
@@ -1522,7 +1633,7 @@ where
                 )
                 .await;
             trace.units(names.iter().map(|name| (name.clone(), Outcome::Reused)));
-            refresh(core, trace, &taken, refreshed, Vec::new()).await?;
+            refresh(core, trace, &taken, refreshed, Vec::new(), Vec::new()).await?;
             Ok::<_, EngineError>((units, walked, taken))
         }
     };
@@ -1536,7 +1647,7 @@ where
         asked: Asked::Guards,
         source_bytes: 0,
         rooted_by: RootedBy::Generation(generation),
-        pending: BTreeMap::new(),
+        cached: homes.cached.into_iter().collect(),
         seeds: Seeds::default(),
         filled: false,
         reused: 0,
@@ -1625,8 +1736,8 @@ where
         match (metadata, codegen) {
             (Some(metadata), Some(codegen)) => checks.push((
                 pair.clone(),
-                PathBuf::from(core.dir.display(metadata.output())),
-                PathBuf::from(core.dir.display(codegen.output())),
+                metadata.output().clone(),
+                codegen.output().clone(),
             )),
             _ => dropped.push(pair.clone()),
         }
@@ -1635,10 +1746,35 @@ where
     let disagree: Vec<Pair> = if checks.is_empty() {
         Vec::new()
     } else {
+        // each output is compared where its bytes are: the cache's copy, leased so the owner lands
+        // none from under the read, or else the store.
+        let paths: Vec<StorePath> = checks
+            .iter()
+            .flat_map(|(_, metadata, codegen)| [metadata.clone(), codegen.clone()])
+            .collect();
+        let (cache, database, dir) = (
+            core.cache.dir.clone(),
+            core.database.clone(),
+            core.dir.clone(),
+        );
+        // a read that fails finds no copy, and the store's path then gives no match. the lease
+        // lives as long as the compare.
+        let leasing = crate::cache::Leasing::new(cache.clone());
+        let (rows, leasing) = shikumi_parallel::blocking(move || {
+            let rows = leasing.read(&database, &paths).unwrap_or_default();
+            (rows, leasing)
+        })
+        .await;
         shikumi_parallel::run(move || {
+            let _leasing = leasing;
+            let at = |path: &StorePath| -> PathBuf {
+                rows.get(path)
+                    .map_or_else(|| PathBuf::from(dir.display(path)), |row| row.copy(&cache))
+            };
             checks
                 .into_par_iter()
                 .filter(|(pair, metadata, codegen)| {
+                    let (metadata, codegen) = (at(metadata), at(codegen));
                     !pair
                         .files
                         .iter()
@@ -1660,19 +1796,30 @@ where
     }
 }
 
-/// writes the source-reads records due for a refresh and forgets the ones whose output the store
-/// lost, as one write, released by `chain`; bookkeeping no unit reads.
+/// writes the source-reads records due for a refresh, forgets the ones whose output the store
+/// lost, and records a use of each of `used`, outputs of Shikumi's cache the build reused, whose
+/// last recorded use is older than the state's grain, as one write, released by `chain`;
+/// bookkeeping no unit reads. a no-op records no use: what it reuses is in the worktree's newest
+/// generation, which eviction leaves alone, and the build that wrote that generation recorded them.
 async fn refresh<T: StoreTransport>(
     core: &Core<T>,
     trace: &Trace,
     chain: &Chain,
     refreshed: Vec<(Sha256, StorePath)>,
     gone: Vec<(Sha256, StorePath)>,
+    used: Vec<StorePath>,
 ) -> Result<(), EngineError> {
-    if refreshed.is_empty() && gone.is_empty() {
+    let now = now_ms();
+    let used = if used.is_empty() {
+        used
+    } else {
+        core.database
+            .read_blocking(move |read| read.stale_uses(&used, now))
+            .await?
+    };
+    if refreshed.is_empty() && gone.is_empty() && used.is_empty() {
         return Ok(());
     }
-    let now = now_ms();
     let mut written = chain.clone();
     trace
         .time_step(
@@ -1681,7 +1828,8 @@ async fn refresh<T: StoreTransport>(
             None,
             core.database.write_blocking(move |write| {
                 write.refresh_source_reads(&refreshed, now)?;
-                write.forget_source_reads(&gone)
+                write.forget_source_reads(&gone)?;
+                write.touch_warm(&used, now)
             }),
         )
         .await?;
@@ -2047,7 +2195,9 @@ struct Reusing {
     walked: Vec<Option<Walked>>,
     on_disk: Arc<HashMap<StorePath, PathBuf>>,
     placing: BTreeSet<StorePath>,
-    unadded: HashMap<StorePath, usize>,
+    /// the inputs shown from disk that the hold found missing, by their place in the plan's
+    /// inputs.
+    unadded: Vec<usize>,
     /// each unit reused here.
     done: Vec<Option<Done>>,
     refreshed: Vec<(Sha256, StorePath)>,
@@ -2081,7 +2231,7 @@ fn reusing<P: Plan, T>(
         core.closures.insert(path.clone(), &BTreeSet::new());
     }
     let placing = crate::inputs::placing(plan.inputs(), &valid, &on_disk);
-    let unadded: HashMap<StorePath, usize> = plan
+    let unadded: Vec<usize> = plan
         .inputs()
         .iter()
         .enumerate()
@@ -2089,7 +2239,7 @@ fn reusing<P: Plan, T>(
             Input::Added { address, .. }
                 if on_disk.contains_key(address.path()) && !valid.contains(address.path()) =>
             {
-                Some((address.path().clone(), at))
+                Some(at)
             }
             _ => None,
         })
@@ -2177,8 +2327,8 @@ fn reusing<P: Plan, T>(
         }
     }
     // nothing reads what the walk made of a unit reused here again. it goes to the caller with
-    // the rest the build spent: freed where `run` ends, it would hold the adder, which shares the
-    // runtime's thread, for as long.
+    // the rest the build spent: freed where `run` ends, it would hold the gatherer, which shares
+    // the runtime's thread, for as long.
     let mut spent = Spent::default();
     spent.keep(
         walked
@@ -2294,7 +2444,7 @@ fn decision<P: Plan>(
 /// every unit not reused yet, each started as its own task once its inputs are done, with what
 /// the walk made of it and `held`, what released the build's hold, whose answer each unit's
 /// start rests on. the first failure returns at once, and dropping the set aborts every other
-/// unit's task. `adds` goes to each task, and the adder ends once the last one is dropped, with
+/// unit's task. `adds` goes to each task, and the gatherer ends once the last one is dropped, with
 /// this call.
 async fn run<T, P>(
     shared: &Arc<Build<T, P>>,
@@ -2357,7 +2507,6 @@ where
             let decided = Arc::clone(&shared)
                 .decide(unit, ready, walked, end, &adds)
                 .await;
-            shared.unsettled.settle(unit);
             let name = &shared.names[unit];
             shared
                 .trace
@@ -2389,7 +2538,7 @@ where
                 return Err(Halt::Stopped);
             }
             () = &mut interrupted => {
-                // the compilers stop at once; with the units gone, the adder saves what they
+                // the compilers stop at once; with the units gone, the gatherer saves what they
                 // finished.
                 drain(&mut tasks).await;
                 return Err(Halt::Interrupted);
@@ -2517,17 +2666,32 @@ where
         };
         if let Some(found) = found {
             let output = found.output().clone();
-            // units that find hits at once grow the build's hold together, as one request.
-            let valid = self
+            // its home decides, as at the walk: a copy that holds where the cache is home to it,
+            // leased for the rest of the build, else the hold, which units that find hits at once
+            // grow together, as one request.
+            let homes = self
                 .trace
                 .time_step(
                     &mut chain,
-                    Step::Hold,
+                    Step::State,
                     Some(name),
-                    core.store.hold(&self.hold, std::slice::from_ref(&output)),
+                    homes(core, self.staging.leasing(), vec![output.clone()]),
                 )
                 .await?;
-            if valid.contains(&output) {
+            let usable = if homes.cache_homed.contains(&output) {
+                self.found_cached(homes)
+            } else {
+                self.trace
+                    .time_step(
+                        &mut chain,
+                        Step::Hold,
+                        Some(name),
+                        core.store.hold(&self.hold, std::slice::from_ref(&output)),
+                    )
+                    .await?
+                    .contains(&output)
+            };
+            if usable {
                 // a partner that has stopped waiting has nothing left to hear.
                 match end {
                     Some(End::Metadata { wanted, .. }) => drop(wanted.send((false, chain.clone()))),
@@ -2672,7 +2836,7 @@ where
             drv: &drv,
             key,
         };
-        let to = Queuing::placed(adds, &mut place, unit);
+        let to = Queuing::placed(adds, &mut place);
         let ran = self
             .execute(
                 made,
@@ -2698,12 +2862,34 @@ where
         })
     }
 
+    /// whether `homes`, one output's, found its copy in the cache holding: if so it's taken in as
+    /// the walk's are.
+    fn found_cached(&self, homes: Homes) -> bool {
+        if homes.cached.is_empty() {
+            return false;
+        }
+        self.take_cached(homes.cached);
+        true
+    }
+
+    /// the one way a cached row enters the build, at its walk or since: its references are known
+    /// from the row, so a run's closure never asks the store for what one names, and its copy is
+    /// where dependents bind it from and the build's result names it, kept by the build's lease.
+    fn take_cached(&self, rows: HashMap<StorePath, shikumi_state::Cached>) {
+        for (path, row) in &rows {
+            self.core
+                .closures
+                .insert(path.clone(), &row.references.iter().cloned().collect());
+        }
+        self.staging.cache(rows);
+    }
+
     /// a node, written. in the owned sandbox it's staged, as a run's output is, for its dependents
-    /// to bind while the adder adds it if the store lacks it, with no record, since no action
-    /// made it: asking the store first would hold its dependents for an answer writing doesn't
-    /// need. a derivation's build reads its inputs from the store, so there it's held first, as
-    /// the adder holds a batch, so no collection takes it between its add and its readers: held
-    /// valid, it's reused, and otherwise it's added before it's done.
+    /// to bind, and handed to the cache with no record, since no action made it: asking the store
+    /// would hold its dependents for an answer writing doesn't need. a derivation's build reads its
+    /// inputs from the store, so there it's held first, as every publish holds what it adds, so no
+    /// collection takes it between its add and its readers: held valid, it's reused, and otherwise
+    /// it's added before it's done.
     async fn written(
         &self,
         unit: usize,
@@ -2757,7 +2943,7 @@ where
                 self.trace
                     .step(&mut chain, Step::OutputAdd, Some(name), start, end);
                 drop(admitted);
-                let to = Queuing::placed(adds, &mut place, unit);
+                let to = Queuing::placed(adds, &mut place);
                 self.queue(staged?, None, None, to, &mut chain).await;
                 0
             }
@@ -2902,7 +3088,6 @@ where
                         .send(Ask {
                             want: inputs.to_vec(),
                             chain: chain.clone(),
-                            sent: self.trace.now(),
                         })
                         .await;
                     self.staging.stored(inputs).await;
@@ -3183,9 +3368,7 @@ where
             warnings: &self.warnings,
             leftovers: &self.leftovers,
             counts: &self.counts,
-            handing: self.handing.as_ref(),
-            pending: self.pending.as_ref(),
-            database: &self.core.database,
+            cache: &self.core.cache.dir,
         }
     }
 
@@ -3267,7 +3450,7 @@ where
                 staged,
                 Some((action, drv)),
                 reads,
-                Queuing::unplaced(adds, unit),
+                Queuing::unplaced(adds),
                 chain,
             )
             .await;
@@ -3324,9 +3507,8 @@ where
     }
 
     /// admits `unit`, and when it's a fused pair's codegen unit its metadata unit in the same
-    /// grant, then takes its place for unit work, granted only while the build's outputs waiting
-    /// for room are under the room's size. a pair admitted one unit at a time could hold one
-    /// admission while it waits for the other, and pairs doing that could hold them all.
+    /// grant, then takes its place for unit work. a pair admitted one unit at a time could hold
+    /// one admission while it waits for the other, and pairs doing that could hold them all.
     async fn admit(
         &self,
         unit: usize,
@@ -3351,14 +3533,15 @@ where
         )
         .await;
         let pair = outputs.map(|_| admitted.share());
-        let claim = self.parked.claim(priority, Resource::OutputRoom);
+        let claim = crate::queue::Claim {
+            queue: &self.core.units,
+            priority,
+        };
         let place = crate::queue::Place::take(claim, chain, holder).await;
         (admitted, pair, place)
     }
 
-    /// sends an owned output to the adder once the build's room has space for it, and returns
-    /// its address, through `to`. the room it queued for joins `chain`, which the adder takes
-    /// too. an output that has to wait for room waits parked, as [`park`] does.
+    /// sends an owned output to the gatherer, through `to`, and returns its address.
     async fn queue(
         &self,
         staged: Staged,
@@ -3367,51 +3550,14 @@ where
         to: Queuing<'_, '_>,
         chain: &mut Chain,
     ) -> StorePath {
-        let Queuing { adds, place, unit } = to;
-        // the unit compiles nothing from here, whether or not its output waits for room.
-        self.unsettled.settle(unit);
-        let unit = &self.names[unit];
         let output = staged.address.path().clone();
-        // an output larger than the whole room takes all of it, so it still goes alone.
-        let bytes = u32::try_from(staged.nar_size).unwrap_or(u32::MAX);
-        let wanted = bytes.clamp(1, self.core.queued);
-        let room = match self.room.clone().try_acquire_many_owned(wanted) {
-            Ok(room) => room,
-            Err(_) => {
-                // the room is full of outputs held for after the compilers: the adder makes room.
-                let _parked = park(&self.parked, place, staged.nar_size);
-                let released = chain.released();
-                let asked = self.trace.now();
-                let _ = self
-                    .room_asks
-                    .send(Ask {
-                        want: u64::from(wanted),
-                        chain: chain.clone(),
-                        sent: asked,
-                    })
-                    .await;
-                let room = self
-                    .room
-                    .clone()
-                    .acquire_many_owned(wanted)
-                    .await
-                    .expect("the build's room is never closed");
-                let granted = self.trace.now();
-                // the wait is the unit's own span, beside the chain rather than on it: what reads
-                // the output waits for the adder's batch, which the wait releases.
-                self.trace
-                    .record(Step::OutputWait, Some(unit), released, asked, granted);
-                chain.queued(Resource::OutputRoom, asked, granted);
-                room
-            }
-        };
-        // the adder is gone only once the build failed, and that failure is the build's.
-        let _ = adds
+        // the gatherer is gone only once the build failed, and that failure is the build's.
+        let _ = to
+            .adds
             .send(Adding {
                 record: record.map(|(action, drv)| (drv.path().clone(), action.family().clone())),
                 staged,
                 reads,
-                room: Some(room),
                 chain: chain.clone(),
                 sent: self.trace.now(),
             })
@@ -3420,604 +3566,228 @@ where
     }
 }
 
-/// where a unit's owned output goes: the adder's queue, and the unit's place for unit work, if it
-/// has one, which it gives back if the output has to wait for the build's room. a fused pair's
-/// metadata unit holds none: its codegen unit's place covers the pair's one process. `unit` is
-/// the output's unit, whose span a wait for room is.
+/// where a unit's owned output goes: the gatherer, as the output of `unit`, with the unit's place
+/// for unit work, if it has one, which its run gives back while it waits for a build slot and
+/// while its process runs. a fused pair's metadata unit holds none: its codegen unit's place
+/// covers the pair's one process.
 struct Queuing<'a, 't> {
     adds: &'a mpsc::Sender<Adding>,
     place: Option<&'a mut Place<'t>>,
-    unit: usize,
 }
 
 impl<'a, 't> Queuing<'a, 't> {
-    fn placed(adds: &'a mpsc::Sender<Adding>, place: &'a mut Place<'t>, unit: usize) -> Self {
+    fn placed(adds: &'a mpsc::Sender<Adding>, place: &'a mut Place<'t>) -> Self {
         Self {
             adds,
             place: Some(place),
-            unit,
         }
     }
 
-    fn unplaced(adds: &'a mpsc::Sender<Adding>, unit: usize) -> Self {
-        Self {
-            adds,
-            place: None,
-            unit,
-        }
+    fn unplaced(adds: &'a mpsc::Sender<Adding>) -> Self {
+        Self { adds, place: None }
     }
 }
 
-/// counts `bytes` among the outputs waiting for the build's room, under `gate`, then gives
-/// `place` back to the gate's queue, in that order: giving it back grants it at once, and the
-/// unit it goes to has to see these bytes.
-fn park<'p>(gate: &'p crate::queue::Gate, place: Option<&mut Place<'_>>, bytes: u64) -> Parked<'p> {
-    gate.raise(bytes);
-    let parked = Parked { gate, bytes };
-    if let Some(place) = place {
-        place.give_back();
-    }
-    parked
+/// a unit's ask of the gatherer: what it wants, and its chain.
+struct Ask<T> {
+    want: T,
+    chain: Chain,
 }
 
-/// an output's bytes counted among those waiting for the build's room, until it's dropped: once
-/// it has room, or its unit's task is gone. dropping it grants the places the bytes held back.
-struct Parked<'p> {
-    gate: &'p crate::queue::Gate,
-    bytes: u64,
+/// what the gatherer kept: every owned output the units made, for the hand-over, the NAR bytes
+/// publishes sent for each output they put in the store, and what released the last publish.
+struct Gathered {
+    made: Vec<Adding>,
+    sent: HashMap<StorePath, u64>,
+    chain: Chain,
 }
 
-impl Drop for Parked<'_> {
-    fn drop(&mut self) {
-        self.gate.lower(self.bytes);
-    }
-}
-
-/// records and adds owned outputs as they come, a batch of everything waiting at a time: one
-/// transaction recording their provenance and action entries, then one hold over their addresses
-/// and one add of those that weren't valid. a batch's hold and add run beside the next batch's
-/// record, as many at once as the store's connections take, so an output never waits for an
-/// earlier one's bytes; each is still recorded before it's held or added. an output in the store
-/// stops being staged, and its directory goes once no unit holding a slot leases it. returns the
-/// NAR bytes sent for each output's address, what released the last add, and the NAR bytes the
-/// plan's inputs kept on disk sent, which an output referring to one added.
-async fn add<T, P>(
+/// holds the owned outputs the units make until they're all done, so nothing is recorded, held or
+/// added beside a running compiler, and publishes what a unit built as a derivation asks for, the
+/// one store work a build does while its units run, since the daemon's build reads its inputs from
+/// the store.
+async fn gather<T, P>(
     shared: &Arc<Build<T, P>>,
-    pending: mpsc::Receiver<Adding>,
-    asks: Asks,
-) -> Result<Added, Halt>
+    mut made: mpsc::Receiver<Adding>,
+    mut needed: mpsc::Receiver<Ask<Vec<StorePath>>>,
+) -> Result<Gathered, Halt>
 where
     T: StoreTransport + Send + Sync + 'static,
     P: Plan,
 {
-    let mut adding: JoinSet<BatchAdded> = JoinSet::new();
-    let added = adder(shared, pending, asks, &mut adding).await;
-    if added.is_err() {
-        drain(&mut adding).await;
+    let trace = &shared.trace;
+    let mut stopping = shared.stopping.subscribe();
+    let mut kept: Vec<Adding> = Vec::new();
+    let mut at: HashMap<StorePath, usize> = HashMap::new();
+    let mut published: HashSet<StorePath> = HashSet::new();
+    let mut gathered = Gathered {
+        made: Vec::new(),
+        sent: HashMap::new(),
+        chain: Chain::of(Vec::new()),
+    };
+    let mut batch = Vec::new();
+    loop {
+        tokio::select! {
+            received = made.recv_many(&mut batch, usize::MAX) => {
+                if received == 0 {
+                    trace.wake(WakeSource::GathererDone);
+                    break;
+                }
+                trace.wake(WakeSource::GathererArrival);
+                for adding in batch.drain(..) {
+                    at.insert(adding.staged.address.path().clone(), kept.len());
+                    kept.push(adding);
+                }
+            }
+            Some(ask) = needed.recv() => {
+                trace.wake(WakeSource::GathererNeed);
+                publish(shared, (&mut kept, &at), &mut published, ask, &mut gathered).await?;
+            }
+            _ = stopping.wait_for(|stop| *stop) => {
+                trace.wake(WakeSource::GathererStop);
+                return Err(Halt::Stopped);
+            }
+        }
     }
-    added
+    gathered.made = kept;
+    Ok(gathered)
 }
 
-/// what reaches the adder beside the outputs: the outputs a unit built as a derivation needs in the
-/// store, and the bytes a unit's output asks the room for.
-type Asks = (
-    mpsc::Receiver<Ask<Vec<StorePath>>>,
-    mpsc::Receiver<Ask<u64>>,
-);
-
-/// a unit's ask of the adder: what it wants, its chain, and when it sent it, which is when a batch
-/// the ask forms was ready. the adder takes an ask only between its writes, so one sent while a
-/// write was in flight waited for that write, and the batch names that wait from here.
-struct Ask<T> {
-    want: T,
-    chain: Chain,
-    sent: Moment,
-}
-
-/// [`add`]'s work, its batches' holds and adds started in `adding`, which [`add`] ends on a
-/// failure or a stop.
-async fn adder<T, P>(
+/// publishes what `ask` wants in the store, with what it refers to that only this build or the
+/// cache has: this build's outputs from their run directories, recorded first as every producer
+/// records them, and outputs an earlier build cached from their copies, in one hold and one add,
+/// each path after those it refers to. an input shown from disk was added at the build's start.
+/// an output's home stays the cache: its store copy is an export.
+async fn publish<T, P>(
     shared: &Arc<Build<T, P>>,
-    mut pending: mpsc::Receiver<Adding>,
-    (mut needed, mut asked_room): Asks,
-    adding: &mut JoinSet<BatchAdded>,
-) -> Result<Added, Halt>
+    (kept, at): (&mut [Adding], &HashMap<StorePath, usize>),
+    published: &mut HashSet<StorePath>,
+    ask: Ask<Vec<StorePath>>,
+    gathered: &mut Gathered,
+) -> Result<(), Halt>
 where
     T: StoreTransport + Send + Sync + 'static,
     P: Plan,
 {
     let (core, trace) = (&shared.core, &shared.trace);
-    let mut stopping = shared.stopping.subscribe();
-    // set once the build hands its adds in flight over: each task ends at its next point that
-    // leaves every connection readable, a hold it's in finishing first, since the hold's
-    // connection keeps the build's temporary roots and one cut short can't be used again.
-    let (stop_adds, handed) = watch::channel(false);
-    let mut sent = HashMap::new();
-    let mut batch = Vec::new();
-    let mut added = Chain::of(Vec::new());
-    // what released every batch the adder took, which a step it takes once they're all in waits
-    // for.
-    let mut taken = Chain::of(Vec::new());
-    // the adder's last write: its span, and when it took and let go of the database's writer,
-    // which a batch ready while it ran queued behind.
-    let mut written: Option<(SpanId, u64, Moment)> = None;
-    // each path a batch still in flight adds, with what its add released once it's done, until
-    // the batch is joined: an output that refers to one of them waits for that batch, since a
-    // daemon refuses a path whose references it doesn't hold, and batches add side by side.
-    let mut flying: HashMap<StorePath, Landing> = HashMap::new();
-    let mut batches = 0..;
-    // the inputs kept on disk the adder has started adding, and the NAR bytes they sent.
-    let mut inputs_added: HashSet<StorePath> = HashSet::new();
-    let mut inputs_sent = 0;
-    // what a pending record of each path the adder has started adding would hold, for a build
-    // that hands over what hasn't landed when its units are done.
-    let mut claims: HashMap<StorePath, Unlanded> = HashMap::new();
-    // what was held until the units were done, for a build that hands it over unrecorded and
-    // unheld, and its records.
-    let mut quiet_unlanded: Vec<(StorePath, Unlanded)> = Vec::new();
-    let mut unheld_records = Records::default();
-    // what's arrived and waits for the units to be done: nothing is recorded or added beside a
-    // running compiler, but what a derivation's build asks for and what makes room.
-    let mut held = Held::new(core.queued);
-    let mut done = false;
-    // the room units have asked for and the adder hasn't made yet: an ask can come before the
-    // outputs whose adds make it, so it's owed until they're held.
-    let mut owed: u64 = 0;
-    loop {
-        let formed = tokio::select! {
-            received = pending.recv_many(&mut batch, usize::MAX) => {
-                if received == 0 {
-                    trace.wake(WakeSource::AdderDone);
-                    done = true;
-                    let at = trace.now();
-                    batch = held.take_all();
-                    if batch.is_empty() {
-                        break;
-                    }
-                    Formed::Quiet { at }
-                } else {
-                    trace.wake(WakeSource::AdderArrival);
-                    let mut arrivals = Chain::of(Vec::new());
-                    arrivals.join_all(batch.iter().map(|adding| &adding.chain));
-                    let first = batch
-                        .iter()
-                        .map(|adding| adding.sent)
-                        .min_by_key(|sent| sent.ns())
-                        .expect("a receive takes one output at least");
-                    held.append(&mut batch);
-                    if settled(shared) {
-                        held.free_room();
-                        owed = 0;
-                        continue;
-                    }
-                    // what's held past the room's high mark is made room for now, before a unit has to
-                    // wait for it: the adds are the ones the room would ask for, made earlier.
-                    batch = held.make_room(&mut owed);
-                    if batch.is_empty() {
-                        continue;
-                    }
-                    Formed::Asked {
-                        ready: first,
-                        by: arrivals,
-                        asker: Asker::Arrivals,
-                    }
-                }
-            }
-            Some(ask) = needed.recv() => {
-                trace.wake(WakeSource::AdderNeed);
-                batch = held.needed_now(&ask.want);
-                if batch.is_empty() {
-                    continue;
-                }
-                Formed::Asked {
-                    ready: ask.sent,
-                    by: ask.chain,
-                    asker: Asker::Need,
-                }
-            }
-            Some(ask) = asked_room.recv() => {
-                trace.wake(WakeSource::AdderRoom);
-                if settled(shared) {
-                    held.free_room();
-                    owed = 0;
-                    continue;
-                }
-                owed = owed.saturating_add(ask.want);
-                batch = held.make_room(&mut owed);
-                if batch.is_empty() {
-                    continue;
-                }
-                Formed::Asked {
-                    ready: ask.sent,
-                    by: ask.chain,
-                    asker: Asker::Room,
-                }
-            }
-            Some(joined) = adding.join_next(), if !adding.is_empty() => {
-                trace.wake(WakeSource::AdderJoined);
-                let (chain, bytes, landed, input_bytes) = joined_add(joined)?;
-                added.join(&chain);
-                sent.extend(bytes);
-                inputs_sent += input_bytes;
-                for path in &landed {
-                    flying.remove(path);
-                }
-                continue;
-            }
-            _ = stopping.wait_for(|stop| *stop) => {
-                trace.wake(WakeSource::AdderStop);
-                return Err(Halt::Stopped);
-            }
+    let mut chain = ask.chain;
+    // what the ask reaches through the references of what only this build or the cache has.
+    let mut wanted: Vec<StorePath> = ask.want;
+    let mut seen: HashSet<StorePath> = HashSet::new();
+    let mut publishing: Vec<(StorePath, BTreeSet<StorePath>, Publishing)> = Vec::new();
+    while let Some(path) = wanted.pop() {
+        if published.contains(&path) || !seen.insert(path.clone()) {
+            continue;
+        }
+        let (references, from) = if let Some(&index) = at.get(&path) {
+            let adding = &kept[index];
+            let references = adding.staged.address.references().clone();
+            (references, Publishing::Made(index))
+        } else if let Some(row) = shared.staging.cached(&path) {
+            let references = row.references.iter().cloned().collect();
+            (references, Publishing::Cached(row))
+        } else {
+            continue;
         };
-        let making_room = formed.makes_room();
-        // the batch waited for the outputs it carries, for what formed it, and for the database's
-        // writer, which the last batch's record held when the batch was ready.
-        let mut chain = Chain::of(Vec::new());
-        chain.join_all(batch.iter().map(|adding| &adding.chain));
-        if let Formed::Asked { by, .. } = &formed {
-            chain.join(by);
-        }
-        // what took the batch's outputs waited for what released it, but not for the build's
-        // quiet, which is the batch's own wait.
-        taken.join(&chain);
-        let ready = match &formed {
-            Formed::Asked { ready, .. } => *ready,
-            Formed::Quiet { at } => {
-                let last = batch
-                    .iter()
-                    .map(|adding| adding.sent)
-                    .max_by_key(|sent| sent.ns())
-                    .expect("a batch carries one output at least");
-                chain.queued(Resource::Quiet, last, *at);
-                *at
-            }
-        };
-        // a build that hands over neither records, holds nor adds what it held until its units
-        // were done: their records go in with their pending rows, in the handover's one
-        // transaction, and the worktree's owner adds them once the build has returned.
-        if matches!(formed, Formed::Quiet { .. }) && hands_at_quiet(shared, &batch, &sent) {
-            taken.join(&chain);
-            unheld_records = Records::of(&mut batch);
-            for adding in batch.drain(..) {
-                for reference in adding.staged.address.references() {
-                    let Some(&at) = shared.unadded.get(reference) else {
-                        continue;
-                    };
-                    if !inputs_added.insert(reference.clone()) {
-                        continue;
-                    }
-                    let Input::Added {
-                        address, nar_size, ..
-                    } = &shared.plan.inputs()[at]
-                    else {
-                        unreachable!("only added inputs are kept on disk")
-                    };
-                    // the plan found the store without it as the build started.
-                    let claim = Unlanded {
-                        address: address.clone(),
-                        nar_size: *nar_size,
-                        input: Some(at),
-                        held: true,
-                    };
-                    quiet_unlanded.push((reference.clone(), claim));
-                }
-                let path = adding.staged.address.path().clone();
-                if sent.contains_key(&path) {
-                    continue;
-                }
-                let claim = Unlanded {
-                    address: adding.staged.address,
-                    nar_size: adding.staged.nar_size,
-                    input: None,
-                    held: false,
-                };
-                quiet_unlanded.push((path, claim));
-            }
-            break;
-        }
-        if let Some((span, held_ns, let_go)) = written
-            && let_go.ns() > ready.ns()
-        {
-            chain.queued_behind(
-                Resource::WriteLock,
-                (ready, let_go),
-                (span, held_ns, let_go.ns()),
-            );
-        }
-        // recorded before the daemon holds any of them, as every producer records its outputs.
-        // the batch is sorted into its adds meanwhile, on the pool, since that walks every
-        // reference of every output; nothing is held or added before both are done.
-        let records = Records::of(&mut batch);
-        let held = trace.now();
-        let sorting = {
-            let book = Book {
-                sent,
-                flying,
-                inputs_added,
-                claims,
-                batches,
-            };
-            let (shared, batch) = (Arc::clone(shared), std::mem::take(&mut batch));
-            shikumi_parallel::run(move || book.sort(batch, &shared.unadded, shared.plan.inputs()))
-        };
-        let recording = async {
-            let recorded = core
-                .database
-                .write_blocking(move |write| records.write(write))
-                .await;
-            (recorded, trace.now())
-        };
-        let ((recorded, let_go), (book, sorted)) = tokio::join!(recording, sorting);
-        Book {
-            sent,
-            flying,
-            inputs_added,
-            claims,
-            batches,
-        } = book;
-        let span = trace.step(&mut chain, Step::State, None, held, let_go);
-        recorded?;
-        written = Some((span, held.ns(), let_go));
-        for (path, source, landed) in sorted.inputs {
-            let watching = &shared.trace;
-            let (shared, mut chain) = (shared.clone(), chain.clone());
-            let mut handed = handed.clone();
-            adding.spawn(watching.watched(async move {
-                let (core, trace) = (&shared.core, &shared.trace);
-                let size = source.nar_size;
-                let sending = trace.time_step(
-                    &mut chain,
-                    Step::SourceAdd,
-                    None,
-                    core.store.add_sources(vec![source]),
-                );
-                tokio::select! {
-                    sent = sending => sent?,
-                    _ = handed.wait_for(|handed| *handed) => {
-                        return Ok((chain, Vec::new(), Vec::new(), 0));
-                    }
-                }
-                crate::added(trace, &core.dir, std::slice::from_ref(&path));
-                landed.send_replace(Some(chain.clone()));
-                Ok((chain, Vec::new(), vec![path], size))
-            }));
-        }
-        for part in sorted.parts {
-            let Part {
-                before,
-                paths,
-                claimed,
-                claimed_paths,
-                rooms,
-                landed,
-            } = part;
-            let mut chain = chain.clone();
-            let watching = &shared.trace;
-            let shared = shared.clone();
-            let mut handed = handed.clone();
-            adding.spawn(watching.watched(async move {
-                let (core, trace) = (&shared.core, &shared.trace);
-                // held first, before waiting on any earlier batch, so whatever stops the batch
-                // after this knows which of its paths the store had before it added anything:
-                // those aren't the build's, and no trace names them.
-                let valid = trace
-                    .time_step(
-                        &mut chain,
-                        Step::Hold,
-                        None,
-                        core.store.hold(&shared.hold, &paths),
-                    )
-                    .await?;
-                let present = || -> Vec<StorePath> {
-                    claimed_paths
-                        .iter()
-                        .filter(|path| valid.contains(*path))
-                        .cloned()
-                        .collect()
-                };
-                let mut released = Vec::with_capacity(before.len());
-                for mut earlier in before {
-                    // a batch that failed fails the build, which then stops this one.
-                    if let Ok(landed) = earlier.wait_for(Option::is_some).await {
-                        released.push(landed.clone().expect("waited for until added"));
-                    }
-                }
-                chain.join_all(&released);
-                if *handed.borrow() {
-                    let present = present();
-                    shared.staging.added(&present);
-                    return Ok((chain, Vec::new(), present, 0));
-                }
-                let mut bytes = Vec::new();
-                let mut sources = Vec::new();
-                for (address, nar_size, written) in claimed {
-                    if valid.contains(address.path()) {
-                        continue;
-                    }
-                    bytes.push((address.path().clone(), nar_size));
-                    // streamed from the run directory, which the staging keeps until the store has
-                    // it; the daemon holds the bytes to the address they were hashed under.
-                    sources.push(SourceNar {
-                        nar_size,
-                        nar: shikumi_transport::produced(move |mut out| {
-                            shikumi_derivation::dump_into(&written, &mut out)
-                        }),
-                        address,
-                    });
-                }
-                if !sources.is_empty() {
-                    let sending: Vec<StorePath> =
-                        bytes.iter().map(|(path, _)| path.clone()).collect();
-                    let adding = trace.time_step(
-                        &mut chain,
-                        Step::OutputAdd,
-                        None,
-                        core.store.add_sources(sources),
-                    );
-                    let stopped = tokio::select! {
-                        added = adding => added.map(|()| false)?,
-                        _ = handed.wait_for(|handed| *handed) => true,
-                    };
-                    if stopped {
-                        let present = present();
-                        shared.staging.added(&present);
-                        return Ok((chain, Vec::new(), present, 0));
-                    }
-                    crate::added(trace, &core.dir, &sending);
-                }
-                // an output's share of the room is for its bytes on disk: a batch that made room
-                // removes its outputs' directories, once no running unit binds them, and gives
-                // the room back; any other's stay until the build returns, and so does its room.
-                shared.staging.added(&paths);
-                if making_room
-                    && let Some((start, end)) =
-                        crate::owned::evicted(trace, shared.staging.evict(&paths)).await
-                {
-                    trace.step(&mut chain, Step::Eviction, None, start, end);
-                }
-                drop(rooms);
-                landed.send_replace(Some(chain.clone()));
-                Ok((chain, bytes, claimed_paths, 0))
-            }));
-        }
-        if done {
-            break;
-        }
+        wanted.extend(references.iter().cloned());
+        publishing.push((path, references, from));
     }
-    // the units are done, and what they made is in batches on its way. a build's end never waits
-    // on the store for adds in flight, whatever their size: the daemon runs at whatever priority
-    // its host gives it. a build that can hand over stops them and returns what they carried for
-    // the worktree's owner to add; one that can't, or whose handover has no room for them, adds
-    // what's left itself, in one add, rather than batch after batch waiting on the ones before.
-    if flying.is_empty() && quiet_unlanded.is_empty() {
-        while let Some(joined) = adding.join_next().await {
-            let (chain, bytes, _, input_bytes) = joined_add(joined)?;
-            added.join(&chain);
-            sent.extend(bytes);
-            inputs_sent += input_bytes;
-        }
-        return Ok(Added {
-            sent,
-            chain: added,
-            inputs_sent,
-            unlanded: Vec::new(),
-            records: Records::default(),
-        });
+    if publishing.is_empty() {
+        return Ok(());
     }
-    let waiting: u64 = flying
-        .keys()
-        .filter_map(|path| claims.get(path))
-        .map(|claim| claim.nar_size)
-        .sum();
-    // a build asked to stop returns without a generation, so it leaves nothing for an owner: it
-    // adds what its units finished itself, with nothing compiling.
-    let asked_to_stop = shared
-        .interrupt
-        .as_ref()
-        .is_some_and(|interrupt| *interrupt.borrow());
-    let hands = !asked_to_stop
-        && shared
-            .handing
-            .as_ref()
-            .is_some_and(|handing| handing.reserve(waiting));
-    stop_adds.send_replace(true);
-    // a batch that landed before it saw the stop says so; one that failed fails the build.
-    while let Some(joined) = adding.join_next().await {
-        let (chain, bytes, landed, input_bytes) = joined_add(joined)?;
-        added.join(&chain);
-        sent.extend(bytes);
-        inputs_sent += input_bytes;
-        for path in &landed {
-            flying.remove(path);
-        }
-    }
-    let mut unlanded: Vec<(StorePath, Unlanded)> = flying
-        .into_keys()
-        .filter_map(|path| claims.remove(&path).map(|claim| (path, claim)))
+    let publishing = refers_first(publishing);
+    let made: Vec<usize> = publishing
+        .iter()
+        .filter_map(|(_, _, from)| match from {
+            Publishing::Made(index) => Some(*index),
+            Publishing::Cached(_) => None,
+        })
         .collect();
-    unlanded.append(&mut quiet_unlanded);
-    added.join(&taken);
-    // a stopped add the store took anyway, before its batch said so, stays among what's left:
-    // handed over, the owner finds it in the store and names it added; sent again, a daemon reads
-    // its NAR through and keeps the path it has, and this build names it. the hand-over orders
-    // what it's handed itself, inside its own step.
-    if hands || unlanded.is_empty() {
-        return Ok(Added {
-            sent,
-            chain: added,
-            inputs_sent,
-            unlanded,
-            records: unheld_records,
-        });
+    let mut records = Records::default();
+    for &index in &made {
+        records.extend(Records::of(
+            std::slice::from_mut(&mut kept[index]),
+            shikumi_state::Home::Cache,
+        ));
     }
-    // a store takes a path only once what it refers to is there, and one add carries what's left.
-    let unlanded = refers_first(unlanded);
-    // what was held until the units were done and then found no room in the handover after all is
-    // recorded here, before its add, as every output is.
-    if !unheld_records.is_empty() {
+    if !records.is_empty() {
         trace
             .time_step(
-                &mut added,
+                &mut chain,
                 Step::State,
                 None,
                 core.database
-                    .write_blocking(move |write| unheld_records.write(write)),
+                    .write_blocking(move |write| records.write(write)),
             )
             .await
             .map_err(EngineError::from)?;
     }
-    let outputs: Vec<StorePath> = unlanded
-        .iter()
-        .filter(|(_, claim)| claim.input.is_none())
-        .map(|(path, _)| path.clone())
-        .collect();
-    let on_disk = shared.staging.located(&outputs, &core.dir);
-    let mut sources = Vec::with_capacity(unlanded.len());
-    let mut bytes = Vec::with_capacity(outputs.len());
-    for (path, claim) in &unlanded {
-        let address = claim.address.clone();
-        let nar = match claim.input {
-            Some(at) => {
-                let Input::Added { nar, .. } = &shared.plan.inputs()[at] else {
-                    unreachable!("only added inputs are kept on disk")
-                };
-                inputs_sent += claim.nar_size;
-                nar()
-            }
-            None => {
-                bytes.push((path.clone(), claim.nar_size));
-                let written = on_disk.of(path);
-                shikumi_transport::produced(move |mut out| {
-                    shikumi_derivation::dump_into(&written, &mut out)
-                })
-            }
-        };
-        sources.push(SourceNar {
-            address,
-            nar_size: claim.nar_size,
-            nar,
-        });
-    }
-    trace
+    let paths: Vec<StorePath> = publishing.iter().map(|(path, ..)| path.clone()).collect();
+    let valid = trace
         .time_step(
-            &mut added,
-            Step::OutputAdd,
+            &mut chain,
+            Step::Hold,
             None,
-            core.store.add_sources(sources),
+            core.store.hold(&shared.hold, &paths),
         )
         .await
         .map_err(EngineError::from)?;
-    let paths: Vec<StorePath> = unlanded.into_iter().map(|(path, _)| path).collect();
-    crate::added(trace, &core.dir, &paths);
+    let mut sources = Vec::new();
+    let mut sending = Vec::new();
+    for (path, _, from) in publishing {
+        if valid.contains(&path) {
+            continue;
+        }
+        let (address, nar_size, nar) = match from {
+            Publishing::Made(index) => {
+                let staged = &kept[index].staged;
+                let written = staged.written.clone();
+                gathered.sent.insert(path.clone(), staged.nar_size);
+                (
+                    staged.address.clone(),
+                    staged.nar_size,
+                    shikumi_transport::produced(move |mut out| {
+                        shikumi_derivation::dump_into(&written, &mut out)
+                    }),
+                )
+            }
+            Publishing::Cached(row) => {
+                let source = crate::cache::source_nar(&row, &core.cache.dir, &core.dir)
+                    .map_err(Halt::Failed)?;
+                (source.address, source.nar_size, source.nar)
+            }
+        };
+        sending.push(path);
+        sources.push(SourceNar {
+            address,
+            nar_size,
+            nar,
+        });
+    }
+    if !sources.is_empty() {
+        trace
+            .time_step(
+                &mut chain,
+                Step::OutputAdd,
+                None,
+                core.store.add_sources(sources),
+            )
+            .await
+            .map_err(EngineError::from)?;
+        crate::added(trace, &core.dir, &sending);
+    }
+    published.extend(paths.iter().cloned());
     shared.staging.added(&paths);
-    sent.extend(bytes);
-    Ok(Added {
-        sent,
-        chain: added,
-        inputs_sent,
-        unlanded: Vec::new(),
-        records: Records::default(),
-    })
+    gathered.chain.join(&chain);
+    Ok(())
+}
+
+/// where a published path's bytes come from.
+enum Publishing {
+    /// this build's output, at its place among what the gatherer kept.
+    Made(usize),
+    /// an output an earlier build cached, from the copy its row names.
+    Cached(shikumi_state::Cached),
 }
 
 /// whether a build that's done hands what's left to its worktree's owner: one that hands over
@@ -4034,257 +3804,9 @@ where
             .is_some_and(|interrupt| *interrupt.borrow())
 }
 
-/// whether nothing is left to compile in a build that hands what's left to its worktree's owner:
-/// once its units are done, what the adder still holds goes into the hand-over's one write, with
-/// what reaches it after, rather than into batches of their own.
-fn settled<T, P>(shared: &Build<T, P>) -> bool
-where
-    T: StoreTransport,
-{
-    hands_at_end(shared) && shared.unsettled.none_left()
-}
-
-/// whether a build hands what it held until its units were done, `batch`, to its worktree's owner
-/// rather than adding it: one that hands over and wasn't asked to stop does, while the handover
-/// has room for what the batch carries that no earlier batch claimed.
-fn hands_at_quiet<T, P>(
-    shared: &Build<T, P>,
-    batch: &[Adding],
-    sent: &HashMap<StorePath, u64>,
-) -> bool
-where
-    T: StoreTransport,
-{
-    let Some(handing) = shared.handing.as_ref().filter(|_| hands_at_end(shared)) else {
-        return false;
-    };
-    let bytes = batch
-        .iter()
-        .filter(|adding| !sent.contains_key(adding.staged.address.path()))
-        .map(|adding| adding.staged.nar_size)
-        .sum();
-    handing.reserve(bytes)
-}
-
-/// what formed one of the adder's batches, which says when the batch was ready, what released it,
-/// and whether it makes room.
-enum Formed {
-    /// something sent at `ready` asked for the batch, and its chain `by` released it.
-    Asked {
-        ready: Moment,
-        by: Chain,
-        asker: Asker,
-    },
-    /// every unit was done at `at`: the batch is what was held for the build's quiet.
-    Quiet { at: Moment },
-}
-
-/// what asked for one of the adder's batches.
-#[derive(Clone, Copy)]
-enum Asker {
-    /// outputs arrived and pushed what's held past the high mark, the earliest sent at the
-    /// batch's `ready`, whichever held outputs the batch carries.
-    Arrivals,
-    /// a unit asked for room.
-    Room,
-    /// a derivation's build needs held outputs in the store.
-    Need,
-}
-
-impl Formed {
-    /// whether the batch makes room, so its outputs' directories go once they've landed.
-    fn makes_room(&self) -> bool {
-        matches!(
-            self,
-            Self::Asked {
-                asker: Asker::Arrivals | Asker::Room,
-                ..
-            }
-        )
-    }
-}
-
-/// the two ends of the adder's room making, in bytes of the build's room for outputs: past the
-/// high mark it makes room before any unit has to wait for it, until what it holds is at the low
-/// mark or under.
-#[derive(Debug, Clone, Copy)]
-struct Marks {
-    high: u64,
-    low: u64,
-}
-
-/// the marks of a room of `room` bytes. the high mark is half the room: a unit waits for room only
-/// once its output doesn't fit, and the outputs waiting hold back every new unit's setup once they
-/// pass the room's size, so making room from half leaves the other half for what arrives while
-/// those adds land. the low mark is half the high one: a batch's records are one commit that waits for the
-/// disk, and draining to it gives that commit several outputs rather than the one that crossed.
-fn room_marks(room: u32) -> Marks {
-    let high = u64::from(room) / 2;
-    Marks {
-        high,
-        low: high / 2,
-    }
-}
-
-/// the outputs the adder holds until the units are done, oldest first, kept so a take costs what
-/// it takes and the held outputs they refer to, not everything held: each output's place is indexed
-/// by its path, a taken one leaves its place empty until the front passes it, and the permits
-/// they hold are counted as they come and go.
-struct Held {
-    outputs: std::collections::VecDeque<Option<Adding>>,
-    /// each held output's place, counted from the first place the build ever held.
-    at: HashMap<StorePath, u64>,
-    /// the place of the front of `outputs`.
-    front: u64,
-    permits: u64,
-    /// [`room_marks`] of the build's room.
-    marks: Marks,
-}
-
-impl Held {
-    fn new(room: u32) -> Self {
-        Self {
-            outputs: std::collections::VecDeque::new(),
-            at: HashMap::new(),
-            front: 0,
-            permits: 0,
-            marks: room_marks(room),
-        }
-    }
-
-    fn append(&mut self, batch: &mut Vec<Adding>) {
-        for adding in batch.drain(..) {
-            let place = self.front + self.outputs.len() as u64;
-            self.at.insert(adding.staged.address.path().clone(), place);
-            self.permits += permits(&adding.room);
-            self.outputs.push_back(Some(adding));
-        }
-    }
-
-    /// gives back the room every held output holds, which keeps them held for the build's quiet:
-    /// once nothing is left to compile, an output waiting for room waits for nothing the room
-    /// guards, and a batch added to make it would be a write and an add beside the hand-over's.
-    fn free_room(&mut self) {
-        for adding in self.outputs.iter_mut().flatten() {
-            adding.room = None;
-        }
-        self.permits = 0;
-    }
-
-    fn take_all(&mut self) -> Vec<Adding> {
-        self.at.clear();
-        self.permits = 0;
-        self.front += self.outputs.len() as u64;
-        self.outputs.drain(..).flatten().collect()
-    }
-
-    /// the oldest held outputs covering the larger of `owed` bytes and, once what's held passes
-    /// the high mark, what's held past the low one, with every held output they refer to, what they
-    /// cover taken off `owed`: none while units owe nothing and what's held is under the high mark.
-    fn make_room(&mut self, owed: &mut u64) -> Vec<Adding> {
-        let past = if self.permits > self.marks.high {
-            self.permits - self.marks.low
-        } else {
-            0
-        };
-        let wanted = (*owed).max(past);
-        let mut covered = 0u64;
-        let mut oldest = Vec::new();
-        for (offset, adding) in self.outputs.iter().enumerate() {
-            if covered >= wanted {
-                break;
-            }
-            if let Some(adding) = adding {
-                covered = covered.saturating_add(adding.staged.nar_size);
-                oldest.push(self.front + offset as u64);
-            }
-        }
-        let taken = self.take(oldest);
-        let freed: u64 = taken.iter().map(|adding| adding.staged.nar_size).sum();
-        *owed = owed.saturating_sub(freed);
-        taken
-    }
-
-    /// the held outputs `paths` names, and every held output they refer to, for a derivation's
-    /// build to read from the store now.
-    fn needed_now(&mut self, paths: &[StorePath]) -> Vec<Adding> {
-        let places = paths
-            .iter()
-            .filter_map(|path| self.at.get(path).copied())
-            .collect();
-        self.take(places)
-    }
-
-    /// takes the outputs at `places` and every held output they refer to, through the references
-    /// each holds, in their order, giving back the permits they held.
-    fn take(&mut self, mut waiting: Vec<u64>) -> Vec<Adding> {
-        let mut wanted = std::collections::BTreeSet::new();
-        while let Some(place) = waiting.pop() {
-            if !wanted.insert(place) {
-                continue;
-            }
-            let adding = self.outputs[(place - self.front) as usize]
-                .as_ref()
-                .expect("an indexed place holds its output");
-            waiting.extend(
-                adding
-                    .staged
-                    .address
-                    .references()
-                    .iter()
-                    .filter_map(|reference| self.at.get(reference).copied()),
-            );
-        }
-        let mut taken = Vec::with_capacity(wanted.len());
-        for place in wanted {
-            let adding = self.outputs[(place - self.front) as usize]
-                .take()
-                .expect("an indexed place holds its output");
-            self.at.remove(adding.staged.address.path());
-            self.permits -= permits(&adding.room);
-            taken.push(adding);
-        }
-        while self.outputs.front().is_some_and(Option::is_none) {
-            self.outputs.pop_front();
-            self.front += 1;
-        }
-        taken
-    }
-}
-
-/// the bytes of the build's room `room` holds.
-fn permits(room: &Option<OwnedSemaphorePermit>) -> u64 {
-    room.as_ref().map_or(0, |room| room.num_permits() as u64)
-}
-
-/// what the adder did: the NAR bytes it sent for each output's address, what released its last
-/// add, the NAR bytes the plan's inputs kept on disk sent, and the paths whose adds hadn't landed
-/// when the units were done, for a build that hands them over.
-struct Added {
-    sent: HashMap<StorePath, u64>,
-    chain: Chain,
-    inputs_sent: u64,
-    unlanded: Vec<(StorePath, Unlanded)>,
-    /// the records of the outputs among `unlanded` that the adder handed over unrecorded, which
-    /// the handover writes with their pending rows.
-    records: Records,
-}
-
-/// what a pending record of a path the adder started adding holds beside where its bytes are:
-/// its NAR's hash and size, its references, for an input kept on disk its place in the plan's
-/// inputs, and whether the build knew the store lacked it.
-struct Unlanded {
-    address: SourceAddress,
-    nar_size: u64,
-    input: Option<usize>,
-    /// whether the build held the path, or knew from the plan that the store lacked it, before
-    /// it handed it over: one it didn't may be one the store had before the build, which no one
-    /// may name added.
-    held: bool,
-}
-
-/// what a batch of outputs is recorded with before the daemon holds any of them: each output's
-/// provenance, the action index entry its derivation gives it, and what its run read.
+/// what an output is recorded with before anything reads it as the build's: its provenance, homed
+/// where the recorder puts it, the action index entry its derivation gives it, and what its run
+/// read.
 #[derive(Debug, Default)]
 struct Records {
     outputs: Vec<OutputRecord>,
@@ -4293,8 +3815,8 @@ struct Records {
 }
 
 impl Records {
-    /// the records of `batch`, each output's reads taken out of it.
-    fn of(batch: &mut [Adding]) -> Self {
+    /// the records of `batch`, each output's reads taken out of it, homed at `home`.
+    fn of(batch: &mut [Adding], home: shikumi_state::Home) -> Self {
         let mut records = Self::default();
         for adding in batch {
             let path = adding.staged.address.path().clone();
@@ -4306,6 +3828,7 @@ impl Records {
                         nar_hash: adding.staged.nar_hash,
                         redistribution: Redistribution::Allowed,
                         family: Some(family.clone()),
+                        home,
                     },
                 });
                 records.actions.push((derivation.clone(), path.clone()));
@@ -4323,6 +3846,12 @@ impl Records {
         records
     }
 
+    fn extend(&mut self, other: Records) {
+        self.outputs.extend(other.outputs);
+        self.actions.extend(other.actions);
+        self.reads.extend(other.reads);
+    }
+
     fn is_empty(&self) -> bool {
         self.outputs.is_empty() && self.actions.is_empty() && self.reads.is_empty()
     }
@@ -4334,191 +3863,23 @@ impl Records {
     }
 }
 
-/// what the adder keeps of every batch it has started, which each batch's sort takes off the
-/// runtime's thread and gives back: the NAR bytes sent for each output's address, each path a
-/// batch in flight adds, the inputs kept on disk an add has started for, and what a pending
-/// record of each path the adder has started adding would hold.
-struct Book {
-    sent: HashMap<StorePath, u64>,
-    flying: HashMap<StorePath, Landing>,
-    inputs_added: HashSet<StorePath>,
-    claims: HashMap<StorePath, Unlanded>,
-    batches: std::ops::RangeFrom<u64>,
-}
-
-/// a recorded batch sorted into its adds: each input kept on disk that its outputs refer to and
-/// no add has started for, with the add's source and where it says it landed, then its outputs'
-/// parts.
-#[derive(Default)]
-struct Sorted {
-    inputs: Vec<(StorePath, SourceNar, watch::Sender<Option<Chain>>)>,
-    parts: Vec<Part>,
-}
-
-/// outputs of one batch that are held and added together, once the earlier adds they wait for
-/// have landed.
-struct Part {
-    before: Vec<watch::Receiver<Option<Chain>>>,
-    paths: Vec<StorePath>,
-    /// the outputs no earlier batch claimed, which this part adds.
-    claimed: Vec<(SourceAddress, u64, PathBuf)>,
-    claimed_paths: Vec<StorePath>,
-    rooms: Vec<Option<OwnedSemaphorePermit>>,
-    landed: watch::Sender<Option<Chain>>,
-}
-
-impl Book {
-    /// sorts `batch` into its adds, as [`adder`] starts them, against the paths in flight. it
-    /// walks every reference of every output, so it runs on the pool, never on the runtime's
-    /// thread, which every unit's task shares.
-    fn sort(
-        mut self,
-        batch: Vec<Adding>,
-        unadded: &HashMap<StorePath, usize>,
-        inputs: &[Input],
-    ) -> (Self, Sorted) {
-        debug_assert!(
-            tokio::runtime::Handle::try_current().is_err(),
-            "a batch was sorted on a runtime's thread"
-        );
-        let mut sorted = Sorted::default();
-        // an input kept on disk that one of the batch's outputs refers to is added first, once,
-        // apart: the store keeps the output only beside it, so the output waits for it below.
-        for output in &batch {
-            for reference in output.staged.address.references() {
-                let Some(&at) = unadded.get(reference) else {
-                    continue;
-                };
-                if !self.inputs_added.insert(reference.clone()) {
-                    continue;
-                }
-                let Input::Added {
-                    address,
-                    nar_size,
-                    nar,
-                    ..
-                } = &inputs[at]
-                else {
-                    unreachable!("only added inputs are kept on disk")
-                };
-                let source = SourceNar {
-                    address: address.clone(),
-                    nar_size: *nar_size,
-                    nar: nar(),
-                };
-                self.claims.insert(
-                    reference.clone(),
-                    Unlanded {
-                        address: address.clone(),
-                        nar_size: *nar_size,
-                        input: Some(at),
-                        held: true,
-                    },
-                );
-                let (landed, landing) = watch::channel(None);
-                let batch = self.batches.next().expect("batches never run out");
-                self.flying
-                    .insert(reference.clone(), Landing { batch, landing });
-                sorted.inputs.push((reference.clone(), source, landed));
-            }
-        }
-        // a path an earlier batch claimed is that batch's to add; the rest are this one's. an
-        // output that refers to a path still in flight waits for the batch adding it, and goes
-        // apart from the batch's other outputs, which don't wait with it, unless one refers to
-        // a waiting output: the store keeps a path only once what it refers to is there.
-        let waits = waiting_in(&batch, |reference| self.flying.contains_key(reference));
-        let (mut waiting, mut free) = (Vec::new(), Vec::new());
-        for (adding, waits) in batch.into_iter().zip(waits) {
-            if waits {
-                waiting.push(adding);
-            } else {
-                free.push(adding);
-            }
-        }
-        for part in [free, waiting] {
-            if part.is_empty() {
-                continue;
-            }
-            let before = earlier(
-                part.iter()
-                    .flat_map(|adding| adding.staged.address.references()),
-                &self.flying,
-            );
-            let mut paths = Vec::with_capacity(part.len());
-            let mut claimed = Vec::new();
-            let mut rooms = Vec::with_capacity(part.len());
-            let (landed, landing) = watch::channel(None);
-            let batch = self.batches.next().expect("batches never run out");
-            for adding in part {
-                rooms.push(adding.room);
-                let path = adding.staged.address.path().clone();
-                paths.push(path.clone());
-                if self.sent.contains_key(&path) {
-                    continue;
-                }
-                self.sent.insert(path.clone(), 0);
-                // the batch holds its paths before anything stops it, so the build knows which
-                // of them the store had.
-                self.claims.insert(
-                    path.clone(),
-                    Unlanded {
-                        address: adding.staged.address.clone(),
-                        nar_size: adding.staged.nar_size,
-                        input: None,
-                        held: true,
-                    },
-                );
-                self.flying.insert(
-                    path,
-                    Landing {
-                        batch,
-                        landing: landing.clone(),
-                    },
-                );
-                claimed.push((
-                    adding.staged.address,
-                    adding.staged.nar_size,
-                    adding.staged.written,
-                ));
-            }
-            let claimed_paths = claimed
-                .iter()
-                .map(|(address, _, _)| address.path().clone())
-                .collect();
-            sorted.parts.push(Part {
-                before,
-                paths,
-                claimed,
-                claimed_paths,
-                rooms,
-                landed,
-            });
-        }
-        (self, sorted)
-    }
-}
-
-/// a path an add still in flight carries: which add, and what it released once it landed.
-struct Landing {
-    batch: u64,
-    landing: watch::Receiver<Option<Chain>>,
-}
-
-/// `unlanded` with each path after those among them it refers to, the rest in path order, so the
-/// order doesn't depend on the order adds were in flight: Kahn's order, by a count of each path's
-/// references among them and a map from each to the paths referring to it. paths in a cycle, which
-/// can't be addressed, go last, for the store to refuse.
-fn refers_first(mut unlanded: Vec<(StorePath, Unlanded)>) -> Vec<(StorePath, Unlanded)> {
-    unlanded.sort_by(|one, other| one.0.cmp(&other.0));
-    let index: HashMap<&StorePath, usize> = unlanded
+/// `items` with each path after those among them it refers to, the rest in path order, so the
+/// order doesn't depend on the order they were asked for: Kahn's order, by a count of each path's
+/// references among them and a map from each to the paths referring to it. paths in a cycle,
+/// which can't be addressed, go last, for the store to refuse.
+pub(crate) fn refers_first<T>(
+    mut items: Vec<(StorePath, BTreeSet<StorePath>, T)>,
+) -> Vec<(StorePath, BTreeSet<StorePath>, T)> {
+    items.sort_by(|one, other| one.0.cmp(&other.0));
+    let index: HashMap<&StorePath, usize> = items
         .iter()
         .enumerate()
-        .map(|(at, (path, _))| (path, at))
+        .map(|(at, (path, ..))| (path, at))
         .collect();
-    let mut waiting = vec![0usize; unlanded.len()];
-    let mut above: Vec<Vec<usize>> = vec![Vec::new(); unlanded.len()];
-    for (at, (_, claim)) in unlanded.iter().enumerate() {
-        for reference in claim.address.references() {
+    let mut waiting = vec![0usize; items.len()];
+    let mut above: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
+    for (at, (_, references, _)) in items.iter().enumerate() {
+        for reference in references {
             if let Some(&below) = index.get(reference)
                 && below != at
             {
@@ -4527,9 +3888,8 @@ fn refers_first(mut unlanded: Vec<(StorePath, Unlanded)>) -> Vec<(StorePath, Unl
             }
         }
     }
-    let mut ready: std::collections::BTreeSet<usize> =
-        (0..unlanded.len()).filter(|&at| waiting[at] == 0).collect();
-    let mut order = Vec::with_capacity(unlanded.len());
+    let mut ready: BTreeSet<usize> = (0..items.len()).filter(|&at| waiting[at] == 0).collect();
+    let mut order = Vec::with_capacity(items.len());
     while let Some(at) = ready.pop_first() {
         order.push(at);
         for &up in &above[at] {
@@ -4540,94 +3900,13 @@ fn refers_first(mut unlanded: Vec<(StorePath, Unlanded)>) -> Vec<(StorePath, Unl
         }
     }
     let placed: HashSet<usize> = order.iter().copied().collect();
-    order.extend((0..unlanded.len()).filter(|at| !placed.contains(at)));
-    let mut slots: Vec<Option<(StorePath, Unlanded)>> = unlanded.into_iter().map(Some).collect();
+    order.extend((0..items.len()).filter(|at| !placed.contains(at)));
+    let mut slots: Vec<Option<(StorePath, BTreeSet<StorePath>, T)>> =
+        items.into_iter().map(Some).collect();
     order
         .into_iter()
         .map(|at| slots[at].take().expect("each path is ordered once"))
         .collect()
-}
-
-/// what a batch waits on before its hold: one landing for each earlier add that carries a path
-/// `references` names.
-fn earlier<'a>(
-    references: impl IntoIterator<Item = &'a StorePath>,
-    flying: &HashMap<StorePath, Landing>,
-) -> Vec<watch::Receiver<Option<Chain>>> {
-    let mut seen = HashSet::new();
-    references
-        .into_iter()
-        .filter_map(|reference| flying.get(reference))
-        .filter(|flying| seen.insert(flying.batch))
-        .map(|flying| flying.landing.clone())
-        .collect()
-}
-
-/// which of `batch`'s outputs wait for an earlier batch: each that refers to a path `in_flight`,
-/// and each that refers to one of the batch's outputs that waits, at any depth.
-fn waiting_in(batch: &[Adding], in_flight: impl Fn(&StorePath) -> bool) -> Vec<bool> {
-    let outputs: Vec<(&StorePath, &BTreeSet<StorePath>)> = batch
-        .iter()
-        .map(|adding| {
-            (
-                adding.staged.address.path(),
-                adding.staged.address.references(),
-            )
-        })
-        .collect();
-    waiting(&outputs, in_flight)
-}
-
-/// [`waiting_in`] over each output's path and references: what waits, and then whatever refers
-/// to what waits, walked from the outputs that wait outright, each output once.
-fn waiting(
-    outputs: &[(&StorePath, &BTreeSet<StorePath>)],
-    in_flight: impl Fn(&StorePath) -> bool,
-) -> Vec<bool> {
-    let at: HashMap<&StorePath, usize> = outputs
-        .iter()
-        .enumerate()
-        .map(|(index, (path, _))| (*path, index))
-        .collect();
-    let mut referrers: Vec<Vec<usize>> = vec![Vec::new(); outputs.len()];
-    for (index, (_, references)) in outputs.iter().enumerate() {
-        for reference in references.iter() {
-            if let Some(&referred) = at.get(reference) {
-                referrers[referred].push(index);
-            }
-        }
-    }
-    let mut waits: Vec<bool> = outputs
-        .iter()
-        .map(|(_, references)| references.iter().any(&in_flight))
-        .collect();
-    let mut walk: Vec<usize> = (0..outputs.len()).filter(|&index| waits[index]).collect();
-    while let Some(index) = walk.pop() {
-        for &referrer in &referrers[index] {
-            if !waits[referrer] {
-                waits[referrer] = true;
-                walk.push(referrer);
-            }
-        }
-    }
-    waits
-}
-
-/// what a batch's add released its next steps with, the NAR bytes it sent for each output it
-/// added, the paths it claimed, which are in the store now, and the NAR bytes it sent for an
-/// input kept on disk.
-type BatchAdded = Result<(Chain, Vec<(StorePath, u64)>, Vec<StorePath>, u64), EngineError>;
-
-/// what a batch's add gave back, or its failure; a panic in it is Shikumi's, so it goes on as
-/// the adder's.
-fn joined_add<T>(
-    joined: Result<Result<T, EngineError>, tokio::task::JoinError>,
-) -> Result<T, EngineError> {
-    match joined {
-        Ok(added) => added,
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(error) => unreachable!("an add is aborted only when the build is dropped: {error}"),
-    }
 }
 
 #[cfg(test)]
@@ -4640,107 +3919,21 @@ mod tests {
         StorePath::from_base_name(&format!("{}-{name}", "a".repeat(32))).unwrap()
     }
 
-    // one batch holds a node waiting for its library, which an earlier batch is adding, and the
-    // node above it, which names it and a library of the same batch. the one above waits too, or
-    // it reaches the store before what it refers to and the store refuses it.
+    // what a publish sends goes after what it refers to among the same publish, whatever order it
+    // was asked in, since a store takes a path only once its references are there.
     #[test]
-    fn what_refers_to_a_waiting_output_waits_with_it() {
-        let (lib1, lib2, lib3) = (path("lib-1"), path("lib-2"), path("lib-3"));
-        let (node1, node2, node3) = (path("node-1"), path("node-2"), path("node-3"));
-        let other = path("other");
-        let names = |paths: &[&StorePath]| -> BTreeSet<StorePath> {
-            paths.iter().map(|path| (*path).clone()).collect()
-        };
-        let references = [
-            names(&[]),
-            names(&[&lib1]),
-            names(&[&lib2, &node1]),
-            names(&[]),
-            names(&[&lib3, &node2]),
-            names(&[&lib2]),
+    fn a_publish_sends_each_path_after_what_it_refers_to() {
+        let (a, b, c) = (path("a"), path("b"), path("c"));
+        let items = vec![
+            (a.clone(), BTreeSet::from([b.clone()]), ()),
+            (c.clone(), BTreeSet::new(), ()),
+            (b.clone(), BTreeSet::from([c.clone()]), ()),
         ];
-        let paths = [&lib2, &node1, &node2, &lib3, &node3, &other];
-        let outputs: Vec<(&StorePath, &BTreeSet<StorePath>)> =
-            paths.into_iter().zip(&references).collect();
-        let waits = waiting(&outputs, |reference| *reference == lib1);
-        assert_eq!(waits, [false, true, true, false, true, false]);
-    }
-
-    // every output of a large batch names the few libraries one earlier batch is still adding.
-    // the batch waits on that add once, not once per output and reference, or its wait grows
-    // with the square of the batch.
-    #[test]
-    fn a_batch_waits_once_on_each_earlier_add_whatever_it_names_of_it() {
-        let (_one, landing_one) = watch::channel(None);
-        let (_two, landing_two) = watch::channel(None);
-        let libraries: Vec<StorePath> = (0..4).map(|n| path(&format!("lib-{n}"))).collect();
-        let mut flying = HashMap::new();
-        for (at, library) in libraries.iter().enumerate() {
-            let (batch, landing) = if at < 3 {
-                (0, landing_one.clone())
-            } else {
-                (1, landing_two.clone())
-            };
-            flying.insert(library.clone(), Landing { batch, landing });
-        }
-        let outputs = 3000;
-        let named = (0..outputs).flat_map(|_| libraries.iter());
-        let before = earlier(named, &flying);
-        assert_eq!(before.len(), 2, "one wait for each of the two earlier adds");
-        assert!(before[0].same_channel(&landing_one) != before[1].same_channel(&landing_one));
-    }
-
-    // an output that parks counts its bytes before it gives its unit-work place back: giving it
-    // back grants it at once, so a unit waiting for a place under the parked bytes' gate would
-    // otherwise start without seeing them. one place, held, and a waiter on it whose gate the
-    // parking output's bytes close: the queue decides every grant under its lock, so one poll
-    // after each step shows whether the waiter has its place.
-    #[test]
-    fn an_output_that_parks_counts_its_bytes_before_its_place_goes_back() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let (trace, name) = (Arc::new(Trace::start()), UnitName::new("parking").unwrap());
-            let holder = crate::queue::Holder {
-                trace: &trace,
-                unit: &name,
-            };
-            let units = crate::queue::Queue::new(1);
-            let gate = crate::queue::Gate::new(&units, 10);
-            let priority = |unit| crate::queue::Priority {
-                build: 0,
-                stage: crate::queue::Stage::Starting,
-                height: 1,
-                unit,
-            };
-            let mut place = crate::queue::Place::take(
-                gate.claim(priority(0), Resource::OutputRoom),
-                &mut Chain::start(),
-                holder,
-            )
-            .await;
-            let mut chain = Chain::start();
-            let mut waiting = Box::pin(gate.claim(priority(1), Resource::OutputRoom).take(
-                Resource::UnitWork,
-                &mut chain,
-                holder,
-            ));
-            assert!(
-                crate::queue::poll_once(&mut waiting).is_none(),
-                "a unit took a place another unit holds"
-            );
-            let parked = park(&gate, Some(&mut place), 10);
-            assert!(
-                crate::queue::poll_once(&mut waiting).is_none(),
-                "a unit took the place the parking output gave back before its bytes were counted"
-            );
-            drop(parked);
-            assert!(
-                crate::queue::poll_once(&mut waiting).is_some(),
-                "the place didn't go to the waiter once the parked bytes went"
-            );
-        });
+        let order: Vec<StorePath> = refers_first(items)
+            .into_iter()
+            .map(|(path, ..)| path)
+            .collect();
+        assert_eq!(order, [c, b, a]);
     }
 
     /// a plan of `costs.len()` units, each reading the units `inputs` lists, that weighs each as

@@ -22,22 +22,24 @@ use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 use crate::steps::{Bucket, Step};
 
-contract_version!(RecordVersion, 16, 1);
+contract_version!(RecordVersion, 17, 0);
 
 shikumi_contract::closed_set! {
     /// a record's version the bench reads, named `major.minor` as its `schema_version` has it.
-    /// they share one shape; what differs is what a critical path's waits mean.
+    /// they share one shape; what differs is what a critical path's waits mean, and a record
+    /// before 17.0 may name steps and a resource the trace no longer has, [`crate::retired`]'s.
     ReadRecord {
         Fourteen = "14.0": "each wait for queued resources on the critical path is charged whole, from what released its step, to the resource granted last",
         Fifteen = "15.0": "each wait for a queued resource is charged from its own ask, or the grant before it, to its grant, and a step's time asking for nothing is unasked",
         Sixteen = "16.0": "a wait behind a hold its trace's queues name, as a batch's for the write lock, is charged to what that holding step did, where 15.0 charged it to the resource with no holder",
         SixteenOne = "16.1": "as 16.0, with each step past the late bound saying its runtime thread's wait for a CPU across its lateness, which the late rule takes off it",
+        Seventeen = "17.0": "each wait for a queued resource is charged from its own ask, or the grant before it, to its grant, a wait behind a hold its trace's queues name to what that holding step did, and each late step says its runtime thread's wait for a CPU, with no output room among a build's resources or steps",
     }
 }
 
 impl ReadRecord {
     /// the version the bench writes.
-    pub const CURRENT: Self = Self::SixteenOne;
+    pub const CURRENT: Self = Self::Seventeen;
 
     /// the version's major and minor numbers, read from its name in the set.
     pub fn numbers(self) -> (u32, u32) {
@@ -230,7 +232,7 @@ fn refuse(scenario: Scenario, detail: impl fmt::Display) -> ContractError {
 /// scenario present: a missing bucket is a step the record's timer didn't measure.
 fn check_buckets(raw: &RawRecord) -> Result<(), ContractError> {
     // a step's index is a bit, so a record's buckets are checked without allocating.
-    const _: () = assert!(Step::ALL.len() <= u64::BITS as usize);
+    const _: () = assert!(crate::retired::RecordedStep::COUNT <= u64::BITS as usize);
     let mut seen = 0u64;
     for bucket in &raw.buckets {
         let bit = 1u64 << bucket.step.index();
@@ -445,7 +447,8 @@ pub enum Mechanism {
     Cargo,
     /// one derivation per unit, built by the daemon in its sandbox.
     DerivationPerUnit,
-    /// the executor runs the compiler in a sandbox it owns and adds outputs by content.
+    /// the executor runs the compiler in a sandbox it owns and keeps its outputs in Shikumi's
+    /// cache, addressed by content.
     OwnedSandbox,
     /// the store's own operations, which no executor changes: collection and registration.
     Store,
@@ -464,27 +467,21 @@ const BACKEND_NO_OP: [Step; 4] = [
     Step::DrvSynthesis,
 ];
 
-/// after an edit to a file a unit read: the build connects, holds what it reads and roots what
-/// it made.
-const BACKEND_EDITED: [Step; 7] = and(BACKEND_NO_OP, [Step::Connect, Step::Hold, Step::Rooting]);
+/// after an edit to a file a unit read: the build connects, holds what it reads, and adds the
+/// changed source before its units run, under either executor, since an output can name it.
+const BACKEND_EDITED: [Step; 7] = and(BACKEND_NO_OP, [Step::Connect, Step::Hold, Step::SourceAdd]);
 
-/// a derivation reads its sources from the store, so a build of derivations adds the changed
-/// source before its units run.
+/// a build of derivations also roots the store paths it made through the store.
 const BACKEND_DERIVATIONS: [Step; 11] = and(
     BACKEND_EDITED,
-    [
-        Step::SourceAdd,
-        Step::DrvWrite,
-        Step::Build,
-        Step::Readdress,
-    ],
+    [Step::DrvWrite, Step::Build, Step::Readdress, Step::Rooting],
 );
 
 /// the owned sandbox also queries its inputs' closures, which a derivation leaves to the daemon.
-/// it shows a unit a changed source from its tree and adds it only once an output names it, so
-/// a source add isn't required. a unit's run is a compile or, for a binary, a link, so neither
-/// is required on its own: the record's count of compiles and links together holds that every
-/// crate built ran.
+/// a unit's run is a compile or, for a binary, a link, so neither is required on its own: the
+/// record's count of compiles and links together holds that every crate built ran. what it made
+/// is the cache's, so its generation is files alone or its owner's to write, and a store rooting
+/// isn't required.
 const BACKEND_OWNED: [Step; 11] = and(
     BACKEND_EDITED,
     [
@@ -949,7 +946,7 @@ pub enum Scenario {
     IdenticalOutputEdit,
     /// after the edits above, a build after a private function is added to the leaf's edited
     /// file, straight after a build after another was, with no pause between: whatever the
-    /// second waits for of the first's late adds is in its wall.
+    /// second waits for of the first's owner is in its wall.
     BackToBackLeafEdit,
     /// the same for a public function added to the hub's edited file, twice, back to back.
     BackToBackHubEdit,
@@ -1120,7 +1117,8 @@ impl Scenario {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LateStep {
-    pub step: Step,
+    /// a step of a record before 17.0 can be one the trace no longer has.
+    pub step: crate::retired::RecordedStep,
     /// the unit the step was for; null for a step of the whole build.
     #[serde(deserialize_with = "Option::deserialize")]
     pub unit: Option<Text>,
@@ -1138,7 +1136,8 @@ pub struct LateStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Stretch {
-    pub on: shikumi_trace::Critical,
+    /// a kind of a record before 17.0 can be one the trace no longer has.
+    pub on: crate::retired::OnPath,
     /// the time spent on it along the path, in nanoseconds.
     pub ns: u64,
 }
@@ -1156,7 +1155,7 @@ impl Stretch {
     ) -> Vec<Self> {
         shikumi_trace::critical(spans, units, before_ns, wall_ns, tail)
             .into_iter()
-            .map(|(on, ns)| Self { on, ns })
+            .map(|(on, ns)| Self { on: on.into(), ns })
             .collect()
     }
 }
@@ -1164,7 +1163,7 @@ impl Stretch {
 impl LateStep {
     pub fn of(late: &shikumi_trace::Late) -> Self {
         Self {
-            step: late.step,
+            step: late.step.into(),
             unit: late.unit.clone(),
             what: late.what,
             by_ns: late.past_ns(),
@@ -1339,15 +1338,19 @@ impl Outcome {
                 let mechanism = raw.candidate.mechanism;
                 let executor = mechanism != Mechanism::Cargo;
                 // what a build sends says what it built: a no-op and a cutoff move no output bytes,
-                // and a build whose every output is new and sent none found them in the store, a
-                // warm store standing in for a cold one. Cargo sends nothing either way.
+                // and a derivation per unit whose every output is new and sent none found them in
+                // the store, a warm store standing in for a cold one. the owned sandbox keeps what
+                // it makes in Shikumi's cache, and Cargo in its target directory, so neither sends
+                // any for new outputs.
                 match scenario.new_outputs() {
                     Some(false) if *output_bytes_sent != 0 => {
                         return fail(format!(
                             "{output_bytes_sent} output bytes sent where nothing new can be produced"
                         ));
                     }
-                    Some(true) if executor && *output_bytes_sent == 0 => {
+                    Some(true)
+                        if mechanism == Mechanism::DerivationPerUnit && *output_bytes_sent == 0 =>
+                    {
                         return fail(
                             "no output bytes sent where every built output is new".to_owned(),
                         );
@@ -1477,7 +1480,7 @@ fn check_runs(raw: &RawRecord, built: u32) -> Result<(), ContractError> {
     let count = |step: Step| {
         raw.buckets
             .iter()
-            .find(|b| b.step == step)
+            .find(|b| b.step == step.into())
             .map_or(0, |b| b.count)
     };
     let mechanism = raw.candidate.mechanism;
@@ -1690,14 +1693,13 @@ impl Record {
     /// the record as one line, at the version it was read at, so an older record written back
     /// keeps the version that says what its critical path means.
     pub fn to_json_line(&self) -> String {
-        let mut line = match self.read {
-            ReadRecord::CURRENT => serde_json::to_string(self).expect("a record always serializes"),
-            older => {
-                let mut value = serde_json::to_value(self).expect("a record always serializes");
-                let (major, minor) = older.numbers();
-                value["schema_version"] = serde_json::json!({ "major": major, "minor": minor });
-                value.to_string()
-            }
+        let mut line = if self.read == ReadRecord::CURRENT {
+            serde_json::to_string(self).expect("a record always serializes")
+        } else {
+            let mut value = serde_json::to_value(self).expect("a record always serializes");
+            let (major, minor) = self.read.numbers();
+            value["schema_version"] = serde_json::json!({ "major": major, "minor": minor });
+            value.to_string()
         };
         line.push('\n');
         line
@@ -1739,8 +1741,54 @@ impl Record {
                 record.read = read;
                 Ok(record)
             }
-            None => serde_json::from_str(line),
+            None => {
+                let record: Self = serde_json::from_str(line)?;
+                match record.retired() {
+                    Some(name) => Err(<serde_json::Error as serde::de::Error>::custom(format!(
+                        "a {} record names {name}, which only a record before 17.0 can",
+                        ReadRecord::CURRENT
+                    ))),
+                    None => Ok(record),
+                }
+            }
         }
+    }
+
+    /// the first name the record gives that the trace no longer has, if it gives one.
+    fn retired(&self) -> Option<&'static str> {
+        let (late, path): (&[LateStep], &[Stretch]) = match &self.raw.outcome {
+            Outcome::Build {
+                late,
+                critical_path,
+                ..
+            } => (
+                late.as_deref().unwrap_or_default(),
+                critical_path.as_deref().unwrap_or_default(),
+            ),
+            _ => (&[], &[]),
+        };
+        let steps = self
+            .raw
+            .buckets
+            .iter()
+            .map(|bucket| bucket.step)
+            .chain(late.iter().map(|late| late.step))
+            .find_map(|step| match step {
+                crate::retired::RecordedStep::Retired(step) => Some(step.as_str()),
+                crate::retired::RecordedStep::Current(_) => None,
+            });
+        steps.or_else(|| {
+            path.iter().find_map(|stretch| match stretch.on {
+                crate::retired::OnPath::Retired(crate::retired::RetiredCritical::Step { step }) => {
+                    Some(step.as_str())
+                }
+                crate::retired::OnPath::Retired(
+                    crate::retired::RetiredCritical::Held { resource, .. }
+                    | crate::retired::RetiredCritical::Queued { resource },
+                ) => Some(resource.as_str()),
+                crate::retired::OnPath::Current(_) => None,
+            })
+        })
     }
 }
 
@@ -1955,22 +2003,55 @@ pub(crate) mod tests {
         Record::from_json_line(&value.to_string())
     }
 
-    // a record of an older version the bench reads comes back in its own shape: it says the
-    // version it was read at, and written out it names that version, not the current one.
+    // every record version a commit released back to 14.0 still reads, since the regression rule
+    // compares each row with the last campaign's records: the list is pinned here, so a version
+    // leaving the set fails this, and each comes back in its own shape, naming its version written
+    // out, not the current one.
     #[test]
     fn an_older_record_reads_at_its_own_version_and_writes_back_at_it() {
-        for version in ReadRecord::ALL {
+        const KEPT: [(u32, u32); 5] = [(14, 0), (15, 0), (16, 0), (16, 1), (17, 0)];
+        for (major, minor) in KEPT {
             let mut line = valid();
-            let (major, minor) = version.numbers();
             line["schema_version"] = json!({ "major": major, "minor": minor });
-            let record = parse(&line).unwrap();
-            assert_eq!(record.read_version(), *version);
+            let record = parse(&line).unwrap_or_else(|error| {
+                panic!("a {major}.{minor} record stopped reading: {error}")
+            });
+            let version = record.read_version();
+            assert_eq!(version.numbers(), (major, minor));
             assert_eq!(
                 serde_json::from_str::<Value>(&record.to_json_line()).unwrap(),
                 line,
                 "a {version} record round-trips at {version}"
             );
         }
+    }
+
+    // a record before 17.0 that names a step and a resource the trace no longer has, as part 2's
+    // campaigns' records name output-wait, eviction and output-room, reads with those names as
+    // written and round-trips; the same record at the current version is refused, naming one.
+    #[test]
+    fn retired_names_read_in_an_older_record_and_are_refused_in_a_current_one() {
+        let mut line = valid();
+        line["buckets"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "step": "output-wait", "count": 1, "total_ns": 10, "first_start_ns": 60_000_000u64, "last_end_ns": 60_000_010u64 }));
+        line["outcome"]["critical_path"] = json!([
+            { "on": { "kind": "queued", "resource": "output-room" }, "ns": 5 },
+            { "on": { "kind": "step", "step": "eviction" }, "ns": 6 },
+            { "on": { "kind": "step", "step": "compile" }, "ns": 7 }
+        ]);
+        let mut older = line.clone();
+        older["schema_version"] = json!({ "major": 16, "minor": 1 });
+        let record = parse(&older).unwrap();
+        assert_eq!(record.read_version(), ReadRecord::SixteenOne);
+        assert_eq!(
+            serde_json::from_str::<Value>(&record.to_json_line()).unwrap(),
+            older,
+            "a 16.1 record with retired names round-trips"
+        );
+        let refused = parse(&line).unwrap_err().to_string();
+        assert!(refused.contains("output-wait"), "{refused}");
     }
 
     // the bench writes the newest version it reads, so its version set always holds the record
@@ -2577,7 +2658,7 @@ pub(crate) mod tests {
         );
         rejects_from(
             owned_row(),
-            |v| v["outcome"]["trace_version"] = json!("7.0"),
+            |v| v["outcome"]["trace_version"] = json!(crate::traces::ReadVersion::CURRENT.as_str()),
             "it reads no trace's late steps but names its trace version",
         );
         rejects_from(
@@ -2678,6 +2759,21 @@ pub(crate) mod tests {
                 &format!("{step:?}"),
             );
         }
+    }
+
+    // the owned sandbox keeps its outputs in Shikumi's cache, so its cold build sends the store no
+    // output bytes and its record reads; one derivation per unit adds every new output, so its
+    // cold build that sent none is refused as a warm store standing in for a cold one.
+    #[test]
+    fn only_a_derivation_per_unit_has_to_send_its_new_outputs() {
+        let mut owned = owned_row();
+        owned["outcome"]["output_bytes_sent"] = json!(0);
+        parse(&owned).unwrap();
+        rejects_from(
+            derivations_row(),
+            |v| v["outcome"]["output_bytes_sent"] = json!(0),
+            "every built output is new",
+        );
     }
 
     // an executor's incremental units say what they started from, and an output a seeded one
@@ -2801,20 +2897,19 @@ pub(crate) mod tests {
         rejects_from(unread, without(Step::SourceScan), "SourceScan");
     }
 
-    // an edit to a file a unit read holds the build and roots what it made, under either
-    // executor; a build of derivations sends the source first, and the owned sandbox only once an
-    // output names it, so its row may add none.
+    // an edit to a file a unit read connects, holds and sends the changed source under either
+    // executor; a build of derivations roots what it made through the store, while the owned
+    // sandbox keeps what it made in the cache, so its row may root nothing through the store.
     #[test]
-    fn an_executor_s_edit_pays_the_connection_the_hold_and_the_root() {
-        for step in [Step::Connect, Step::Hold, Step::Rooting] {
+    fn an_executor_s_edit_pays_the_connection_the_hold_and_the_source_and_derivations_the_root() {
+        for step in [Step::Connect, Step::Hold, Step::SourceAdd] {
             rejects_from(owned_row(), without(step), &format!("{step:?}"));
             rejects_from(derivations_row(), without(step), &format!("{step:?}"));
         }
-        rejects_from(derivations_row(), without(Step::SourceAdd), "SourceAdd");
-        let mut unadded = owned_row();
-        without(Step::SourceAdd)(&mut unadded);
-        unadded["outcome"]["source_bytes_sent"] = json!(0);
-        parse(&unadded).expect("an owned build that added no source was refused");
+        rejects_from(derivations_row(), without(Step::Rooting), "Rooting");
+        let mut unrooted = owned_row();
+        without(Step::Rooting)(&mut unrooted);
+        parse(&unrooted).expect("an owned build that rooted nothing through the store was refused");
     }
 
     // a Rust build is compared only with another of the same selection, so a row names the one it

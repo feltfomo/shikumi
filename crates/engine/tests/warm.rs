@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use shikumi_action::{Action, Family, Program, Template, Work, Writes};
-use shikumi_derivation::{NarNode, References, Sha256, StoreName, StorePath};
+use shikumi_derivation::{Sha256, StoreName, StorePath};
 use shikumi_engine::{
     Asked, Built, Choice, Config, Engine, Guard, Pair, Plan, Rooting, Unit, Warm,
 };
@@ -24,9 +24,8 @@ mod common;
 #[path = "common/late.rs"]
 mod late;
 
-/// where the unit finds its warm directory.
-/// the name the engine lends a run its directory under, inside its output.
-const IN_OUTPUT: &str = ".session";
+/// where the engine binds a run's warm directory in its sandbox.
+const BOUND_AT: &str = "/build/incremental";
 /// where a test's program finds its directory: `w`, set before anything moves `$out`.
 const AT: &str = "$w";
 /// inside the warm directory, the session before the one a finished run leaves, which the next
@@ -81,9 +80,9 @@ impl Warmed {
     }
 }
 
-/// `script` in its output's directory, with `w` naming the directory its run was lent.
-fn lent(store: &common::Store, script: &str) -> String {
-    format!("w=$out/{IN_OUTPUT}; {}", store.in_directory(script))
+/// `script` in its output's directory, with `w` naming the session its run was given.
+fn in_session(store: &common::Store, script: &str) -> String {
+    format!("w={BOUND_AT}; {}", store.in_directory(script))
 }
 
 impl Plan for Warmed {
@@ -157,7 +156,7 @@ impl Plan for Warmed {
         )
         .arg("sh")
         .arg("-c")
-        .arg(Template::text(lent(&self.store, &script))))
+        .arg(Template::text(in_session(&self.store, &script))))
     }
 
     fn warm(
@@ -170,7 +169,7 @@ impl Plan for Warmed {
     ) -> Option<Warm> {
         Some(Warm {
             key: self.key,
-            in_output: PathBuf::from(IN_OUTPUT),
+            bound_at: PathBuf::from(BOUND_AT),
             reads: PathBuf::from("reads"),
             env: env.clone(),
         })
@@ -220,7 +219,12 @@ impl World {
                 work_dir: shikumi_engine::WorkPlace::on_disk(work),
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice: Choice::Edit,
-                queued: shikumi_engine::QUEUED,
+                cache: shikumi_engine::Cache {
+                    dir: shikumi_state::CacheDir::new(self.directory.path().join("cache")),
+                    handed: shikumi_engine::WorkPlace::on_disk(
+                        self.directory.path().join("handed"),
+                    ),
+                },
                 sessions,
             },
         )
@@ -258,7 +262,27 @@ impl World {
         (text, built)
     }
 
+    /// the world's cache.
+    fn cache(&self) -> shikumi_state::CacheDir {
+        shikumi_state::CacheDir::new(self.directory.path().join("cache"))
+    }
+
+    /// `path`'s NAR where its home keeps it: the cache's copy, read under a lease so the owner
+    /// can't release it meanwhile, a snapshot's file there being its NAR already, or else the
+    /// store.
     async fn nar(&self, path: &StorePath) -> Vec<u8> {
+        let cache = self.cache();
+        let reading = shikumi_engine::Leasing::new(cache.clone());
+        let rows = reading
+            .read(&self.database, std::slice::from_ref(path))
+            .unwrap();
+        if let Some(row) = rows.get(path) {
+            let copy = row.copy(&cache);
+            return match row.kind {
+                shikumi_state::CachedKind::Snapshot => std::fs::read(copy).unwrap(),
+                shikumi_state::CachedKind::Output => shikumi_derivation::dump(&copy).unwrap(),
+            };
+        }
         let info = self
             .store
             .query_path_info(std::slice::from_ref(path))
@@ -365,36 +389,6 @@ fn a_unit_s_publish_and_keep_are_each_a_span_of_their_own() {
     });
 }
 
-// a run finds its session inside its output, where it writes its state, and the output the store
-// gets holds what the program wrote there and nothing of the session; the next run finds that
-// state in its own output.
-#[test]
-fn a_session_lent_to_an_output_is_taken_out_before_the_output_is_added() {
-    let world = World::new();
-    runtime().block_on(async {
-        let engine = world.engine(Some(world.sessions("a"))).await;
-        let (text, _) = world
-            .built(&engine, Warmed::new(&world.store, "first", 1, true))
-            .await;
-        assert!(
-            text.contains("none"),
-            "the first run's output is what it wrote"
-        );
-        assert!(
-            !text.contains(IN_OUTPUT) && !text.contains("first"),
-            "the output the store got holds the session lent to it"
-        );
-        let (text, _) = world
-            .built(&engine, Warmed::new(&world.store, "second", 1, true))
-            .await;
-        assert!(
-            text.contains("first"),
-            "the next run wasn't lent the kept session"
-        );
-        assert!(!text.contains(IN_OUTPUT));
-    });
-}
-
 // a finished run leaves nothing for a remover: the sessions directory's set-aside holds only what
 // a keep replaced, and the next build seeds from the session kept. what a crash leaves there, such
 // as a tree a remover stopped part way through, a remover takes, and then the directory.
@@ -490,13 +484,10 @@ fn a_seeded_build_counts_the_work_products_it_kept_from_its_seed() {
             &world.directory.path().join("a"),
             NonZeroUsize::new(2).unwrap(),
         );
-        let pending = world.directory.path().join("pending");
         let rooting = Rooting {
             generations: generations.clone(),
             cached: false,
-            late: Some(shikumi_engine::Late {
-                pending: shikumi_engine::WorkPlace::on_disk(pending.clone()),
-            }),
+            owner: true,
             interrupt: None,
         };
         let mut handing = engine
@@ -517,13 +508,16 @@ fn a_seeded_build_counts_the_work_products_it_kept_from_its_seed() {
             world.store.shared(),
             world.database.clone(),
             world.store.dir().clone(),
-            generations.dir(),
-            vec![pending],
+            (
+                generations.dir(),
+                shikumi_state::CacheDir::new(world.directory.path().join("cache")),
+            ),
+            shikumi_transport::MemoryHold::default(),
         )
         .await
         .unwrap();
         let owned = Trace::start();
-        let kept = owner.keep_runs(keeps, &owned).await;
+        let kept = owner.keep_runs(keeps, None, &owned).await;
         assert_eq!(kept.warnings, Vec::<String>::new());
         assert_eq!(
             kept.reused, 1,
@@ -549,102 +543,6 @@ fn a_seeded_build_counts_the_work_products_it_kept_from_its_seed() {
             keeps,
             ["warmed"],
             "the owner's trace has no span of the run it kept"
-        );
-    });
-}
-
-// a handed run's keep lets its key go while the worktree's compilers run, so the next build seeds
-// from the session in its key's slot rather than slowly in a directory of its own; only the publish
-// the run owes waits for them. a stand-in compiler holds the worktree's compiling lock shared
-// throughout: the key's lock comes free under it, and the owner is still waiting to publish.
-#[test]
-fn a_handed_run_s_key_goes_beside_a_compiler_and_only_its_publish_waits() {
-    let world = World::new();
-    runtime().block_on(async {
-        let engine = world.engine(Some(world.sessions("a"))).await;
-        let generations = Generations::for_worktree(
-            &world.directory.path().join("a"),
-            NonZeroUsize::new(2).unwrap(),
-        );
-        let pending = world.directory.path().join("pending");
-        let rooting = Rooting {
-            generations: generations.clone(),
-            cached: false,
-            late: Some(shikumi_engine::Late {
-                pending: shikumi_engine::WorkPlace::on_disk(pending.clone()),
-            }),
-            interrupt: None,
-        };
-        // a first build seeds from nothing, so the run it hands over owes a publish.
-        let mut handing = engine
-            .build_rooted(
-                Arc::new(Warmed::new(&world.store, "first", 1, true)),
-                &Arc::new(Trace::start()),
-                shikumi_trace::Chain::start(),
-                &rooting,
-            )
-            .await
-            .unwrap();
-        let keeps = handed_keeps(&mut handing);
-        assert_eq!(keeps.len(), 1, "the build handed its owner no keep");
-        drop(handing);
-        let key = keeps[0].key_lock();
-        let compiler =
-            shikumi_state::turns::Turns::at(&shikumi_engine::compiling_lock(generations.dir()))
-                .share()
-                .unwrap();
-        let mut owner = shikumi_engine::Owner::hold(
-            world.store.shared(),
-            world.database.clone(),
-            world.store.dir().clone(),
-            generations.dir(),
-            vec![pending],
-        )
-        .await
-        .unwrap();
-        let owned = Arc::new(Trace::start());
-        let keeping = tokio::spawn({
-            let owned = Arc::clone(&owned);
-            async move { owner.keep_runs(keeps, &owned).await }
-        });
-        // the key's lock, taken once the keep lets it go, which it has to while the compiler runs:
-        // a key still held at the deadline fails here rather than hanging.
-        let taken = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            shikumi_parallel::blocking(move || shikumi_state::lock::take(&key, |_| {})),
-        )
-        .await;
-        assert!(
-            matches!(taken, Ok(Ok(_))),
-            "the handed run's key stayed locked while a compiler ran"
-        );
-        drop(taken);
-        assert!(
-            !keeping.is_finished(),
-            "the owner published beside a running compiler"
-        );
-        drop(compiler);
-        let kept = keeping.await.unwrap();
-        assert_eq!(kept.warnings, Vec::<String>::new());
-        // the keep, then the publish once the compiler let go: one span each, the run's.
-        let mut bytes = Vec::new();
-        owned.finish().unwrap().write(&mut bytes).unwrap();
-        let spans: Vec<_> = shikumi_trace::read(std::str::from_utf8(&bytes).unwrap())
-            .unwrap()
-            .into_iter()
-            .filter_map(|line| match line {
-                shikumi_trace::Line::Span(span)
-                    if span.step() == shikumi_trace::Step::IncrementalState =>
-                {
-                    span.unit().map(|unit| unit.as_str().to_owned())
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            spans,
-            ["warmed", "warmed"],
-            "the owner didn't keep and then publish the run"
         );
     });
 }
@@ -709,10 +607,72 @@ fn a_session_changed_since_it_was_kept_is_never_seeded() {
     });
 }
 
-// a snapshot whose bytes in the store no longer match what the store recorded fails the reader's
-// check, so it's never seeded, and it's forgotten.
+// a seed reads a snapshot's file in the disk tier under a lease, so no eviction or landing
+// releases the file from under the read. the file here is a pipe, so the read waits where it
+// starts, and the lease has to name the snapshot while it waits.
 #[test]
-fn a_snapshot_changed_in_the_store_is_never_seeded() {
+fn a_snapshot_a_seed_reads_is_leased_while_it_reads() {
+    let world = World::new();
+    runtime().block_on(async {
+        let engine = world.engine(None).await;
+        world
+            .build(&engine, Warmed::new(&world.store, "first", 1, true))
+            .await;
+        let snapshot = world.snapshot(1).expect("the first build published");
+        let cache = world.cache();
+        let row = world
+            .database
+            .read(|read| read.cached(std::iter::once(&snapshot)))
+            .unwrap()
+            .remove(&snapshot)
+            .expect("the snapshot is the cache's");
+        let file = row.copy(&cache);
+        std::fs::remove_file(&file).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &file,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        let (leases, name) = (cache.leases(), snapshot.base_name().to_owned());
+        let probe = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let leased = loop {
+                let named = std::fs::read_dir(&leases)
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| {
+                        entry.is_ok_and(|entry| {
+                            std::fs::read_to_string(entry.path())
+                                .is_ok_and(|listed| listed.lines().any(|line| line == name))
+                        })
+                    });
+                if named || std::time::Instant::now() > deadline {
+                    break named;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            // the read waits for a writer; one that writes nothing lets it end, refused.
+            drop(std::fs::OpenOptions::new().write(true).open(&file));
+            leased
+        });
+        let (second, _) = world
+            .built(&engine, Warmed::new(&world.store, "second", 1, true))
+            .await;
+        assert!(
+            probe.join().unwrap(),
+            "no lease named the snapshot while a seed read it"
+        );
+        assert_eq!(seeded_with(&second), "none");
+    });
+}
+
+// a snapshot whose file in the cache's disk tier was changed before a seed reads it fails the
+// seed's hash, taken as it's restored, so it's never seeded, and it's forgotten.
+#[test]
+fn a_snapshot_changed_in_the_disk_tier_before_a_seed_is_never_seeded() {
     let world = World::new();
     runtime().block_on(async {
         let engine = world.engine(None).await;
@@ -723,7 +683,16 @@ fn a_snapshot_changed_in_the_store_is_never_seeded() {
         let changed = String::from_utf8_lossy(&world.nar(&snapshot).await)
             .replace("first\n", "tampd\n")
             .into_bytes();
-        world.store.tamper(&snapshot, changed);
+        // leased while it's changed, so the owner lands no other copy meanwhile.
+        let cache = world.cache();
+        let reading = shikumi_engine::Leasing::new(cache.clone());
+        let file = reading
+            .read(&world.database, std::slice::from_ref(&snapshot))
+            .unwrap()[&snapshot]
+            .copy(&cache);
+        // the same size, so only the bytes say it changed.
+        std::fs::write(&file, changed).unwrap();
+        drop(reading);
         let (second, built) = world
             .built(&engine, Warmed::new(&world.store, "second", 1, true))
             .await;
@@ -748,65 +717,23 @@ fn a_snapshot_changed_in_the_store_is_never_seeded() {
     });
 }
 
-// two builds of one key publish side by side: each snapshot is whole in the store before it's
-// recorded, whichever records last is the one found, and a build stopped while it adds its
-// snapshot records nothing.
+// two builds of one key publish side by side: each snapshot is whole in the cache's disk tier
+// before it's recorded, since it's written under a temporary name, synced and renamed to its
+// stable name first, and whichever records last is the one found.
 #[test]
-fn concurrent_builds_each_publish_a_whole_snapshot_or_none() {
+fn concurrent_builds_each_publish_a_whole_snapshot() {
     let world = World::new();
     runtime().block_on(async {
-        // the unit's output, the directory an owned run writes, is in the store already, so the
-        // only add is the snapshot's.
-        let dir = world.store.dir();
-        let nar = NarNode::directory_of([("out", b"constant\n".to_vec())])
-            .to_nar()
-            .unwrap();
-        let output = dir
-            .source_address(
-                &StoreName::new("warmed".to_owned()).unwrap(),
-                nar.hash,
-                References::default(),
-            )
-            .unwrap();
-        world
-            .store
-            .insert(output.path().clone(), BTreeSet::new(), nar.bytes);
         let (a, b) = (world.engine(None).await, world.engine(None).await);
-        let paused = world.store.pause(Operation::AddSources);
-        let first = async {
-            let (text, built) = world
-                .built(&a, Warmed::new(&world.store, "first", 1, false))
-                .await;
-            // the add paused is the snapshot's only while the store already has the output.
-            assert_eq!(
-                &built.units[0].output,
-                output.path(),
-                "the unit's output isn't the one the store was given, so the paused add was \
-                 its output's"
-            );
-            (text, built.snapshots)
-        };
-        let second = async {
-            paused.entered.notified().await;
-            // the first build is inside its add: nothing is recorded for it yet.
-            assert_eq!(
-                world.snapshot(1),
-                None,
-                "a snapshot was recorded before it was added"
-            );
-            let plan = Warmed::new(&world.store, "second", 1, false);
-            let (_, published) = world.build(&b, plan).await;
-            let recorded = world.snapshot(1);
-            assert_eq!(recorded.as_ref(), published.first());
-            paused.release.notify_one();
-            published
-        };
-        let ((_, first), second) = tokio::join!(first, second);
+        let ((_, first), (_, second)) = tokio::join!(
+            world.build(&a, Warmed::new(&world.store, "first", 1, false)),
+            world.build(&b, Warmed::new(&world.store, "second", 1, false)),
+        );
         assert_ne!(first, second);
-        assert_eq!(
-            world.snapshot(1).as_ref(),
-            first.first(),
-            "the snapshot recorded last isn't the one found"
+        let recorded = world.snapshot(1).expect("a snapshot was recorded");
+        assert!(
+            first.contains(&recorded) || second.contains(&recorded),
+            "the snapshot recorded isn't either build's"
         );
         for snapshot in first.iter().chain(&second) {
             let bytes = world.nar(snapshot).await;
@@ -817,20 +744,6 @@ fn concurrent_builds_each_publish_a_whole_snapshot_or_none() {
                 "a published snapshot isn't whole"
             );
         }
-        // stopped inside its add, a build records nothing.
-        let found = world.snapshot(1);
-        let paused = world.store.pause(Operation::AddSources);
-        let c = world.engine(None).await;
-        let third = Warmed::new(&world.store, "third", 1, false);
-        tokio::select! {
-            _ = world.build(&c, third) => panic!("the add didn't pause"),
-            () = paused.entered.notified() => {}
-        }
-        assert_eq!(
-            world.snapshot(1),
-            found,
-            "a stopped build recorded a snapshot"
-        );
     });
 }
 
@@ -982,7 +895,7 @@ impl Plan for Paired {
         )
         .arg("sh")
         .arg("-c")
-        .arg(Template::text(lent(&self.store, &script))))
+        .arg(Template::text(in_session(&self.store, &script))))
     }
 
     fn warm(
@@ -995,7 +908,7 @@ impl Plan for Paired {
     ) -> Option<Warm> {
         Some(Warm {
             key: Sha256::from_bytes([7; 32]),
-            in_output: PathBuf::from(IN_OUTPUT),
+            bound_at: PathBuf::from(BOUND_AT),
             reads: PathBuf::from("reads"),
             env: env.clone(),
         })
@@ -1107,7 +1020,7 @@ impl Plan for Many {
         )
         .arg("sh")
         .arg("-c")
-        .arg(Template::text(lent(&self.store, &script))))
+        .arg(Template::text(in_session(&self.store, &script))))
     }
 
     fn warm(
@@ -1120,7 +1033,7 @@ impl Plan for Many {
     ) -> Option<Warm> {
         (self.failing != Some(unit)).then(|| Warm {
             key: Sha256::from_bytes([self.keys[unit]; 32]),
-            in_output: PathBuf::from(IN_OUTPUT),
+            bound_at: PathBuf::from(BOUND_AT),
             reads: PathBuf::from("reads"),
             env: env.clone(),
         })
@@ -1175,18 +1088,6 @@ fn a_sibling_s_failure_leaves_every_seeded_unit_its_session() {
     });
 }
 
-/// how many files named `name` are anywhere under `dir`.
-fn files_named(dir: &std::path::Path, name: &str) -> usize {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap())
-        .map(|entry| match entry.file_type().unwrap().is_dir() {
-            true => files_named(&entry.path(), name),
-            false => usize::from(entry.file_name() == name),
-        })
-        .sum()
-}
-
 // while any of a build's compilers runs, Shikumi writes nothing of its own beside it: with one
 // unit held open, the others have run, and none of their outputs is in the store, no snapshot is
 // recorded, no session's stats are kept in its slot, no run directory has gone and every run
@@ -1236,8 +1137,6 @@ fn nothing_of_shikumi_s_own_is_written_while_a_unit_still_runs() {
                 "a session was kept while a unit ran"
             );
         }
-        let lent = files_named(world.directory.path(), shikumi_engine::layout::SESSION_LENT);
-        assert_eq!(lent, 3, "a run's lent record was removed while a unit ran");
     });
     shikumi_testing::assert_all_gone(&marker);
 }
@@ -1393,11 +1292,7 @@ fn a_handed_keep_its_owner_never_made_costs_a_seed_never_an_unchecked_session() 
                     NonZeroUsize::new(2).unwrap(),
                 ),
                 cached: false,
-                late: Some(shikumi_engine::Late {
-                    pending: shikumi_engine::WorkPlace::on_disk(
-                        world.directory.path().join("pending"),
-                    ),
-                }),
+                owner: true,
                 interrupt: None,
             };
             let mut first = engine
@@ -1444,44 +1339,15 @@ fn a_failed_build_returns_once_its_warm_work_is_done() {
     let world = World::new();
     runtime().block_on(async {
         let engine = world.engine(None).await;
-        // the unit's output, the directory an owned run writes, is in the store already, so the
-        // only add is its session's publish.
-        let nar = NarNode::directory_of([("out", b"none\n".to_vec())])
-            .to_nar()
-            .unwrap();
-        let output = world
-            .store
-            .dir()
-            .source_address(
-                &StoreName::new("many-1".to_owned()).unwrap(),
-                nar.hash,
-                References::default(),
-            )
-            .unwrap();
-        world
-            .store
-            .insert(output.path().clone(), BTreeSet::new(), nar.bytes);
-        let paused = world.store.pause(Operation::AddSources);
         let failing = Many {
             failing: Some(1),
             ..Many::new(&world.store, &[1, 9], "first")
         };
         let trace = Arc::new(Trace::start());
-        let build = engine.build(Arc::new(failing), &trace, shikumi_trace::Chain::start());
-        let release = async {
-            paused.entered.notified().await;
-            // the failing unit fails while the publish waits.
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            paused.release.notify_one();
-        };
-        let (built, ()) = tokio::join!(build, release);
+        let built = engine
+            .build(Arc::new(failing), &trace, shikumi_trace::Chain::start())
+            .await;
         assert!(built.is_err());
-        assert_eq!(
-            world.store.calls(Operation::AddSources),
-            1,
-            "the unit's output wasn't the one the store was given, so the paused add was its \
-             output's rather than the publish's"
-        );
         assert!(
             world.snapshot(1).is_some(),
             "the failed build returned before its publish was recorded"
@@ -1527,7 +1393,7 @@ fn a_no_op_after_a_build_that_published_roots_what_that_build_rooted() {
         let rooting = |cached| Rooting {
             generations: generations.clone(),
             cached,
-            late: None,
+            owner: false,
             interrupt: None,
         };
         let build = |cached| {
@@ -1579,195 +1445,95 @@ fn a_no_op_after_a_build_that_published_roots_what_that_build_rooted() {
     });
 }
 
-// a handing build whose run can't hand its keep over, here one that worked outside its key's slot
-// because another process held the key, publishes in the build: it stages the snapshot the store
-// lacks for its owner, as a pending row, rather than adding it on the build's path. a build in
-// another worktree that seeds from that snapshot before the owner adds it adds it first and seeds
-// from it, rather than starting empty, and its trace reads back.
-#[test]
-fn a_build_seeding_from_a_snapshot_a_handing_build_staged_adds_it_first() {
-    let world = World::new();
-    runtime().block_on(async {
-        let generations = Generations::for_worktree(
-            &world.directory.path().join("a"),
-            NonZeroUsize::new(2).unwrap(),
-        );
-        let rooting = |late: Option<PathBuf>| Rooting {
-            generations: generations.clone(),
-            cached: false,
-            late: late.map(|pending| shikumi_engine::Late {
-                pending: shikumi_engine::WorkPlace::on_disk(pending),
-            }),
-            interrupt: None,
-        };
-        let sessions = world.sessions("a");
-        std::fs::create_dir_all(&sessions).unwrap();
-        let key = Sha256::from_bytes([1; 32]).to_hex();
-        let held =
-            shikumi_state::lock::take(&sessions.join(format!("{key}.lock")), |_| {}).unwrap();
-        let engine = world.engine(Some(sessions)).await;
-        let mut first = engine
-            .build_rooted(
-                Arc::new(Warmed::new(&world.store, "first", 1, true)),
-                &Arc::new(Trace::start()),
-                shikumi_trace::Chain::start(),
-                &rooting(Some(world.directory.path().join("pending"))),
-            )
-            .await
-            .unwrap();
-        drop(held);
-        assert_eq!(
-            handed_keeps(&mut first).len(),
-            0,
-            "a run outside its slot handed its keep over"
-        );
-        assert_eq!(
-            first.snapshots.len(),
-            1,
-            "an empty start publishes its session"
-        );
-        let snapshot = first.snapshots.first().unwrap().clone();
-        assert!(
-            first.pending.contains_key(&snapshot),
-            "the snapshot wasn't staged for the owner, so the test can't fail"
-        );
-        assert_eq!(world.snapshot(1), None);
-        drop(first);
-        // another worktree's sessions, so the build seeds from the snapshot or from nothing.
-        let other = world.engine(Some(world.sessions("b"))).await;
-        let trace = Arc::new(Trace::start());
-        let second = other
-            .build_rooted(
-                Arc::new(Warmed::new(&world.store, "second", 1, true)),
-                &trace,
-                shikumi_trace::Chain::start(),
-                &rooting(None),
-            )
-            .await
-            .unwrap();
-        let mut written = Vec::new();
-        Arc::try_unwrap(trace)
-            .unwrap()
-            .finish()
-            .expect("the seeding build's trace finishes")
-            .write(&mut written)
-            .unwrap();
-        if let Err(error) = shikumi_trace::read(&String::from_utf8_lossy(&written)) {
-            panic!("the seeding build's trace breaks its contract: {error}");
-        }
-        let text = String::from_utf8_lossy(&world.nar(&second.units[0].output).await).into_owned();
-        assert_eq!(seeded_with(&text), "first");
-        let valid = world
-            .store
-            .query_valid(std::slice::from_ref(&snapshot))
-            .await
-            .unwrap();
-        assert!(valid.contains(&snapshot), "the seeding build didn't add it");
-    });
-}
-
 /// the runs' keeps `built` handed its worktree's owner, taken out of it.
 fn handed_keeps<H>(built: &mut shikumi_engine::Built<H>) -> Vec<shikumi_engine::HandedKeep> {
     match std::mem::replace(&mut built.rooted_by, shikumi_engine::RootedBy::Nothing) {
-        shikumi_engine::RootedBy::Owner { keeps } => keeps,
+        shikumi_engine::RootedBy::Owner { keeps, .. } => keeps,
         _ => Vec::new(),
     }
 }
 
-/// what `trace` names as added, once it ends.
-fn named_added(trace: Trace) -> Vec<String> {
-    trace.failed();
-    trace
-        .finish()
-        .unwrap()
-        .end
-        .expect("a failed trace ends")
-        .added()
-        .to_vec()
-}
-
-// an owner's publish finds a snapshot the store already has, as identical session bytes from
-// another worktree give, and records it, but it's someone else's path: the owner's trace must not
-// name it added, or a cleanup that deletes what traces name takes the other worktree's snapshot.
-// two worktrees keep the same session before either owner publishes; the first owner adds the
-// snapshot and the second finds it.
+// the owner's publishes are steps of the user's upkeep lane: while a build of the user's runs, or
+// another owner's upkeep holds the lane, none starts. the session stays kept in its slot, which
+// the worktree's next build seeds from, and no snapshot is recorded or listed by the generation.
 #[test]
-fn an_owner_never_names_added_a_snapshot_the_store_already_had() {
-    let world = World::new();
-    runtime().block_on(async {
-        let pending = world.directory.path().join("pending");
-        let mut handed = Vec::new();
-        for worktree in ["a", "b"] {
+fn a_publish_the_lane_doesnt_start_leaves_its_session_kept_and_its_snapshot_out() {
+    for holder in ["a build", "another owner"] {
+        let world = World::new();
+        runtime().block_on(async {
             let generations = Generations::for_worktree(
-                &world.directory.path().join(worktree),
+                &world.directory.path().join("a"),
                 NonZeroUsize::new(2).unwrap(),
             );
-            let rooting = Rooting {
+            let rooting = |owner: Option<PathBuf>| Rooting {
                 generations: generations.clone(),
                 cached: false,
-                late: Some(shikumi_engine::Late {
-                    pending: shikumi_engine::WorkPlace::on_disk(pending.clone()),
-                }),
+                owner: owner.is_some(),
                 interrupt: None,
             };
-            let engine = world.engine(Some(world.sessions(worktree))).await;
-            let mut built = engine
+            let engine = world.engine(Some(world.sessions("a"))).await;
+            let mut first = engine
                 .build_rooted(
                     Arc::new(Warmed::new(&world.store, "first", 1, true)),
                     &Arc::new(Trace::start()),
                     shikumi_trace::Chain::start(),
-                    &rooting,
+                    &rooting(Some(world.directory.path().join("pending"))),
                 )
                 .await
                 .unwrap();
-            let keeps = handed_keeps(&mut built);
+            let keeps = handed_keeps(&mut first);
             assert_eq!(
                 keeps.len(),
                 1,
                 "the build handed its owner no keep, so the test can't fail"
             );
-            handed.push((generations, keeps));
-        }
-        let mut named = Vec::new();
-        let mut snapshots = Vec::new();
-        for (generations, keeps) in handed {
+            drop(first);
+            let cache = shikumi_state::CacheDir::new(world.directory.path().join("cache"));
+            let locks = shikumi_state::memory::Locks::Cache(&cache);
+            let building = (holder == "a build").then(|| locks.building().unwrap());
+            let upkeeping = (holder == "another owner").then(|| {
+                locks
+                    .upkeep()
+                    .unwrap()
+                    .expect("nothing else holds the test's upkeep lock")
+            });
             let mut owner = shikumi_engine::Owner::hold(
                 world.store.shared(),
                 world.database.clone(),
                 world.store.dir().clone(),
-                generations.dir(),
-                vec![pending.clone()],
+                (generations.dir(), cache.clone()),
+                shikumi_transport::MemoryHold::default(),
             )
             .await
             .unwrap();
-            let owned = Trace::start();
-            let kept = owner.keep_runs(keeps, &owned).await;
-            assert_eq!(kept.warnings, Vec::<String>::new());
-            drop(owner);
-            named.push(named_added(owned));
-            snapshots.push(world.snapshot(1).expect("the session wasn't published"));
-        }
-        assert_eq!(
-            snapshots[0], snapshots[1],
-            "the two worktrees' sessions differ, so the test can't fail"
-        );
-        let shown = world.store.dir().display(&snapshots[0]).to_string();
-        assert_eq!(
-            named[0],
-            vec![shown],
-            "the owner that added it didn't name it"
-        );
-        assert_eq!(
-            named[1],
-            Vec::<String>::new(),
-            "the owner that found the snapshot in the store named it added"
-        );
-    });
+            let kept = owner.keep_runs(keeps, None, &Trace::start()).await;
+            drop((building, upkeeping));
+            assert_eq!(
+                kept.unpublished, 1,
+                "with {holder} in the lane, a publish started"
+            );
+            drop(
+                owner
+                    .run(&Trace::start(), &mut shikumi_trace::Chain::start())
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(world.snapshot(1), None, "{holder}: a snapshot was recorded");
+            assert!(
+                generations.snapshots().is_empty(),
+                "{holder}: the generation lists a snapshot"
+            );
+            let (_, next) = world
+                .built(&engine, Warmed::new(&world.store, "second", 1, true))
+                .await;
+            assert_eq!(next.seeds.own, 1, "{holder}: the kept session went");
+        });
+    }
 }
 
 // a build that hands over hands each run's keep and publish to the worktree's owner with its
-// key's lock: it publishes nothing itself, so no snapshot is recorded or pending when it returns.
-// the owner keeps the session and publishes it, so the snapshot is in the store and recorded, the
+// key's lock: it publishes nothing itself, so no snapshot is recorded when it returns. the owner
+// keeps the session and publishes it, so the snapshot is in the cache and recorded, the
 // generation the owner writes roots it, and a build in another worktree seeds from it, with a
 // trace that reads back.
 #[test]
@@ -1778,12 +1544,10 @@ fn a_handing_build_s_owner_publishes_its_sessions_and_another_worktree_seeds_fro
             &world.directory.path().join("a"),
             NonZeroUsize::new(2).unwrap(),
         );
-        let rooting = |late: Option<PathBuf>| Rooting {
+        let rooting = |owner: Option<PathBuf>| Rooting {
             generations: generations.clone(),
             cached: false,
-            late: late.map(|pending| shikumi_engine::Late {
-                pending: shikumi_engine::WorkPlace::on_disk(pending),
-            }),
+            owner: owner.is_some(),
             interrupt: None,
         };
         let engine = world.engine(Some(world.sessions("a"))).await;
@@ -1813,13 +1577,16 @@ fn a_handing_build_s_owner_publishes_its_sessions_and_another_worktree_seeds_fro
             world.store.shared(),
             world.database.clone(),
             world.store.dir().clone(),
-            generations.dir(),
-            vec![pending],
+            (
+                generations.dir(),
+                shikumi_state::CacheDir::new(world.directory.path().join("cache")),
+            ),
+            shikumi_transport::MemoryHold::default(),
         )
         .await
         .unwrap();
         let owned = Trace::start();
-        let kept = owner.keep_runs(keeps, &owned).await;
+        let kept = owner.keep_runs(keeps, None, &owned).await;
         assert_eq!(kept.warnings, Vec::<String>::new());
         let ingested = owner
             .run(&owned, &mut shikumi_trace::Chain::start())
@@ -1833,17 +1600,14 @@ fn a_handing_build_s_owner_publishes_its_sessions_and_another_worktree_seeds_fro
         let snapshot = world
             .snapshot(1)
             .expect("an empty start's session wasn't published");
-        // nothing but the generation the owner wrote keeps the snapshot now. the units' program
-        // is rooted, as a toolchain is, so the collection takes only what Shikumi kept.
-        let toolchain = shikumi_transport::GcRoot {
-            link: world.directory.path().join("toolchain"),
-            path: world.store.busybox.clone(),
-        };
-        world.store.add_roots(&[toolchain]).await.unwrap();
-        world.store.collect_garbage();
+        // the snapshot is the cache's, so the generation the owner wrote lists it as local, which
+        // is what keeps eviction from it.
+        let (_, local) = generations
+            .newest_identity(world.store.dir())
+            .expect("the owner wrote a generation");
         assert!(
-            world.store.holds(&snapshot),
-            "the generation the owner wrote doesn't root the snapshot it published"
+            local.contains(&snapshot),
+            "the generation the owner wrote doesn't list the snapshot it published"
         );
         // another worktree's sessions, so the build seeds from the snapshot or from nothing.
         let other = world.engine(Some(world.sessions("b"))).await;
@@ -1869,14 +1633,13 @@ fn a_handing_build_s_owner_publishes_its_sessions_and_another_worktree_seeds_fro
         }
         let text = String::from_utf8_lossy(&world.nar(&second.units[0].output).await).into_owned();
         assert_eq!(seeded_with(&text), "first");
-        let valid = world
-            .store
-            .query_valid(std::slice::from_ref(&snapshot))
-            .await
+        let row = world
+            .database
+            .read(|read| read.cached(std::iter::once(&snapshot)))
             .unwrap();
         assert!(
-            valid.contains(&snapshot),
-            "the published snapshot isn't in the store"
+            row.contains_key(&snapshot),
+            "the published snapshot isn't in the cache"
         );
     });
 }

@@ -35,7 +35,7 @@ pub use build::{
     Built, OwnerTrace, Report, Request, Seeding, Unseeded, build, owner_log, sessions_dir,
 };
 pub use plan::{Executable, HostVariable, RustFamily, RustPlan};
-pub use project::rust_project;
+pub use project::{place_proc_macros, rust_project};
 pub use source::source_bytes;
 
 /// the store paths a Rust build runs, and the host program that resolves its graph.

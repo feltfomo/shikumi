@@ -79,6 +79,29 @@ const MIGRATIONS: &[&str] = &[
     // it handed it over: one it didn't may be a path the store had before the build, which no one
     // may name added. a row recorded before carries no such fact, so it's taken as unheld.
     "ALTER TABLE pending ADD COLUMN held INTEGER NOT NULL DEFAULT 0 CHECK (held IN (0, 1));",
+    // an output's home, the store (0) or Shikumi's own cache (1): every row from before had its
+    // bytes added to the store, so it reads as the store. `cached` is where the cache holds each
+    // path it's home to, a unit's output tree (kind 0) or a session's snapshot NAR (kind 1), with
+    // the stats its copy was recorded with and its copy in the front tier until it's landed.
+    // only an output's copy is ever in the front tier, and the owner's landing finds those by
+    // `cached_in_front`. `worktrees` names each worktree whose kept generations eviction leaves
+    // alone. nothing is pending any more: what a build made stays in the cache rather than
+    // waiting for an add.
+    "ALTER TABLE outputs ADD COLUMN home INTEGER NOT NULL DEFAULT 0 CHECK (home IN (0, 1));
+    CREATE TABLE cached (
+        path TEXT PRIMARY KEY NOT NULL,
+        kind INTEGER NOT NULL CHECK (kind IN (0, 1)),
+        nar_hash BLOB NOT NULL CHECK (length(nar_hash) = 32),
+        bytes INTEGER NOT NULL CHECK (bytes >= 0),
+        refs TEXT NOT NULL,
+        stats TEXT NOT NULL,
+        front TEXT CHECK (front IS NULL OR (kind = 0 AND length(front) > 0))
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX cached_in_front ON cached (front) WHERE front IS NOT NULL;
+    CREATE TABLE worktrees (
+        roots TEXT PRIMARY KEY NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    DROP TABLE pending;",
 ];
 
 /// the schema version this build of Shikumi writes.
@@ -189,6 +212,7 @@ mod tests {
                     nar_hash: Sha256::from_bytes([1; 32]),
                     redistribution: Redistribution::Allowed,
                     family: None,
+                    home: crate::Home::Store,
                 },
             }
         );
@@ -330,28 +354,45 @@ mod tests {
     /// worktree. tracked, never regenerated.
     const V6: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/v6.sqlite");
 
-    // a path pending from before builds said whether they held what they handed over carries no
-    // such fact, so it reads as unheld, which whoever finds it in the store names nowhere.
+    // a record from before Shikumi's cache had its bytes added to the store, so it reads as
+    // store-homed, and a build holds it in the store rather than looking for a copy no cache has.
+    // what was pending then is dropped with its table: its record reads as the store too, and a
+    // build that finds the store without it runs its unit again.
     #[test]
-    fn a_version_six_database_opens_migrated_with_its_pending_paths_unheld() {
+    fn a_record_from_before_the_cache_reads_as_store_homed() {
         let directory = tempfile::tempdir().unwrap();
         let copy = directory.path().join("state.sqlite");
         std::fs::copy(V6, &copy).unwrap();
         std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let database = Database::open(&copy).unwrap();
-        let rows = database
-            .read(|read| read.pending(Path::new("/worktree/.shikumi/roots")))
+        let mut connection = Connection::open(&copy).unwrap();
+        migrate_to(&mut connection, &copy, 7).unwrap();
+        let before = path("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-before");
+        connection
+            .execute(
+                "INSERT INTO outputs (path, provenance, nar_hash, redistributable, family)
+                 VALUES (?1, 1, ?2, 1, 'dev')",
+                rusqlite::params![before.base_name(), [5u8; 32].as_slice()],
+            )
             .unwrap();
-        assert_eq!(rows.len(), 1, "the fixture's pending path went");
+        drop(connection);
+        let database = Database::open(&copy).unwrap();
+        let found = database
+            .read(|read| read.outputs(std::slice::from_ref(&before)))
+            .unwrap();
         assert_eq!(
-            rows[0].path,
-            path("1mdqa9w1p6cmli6976v4wi0sw9r4p5pr-pending")
-        );
-        assert!(
-            !rows[0].held,
-            "a pending path from before was taken as held"
+            found[&before].facts.home,
+            crate::Home::Store,
+            "a record from before the cache reads as the cache's"
         );
         let connection = Connection::open(&copy).unwrap();
+        let tables: Vec<String> = connection
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!tables.iter().any(|table| table == "pending"), "{tables:?}");
         assert_eq!(version(&connection, &copy).unwrap(), VERSION);
     }
 

@@ -2,9 +2,11 @@
 //! would root is what the worktree roots already, rooted in a way the next collection keeps, and
 //! the build opens no connection. when any fails, the build asks the store, as
 //! docs/explanation/architecture.md says under Scale. every check reads files: the links, the
-//! daemon's registration and the store's paths, never the store's database.
+//! generation's lists, the daemon's registration, the store's paths and the cache's copies, never
+//! the store's database.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use shikumi_derivation::{StoreDir, StoreName, StorePath};
 use shikumi_parallel::rayon::prelude::*;
@@ -19,26 +21,30 @@ shikumi_contract::closed_set! {
         Store = "store": "the store is the local daemon's, at the directory its files are in",
         Plan = "plan": "the plan came from its cache, so nothing it was made from changed",
         Links = "links": "the links name manifests on disk, and the root names the kept ones",
-        Set = "set": "every unit was found, and their outputs are the newest generation's set",
+        Set = "set": "every unit was found, and their outputs, as the cache holds them or not, are the newest generation's set",
         Registered = "registered": "the daemon's registration of the root points back at its link",
-        Outputs = "outputs": "every output is on disk",
+        Outputs = "outputs": "every output is on disk, in the store or where the cache holds it",
     }
 }
 
 impl Generations {
     /// the newest generation, when every [`Guard`] holds for a build whose outputs are `outputs`,
     /// none when a unit wasn't found, of units whose snapshots are named `names`, with a plan
-    /// that came from its cache when `cached`; else the first guard that fails. such a build
-    /// publishes no snapshot, so it roots what [`Rooted::new`] keeps of the newest generation's.
-    /// checked under the directory's lock, so no writer moves a link meanwhile, `on_wait` called on
-    /// a wait for it as [`shikumi_state::lock::take`] calls it.
+    /// that came from its cache when `cached`, `copies` saying where the cache holds each of them
+    /// it's home to; else the first guard that fails. such a build publishes no snapshot, so it
+    /// roots what [`Rooted::new`] keeps of the newest generation's. checked under the directory's
+    /// lock, so no writer moves a link meanwhile, `on_wait` called on a wait for it as
+    /// [`shikumi_state::lock::take`] calls it.
     pub async fn rooted<H: shikumi_state::lock::Held>(
         &self,
         dir: &StoreDir,
         local: Option<LocalRoots>,
         cached: bool,
-        outputs: Option<BTreeSet<StorePath>>,
-        names: &BTreeSet<StoreName>,
+        (outputs, names, copies): (
+            Option<BTreeSet<StorePath>>,
+            &BTreeSet<StoreName>,
+            &BTreeMap<StorePath, PathBuf>,
+        ),
         on_wait: impl FnOnce(&std::path::Path) -> H + Send + 'static,
     ) -> Result<Generation, Guard> {
         let local = local.ok_or(Guard::Store)?;
@@ -62,11 +68,24 @@ impl Generations {
         }
         let outputs = outputs.ok_or(Guard::Set)?;
         let had = self.snapshots_of(newest.generation.number);
-        let rooted = Rooted::new(outputs, BTreeSet::new(), &had, names);
-        let tree = Tree::of(dir, rooted.live()).await;
-        if *tree.top() != top {
+        let rooted = Rooted::new(outputs, BTreeSet::new(), &had, names, |path| {
+            copies.contains_key(path)
+        });
+        let (identity, listed) = self
+            .identity_of(dir, &newest.generation)
+            .ok_or(Guard::Set)?;
+        let tree = Tree::of(dir, rooted.store_part()).await;
+        if *tree.top() != top
+            || *Tree::of(dir, rooted.live()).await.top() != identity
+            || listed != *rooted.local()
+        {
             return Err(Guard::Set);
         }
+        let copied: Vec<PathBuf> = rooted
+            .local()
+            .iter()
+            .map(|path| copies[path].clone())
+            .collect();
         let generation = newest.generation.clone();
         let link = self.root_link().map_err(|_| Guard::Registered)?;
         // a stat per output, which a wide workspace has thousands of, so they run side by side.
@@ -77,7 +96,11 @@ impl Generations {
             if !local.registered(&link) {
                 return Err(Guard::Registered);
             }
-            if !on_disk(&local, tree.live()) {
+            if !on_disk(&local, tree.live())
+                || !copied
+                    .par_iter()
+                    .all(|copy| std::fs::symlink_metadata(copy).is_ok())
+            {
                 return Err(Guard::Outputs);
             }
             Ok(())
@@ -155,8 +178,7 @@ mod tests {
                 self.store.dir(),
                 local,
                 cached,
-                Some(self.live.clone()),
-                &BTreeSet::new(),
+                (Some(self.live.clone()), &BTreeSet::new(), &BTreeMap::new()),
                 |_| {},
             ))
         }
@@ -216,8 +238,7 @@ mod tests {
                             world.store.dir(),
                             local.clone(),
                             cached,
-                            Some(other),
-                            &BTreeSet::new(),
+                            (Some(other), &BTreeSet::new(), &BTreeMap::new()),
                             |_| {},
                         ));
                     assert_eq!(failed.unwrap_err(), guard);
@@ -226,8 +247,7 @@ mod tests {
                             world.store.dir(),
                             local.clone(),
                             cached,
-                            None,
-                            &BTreeSet::new(),
+                            (None, &BTreeSet::new(), &BTreeMap::new()),
                             |_| {},
                         ));
                     assert_eq!(unfound.unwrap_err(), guard);
@@ -258,8 +278,7 @@ mod tests {
             world.store.dir(),
             Some(world.local()),
             true,
-            Some(world.live.clone()),
-            &BTreeSet::new(),
+            (Some(world.live.clone()), &BTreeSet::new(), &BTreeMap::new()),
             |_| {},
         ));
         assert_eq!(rooted.unwrap_err(), Guard::Registered);

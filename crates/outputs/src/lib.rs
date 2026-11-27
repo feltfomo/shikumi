@@ -11,9 +11,16 @@ mod roots;
 mod warm;
 
 pub use guards::Guard;
+
+/// the directory Shikumi keeps a worktree's own files in, under its root: its generations, its
+/// sessions, its plans, its sources' caches and its executables.
+pub fn worktree_dir(root: &std::path::Path) -> std::path::PathBuf {
+    root.join(".shikumi")
+}
 pub use pending::PendingGeneration;
 pub use readdress::{ReaddressError, Readdressed, output_address, readdress, readdress_with};
 pub use roots::{
-    FANOUT, Generation, Generations, PrintedRoot, Rooted, Written, add_manifest, root_manifest,
+    Asking, FANOUT, Generation, Generations, PrintedRoot, Rooted, Written, add_manifest,
+    root_manifest,
 };
 pub use warm::{EvictionError, Refreshed, WarmManifest};

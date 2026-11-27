@@ -282,6 +282,7 @@ fn record_built(
             nar_hash,
             redistribution: Redistribution::Allowed,
             family: Some(family),
+            home: shikumi_state::Home::Store,
         },
     };
     write.record_outputs(std::slice::from_ref(&record))?;

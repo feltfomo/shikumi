@@ -25,9 +25,9 @@ the two settings that need a machine's admin, trusting a Shikumi cache and trust
 on a remote builder, are detected and reported rather than assumed. Other implementations are tested
 in VMs or separate stores, never by swapping the one on the host.
 
-## The store is the cache, finer than the compiler's unit
+## Store paths address the cache, finer than the compiler's unit
 
-Every cached output is a store path. Each language backend cuts its compiler's pipeline at the
+Every cached output is addressed as a store path, and is in the store once something asks the store for it. Each language backend cuts its compiler's pipeline at the
 stages where an output can stand on its own, and an edit rebuilds only the units it changed. The aim
 is granularity below the compiler's coarsest unit: per crate is a starting point for Rust, not the
 end state.

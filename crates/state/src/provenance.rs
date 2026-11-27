@@ -4,6 +4,11 @@
 //! these before anything reaches a shared cache, so an output is recorded before it's registered
 //! in the store; one that's valid but unrecorded is one the push path can't vouch for.
 //!
+//! a record also names the output's one home: the store, or Shikumi's own cache, which holds what
+//! the owned sandbox made without the daemon. a record's home is its last writer's, since an owned
+//! run makes an output only when its old home couldn't give it, and a derivation's build or an
+//! eviction puts it in the store.
+//!
 //! a record only ever moves towards built and towards not redistributable. asserted becomes built
 //! when a sandboxed build in the same output family produces the same bytes, which is
 //! confirmation; nothing makes a built output asserted again, and a mark once set stays. an output
@@ -74,6 +79,40 @@ impl FromSql for Redistribution {
     }
 }
 
+/// where an output's bytes are kept: what a build that finds it checks, a hold for the store and a
+/// stat for the cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Home {
+    /// the Nix store, which a derivation built it in, a substitution fetched it to, or a build
+    /// from before Shikumi's cache added it to.
+    Store,
+    /// Shikumi's own cache, where the owned sandbox's outputs stay until something asks the store
+    /// for them.
+    Cache,
+}
+
+// the column's encoding, which the schema's migration fixed: `home` is 0 for the store, which a
+// row from before the column reads as.
+
+impl ToSql for Home {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::from(match self {
+            Self::Store => 0,
+            Self::Cache => 1,
+        }))
+    }
+}
+
+impl FromSql for Home {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value.as_i64()? {
+            0 => Ok(Self::Store),
+            1 => Ok(Self::Cache),
+            other => Err(FromSqlError::OutOfRange(other)),
+        }
+    }
+}
+
 /// an output's record: its path and what's recorded about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputRecord {
@@ -90,6 +129,7 @@ pub struct Facts {
     /// the output family the output was produced in, as the action that produced it names it;
     /// none for a path no action produced, such as a source or a manifest.
     pub family: Option<Family>,
+    pub home: Home,
 }
 
 impl Facts {
@@ -149,7 +189,8 @@ impl Read<'_> {
         let mut statement = self
             .connection
             .prepare_cached(
-                "SELECT provenance, nar_hash, redistributable, family FROM outputs WHERE path = ?1",
+                "SELECT provenance, nar_hash, redistributable, family, home FROM outputs
+                 WHERE path = ?1",
             )
             .map_err(self.fail("prepare a provenance lookup"))?;
         let mut found = HashMap::new();
@@ -161,6 +202,7 @@ impl Read<'_> {
                         row.get::<_, Vec<u8>>(1)?,
                         row.get::<_, Redistribution>(2)?,
                         row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Home>(4)?,
                     ))
                 })
                 .optional()
@@ -171,7 +213,7 @@ impl Read<'_> {
                     ),
                     error => self.fail("look up provenance")(error),
                 })?;
-            if let Some((provenance, nar_hash, redistribution, family)) = row {
+            if let Some((provenance, nar_hash, redistribution, family, home)) = row {
                 let nar_hash =
                     Sha256::from_bytes(nar_hash.as_slice().try_into().map_err(|_| {
                         self.row(path, format!("has a {}-byte NAR hash", nar_hash.len()))
@@ -187,6 +229,7 @@ impl Read<'_> {
                         nar_hash,
                         redistribution,
                         family,
+                        home,
                     },
                 );
             }
@@ -218,7 +261,8 @@ impl Write<'_> {
 
     /// records each `to` with the provenance, NAR hash and mark of its `from`, as re-addressing
     /// does: a content-addressed path made from an asserted output's bytes is as asserted as they
-    /// are. the batch is refused when a `from` has no record, naming every one that hasn't.
+    /// are. a `to` is made in the store, so that's its home, wherever its `from`'s is. the batch is
+    /// refused when a `from` has no record, naming every one that hasn't.
     pub fn carry(&self, pairs: &[(StorePath, StorePath)]) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::Carry, || {
             let recorded = self.facts(pairs.iter().map(|(from, _)| from))?;
@@ -239,7 +283,13 @@ impl Write<'_> {
                     detail: missing.join(", "),
                 });
             }
-            self.merge_in(pairs.iter().map(|(from, to)| (to, recorded[from].clone())))
+            self.merge_in(pairs.iter().map(|(from, to)| {
+                let facts = Facts {
+                    home: Home::Store,
+                    ..recorded[from].clone()
+                };
+                (to, facts)
+            }))
         })
     }
 
@@ -310,12 +360,13 @@ impl Write<'_> {
     fn upsert(&self, path: &StorePath, facts: &Facts) -> Result<(), StateError> {
         self.connection
             .prepare_cached(
-                "INSERT INTO outputs (path, provenance, nar_hash, redistributable, family)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO outputs (path, provenance, nar_hash, redistributable, family, home)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (path) DO UPDATE SET
                      provenance = excluded.provenance,
                      redistributable = excluded.redistributable,
-                     family = excluded.family",
+                     family = excluded.family,
+                     home = excluded.home",
             )
             .and_then(|mut statement| {
                 statement.execute(rusqlite::params![
@@ -324,6 +375,7 @@ impl Write<'_> {
                     facts.nar_hash.as_bytes().as_slice(),
                     facts.redistribution,
                     facts.family.as_ref().map(Family::as_str),
+                    facts.home,
                 ])
             })
             .map_err(self.fail("record provenance"))?;
@@ -362,6 +414,48 @@ impl Write<'_> {
                 Redistribution::Forbidden,
             ),
             family,
+            home: new.home,
+        })
+    }
+
+    /// makes each of `paths` that's recorded store-homed, as eviction does once the store holds an
+    /// output the cache let go of. a path with no record is left alone.
+    pub fn home_in_store(&self, paths: &[StorePath]) -> Result<(), StateError> {
+        self.writing(crate::durability::Kind::Outputs, || {
+            let mut statement = self
+                .connection
+                .prepare_cached("UPDATE outputs SET home = ?2 WHERE path = ?1")
+                .map_err(self.fail("prepare a home's change"))?;
+            for path in paths {
+                statement
+                    .execute(rusqlite::params![path.base_name(), Home::Store])
+                    .map_err(self.fail("change an output's home"))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// forgets the records of `paths`, and every action row naming one, as eviction does with an
+    /// output the cache let go of that the store doesn't hold: nothing has its bytes any more.
+    pub fn forget_outputs(&self, paths: &[StorePath]) -> Result<(), StateError> {
+        self.writing(crate::durability::Kind::Evict, || {
+            let mut records = self
+                .connection
+                .prepare_cached("DELETE FROM outputs WHERE path = ?1")
+                .map_err(self.fail("prepare a record's removal"))?;
+            let mut actions = self
+                .connection
+                .prepare_cached("DELETE FROM actions WHERE output = ?1")
+                .map_err(self.fail("prepare an action's removal"))?;
+            for path in paths {
+                records
+                    .execute([path.base_name()])
+                    .map_err(self.fail("forget an output's record"))?;
+                actions
+                    .execute([path.base_name()])
+                    .map_err(self.fail("forget an output's actions"))?;
+            }
+            Ok(())
         })
     }
 }
@@ -395,6 +489,7 @@ mod tests {
                 nar_hash: Sha256::from_bytes([hash; 32]),
                 redistribution: Redistribution::Allowed,
                 family: None,
+                home: Home::Store,
             },
         }
     }

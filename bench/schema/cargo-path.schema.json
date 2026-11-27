@@ -151,7 +151,7 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 5
+          "const": 6
         },
         "minor": {
           "const": 0
@@ -608,7 +608,7 @@
           "const": "derivation-per-unit"
         },
         {
-          "description": "the executor runs the compiler in a sandbox it owns and adds outputs by content.",
+          "description": "the executor runs the compiler in a sandbox it owns and keeps its outputs in Shikumi's\ncache, addressed by content.",
           "type": "string",
           "const": "owned-sandbox"
         },
@@ -616,6 +616,17 @@
           "description": "the store's own operations, which no executor changes: collection and registration.",
           "type": "string",
           "const": "store"
+        }
+      ]
+    },
+    "OnPath": {
+      "description": "a kind of time on a critical path a record names: one the trace has, or, in a record before\n17.0, one it had.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Critical"
+        },
+        {
+          "$ref": "#/$defs/RetiredCritical"
         }
       ]
     },
@@ -648,12 +659,12 @@
           "const": "build-slot"
         },
         {
-          "description": "the engine's room for units' work around their processes' runs, outside any build slot:\nseeding, setting up, waiting for inputs and addressing and queueing outputs. a unit whose\noutput waits for the build's output room gives its place back first.",
+          "description": "the engine's room for units' work around their processes' runs, outside any build slot:\nseeding, setting up, waiting for inputs and addressing and queueing outputs.",
           "type": "string",
           "const": "unit-work"
         },
         {
-          "description": "the engine's bound on outputs started and not yet done, every one waiting for the build's\noutput room included, which a unit takes before its unit-work place: one for a run's or a\nnode's output, two for a fused pair's.",
+          "description": "the engine's bound on outputs started and not yet past their processes, which a unit\ntakes before its unit-work place: one for a run's or a node's output, two for a fused\npair's.",
           "type": "string",
           "const": "admission"
         },
@@ -663,17 +674,12 @@
           "const": "quiet"
         },
         {
-          "description": "the build's room for the owned outputs it holds until its units are done.",
-          "type": "string",
-          "const": "output-room"
-        },
-        {
           "description": "the lock on one key's warm session in the worktree.",
           "type": "string",
           "const": "session-lock"
         },
         {
-          "description": "the worktree's ingest owner, adding what an earlier build in it returned before its adds\nlanded, which a build waits for before it reads the worktree's generations, and for one\nchunk of its adds before its units start.",
+          "description": "the worktree's ingest lock, which one writer of its generations at a time holds: a build\nwriting its own, or an owner writing one a build named for it.",
           "type": "string",
           "const": "ingest"
         },
@@ -682,6 +688,81 @@
           "type": "string",
           "const": "memory-upkeep"
         }
+      ]
+    },
+    "RetiredCritical": {
+      "description": "a kind of time on a critical path an older trace had, in [`Critical`]'s shape.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "step"
+            },
+            "step": {
+              "$ref": "#/$defs/RetiredStep"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "step"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "activity": {
+              "$ref": "#/$defs/Activity"
+            },
+            "kind": {
+              "type": "string",
+              "const": "held"
+            },
+            "resource": {
+              "$ref": "#/$defs/RetiredResource"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "resource",
+            "activity"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "queued"
+            },
+            "resource": {
+              "$ref": "#/$defs/RetiredResource"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "resource"
+          ]
+        }
+      ]
+    },
+    "RetiredResource": {
+      "description": "a resource an older trace had.",
+      "type": "string",
+      "enum": [
+        "output-room"
+      ]
+    },
+    "RetiredStep": {
+      "description": "a step an older trace had.",
+      "type": "string",
+      "enum": [
+        "output-wait",
+        "eviction"
       ]
     },
     "RustWorkspaceParams": {
@@ -776,7 +857,7 @@
           "const": "identical-output-edit"
         },
         {
-          "description": "after the edits above, a build after a private function is added to the leaf's edited\nfile, straight after a build after another was, with no pause between: whatever the\nsecond waits for of the first's late adds is in its wall.",
+          "description": "after the edits above, a build after a private function is added to the leaf's edited\nfile, straight after a build after another was, with no pause between: whatever the\nsecond waits for of the first's owner is in its wall.",
           "type": "string",
           "const": "back-to-back-leaf-edit"
         },
@@ -929,19 +1010,19 @@
           "const": "readdress"
         },
         {
-          "description": "adding outputs an executor produced itself to the store by content.",
+          "description": "adding outputs an executor produced itself to the store by content, where something\nasks the store for them.",
           "type": "string",
           "const": "output-add"
         },
         {
-          "description": "a unit's output waiting for the build's room for outputs, from its ask to the room's\ngrant, once its process is done. it's on no chain: the batch the adder makes room with\ncarries the wait to whatever reads the output.",
-          "type": "string",
-          "const": "output-wait"
-        },
-        {
-          "description": "writing the root manifest and registering its root.",
+          "description": "writing a generation by asking the store: adding its store tree's manifests and\nregistering its root, or holding the newest generation's to find it unchanged.",
           "type": "string",
           "const": "rooting"
+        },
+        {
+          "description": "writing a generation by files alone: a link to the manifest the directory's root keeps\nalready, with its lists, or finding the newest generation is the same set.",
+          "type": "string",
+          "const": "rooting-files"
         },
         {
           "description": "setting up a build's run once its walk and holds are done: its fused pairs' ends, its\njobserver and the state its units share, until its first unit can start.",
@@ -984,11 +1065,6 @@
           "const": "results"
         },
         {
-          "description": "removing the run directories of outputs the build added to make room, once no running unit\nbinds them.",
-          "type": "string",
-          "const": "eviction"
-        },
-        {
           "description": "writing the project model an editor reads, where the build was asked for one.",
           "type": "string",
           "const": "project-model"
@@ -997,6 +1073,11 @@
           "description": "naming the caller's variables a build's programs read and weren't given.",
           "type": "string",
           "const": "caller-variables"
+        },
+        {
+          "description": "giving the outputs the build hands back their stable names in Shikumi's cache, which\nthe executables' places and the project model name.",
+          "type": "string",
+          "const": "naming"
         },
         {
           "description": "placing the build's executables where the person runs them.",
@@ -1026,7 +1107,8 @@
           "minimum": 0
         },
         "on": {
-          "$ref": "#/$defs/Critical"
+          "description": "a kind of a record before 17.0 can be one the trace no longer has.",
+          "$ref": "#/$defs/OnPath"
         }
       },
       "additionalProperties": false,

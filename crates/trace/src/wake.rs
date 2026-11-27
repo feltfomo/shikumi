@@ -89,7 +89,7 @@ fn parking() {
         trace.woken.take();
         waking.here.set(Here::Parked);
         trace.wake(WakeSource::Park);
-        // read after the trace's lock is taken, so a wait for it isn't counted as the park's.
+        // read after the wakes' lock is taken, so a wait for it isn't counted as the park's.
         waking.switches.set(voluntary_switches());
     });
 }
@@ -608,9 +608,9 @@ mod tests {
                 .is_some_and(|word| (start..end).contains(&word))
     }
 
-    // the park hook waits for the trace's lock, held by another thread, and the park itself
-    // blocks on nothing: the wait for the lock is the hook's, so the unpark says the park didn't
-    // block.
+    // the park hook waits for the trace's wakes' lock, held by another thread, and the park
+    // itself blocks on nothing: the wait for the lock is the hook's, so the unpark says the park
+    // didn't block.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_park_hook_waiting_for_the_trace_s_lock_is_no_blocked_park() {
@@ -622,13 +622,13 @@ mod tests {
         let holder = std::thread::spawn({
             let trace = Arc::clone(&trace);
             move || {
-                let held = trace.recorded();
+                let held = trace.wakes.lock().unwrap();
                 locked.send(()).unwrap();
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                while !waits_on(&tid, &trace.recorded) {
+                while !waits_on(&tid, &trace.wakes) {
                     assert!(
                         std::time::Instant::now() < deadline,
-                        "the park hook never waited for the trace's lock"
+                        "the park hook never waited for the trace's wakes' lock"
                     );
                     std::thread::yield_now();
                 }

@@ -226,8 +226,8 @@ impl Drop for Committer {
         // awaits that join, and a runtime shutting down may drop it unstarted; losing it loses
         // nothing, since the closed queue ends the committer's loop whether or not the wait ever
         // runs, so the drain finishes either way. a write still queued here is one whose caller
-        // stopped waiting for its answer, and nothing waits on it: the adder adds an output only
-        // after its record's write has answered.
+        // stopped waiting for its answer, and nothing waits on it: a hand-over's rows and records
+        // are one write its build waits on.
         match tokio::runtime::Handle::try_current() {
             Ok(_) => {
                 shikumi_parallel::start_blocking(move || thread.join());

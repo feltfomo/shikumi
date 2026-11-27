@@ -353,7 +353,10 @@ pub(crate) async fn engine<T: StoreTransport + Send + Sync + 'static>(
             work_dir: shikumi_engine::WorkPlace::on_disk(work.join("work")),
             slots: NonZeroUsize::new(4).expect("four isn't zero"),
             choice,
-            queued: shikumi_engine::QUEUED,
+            cache: shikumi_engine::Cache {
+                dir: shikumi_state::CacheDir::new(work.join("cache")),
+                handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
+            },
             // the VM's own Nix configuration, read as `shikumi build` reads it, so every
             // implementation's command and its output are exercised here.
             sessions: None,
@@ -436,12 +439,21 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         plan.units.iter().zip(&sandboxed.units).zip(&built.units)
     {
         if from_owned.output != from_derivation.output {
-            // both are in this machine's store, and what differs is what a reader needs.
+            // what differs is what a reader needs.
+            // the owned sandbox's is in its cache, the derivation's in the store.
+            let cache = shikumi_state::CacheDir::new(work.join("owned").join("cache"));
+            let at = |output: &StorePath| match sandboxed.cached.get(output) {
+                Some(row) => shikumi_engine::name_in_cache(&cache, row).map_or_else(
+                    |error| format!("unnamed: {error}"),
+                    |named| named.to_string_lossy().into_owned(),
+                ),
+                None => dir.display(output),
+            };
             for (executor, output) in [
                 ("owned sandbox", &from_owned.output),
                 ("derivation", &from_derivation.output),
             ] {
-                let shown = std::fs::read(format!("{}/out", dir.display(output)))
+                let shown = std::fs::read(format!("{}/out", at(output)))
                     .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     .unwrap_or_else(|error| format!("unreadable: {error}"));
                 eprintln!(
@@ -638,11 +650,13 @@ async fn confirmation<T: StoreTransport + Send + Sync + 'static>(
         )
         .await
         .map_err(engine_error)?;
-    // what the record holds is what the sandbox gave, which the store registered.
-    let recorded = store
-        .query_path_info(std::slice::from_ref(&asserted.units[0].output))
-        .await?[0]
-        .nar_hash;
+    // what the record holds is what the sandbox gave, which the cache's row holds beside its copy.
+    let recorded = asserted
+        .cached
+        .get(&asserted.units[0].output)
+        .map(|row| row.nar_hash)
+        .ok_or_else(|| engine_error("the owned sandbox's output isn't in the cache"))?;
+    let _ = store;
     report.push(
         CASE,
         format!(
@@ -979,7 +993,8 @@ const START: Duration = Duration::from_secs(120);
 const STOP: Duration = Duration::from_secs(60);
 
 /// Ctrl-C to a child running a build: its unit's processes have to stop, and the temporary root
-/// its build held on a reused output has to go, both seen here from outside.
+/// its build held on a reused output has to go, both seen here from outside. an owned build's
+/// reused output is Shikumi's cache's, which the store is never asked to hold.
 async fn interrupt_child(
     choice: Choice,
     salt: &Salt,
@@ -1019,10 +1034,14 @@ async fn interrupt_child(
             "running"
         },
     );
+    let held_while_running = match choice {
+        Choice::Edit => Rooted::Not,
+        Choice::Derivations => Rooted::Temporarily,
+    };
     report.push(
         &case,
         "the reused output before Ctrl-C",
-        Rooted::Temporarily.to_string(),
+        held_while_running.to_string(),
         rooted(&held).await?.to_string(),
     );
     let pid = child

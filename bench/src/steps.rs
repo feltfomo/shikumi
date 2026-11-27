@@ -20,7 +20,8 @@ use shikumi_contract::ContractError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Bucket {
-    pub step: Step,
+    /// a step of a record before 17.0 can be one the trace no longer has.
+    pub step: crate::retired::RecordedStep,
     /// how many times the step ran.
     pub count: u32,
     /// the summed duration of every run of the step, in nanoseconds.
@@ -87,7 +88,7 @@ pub fn of_finished(finished: &Finished) -> Steps {
     for span in &finished.spans {
         let (start_ns, end_ns) = (span.start_ns(), span.end_ns());
         let bucket = buckets.entry(span.step()).or_insert(Bucket {
-            step: span.step(),
+            step: span.step().into(),
             count: 0,
             total_ns: 0,
             first_start_ns: start_ns,
@@ -160,14 +161,14 @@ mod tests {
             buckets,
             [
                 Bucket {
-                    step: Step::DrvWrite,
+                    step: Step::DrvWrite.into(),
                     count: 1,
                     total_ns: 10,
                     first_start_ns: 50,
                     last_end_ns: 60,
                 },
                 Bucket {
-                    step: Step::Build,
+                    step: Step::Build.into(),
                     count: 2,
                     total_ns: 400,
                     first_start_ns: 100,
@@ -209,7 +210,7 @@ mod tests {
     #[test]
     fn a_bucket_no_run_count_could_give_is_refused() {
         let bucket = Bucket {
-            step: Step::Compile,
+            step: Step::Compile.into(),
             count: 2,
             total_ns: 500,
             first_start_ns: 0,

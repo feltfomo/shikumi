@@ -155,7 +155,7 @@ impl World {
                 work_dir: shikumi_engine::WorkPlace::on_disk(directory.path().join("work")),
                 slots: NonZeroUsize::new(2).unwrap(),
                 choice,
-                queued: shikumi_engine::QUEUED,
+                cache: cache_beside(directory.path()),
                 sessions: None,
             },
         )
@@ -293,18 +293,21 @@ const RELEASED: &str = "metadata written";
 
 /// a library's two units as a backend pairs them, each given `exposed`, which its program writes
 /// into the metadata both outputs hold, as rustc hashes a crate's view of its source into its
-/// crate hash; a dependent compiled against the metadata; and a binary linking the codegen
-/// unit's output with the dependent's. the metadata unit's runs say what they read and the
-/// codegen unit's don't, as an rlib that names its source's store path doesn't.
+/// crate hash, and `notes`, which neither reads; a dependent compiled against the metadata; and a
+/// binary linking the codegen unit's output with the dependent's. the metadata unit's runs say
+/// what they read, and the codegen unit's do only where `codegen_reads` says, as an rlib that
+/// names its source's store path doesn't.
 struct Paired {
     store: common::Store,
     units: Vec<Unit>,
     pairs: Vec<Pair>,
     exposed: Mutex<String>,
+    notes: Mutex<String>,
+    codegen_reads: bool,
 }
 
 impl Paired {
-    fn new(store: common::Store) -> Self {
+    fn new(store: common::Store, codegen_reads: bool) -> Self {
         let unit = |name: &str, inputs: &[usize]| Unit {
             name: name.to_owned(),
             inputs: inputs.to_vec(),
@@ -324,6 +327,8 @@ impl Paired {
                 files: vec!["lib.rmeta".to_owned(), "reads".to_owned()],
             }],
             exposed: Mutex::new("a".to_owned()),
+            notes: Mutex::new("a".to_owned()),
+            codegen_reads,
         }
     }
 }
@@ -355,8 +360,9 @@ impl Plan for Paired {
             ),
         };
         let exposed = self.exposed.lock().unwrap().clone();
+        let notes = self.notes.lock().unwrap().clone();
         let env = if env {
-            vec![("EXPOSED", exposed)]
+            vec![("EXPOSED", exposed), ("NOTES", notes)]
         } else {
             Vec::new()
         };
@@ -378,7 +384,7 @@ impl Plan for Paired {
         output: &std::path::Path,
         _: &BTreeSet<StorePath>,
     ) -> Option<String> {
-        (unit == 0)
+        (unit == 0 || unit == 1 && self.codegen_reads)
             .then(|| std::fs::read_to_string(output.join("reads")).ok())
             .flatten()
     }
@@ -393,7 +399,7 @@ impl Plan for Paired {
 fn a_pair_whose_one_side_is_found_by_its_reads_runs_as_one() {
     runtime().block_on(async {
         let world = World::new().await;
-        let plan = Arc::new(Paired::new(world.store.clone()));
+        let plan = Arc::new(Paired::new(world.store.clone(), false));
         let first = world.build(&plan).await;
         assert_eq!(ran(&first), [true; 4]);
         drop(first);
@@ -416,6 +422,27 @@ fn a_pair_whose_one_side_is_found_by_its_reads_runs_as_one() {
                 "unit {unit} didn't run in its pair's one process"
             );
         }
+    });
+}
+
+// a pair both of whose units are found by their reads after a change to what neither reads is
+// reused whole once its two outputs agree on the files the pair shares, which are compared where
+// the cache holds them, since the owned sandbox's outputs aren't in the store.
+#[test]
+fn a_pair_both_of_whose_units_are_found_by_their_reads_is_reused() {
+    runtime().block_on(async {
+        let world = World::new().await;
+        let plan = Arc::new(Paired::new(world.store.clone(), true));
+        let first = world.build(&plan).await;
+        assert_eq!(ran(&first), [true; 4]);
+        drop(first);
+        *plan.notes.lock().unwrap() = "b".to_owned();
+        let second = world.build(&plan).await;
+        assert_eq!(
+            ran(&second),
+            [false; 4],
+            "a pair found by its reads ran though its cached outputs agree"
+        );
     });
 }
 
@@ -628,4 +655,12 @@ fn a_unit_s_action_and_key_are_made_in_one_job_of_the_pool() {
             "the unit's action and key were made in more than one job, each handing back: {jobs:?}"
         );
     });
+}
+
+/// a cache for an engine whose work directory is under `base`, beside it.
+fn cache_beside(base: &std::path::Path) -> shikumi_engine::Cache {
+    shikumi_engine::Cache {
+        dir: shikumi_state::CacheDir::new(base.join("cache")),
+        handed: shikumi_engine::WorkPlace::on_disk(base.join("handed")),
+    }
 }

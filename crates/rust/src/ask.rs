@@ -201,10 +201,8 @@ fn sections(bytes: &[u8]) -> Option<[&[u8]; 4]> {
 
 /// where the plan for `selection` of `manifest` is kept.
 fn entry_path(manifest: &Path, selection: Selection) -> PathBuf {
-    manifest
-        .parent()
-        .unwrap_or(Path::new("/"))
-        .join(".shikumi/plans")
+    shikumi_outputs::worktree_dir(manifest.parent().unwrap_or(Path::new("/")))
+        .join("plans")
         .join(format!("{selection}.json"))
 }
 

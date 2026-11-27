@@ -13,6 +13,7 @@
 //! the whole build, which [`Built`] hands to the caller to keep until it has rooted the outputs.
 
 mod aside;
+mod cache;
 mod closure;
 mod confirm;
 mod derive;
@@ -46,14 +47,12 @@ use shikumi_trace::{Chain, Outcome, Trace};
 use shikumi_transport::{StoreTransport, TransportError};
 
 pub use aside::{has_set_aside, remove_set_aside};
-pub use ingest::{
-    Discard, Discarded, Ingested, KeptRuns, LateAdds, Owner, Running, adopt, compiling_lock,
-    root_printed, running, wait as wait_for_owner,
-};
+pub use cache::{Evicted, Evicting, Leasing, name as name_in_cache, plan_eviction};
+pub use ingest::{Ingested, KeptRuns, Owner, Running, adopt, running, wait as wait_for_owner};
 pub use owned::NO_SPACE;
 pub use plan::{Input, Node, Pair, Plan, ToolRun, Tree, Unit, Warm};
 pub use shikumi_state::Confirmation;
-pub use upkeep::{sweep_memory, upkeep};
+pub use upkeep::{Caching, Upkept, sweep_memory, upkeep, upkeep_memory};
 pub use warm::{HandedKeep, KeepArgs};
 pub use workdir::layout;
 
@@ -91,24 +90,22 @@ pub struct Config {
     /// how many units' processes run at once.
     pub slots: NonZeroUsize,
     pub choice: Choice,
-    /// the build's room: the most bytes of owned outputs it holds on disk until its units are
-    /// done, by their NARs' sizes. a unit whose output doesn't fit waits, holding neither a build
-    /// slot nor a unit-work place, while the build makes room by adding its oldest outputs and
-    /// removing their directories; an output waits on disk, never in memory. the outputs that wait
-    /// are bounded too: no unit starts while they're this many bytes. what that makes of the
-    /// build's run directories is in
-    /// docs/explanation/architecture.md, under Execution. [`QUEUED`] suits a build.
-    pub queued: NonZeroUsize,
+    /// where the owned sandbox's outputs go once a build is done with them.
+    pub cache: Cache,
     /// the worktree's directory for its own warm sessions, one per key, which the owned sandbox
     /// seeds from first and keeps each finished run's in. without one, a run seeds only from a
     /// store snapshot and keeps nothing locally.
     pub sessions: Option<PathBuf>,
 }
 
-/// the bytes the owned outputs a build holds until its units are done may take on disk, unless its
-/// config says otherwise: past it the build makes room by adding its oldest. an ordinary build's
-/// outputs never reach it.
-pub const QUEUED: NonZeroUsize = NonZeroUsize::new(256 << 20).expect("256 MiB isn't zero");
+/// Shikumi's own cache, as an engine fills it: the user's cache directory, its disk tier and stable
+/// names, and the front tier a build hands its outputs to, beside the engine's work directory on
+/// each filesystem its runs are on, since an output moves there by a rename.
+#[derive(Debug, Clone)]
+pub struct Cache {
+    pub dir: shikumi_state::CacheDir,
+    pub handed: WorkPlace,
+}
 
 /// why a build that asked for the owned sandbox runs every unit as a derivation instead, with
 /// what would let the sandbox start, for the user.
@@ -143,8 +140,8 @@ pub enum EngineError {
         unit: String,
         detail: String,
     },
-    /// a confirmation whose derivation reads paths the store lacks, such as a source an edit
-    /// build kept on disk and never added.
+    /// a confirmation whose derivation reads paths the store lacks, such as a source the store
+    /// lost after the edit build added it.
     Unadded {
         unit: String,
         missing: Vec<StorePath>,
@@ -189,8 +186,9 @@ impl fmt::Display for EngineError {
                     write!(f, " {path}")?;
                 }
                 f.write_str(
-                    "; a build in the owned sandbox adds a source only once an output refers to \
-                     it, and a build of derivations, such as push's, adds every one",
+                    "; the store lost them after the build that added them, and the cache holds \
+                     none of these; building again, or a build of derivations such as push's, \
+                     adds every one",
                 )
             }
             Self::Handed(what) => write!(f, "what the build handed its owner: {what}"),
@@ -307,18 +305,10 @@ pub struct Rooting {
     /// once, and with nothing compiling it saves what it had finished, its outputs and their
     /// records and the sessions they left, before it returns. none where nothing can ask.
     pub interrupt: Option<tokio::sync::watch::Receiver<bool>>,
-    /// how the build may leave the adds that haven't landed when its units are done to the
-    /// worktree's ingest owner and return; without it, it waits for every add.
-    pub late: Option<Late>,
-}
-
-/// how a build hands its late adds over.
-#[derive(Debug, Clone)]
-pub struct Late {
-    /// where it moves the paths it hands over: the state directory's place for them, beside the
-    /// engine's work directory, each on the filesystem of the runs that wrote them, since an
-    /// output moves there by a rename.
-    pub pending: WorkPlace,
+    /// whether the build may leave the worktree's owner what it can't finish without the store:
+    /// its runs' keeps, and a generation whose store part changed. without it, it does that work
+    /// itself before it returns.
+    pub owner: bool,
 }
 
 /// a directory a build works in and, for one in memory, the same on disk, where the build's work
@@ -397,9 +387,9 @@ pub struct Built<H> {
     /// the NAR bytes of the plan's inputs it sent to the store.
     pub source_bytes: u64,
     pub rooted_by: RootedBy,
-    /// the paths the build returned before their adds landed, each with where its bytes are
-    /// until its owner adds it. none is present: nothing names one as a store path until it is.
-    pub pending: std::collections::BTreeMap<StorePath, PathBuf>,
+    /// the cache's rows of every unit output whose home is the cache, found or made: where each
+    /// one's copy is, which its stable name is made from.
+    pub cached: std::collections::BTreeMap<StorePath, shikumi_state::Cached>,
     /// what the build's runs were seeded from.
     pub seeds: Seeds,
     /// whether the memory filesystem the build's work directory is on filled, which sent the
@@ -431,13 +421,15 @@ pub enum RootedBy {
     Nothing,
     /// the generation the build wrote.
     Generation(Generation),
-    /// the build handed paths, or its runs' keeps, to its worktree's owner, and named its
-    /// generation for the owner to write once they're in the store. its caller has to start the
-    /// owner: until then only the build's hold keeps what it made.
+    /// the build handed its runs' keeps to its worktree's owner, or named a generation whose
+    /// store part changed for the owner to write. its caller has to start the owner: until then
+    /// only the build's hold keeps the store part.
     Owner {
-        /// the runs' keeps and publishes, each with its key's lock, for the owner to do once it
-        /// holds what the build handed it.
+        /// the runs' keeps and publishes, each with its key's lock, for the owner to do.
         keeps: Vec<warm::HandedKeep>,
+        /// the generation the build wrote itself, by files alone; none where it named one for
+        /// the owner to write.
+        written: Option<Generation>,
     },
 }
 
@@ -445,8 +437,12 @@ impl RootedBy {
     /// the generation the build wrote, if it wrote one.
     pub fn written(&self) -> Option<&Generation> {
         match self {
-            Self::Generation(generation) => Some(generation),
-            Self::Nothing | Self::Owner { .. } => None,
+            Self::Generation(generation)
+            | Self::Owner {
+                written: Some(generation),
+                ..
+            } => Some(generation),
+            Self::Nothing | Self::Owner { written: None, .. } => None,
         }
     }
 }
@@ -555,8 +551,7 @@ pub(crate) struct Core<T> {
     /// no derivation never reads it.
     pub(crate) options: tokio::sync::OnceCell<derive::OptionsRead>,
     pub(crate) closures: Closures,
-    /// [`Config::queued`], in the permits a build's room for waiting outputs starts with.
-    pub(crate) queued: u32,
+    pub(crate) cache: Cache,
 }
 
 impl<T> Core<T> {
@@ -628,8 +623,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
             cores,
             options: tokio::sync::OnceCell::new(),
             closures: Closures::default(),
-            // a semaphore hands out at most u32 permits at once, which is 4 GiB here.
-            queued: u32::try_from(config.queued.get()).unwrap_or(u32::MAX),
+            cache: config.cache,
         };
         Ok((
             Self {
@@ -755,6 +749,18 @@ pub fn linked(roots: &std::path::Path, dir: &StoreDir) -> std::io::Result<BTreeS
     Ok(linked)
 }
 
+/// `prefix` and a name no other call in this process or any other mints: the process's id and a
+/// count every caller shares, for each temporary or per-build name the engine makes beside
+/// another process's.
+pub(crate) fn unique_name(prefix: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "{prefix}{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 /// records `paths` in `trace` as store paths the build added, so its build line names them.
 pub(crate) fn added<'a>(
     trace: &Trace,
@@ -779,7 +785,7 @@ mod tests {
 
     // what a build spent is freed off whichever thread lets go of it, however it's let go of:
     // a caller that drops it on its runtime's thread mustn't hold every other task there for as
-    // long as the freeing takes, as a build's own walk records once held its adder.
+    // long as the freeing takes, as a build's own walk records once held its gatherer.
     #[test]
     fn spent_work_dropped_on_a_runtime_is_freed_off_its_thread() {
         let (told, telling) = std::sync::mpsc::channel();
