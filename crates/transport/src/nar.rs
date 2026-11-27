@@ -416,7 +416,7 @@ impl Producing {
     fn start(produce: Produce, place: OwnedSemaphorePermit) -> Self {
         let (sender, chunks) = tokio::sync::mpsc::channel(CHUNKS);
         let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
+        shikumi_parallel::start_blocking(move || {
             let mut writer = Chunks {
                 sender,
                 chunk: Vec::with_capacity(CHUNK),

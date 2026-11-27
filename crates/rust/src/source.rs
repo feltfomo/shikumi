@@ -36,7 +36,7 @@ use shikumi_engine::{Input, Tree};
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_rust_builder::{normalize, relative};
 use shikumi_stat::{Fresh, Seen, StatCache};
-use shikumi_trace::{Release, SpanId, Step, Trace, monotonic_ns};
+use shikumi_trace::{Release, SpanId, Step, Trace};
 
 use crate::lock::{Key, Lock};
 use crate::metadata::{Metadata, Origin};
@@ -214,32 +214,26 @@ pub(crate) struct Wants<'a> {
     pub(crate) trees: bool,
 }
 
-/// where a scan's spans go, what released it, and whom it tells once it has seen a file change.
-pub(crate) struct Told<'a, F> {
+/// where a scan's spans go, and what released it.
+pub(crate) struct Told<'a> {
     pub(crate) released: &'a [Release],
     pub(crate) trace: &'a Trace,
-    pub(crate) changed: F,
 }
 
 /// scans every package `wanted` names: its files hashed where their stat changed and its
 /// source's address computed, and each registry crate's download written in memory. timed in
-/// `trace` as the source scan, in two runs: the look at every file, released by `released`, which
-/// `changed` is told of when it found a file changed, and the rest, whose span comes back with
-/// the sources.
+/// `trace` as the source scan, in two runs: the look at every file, released by `released`, and
+/// the rest, whose span comes back with the sources.
 pub(crate) async fn scan(
     dir: &StoreDir,
     toolchain: &Toolchain,
     metadata: &Metadata,
     wanted: &Wants<'_>,
     lock: &Lock,
-    told: Told<'_, impl FnOnce(SpanId)>,
+    told: Told<'_>,
 ) -> Result<(Sources, SpanId), RustError> {
-    let Told {
-        released,
-        trace,
-        changed,
-    } = told;
-    let scan_from = monotonic_ns();
+    let Told { released, trace } = told;
+    let scan_from = trace.now();
     let mut fetched = Vec::new();
     let mut on_disk = Vec::new();
     for package in metadata
@@ -309,13 +303,8 @@ pub(crate) async fn scan(
         Ok::<_, RustError>((laid, fresh, cache))
     })
     .await?;
-    // a file that changed since the stat cache last saw it is one the build's units may read,
-    // so the build is told it will ask the store as soon as the files are seen.
-    let seen = trace.record(Step::SourceScan, None, released, scan_from, monotonic_ns());
-    if !fresh.is_empty() {
-        changed(seen);
-    }
-    let rest_from = monotonic_ns();
+    let seen = trace.record(Step::SourceScan, None, released, scan_from, trace.now());
+    let rest_from = trace.now();
     let (laid, nars) = shikumi_parallel::run(move || {
         let kept: HashSet<&str> = laid
             .iter()
@@ -372,7 +361,7 @@ pub(crate) async fn scan(
         None,
         &[Release::After { span: seen }],
         rest_from,
-        monotonic_ns(),
+        trace.now(),
     );
     Ok((Sources { fetched, addressed }, scanned))
 }
@@ -531,9 +520,7 @@ async fn listings(root: &Path, on_disk: &[OnDisk]) -> Result<Listings, RustError
             Some(files) => files,
             None => {
                 let directory = directory.clone();
-                tokio::task::spawn_blocking(move || walk(&directory))
-                    .await
-                    .expect("walking a directory doesn't panic")?
+                shikumi_parallel::blocking(move || walk(&directory)).await?
             }
         };
         listings.insert(directory, Listing(files));
@@ -550,7 +537,7 @@ const NOT_A_REPOSITORY: &str = "not a git repository";
 /// repository it won't read for its owner or a corrupt index, is an error naming what Git said,
 /// since listing the directory instead would take files Git doesn't track.
 async fn tracked(directory: &Path) -> Result<Option<Vec<String>>, RustError> {
-    let output = tokio::process::Command::new("git")
+    let output = tokio::process::Command::from(shikumi_descriptors::command("git"))
         .arg("-C")
         .arg(directory)
         .args(["ls-files", "-z", "--cached", "--recurse-submodules"])

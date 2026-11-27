@@ -5,8 +5,7 @@
 //! run sees, what outlives it and the invariant that holds between runs are in
 //! docs/explanation/architecture.md, under Execution.
 //!
-//! it runs on Linux only. macOS has no per-unit sandbox, since no Seatbelt profile provides one,
-//! so there [`Sandbox::probe`] says it's unavailable and every unit runs as a derivation.
+//! it runs on Linux only: anywhere else [`Sandbox::probe`] says it's unavailable.
 //!
 //! [`count`] is the measurements' counterpart: it confines nothing, and counts the filesystem,
 //! mount and connection calls a piece of work makes, through the same kernel's seccomp.
@@ -145,8 +144,18 @@ pub struct Times {
     /// `setup_start_ns` and `setup_end_ns`; the last stretch to `setup_end_ns` is the first
     /// process's start.
     pub setup_steps: [u64; SETUP_STEPS.len()],
+    /// what the first of [`SETUP_STEPS`], the unmounts, took down and the CPU it spent.
+    pub unmounts: Unmounted,
     pub setup_end_ns: u64,
     pub exit_ns: u64,
+}
+
+/// a run's unmounts: how many of the slot's last run's entries it took down, and the slot's
+/// process's CPU time across them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unmounted {
+    pub entries: u64,
+    pub cpu_ns: u64,
 }
 
 /// the steps of a run's setup in the slot's process, in order, whose ends [`Times::setup_steps`]
@@ -260,6 +269,16 @@ impl fmt::Display for SandboxError {
     }
 }
 
+impl SandboxError {
+    /// the errno of the system call that failed, where one did.
+    pub fn raw_os_error(&self) -> Option<i32> {
+        match self {
+            Self::Io { source, .. } | Self::Run(source) => source.raw_os_error(),
+            Self::Setup(_) => None,
+        }
+    }
+}
+
 impl std::error::Error for SandboxError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -339,7 +358,7 @@ impl Sandbox {
 }
 
 /// a build slot's sandbox; see [`Sandbox::slot`]. dropping it ends its namespaces and every process
-/// in them, which the kernel finishes after the drop; [`Slot::end`] waits for it.
+/// in them, which the kernel finishes after the drop; [`Slot::end_all`] waits for it.
 #[derive(Debug)]
 pub struct Slot {
     #[cfg(target_os = "linux")]
@@ -367,11 +386,14 @@ impl Slot {
         }
     }
 
-    /// ends the slot as dropping it does, and waits until every process its runs started is gone,
-    /// so whatever they could write can then be removed. it blocks, so async code calls it off the
-    /// runtime's workers.
-    pub fn end(self) {
+    /// ends every slot of `slots` as dropping it does, and waits until every process their runs
+    /// started is gone, so whatever they could write can then be removed. every slot is ended
+    /// before any is waited for. it blocks, and frees what the slots held where it runs, so async
+    /// code calls it off the runtime's workers, once for every slot it's done with.
+    pub fn end_all(slots: impl IntoIterator<Item = Slot>) {
         #[cfg(target_os = "linux")]
-        self.inner.end();
+        linux::Slot::end_all(slots.into_iter().map(|slot| slot.inner));
+        #[cfg(not(target_os = "linux"))]
+        drop(slots.into_iter().collect::<Vec<_>>());
     }
 }

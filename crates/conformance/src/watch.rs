@@ -191,13 +191,9 @@ fn stalled(step: &str, operation: &str, number: u64) {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             continue;
         };
-        // the name is in parentheses and may hold spaces, so the fields after it are found from
-        // its last closing parenthesis.
-        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+        let Some((name, mut rest)) = stat_fields(&stat) else {
             continue;
         };
-        let name = &stat[open + 1..close];
-        let mut rest = stat[close + 1..].split_ascii_whitespace();
         let (state, parent) = (rest.next().unwrap_or("?"), rest.next().unwrap_or("?"));
         let wchan = std::fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap_or_default();
         eprintln!("conformance: process {pid} parent {parent} {state} {name} waits in {wchan}");
@@ -237,22 +233,26 @@ fn stalled(step: &str, operation: &str, number: u64) {
     for task in tasks.flatten() {
         let at = task.path();
         let stat = std::fs::read_to_string(at.join("stat")).unwrap_or_default();
-        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+        let Some((name, mut rest)) = stat_fields(&stat) else {
             continue;
         };
-        let state = stat[close + 1..]
-            .split_ascii_whitespace()
-            .next()
-            .unwrap_or("?");
+        let state = rest.next().unwrap_or("?");
         let wchan = std::fs::read_to_string(at.join("wchan")).unwrap_or_default();
         let syscall = std::fs::read_to_string(at.join("syscall")).unwrap_or_default();
         eprintln!(
-            "conformance: thread {} {state} {} waits in {wchan} syscall {}",
+            "conformance: thread {} {state} {name} waits in {wchan} syscall {}",
             task.file_name().to_string_lossy(),
-            &stat[open + 1..close],
             syscall.trim()
         );
     }
+}
+
+/// a process's or thread's name from its /proc `stat`, and the fields after it, state first. the
+/// name is in parentheses and may hold spaces and parentheses itself, so it ends at the last `)`.
+fn stat_fields(stat: &str) -> Option<(&str, std::str::SplitAsciiWhitespace<'_>)> {
+    let (before, after) = stat.rsplit_once(')')?;
+    let (_, name) = before.split_once('(')?;
+    Some((name, after.split_ascii_whitespace()))
 }
 
 /// a store whose every operation is watched as [`watched`] says.
@@ -373,5 +373,13 @@ mod tests {
                 "the failure doesn't name its step and operation: {said}"
             );
         });
+    }
+
+    // a name holding a space and a `)` stays whole, and the state is the field after it.
+    #[test]
+    fn a_stat_s_name_ends_at_its_last_parenthesis() {
+        let (name, mut rest) = stat_fields("12 (a ) b) S 1 12").unwrap();
+        assert_eq!(name, "a ) b");
+        assert_eq!((rest.next(), rest.next()), (Some("S"), Some("1")));
     }
 }

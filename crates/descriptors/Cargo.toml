@@ -1,0 +1,18 @@
+[package]
+name = "shikumi-descriptors"
+version = "0.1.0"
+description = "A process's room for open descriptors: its soft limit raised and given back, and its table grown"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+shikumi-testing.workspace = true
+
+[lints]
+workspace = true

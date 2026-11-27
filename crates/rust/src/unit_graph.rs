@@ -194,7 +194,7 @@ pub(crate) fn parse(printed: &[u8]) -> Result<UnitGraph, String> {
 
 /// what `cargo --version` says, for an error to name, or the program when even that fails.
 async fn cargo_version(cargo: &Path) -> String {
-    match tokio::process::Command::new(cargo)
+    match tokio::process::Command::from(shikumi_descriptors::command(cargo))
         .arg("--version")
         .output()
         .await

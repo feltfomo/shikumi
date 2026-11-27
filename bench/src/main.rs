@@ -24,6 +24,11 @@ use shikumi_contract::{Identifier, Text};
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// the daemon's cgroup, by its path in the unified hierarchy, such as
+    /// `/system.slice/nix-daemon.service`: every measurement charges its CPU to the job with the
+    /// job's own cgroup's, since a daemon's work for a build runs in the daemon's cgroup.
+    #[arg(long, global = true)]
+    daemon_cgroup: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -130,6 +135,24 @@ enum Command {
         trace: PathBuf,
     },
     #[command(
+        about = concat!(
+            "Count each perf.data file's records by type on every core, writing the totals perf ",
+            "report --stats gives beside each file as <file>.stats.txt"
+        )
+    )]
+    PerfStats {
+        #[arg(help = "The perf.data files", required = true)]
+        files: Vec<PathBuf>,
+    },
+    #[command(
+        about = concat!(
+            "Record a command's run as samples of every CPU's and process's CPU time beside the ",
+            "Nix build activities on its stderr, or break a record down by step"
+        ),
+        subcommand
+    )]
+    Cores(CoresCommand),
+    #[command(
         about = "Print the published JSON schemas, or write each to its tracked path under a repository root"
     )]
     Schema {
@@ -163,6 +186,83 @@ enum Generate {
         output_bytes: Option<NonZeroU64>,
         #[arg(help = "File to write the unit graph to", long)]
         out: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CoresCommand {
+    #[command(
+        about = concat!(
+            "Run a command, its stdout passed through, sampling every CPU and process every ",
+            "100 ms and keeping the build activities `--log-format internal-json` prints on its ",
+            "stderr; every other stderr line is passed through. Exits as the command did"
+        )
+    )]
+    Record {
+        #[arg(help = "File to write the record to", long)]
+        out: PathBuf,
+        #[arg(
+            help = "The command and its arguments, after `--`",
+            last = true,
+            required = true
+        )]
+        command: Vec<String>,
+    },
+    #[command(
+        about = concat!(
+            "Break a record down by step: each build, the command's own process tree, and what ",
+            "no step owns, adding up to the machine's busy CPU, then cores busy over time"
+        )
+    )]
+    Read {
+        #[arg(help = "A record `cores record` wrote")]
+        record: PathBuf,
+        #[arg(
+            help = "How wide each bucket of cores busy over time is",
+            long,
+            default_value = "1000"
+        )]
+        bucket_ms: NonZeroU64,
+    },
+    #[command(
+        about = concat!(
+            "Print a record's time rule, the job's wall as its timed builds, its owner waits, its ",
+            "lead builds and everything else, as `cores read` prints it first, and fail when ",
+            "everything else is more than the timed builds and owner waits"
+        )
+    )]
+    Check {
+        #[arg(help = "A record `cores record` wrote")]
+        record: PathBuf,
+    },
+    #[command(
+        about = concat!(
+            "Print a job step's start or end on stderr, as the line `cores record` keeps, so a ",
+            "job script marks its steps without spelling the line out"
+        )
+    )]
+    Mark {
+        #[arg(value_enum)]
+        edge: shikumi_bench::cores::Edge,
+        #[arg(help = "The step's name; an end closes the latest open start of the same name")]
+        name: String,
+    },
+    #[command(
+        about = concat!(
+            "Run a command as a job step counted in a cgroup of its own under the job's, which ",
+            "`cores record` reads exactly; where it can't be, the step runs uncounted and the ",
+            "record says why. Exits as the command did"
+        )
+    )]
+    Step {
+        #[arg(help = "The step's name")]
+        name: String,
+        #[arg(
+            help = "The command and its arguments, after `--`",
+            last = true,
+            required = true
+        )]
+        command: Vec<String>,
     },
 }
 
@@ -429,6 +529,71 @@ enum BarCommand {
         bar: BarArgs,
         #[command(flatten)]
         checkout: CheckoutArgs,
+    },
+    #[command(
+        about = concat!(
+            "Break each late step of a job's Shikumi builds down by what the build's runtime thread ",
+            "was doing over it, from the job's records and kept traces and its perf capture if given, ",
+            "with what no record covers as the remainder"
+        )
+    )]
+    Late {
+        #[arg(help = "The job's records file, as the bar wrote it", long)]
+        records: PathBuf,
+        #[arg(
+            help = "The directory the job kept its builds' traces in, its --traces",
+            long
+        )]
+        traces: PathBuf,
+        #[arg(
+            help = "A system-wide perf capture of context switches with kernel chains, on the monotonic clock",
+            long
+        )]
+        switches: Option<PathBuf>,
+        #[arg(
+            help = "A per-thread perf capture of a runtime thread's context switches with its stacks; once per file",
+            long
+        )]
+        stacks: Vec<PathBuf>,
+        #[arg(
+            help = "A per-thread perf capture of a runtime thread's cpu-clock samples with frame-pointer chains, naming what it ran; once per file",
+            long
+        )]
+        cpu: Vec<PathBuf>,
+        #[arg(
+            help = "A per-process perf capture of every thread of a heavy build's process, cpu-clock samples with frame-pointer chains, naming who else was in malloc or free while its runtime thread waited on the allocator's lock; once per file",
+            long
+        )]
+        threads: Vec<PathBuf>,
+        #[arg(
+            help = "A system-wide perf capture of sched:sched_waking with kernel chains, on the monotonic clock, naming what woke a runtime thread off its CPU and when it was runnable again",
+            long
+        )]
+        wakes: Option<PathBuf>,
+        #[arg(
+            help = "The perf program that reads the captures",
+            long,
+            default_value = "perf"
+        )]
+        perf: PathBuf,
+    },
+    #[command(
+        about = concat!(
+            "Count the Nix daemon's switches off its CPU while each ingest owner waited on it, by ",
+            "kernel stack and round, from a job's system-wide capture and its observer's daemoncpu lines"
+        )
+    )]
+    Owner {
+        #[arg(
+            help = "The observer's perf-extra.tsv, whose daemoncpu lines are the owner waits",
+            long
+        )]
+        extra: PathBuf,
+        #[arg(
+            help = "A system-wide perf capture of context switches with kernel chains, on the monotonic clock",
+            long
+        )]
+        switches: PathBuf,
     },
 }
 
@@ -796,8 +961,12 @@ impl WorkspaceArgs {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse().command) {
-        Ok(()) => ExitCode::SUCCESS,
+    let cli = Cli::parse();
+    if let Some(cgroup) = cli.daemon_cgroup {
+        measure::charge_daemon(cgroup);
+    }
+    match run(cli.command) {
+        Ok(code) => code,
         Err(message) => {
             eprintln!("shikumi-bench: {message}");
             ExitCode::FAILURE
@@ -805,8 +974,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: Command) -> Result<(), String> {
-    match command {
+fn run(command: Command) -> Result<ExitCode, String> {
+    let ran = match command {
         Command::Generate(Generate::RustWorkspace { workspace, out }) => {
             let workspace = workspace.generate()?;
             let tree = workspace.render();
@@ -835,13 +1004,79 @@ fn run(command: Command) -> Result<(), String> {
         Command::Bar(args) => bar(*args),
         Command::CompareRustc(args) => compare_rustc(args),
         Command::Waits { trace } => waits(&trace),
+        Command::PerfStats { files } => perf_stats(&files),
         Command::Verdict {
             records,
             baseline,
             counts,
         } => verdict(&records, &baseline, &counts),
+        Command::Cores(command) => return cores(command),
         Command::Schema { write } => schema(write),
+    };
+    ran.map(|()| ExitCode::SUCCESS)
+}
+
+fn cores(command: CoresCommand) -> Result<ExitCode, String> {
+    use shikumi_bench::cores;
+    match command {
+        CoresCommand::Record { out, command } => {
+            let recorded = cores::record(&out, &command)?;
+            let cpu = recorded.recorder_cpu.user_ns + recorded.recorder_cpu.system_ns;
+            eprintln!(
+                "cores record: the recorder used {:.3} CPU s over the run's {:.3} s, {:.3} cores",
+                cpu as f64 / 1e9,
+                recorded.wall_ns as f64 / 1e9,
+                cpu as f64 / recorded.wall_ns.max(1) as f64
+            );
+            // the record's end line keeps the command's exact exit; this process fails with it.
+            match recorded.exit.code() {
+                0 => Ok(ExitCode::SUCCESS),
+                code => Err(format!(
+                    "the recorded command failed with exit {code}, and its record is in {}",
+                    out.display()
+                )),
+            }
+        }
+        CoresCommand::Read { record, bucket_ms } => {
+            let parsed = read_record(&record)?;
+            let bucket_ns = bucket_ms
+                .checked_mul(NonZeroU64::new(1_000_000).expect("a million isn't zero"))
+                .ok_or("--bucket-ms is too long")?;
+            println!("{}\n", cores::TimeSplit::of(&parsed));
+            let broken = cores::breakdown(&parsed, bucket_ns);
+            print!("{}", cores::render(&broken));
+            print!(
+                "{}",
+                cores::render_compaction(&cores::compaction(&parsed, &broken.job_steps))
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        CoresCommand::Check { record } => {
+            let split = cores::TimeSplit::of(&read_record(&record)?);
+            println!("{split}");
+            match split.holds() {
+                true => Ok(ExitCode::SUCCESS),
+                false => Err(format!("{}: {split}", record.display())),
+            }
+        }
+        // one write, so another process's stderr line can't land inside the mark.
+        CoresCommand::Mark { edge, name } => io::stderr()
+            .lock()
+            .write_all(cores::mark_line(edge, name)?.as_bytes())
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(|e| format!("writing the mark: {e}")),
+        // a step exits as its command did, code for code, rather than failing as one.
+        CoresCommand::Step { name, command } => {
+            let exit = cores::step(name, &command)?;
+            Ok(ExitCode::from(u8::try_from(exit.code()).unwrap_or(1)))
+        }
     }
+}
+
+fn read_record(record: &Path) -> Result<shikumi_bench::cores::Record, String> {
+    let text =
+        fs::read_to_string(record).map_err(|e| format!("reading {}: {e}", record.display()))?;
+    shikumi_bench::cores::read(&text).map_err(|e| format!("{}: {e}", record.display()))
 }
 
 fn verdict(
@@ -898,6 +1133,69 @@ fn verdict(
         );
     }
     Ok(())
+}
+
+fn late(
+    records: &Path,
+    traces: &Path,
+    files: Option<shikumi_bench::late::CaptureFiles>,
+) -> Result<(), String> {
+    let text =
+        fs::read_to_string(records).map_err(|e| format!("reading {}: {e}", records.display()))?;
+    let records = text
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            Record::from_json_line(line)
+                .map_err(|e| format!("{}:{}: {e}", records.display(), index + 1))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let started = std::time::Instant::now();
+    let (builds, capture) = shikumi_bench::late::read_job(&records, traces, files.as_ref())?;
+    // on stderr, so the breakdown on stdout stays the same for the same job however long it took.
+    eprintln!(
+        "bar late: read in {:.3} s on {} threads",
+        started.elapsed().as_secs_f64(),
+        shikumi_parallel::threads()
+    );
+    if let Some(capture) = &capture {
+        eprintln!(
+            "bar late: the system-wide capture read in {:.3} s, the stack captures in {:.3} s, side by side",
+            capture.timing.system.as_secs_f64(),
+            capture.timing.per_thread.as_secs_f64()
+        );
+        eprintln!(
+            "bar late: then {} reads past the late steps' windows in {:.3} s",
+            capture.timing.widenings,
+            capture.timing.widened.as_secs_f64()
+        );
+    }
+    print!("{}", shikumi_bench::late::render(&builds, capture.as_ref()));
+    Ok(())
+}
+
+fn perf_stats(files: &[PathBuf]) -> Result<(), String> {
+    use shikumi_parallel::rayon::prelude::*;
+    let failed: Vec<String> = files
+        .par_iter()
+        .filter_map(|file| {
+            // a file that can't be counted gets its error in its stats file, so no stats file
+            // from an earlier run is read as this one's.
+            let beside = PathBuf::from(format!("{}.stats.txt", file.display()));
+            let counted = shikumi_bench::perf_data::record_counts(file);
+            let text = match &counted {
+                Ok(counts) => shikumi_bench::perf_data::render_stats(counts),
+                Err(why) => format!("shikumi-bench perf-stats: {why}\n"),
+            };
+            let written =
+                fs::write(&beside, text).map_err(|e| format!("writing {}: {e}", beside.display()));
+            counted.err().or(written.err())
+        })
+        .collect();
+    match failed.as_slice() {
+        [] => Ok(()),
+        _ => Err(failed.join("; ")),
+    }
 }
 
 fn waits(trace: &Path) -> Result<(), String> {
@@ -1018,6 +1316,58 @@ fn backend(args: BackendArgs) -> Result<(), String> {
 }
 
 fn bar(command: BarCommand) -> Result<(), String> {
+    // a breakdown reads what a job kept, and measures nothing, so it needs none of a measured run's
+    // conditions.
+    if let BarCommand::Owner { extra, switches } = command {
+        let text =
+            fs::read_to_string(&extra).map_err(|e| format!("reading {}: {e}", extra.display()))?;
+        let waits = shikumi_bench::late::owner_waits(&text)?;
+        let counted =
+            shikumi_bench::late::daemon_switches(&switches, &waits, Path::new("/proc/kallsyms"))?;
+        print!("{}", shikumi_bench::late::render_owner(&counted));
+        return Ok(());
+    }
+    if let BarCommand::Late {
+        records,
+        traces,
+        switches,
+        stacks,
+        cpu,
+        threads,
+        wakes,
+        perf,
+    } = command
+    {
+        let given = switches.is_some()
+            || !stacks.is_empty()
+            || !cpu.is_empty()
+            || !threads.is_empty()
+            || wakes.is_some();
+        let files = given.then_some(shikumi_bench::late::CaptureFiles {
+            perf,
+            switches,
+            stacks,
+            cpu,
+            threads,
+            wakes,
+        });
+        return late(&records, &traces, files);
+    }
+    let setup = shikumi_bench::bar::BarPart::Setup.mark();
+    // the bar judges each build by the job's CPU, so one whose job can't be read is refused before
+    // it measures anything, never recorded without it.
+    if measure::CpuReading::now()
+        .map_err(|e| format!("reading the machine's CPU: {e}"))?
+        .job
+        .is_none()
+    {
+        return Err(
+            "the bar charges each build the job's CPU, its own cgroup's and the daemon's, \
+                    and can't read them: name the daemon's cgroup with --daemon-cgroup, and run it \
+                    in a cgroup of its own, outside the daemon's, whose cpu.stat is readable"
+                .to_owned(),
+        );
+    }
     let (args, fixture) = match command {
         BarCommand::RustWorkspace { bar, workspace } => {
             let workspace = workspace.generate()?;
@@ -1037,6 +1387,9 @@ fn bar(command: BarCommand) -> Result<(), String> {
                 cargo_home: checkout.cargo_home,
             };
             (bar, fixture)
+        }
+        BarCommand::Late { .. } | BarCommand::Owner { .. } => {
+            unreachable!("a breakdown returns before the measured path")
         }
     };
     let ShikumiParts {
@@ -1059,6 +1412,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
         placement,
         cargo_paths: args.cargo_paths.is_some(),
     };
+    drop(setup);
     let measure = |count: &mut dyn FnMut(&Counted) -> Result<(), String>,
                    path: &mut dyn FnMut(&CargoPath) -> Result<(), String>| {
         appending(&out, Record::to_json_line, |write| {

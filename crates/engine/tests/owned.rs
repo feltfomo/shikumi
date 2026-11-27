@@ -21,6 +21,12 @@ use shikumi_trace::{Line, Outcome, Run, Step, Trace};
 use shikumi_transport::{MemoryStore, StoreTransport};
 
 mod common;
+#[path = "common/late.rs"]
+mod late;
+#[path = "common/programs.rs"]
+mod programs;
+#[path = "common/waited.rs"]
+mod waited;
 
 /// a plan of shell units over a world's store: each runs `script` with busybox, where `$out` is
 /// its output, `{bb}` busybox, `{input}` the output of its first input and `{store}` the store's
@@ -433,6 +439,68 @@ fn a_program_s_tool_line_goes_to_the_trace_not_to_what_it_printed() {
     });
 }
 
+// the adder records each input it takes as a wake line: a unit's output arriving shows as an
+// adder-arrival after the unit started and before the record of the batch it formed. the trace is
+// read back through its contract's reader, as any reader of the file would read it.
+#[test]
+fn the_adder_records_the_output_it_takes_as_a_wake() {
+    let world = World::new();
+    let plan = Arc::new(world.shells(&[("a", &[], "echo a > $out")]));
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        engine
+            .build(plan.clone(), &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let lines = lines(trace);
+        let spans = || {
+            lines.iter().filter_map(|line| match line {
+                Line::Span(span) => Some(span),
+                _ => None,
+            })
+        };
+        let first_of_a = spans()
+            .filter(|span| span.unit().is_some_and(|unit| unit.as_str() == "a"))
+            .map(shikumi_trace::Span::start_ns)
+            .min()
+            .expect("unit a ran");
+        // the unit's output is held until the units are done, so the batch that records it is the
+        // build-level state span that queued for the build's quiet.
+        let batch = spans()
+            .filter(|span| {
+                span.step() == Step::State
+                    && span.unit().is_none()
+                    && span.released().iter().any(|release| {
+                        matches!(
+                            release,
+                            shikumi_trace::Release::Queued {
+                                resource: shikumi_trace::Resource::Quiet,
+                                ..
+                            }
+                        )
+                    })
+            })
+            .map(shikumi_trace::Span::start_ns)
+            .min()
+            .expect("the adder recorded a's output in a batch held for the build's quiet");
+        let arrivals: Vec<u64> = lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::Wake(wake) if wake.source == shikumi_trace::WakeSource::AdderArrival => {
+                    Some(wake.at_ns)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            arrivals.iter().any(|&at| first_of_a <= at && at <= batch),
+            "no adder-arrival wake between a's start at {first_of_a} ns and its batch's record at \
+             {batch} ns: {arrivals:?}"
+        );
+    });
+}
+
 /// a plan of shell units whose programs take their tools' tokens from the jobserver themselves.
 struct TakesTokens(Shells);
 
@@ -525,13 +593,28 @@ fn a_ran_unit_s_line_carries_every_part_of_its_setup() {
             SetupPart::NamedLink,
             SetupPart::ProgramExit,
         ];
-        let had: BTreeSet<SetupPart> = unit.parts.iter().map(|part| part.part).collect();
+        let had: BTreeSet<SetupPart> = unit.parts.iter().map(|part| part.part()).collect();
         for part in SetupPart::ALL.iter().filter(|part| !program.contains(part)) {
             assert!(had.contains(part), "the unit's line has no {part} part");
         }
         for part in &unit.parts {
-            assert!(part.start_ns <= part.end_ns, "{part:?} runs backwards");
+            assert!(part.start_ns() <= part.end_ns(), "{part:?} runs backwards");
         }
+        // the unmounts part took nothing down, since the unit's slot is fresh, and its CPU is
+        // within its wall time.
+        let unmounts = unit
+            .parts
+            .iter()
+            .find(|part| part.part() == SetupPart::Unmounts)
+            .expect("the unit's line has its unmounts part");
+        let unmounted = unmounts
+            .unmounted()
+            .expect("an unmounts part says what it took down");
+        assert_eq!(unmounted.entries, 0, "{unmounts:?}");
+        assert!(
+            unmounted.cpu_ns <= unmounts.end_ns() - unmounts.start_ns(),
+            "{unmounts:?}"
+        );
     });
 }
 
@@ -540,7 +623,7 @@ fn a_ran_unit_s_line_carries_every_part_of_its_setup() {
 // compile, so the step doesn't read as starting as late as the whole run was long.
 #[test]
 fn setting_the_run_directories_aside_names_the_units_it_waits_for() {
-    use shikumi_trace::{Release, Step};
+    use shikumi_trace::Step;
     let world = World::new();
     let plan = Arc::new(world.shells(&[
         ("a", &[], "echo a > $out"),
@@ -553,13 +636,7 @@ fn setting_the_run_directories_aside_names_the_units_it_waits_for() {
             .build(plan, &trace, shikumi_trace::Chain::start())
             .await
             .unwrap();
-        let spans: Vec<shikumi_trace::Span> = lines(trace)
-            .into_iter()
-            .filter_map(|line| match line {
-                Line::Span(span) => Some(span),
-                _ => None,
-            })
-            .collect();
+        let spans = build_spans(trace);
         let compiled = spans
             .iter()
             .filter(|span| span.step() == Step::Compile)
@@ -571,12 +648,8 @@ fn setting_the_run_directories_aside_names_the_units_it_waits_for() {
             .find(|span| span.step() == Step::SetAside)
             .expect("the build set its run directories aside");
         let named = aside
-            .released()
-            .iter()
-            .filter_map(|release| match release {
-                Release::After { span } => Some(spans[span.index()].end_ns()),
-                _ => None,
-            })
+            .after()
+            .map(|span| spans[span.index()].end_ns())
             .max()
             .unwrap_or(0);
         assert!(
@@ -584,14 +657,562 @@ fn setting_the_run_directories_aside_names_the_units_it_waits_for() {
             "setting aside names data ending at {named} ns, before the last compile's end at \
              {compiled} ns"
         );
+        // once its run directories are aside the build takes itself apart, a span of the build's
+        // own, which starts no earlier than they're aside.
+        let ending: Vec<&shikumi_trace::Span> = spans
+            .iter()
+            .filter(|span| span.step() == Step::Results)
+            .collect();
+        assert_eq!(ending.len(), 1, "{ending:?}");
+        assert_eq!(ending[0].unit(), None);
+        assert!(
+            ending[0].start_ns() >= aside.end_ns(),
+            "{ending:?} {aside:?}"
+        );
+    });
+}
+
+// an output added to make room while a running unit binds it keeps its run directory until that
+// unit lets it go, and the unit's removal of it is a span of the unit's, before its output's add.
+// the order is the build's own, not the machine's: the binder holds its lease from before its
+// process runs, the large output that makes the room waits on a starter the test lets go only
+// once the binder runs, and the binder ends only once that output's add has landed and its run
+// directory is gone, which happens only after the adder marked the held output evicted.
+#[test]
+fn removing_an_evicted_output_its_unit_held_is_a_span_of_that_unit() {
+    const MIB: u64 = 1 << 20;
+    let world = World::new();
+    let id = std::process::id();
+    let (binder, starter) = (
+        format!("shikumi-evicted-binder-{id}"),
+        format!("shikumi-evicted-starter-{id}"),
+    );
+    let binding = format!(
+        "{}{{bb}} cat {{input}} > /dev/null; echo b > $out",
+        programs::waiting(&binder)
+    );
+    let starting = format!("{}echo s > $out", programs::waiting(&starter));
+    let big = format!("{{bb}} dd if=/dev/urandom of=$out bs={MIB} count=1 2>/dev/null");
+    let plan = Arc::new(world.shells(&[
+        ("held", &[], "echo h > $out"),
+        ("binder", &[0], &binding),
+        ("starter", &[], &starting),
+        ("big", &[2], &big),
+    ]));
+    let work = world.work();
+    let store = world.store.shared();
+    runtime().block_on(async {
+        let engine = world
+            .engine_with(
+                NonZeroUsize::new(2).unwrap(),
+                NonZeroUsize::new(2 * MIB as usize).unwrap(),
+            )
+            .await;
+        let trace = Arc::new(Trace::start());
+        let ordering = shikumi_parallel::start_blocking(move || {
+            let wait = Duration::from_secs(30);
+            assert!(
+                shikumi_testing::within(wait, || programs::program(&binder).is_some()
+                    && programs::program(&starter).is_some()),
+                "the binder and the starter never both ran"
+            );
+            let received = store.received();
+            programs::let_go(&starter);
+            // the large output's add has landed, and no run directory holds it: the adder took
+            // it away once it marked the outputs it added, the held one among them, evicted.
+            let evicted = shikumi_testing::within(wait, || {
+                store.received() >= received + MIB && run_bytes(&work) < MIB
+            });
+            assert!(evicted, "the large output never made room");
+            programs::let_go(&binder);
+        });
+        engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        ordering.await.unwrap();
+        let spans = build_spans(trace);
+        let of_binder = |step: Step| {
+            spans
+                .iter()
+                .filter(|span| span.step() == step)
+                .filter(|span| span.unit().is_some_and(|unit| unit.as_str() == "binder"))
+                .collect::<Vec<_>>()
+        };
+        let removed = of_binder(Step::Eviction);
+        assert_eq!(
+            removed.len(),
+            1,
+            "the binder removed no evicted output: {spans:?}"
+        );
+        let added = of_binder(Step::OutputAdd);
+        assert!(
+            added
+                .iter()
+                .all(|add| add.start_ns() >= removed[0].end_ns()),
+            "{removed:?} {added:?}"
+        );
+    });
+}
+
+/// a plan whose `stalled` units each hold their unit-work place until the test lets them go: the
+/// engine asks for a run's warm state once it has its place, and the plan answers for theirs only
+/// then.
+struct Stalling {
+    shells: Shells,
+    stalled: BTreeSet<usize>,
+    /// how many stalled units are holding, and whether they've been let go.
+    held: std::sync::Mutex<(usize, bool)>,
+    changed: std::sync::Condvar,
+}
+
+impl Stalling {
+    fn new(shells: Shells, stalled: impl IntoIterator<Item = usize>) -> Self {
+        Self {
+            shells,
+            stalled: stalled.into_iter().collect(),
+            held: std::sync::Mutex::default(),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// whether every stalled unit is holding its place.
+    fn all_holding(&self) -> bool {
+        self.held.lock().unwrap().0 == self.stalled.len()
+    }
+
+    fn let_go(&self) {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1 = true;
+        self.changed.notify_all();
+    }
+}
+
+impl Plan for Stalling {
+    fn units(&self) -> &[Unit] {
+        self.shells.units()
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        self.shells.action(unit, inputs)
+    }
+
+    fn warm(
+        &self,
+        unit: usize,
+        _: &[StorePath],
+        _: &Action,
+        _: &std::collections::BTreeMap<String, String>,
+        _: &dyn Fn(&StorePath) -> PathBuf,
+    ) -> Option<shikumi_engine::Warm> {
+        if self.stalled.contains(&unit) {
+            let mut held = self.held.lock().unwrap();
+            held.0 += 1;
+            let (held, _) = self
+                .changed
+                .wait_timeout_while(held, Duration::from_secs(90), |held| !held.1)
+                .unwrap();
+            assert!(held.1, "the test never let its stalled units go");
+        }
+        None
+    }
+}
+
+// a unit whose process has exited lets go of its lease on the run directories of its inputs before
+// it waits for a unit-work place, so an input added to make room while it ran leaves the disk
+// then, not once a place comes free. with two slots, so four places, each held by a unit stalled
+// in its setup, the binder's run waits for a place after its process, while the held output it
+// leased was added and evicted under it.
+#[test]
+fn a_unit_waiting_for_its_place_after_its_process_holds_no_evicted_input() {
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
+    let world = World::new();
+    let id = std::process::id();
+    let (binder, starter) = (
+        format!("shikumi-place-binder-{id}"),
+        format!("shikumi-place-starter-{id}"),
+    );
+    let held = format!("{{bb}} dd if=/dev/urandom of=$out bs={KIB} count=512 2>/dev/null");
+    let binding = format!(
+        "{}{{bb}} cat {{input}} > /dev/null; echo b > $out",
+        programs::waiting(&binder)
+    );
+    let starting = format!("{}echo s > $out", programs::waiting(&starter));
+    let big = format!("{{bb}} dd if=/dev/urandom of=$out bs={MIB} count=1 2>/dev/null");
+    let stall = "echo t > $out";
+    let plan = Arc::new(Stalling::new(
+        world.shells(&[
+            ("held", &[], &held),
+            ("binder", &[0], &binding),
+            ("starter", &[], &starting),
+            ("big", &[2], &big),
+            ("stall0", &[3], stall),
+            ("stall1", &[3], stall),
+            ("stall2", &[3], stall),
+            ("stall3", &[3], stall),
+        ]),
+        4..8,
+    ));
+    let work = world.work();
+    let store = world.store.shared();
+    runtime().block_on(async {
+        let engine = world
+            .engine_with(
+                NonZeroUsize::new(2).unwrap(),
+                NonZeroUsize::new(2 * MIB as usize).unwrap(),
+            )
+            .await;
+        let trace = Arc::new(Trace::start());
+        let ordering = shikumi_parallel::start_blocking({
+            let plan = plan.clone();
+            move || {
+                let wait = Duration::from_secs(30);
+                assert!(
+                    shikumi_testing::within(wait, || programs::program(&binder).is_some()
+                        && programs::program(&starter).is_some()),
+                    "the binder and the starter never both ran"
+                );
+                let received = store.received();
+                programs::let_go(&starter);
+                // the large output's add has landed beside the held output's, and only the held
+                // output's run directory, which the binder leases, stays.
+                let evicted = shikumi_testing::within(wait, || {
+                    store.received() >= received + MIB + 512 * KIB && run_bytes(&work) < MIB
+                });
+                assert!(evicted, "the large output never made room");
+                let holding = shikumi_testing::within(wait, || plan.all_holding());
+                assert!(holding, "the stalled units never held every place");
+                programs::let_go(&binder);
+                let gone = shikumi_testing::within(wait, || run_bytes(&work) < 256 * KIB);
+                plan.let_go();
+                assert!(
+                    gone,
+                    "the binder kept the evicted input it leased while it waited for a place"
+                );
+            }
+        });
+        engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        ordering.await.unwrap();
+    });
+}
+
+// an output added to make room that no running unit binds has its run directory removed by the
+// adder, a span of the adder's own after the add that made the room. a unit waiting inside its run
+// keeps the build's units going until that add has landed and the directory is gone, so the room
+// is made while units run, not by the build's last batch.
+#[test]
+fn the_adder_s_removal_of_an_evicted_output_is_a_span_of_its_own() {
+    const MIB: u64 = 1 << 20;
+    let world = World::new();
+    let waiter = format!("shikumi-evicted-waiter-{}", std::process::id());
+    let waiting = format!("{}echo w > $out", programs::waiting(&waiter));
+    let big = format!("{{bb}} dd if=/dev/urandom of=$out bs={MIB} count=1 2>/dev/null");
+    let plan = Arc::new(world.shells(&[
+        ("held", &[], "echo h > $out"),
+        ("waiter", &[], &waiting),
+        ("big", &[0], &big),
+    ]));
+    let work = world.work();
+    let store = world.store.shared();
+    runtime().block_on(async {
+        let engine = world
+            .engine_with(
+                NonZeroUsize::new(2).unwrap(),
+                NonZeroUsize::new(2 * MIB as usize).unwrap(),
+            )
+            .await;
+        let trace = Arc::new(Trace::start());
+        let ordering = shikumi_parallel::start_blocking(move || {
+            let wait = Duration::from_secs(30);
+            assert!(
+                shikumi_testing::within(wait, || programs::program(&waiter).is_some()),
+                "the waiter never ran"
+            );
+            // the large output's add has landed, and no run directory holds it.
+            let evicted =
+                shikumi_testing::within(wait, || store.received() >= MIB && run_bytes(&work) < MIB);
+            assert!(evicted, "the large output never made room");
+            programs::let_go(&waiter);
+        });
+        engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        ordering.await.unwrap();
+        let spans = build_spans(trace);
+        let removed: Vec<&shikumi_trace::Span> = spans
+            .iter()
+            .filter(|span| span.step() == Step::Eviction)
+            .collect();
+        assert_eq!(removed.len(), 1, "{spans:?}");
+        assert_eq!(removed[0].unit(), None);
+        let after_its_add = removed[0].after().any(|span| {
+            let add = &spans[span.index()];
+            add.step() == Step::OutputAdd && add.unit().is_none()
+        });
+        assert!(after_its_add, "{removed:?}");
+    });
+}
+
+// a batch the adder forms to make room is ready when the output that pushed what it holds past
+// the mark arrived, and names that output, whichever older outputs it carries. in KiB against a
+// mark of 1024, drained to 512: `big`'s arrival takes `held` (700 of 1100) alone, `mid` stays under
+// the mark, and `last`'s arrival takes `big` and `mid` (800 of 1100). that batch was ready no
+// earlier than `mid` arrived, `big` having arrived and been held before: `mid` and `last` may come
+// in one receive while the adder still writes the first batch, and then the batch waits for the
+// writer from `mid`'s arrival.
+#[test]
+fn a_batch_made_to_make_room_names_the_output_that_formed_it() {
+    const KIB: u64 = 1 << 10;
+    let world = World::new();
+    let output =
+        |kib: u32| format!("{{bb}} dd if=/dev/urandom of=$out bs={KIB} count={kib} 2>/dev/null");
+    let plan = Arc::new(world.shells(&[
+        ("held", &[], &output(700)),
+        ("big", &[0], &output(400)),
+        ("mid", &[1], &output(400)),
+        ("last", &[2], &output(300)),
+    ]));
+    runtime().block_on(async {
+        let engine = world
+            .engine_with(
+                NonZeroUsize::new(2).unwrap(),
+                NonZeroUsize::new((2 * 1024 * KIB) as usize).unwrap(),
+            )
+            .await;
+        let trace = Arc::new(Trace::start());
+        engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let spans = build_spans(trace);
+        // an output reaches the adder after its unit's output-add and the state its reads write.
+        let reached = |span: shikumi_trace::SpanId, unit: &str| {
+            let span = &spans[span.index()];
+            span.unit().is_some_and(|named| named.as_str() == unit)
+                && matches!(span.step(), Step::OutputAdd | Step::State)
+        };
+        let made_room = spans
+            .iter()
+            .find(|span| {
+                span.step() == Step::State
+                    && span.unit().is_none()
+                    && span.after().any(|after| reached(after, "held"))
+            })
+            .expect("the adder recorded `held`");
+        assert!(
+            made_room.after().any(|after| reached(after, "big")),
+            "the batch that made room names only what it carries: {made_room:?}"
+        );
+        let second = spans
+            .iter()
+            .find(|span| {
+                span.step() == Step::State
+                    && span.unit().is_none()
+                    && span.after().any(|after| reached(after, "big"))
+                    && span.after().any(|after| reached(after, "mid"))
+                    && span.after().any(|after| reached(after, "last"))
+            })
+            .expect("`last`'s arrival made room by recording `big` and `mid`");
+        let late = adder_late(&spans);
+        assert!(late.is_empty(), "an adder batch started late: {late:?}");
+        let arrived = spans
+            .iter()
+            .filter(|span| span.unit().is_some_and(|unit| unit.as_str() == "mid"))
+            .filter(|span| matches!(span.step(), Step::OutputAdd | Step::State))
+            .map(shikumi_trace::Span::end_ns)
+            .max()
+            .expect("`mid` reached the adder");
+        for release in second.released() {
+            if let shikumi_trace::Release::Queued {
+                resource: shikumi_trace::Resource::WriteLock,
+                asked_ns,
+                ..
+            } = *release
+            {
+                assert!(
+                    asked_ns >= arrived,
+                    "the batch waited for the writer from {asked_ns} ns, before `mid` arrived at \
+                     {arrived} ns: {second:?}"
+                );
+            }
+        }
+    });
+}
+
+/// the adder's record writes, its build-level state spans, that start far enough past their
+/// reasons to be the engine's, as [`late::far`] has it.
+fn adder_late(spans: &[shikumi_trace::Span]) -> Vec<shikumi_trace::Late> {
+    late::far(spans)
+        .into_iter()
+        .filter(|late| late.step == Step::State && late.unit.is_none())
+        .collect()
+}
+
+/// a build's spans, read back through the contract.
+fn build_spans(trace: Arc<Trace>) -> Vec<shikumi_trace::Span> {
+    lines(trace)
+        .into_iter()
+        .filter_map(|line| match line {
+            Line::Span(span) => Some(span),
+            _ => None,
+        })
+        .collect()
+}
+
+/// the adder's record write that carries `unit`'s output: the build-level state span released by
+/// the unit's output-add or the state its reads write.
+fn batch_with<'a>(spans: &'a [shikumi_trace::Span], unit: &str) -> &'a shikumi_trace::Span {
+    spans
+        .iter()
+        .find(|span| {
+            span.step() == Step::State
+                && span.unit().is_none()
+                && span.after().any(|after| {
+                    let after = &spans[after.index()];
+                    after.unit().is_some_and(|named| named.as_str() == unit)
+                        && matches!(after.step(), Step::OutputAdd | Step::State)
+                })
+        })
+        .unwrap_or_else(|| panic!("the adder recorded `{unit}`"))
+}
+
+/// whether `batch` waits for any span of `unit`'s own.
+fn names_unit(spans: &[shikumi_trace::Span], batch: &shikumi_trace::Span, unit: &str) -> bool {
+    batch.after().any(|after| {
+        spans[after.index()]
+            .unit()
+            .is_some_and(|named| named.as_str() == unit)
+    })
+}
+
+// a batch the adder forms because a unit asked for room is released by that ask: it waits for the
+// asking unit's chain, so it isn't late however long before the ask the outputs it carries
+// arrived. in KiB against a room of 2048, whose high mark is 1024: `held` (900) stays under the
+// mark, and `big` (1200), let go well past the scheduling bound after `held`'s output arrived,
+// doesn't fit beside it, so its ask takes `held` alone.
+#[test]
+fn a_batch_made_for_a_room_ask_waits_for_the_ask() {
+    const KIB: u64 = 1 << 10;
+    let world = World::new();
+    let output =
+        |kib: u32| format!("{{bb}} dd if=/dev/urandom of=$out bs={KIB} count={kib} 2>/dev/null");
+    let waiter = format!("shikumi-room-ask-big-{}", std::process::id());
+    let plan = Arc::new(world.shells(&[
+        ("held", &[], &output(900)),
+        (
+            "big",
+            &[0],
+            &format!("{}{}", programs::waiting(&waiter), output(1200)),
+        ),
+    ]));
+    // `big` runs only once `held` is done, so `held`'s output has gone to the adder by then.
+    let letting = std::thread::spawn(move || {
+        assert!(
+            shikumi_testing::within(Duration::from_secs(60), || programs::program(&waiter)
+                .is_some()),
+            "`big` never started"
+        );
+        std::thread::sleep(Duration::from_nanos(4 * shikumi_trace::SCHEDULING_BOUND_NS));
+        programs::let_go(&waiter);
+    });
+    runtime().block_on(async {
+        let engine = world
+            .engine_with(
+                NonZeroUsize::new(2).unwrap(),
+                NonZeroUsize::new((2 * 1024 * KIB) as usize).unwrap(),
+            )
+            .await;
+        let trace = Arc::new(Trace::start());
+        engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let spans = build_spans(trace);
+        let late = adder_late(&spans);
+        assert!(late.is_empty(), "an adder batch started late: {late:?}");
+        let made_room = batch_with(&spans, "held");
+        assert!(
+            names_unit(&spans, made_room, "big"),
+            "the batch `big`'s ask formed doesn't wait for `big`: {made_room:?}"
+        );
+    });
+    letting.join().unwrap();
+}
+
+// a batch the adder forms because a unit built as its own derivation needs held outputs in the
+// store is released by that need: it waits for the needing unit's chain beside the outputs it
+// carries, and isn't late.
+#[test]
+fn a_batch_made_for_a_derivation_s_need_waits_for_the_need() {
+    let world = World::new();
+    let plan = Arc::new(
+        world
+            .shells(&[
+                ("held", &[], "echo held > $out"),
+                ("file", &[0], "{bb} cat {input} > $out"),
+            ])
+            .writing_a_file(1),
+    );
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let spans = build_spans(trace);
+        let needed = batch_with(&spans, "held");
+        assert!(
+            names_unit(&spans, needed, "file"),
+            "the batch `file`'s need formed doesn't wait for `file`: {needed:?}"
+        );
+        let late = adder_late(&spans);
+        assert!(late.is_empty(), "an adder batch started late: {late:?}");
+    });
+}
+
+// a build's caller waits for the build's tidy as well as its rooting, so what follows the build
+// names the tidy as what released it.
+#[test]
+fn what_follows_a_build_waits_on_its_tidy() {
+    let world = World::new();
+    let plan = Arc::new(world.shells(&[("a", &[], "echo a > $out")]));
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let mut built = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        let now = shikumi_trace::monotonic_ns();
+        trace.step(&mut built.chain, Step::Results, None, now, now);
+        let spans = build_spans(trace);
+        let after = spans
+            .last()
+            .expect("the trace has the span recorded after the build");
+        assert_eq!(after.step(), Step::Results);
+        assert!(
+            after
+                .after()
+                .any(|span| spans[span.index()].step() == Step::IncrementalState),
+            "{after:?}"
+        );
     });
 }
 
 // a ran unit's line says each bounded resource it held and when: its build slot over its
 // process's run, the token the engine took for its program inside that, the pool's threads its
-// action was made on before, by the build's walk or its own task, its room for the work around
-// the process over the slot, its admission over that room, and the build's quiet for as long as
-// its task ran. a step queued for any of them waited behind these,
+// action was made on before, by the build's walk or its own task, its place for the work around
+// the process twice, once before the slot and once after it, its admission from before the first
+// place to its process's exit, so not over the second, and the build's quiet for as long as its
+// task ran. a step queued for any of them waited behind these,
 // so a critical path can say what that wait was.
 #[test]
 fn a_ran_unit_s_line_carries_what_it_held_and_when() {
@@ -631,15 +1252,34 @@ fn a_ran_unit_s_line_carries_what_it_held_and_when() {
                 "{inner:?} isn't within {outer:?}"
             );
         };
-        let (slot, room, admitted, quiet) = (
+        let (slot, admitted, quiet) = (
             held(Resource::BuildSlot),
-            held(Resource::UnitWork),
             held(Resource::Admission),
             held(Resource::Quiet),
         );
-        within(slot, room);
-        within(room, admitted);
-        within(room, quiet);
+        let places = all(Resource::UnitWork);
+        let [before, after] = places[..] else {
+            panic!("a held its place for unit work other than twice: {places:?}");
+        };
+        let (before, after) = if before.start_ns <= after.start_ns {
+            (before, after)
+        } else {
+            (after, before)
+        };
+        assert!(
+            before.end_ns <= slot.start_ns && slot.end_ns <= after.start_ns,
+            "a held its place for unit work across its slot {slot:?}: {places:?}"
+        );
+        within(before, admitted);
+        within(slot, admitted);
+        assert!(
+            admitted.end_ns <= after.start_ns,
+            "a kept its admission {admitted:?} past its process into its place after it {after:?}"
+        );
+        for room in [before, after] {
+            within(room, quiet);
+        }
+        let room = before;
         let cores = all(Resource::Core);
         let (token, pool): (Vec<Hold>, Vec<Hold>) = cores
             .iter()
@@ -885,13 +1525,14 @@ fn run_bytes(work: &Path) -> u64 {
 // the outputs a build holds until its compilers are done fit its room: one whose outputs are
 // several times the room makes room as it goes, adding its oldest outputs and removing their run
 // directories, so it finishes, every output lands, and its run directories never hold more than
-// the room and an output for each unit the engine's room for work around a process holds, twice
-// the slots, since a unit waiting for room holds no slot.
+// the room, the outputs waiting for it, which the gate on new setups stops at the room's size, and
+// an output for each unit past its setup: admission's four per slot, and unit work's two per slot
+// finishing.
 #[test]
 fn a_build_larger_than_its_room_makes_room_and_finishes() {
     const MIB: u64 = 1 << 20;
     let world = World::new();
-    let units: Vec<(String, Vec<usize>, String)> = (0..8)
+    let units: Vec<(String, Vec<usize>, String)> = (0..16)
         .map(|i| {
             (
                 format!("big{i}"),
@@ -935,10 +1576,11 @@ fn a_build_larger_than_its_room_makes_room_and_finishes() {
             unit.output
         );
     }
-    let bound = room + 2 * slots as u64 * MIB;
+    let bound = 2 * room + (4 + 2) * slots as u64 * MIB;
     assert!(
         most <= bound,
-        "the run directories held {most} bytes, past the {bound} the room and the units' room allow"
+        "the run directories held {most} bytes, past the {bound} the room, its gate and \
+         admission allow"
     );
 }
 
@@ -1010,11 +1652,7 @@ fn a_build_asked_to_stop_saves_what_it_finished() {
         assert_all_gone(&marker);
         // what it saved waited for its compilers to stop, which its trace says: no step starts
         // later than its reasons allow by more than any scheduling noise, the saving included.
-        let late: Vec<_> = shikumi_trace::late(&trace.finish().unwrap().spans)
-            .into_iter()
-            .filter(|late| late.at_ns - late.allowed_ns >= 50_000_000)
-            .collect();
-        assert_eq!(late, Vec::new());
+        assert_eq!(late::far(&trace.finish().unwrap().spans), Vec::new());
         let next = Arc::new(finished_two(&world, "echo c > $out"));
         let built = engine
             .build_rooted(
@@ -1187,6 +1825,12 @@ impl Placed {
         taken.len() >= placed && taken.is_subset(&queued)
     }
 
+    /// whether each of `units` has reached its output's queue.
+    fn has_queued(&self, units: &[usize]) -> bool {
+        let queued = self.queued.lock().unwrap();
+        units.iter().all(|unit| queued.contains(unit))
+    }
+
     /// whether every unit has been keyed.
     fn all_keyed(&self) -> bool {
         self.keyed.lock().unwrap().len() == self.shells.units().len()
@@ -1283,6 +1927,18 @@ fn numbered(count: usize, script: &str) -> Vec<(String, String)> {
 /// the finished build's trace. what the bounds allow is read from that trace afterwards, so no
 /// count depends on how fast the machine got there.
 fn built_with_an_add_held(world: &World, plan: Arc<Placed>, placed: usize) -> Vec<Line> {
+    let what = format!("fewer than {placed} runs took a place while the add was held");
+    built_with_an_add_held_until(world, plan, |plan| plan.settled(placed), &what)
+}
+
+/// builds `plan` as [`built_with_an_add_held`] does, its first add held until `settled` holds of
+/// it, failing with `what` if it doesn't.
+fn built_with_an_add_held_until(
+    world: &World,
+    plan: Arc<Placed>,
+    settled: impl Fn(&Placed) -> bool,
+    what: &str,
+) -> Vec<Line> {
     let adding = world.store.pause(shikumi_transport::Operation::AddSources);
     let trace = Arc::new(Trace::start());
     runtime().block_on(async {
@@ -1290,8 +1946,7 @@ fn built_with_an_add_held(world: &World, plan: Arc<Placed>, placed: usize) -> Ve
         let build = engine.build(plan.clone(), &trace, shikumi_trace::Chain::start());
         tokio::pin!(build);
         let deadline = held_add_deadline();
-        let what = format!("fewer than {placed} runs took a place while the add was held");
-        settle(build.as_mut(), deadline, || plan.settled(placed), &what).await;
+        settle(build.as_mut(), deadline, || settled(&plan), what).await;
         adding.release.notify_one();
         finished_by(deadline, build).await.unwrap();
     });
@@ -1371,35 +2026,46 @@ fn most_at_once(spans: impl IntoIterator<Item = (u64, u64)>) -> usize {
     most
 }
 
-/// each unit's wait for room without a unit-work place: from its place's end to its admission's,
-/// where the admission outlived the place by more than the trace's scheduling bound.
+/// each output's wait for room, by its unit: its `output-wait` span's start and end.
 fn parked(lines: &[Line]) -> Vec<(String, u64, u64)> {
-    let places = holds_of(lines, shikumi_trace::Resource::UnitWork);
-    holds_of(lines, shikumi_trace::Resource::Admission)
-        .into_iter()
-        .filter_map(|(unit, admitted)| {
-            let (_, place) = places.iter().find(|(name, _)| *name == unit)?;
-            (admitted.end_ns > place.end_ns + shikumi_trace::SCHEDULING_BOUND_NS).then_some((
-                unit,
-                place.end_ns,
-                admitted.end_ns,
-            ))
+    lines
+        .iter()
+        .filter_map(|line| match line {
+            Line::Span(span) if span.step() == Step::OutputWait => Some((
+                span.unit()?.as_str().to_owned(),
+                span.start_ns(),
+                span.end_ns(),
+            )),
+            _ => None,
         })
         .collect()
 }
 
-/// that every unit held at most one unit-work place: a place granted and given straight back would
-/// show as a second.
-fn one_place_each(lines: &[Line]) {
-    let mut places = std::collections::BTreeMap::<String, usize>::new();
-    for (unit, _) in holds_of(lines, shikumi_trace::Resource::UnitWork) {
-        *places.entry(unit).or_default() += 1;
+/// that every unit held its place for unit work at most twice, once before its process and once
+/// after it, and never across its own build slot: a place granted and given straight back would
+/// show as a third.
+fn places_around_each_process(lines: &[Line]) {
+    let mut places = std::collections::BTreeMap::<String, Vec<shikumi_trace::Hold>>::new();
+    for (unit, hold) in holds_of(lines, shikumi_trace::Resource::UnitWork) {
+        places.entry(unit).or_default().push(hold);
     }
-    let twice: Vec<_> = places.iter().filter(|&(_, &n)| n > 1).collect();
+    let thrice: Vec<_> = places.iter().filter(|(_, held)| held.len() > 2).collect();
     assert!(
-        twice.is_empty(),
-        "units that took a unit-work place more than once: {twice:?}"
+        thrice.is_empty(),
+        "units that took a unit-work place more than twice: {thrice:?}"
     );
+    for (unit, slot) in holds_of(lines, shikumi_trace::Resource::BuildSlot) {
+        let across: Vec<_> = places
+            .get(&unit)
+            .into_iter()
+            .flatten()
+            .filter(|place| place.start_ns < slot.end_ns && slot.start_ns < place.end_ns)
+            .collect();
+        assert!(
+            across.is_empty(),
+            "{unit} held a unit-work place across its build slot {slot:?}: {across:?}"
+        );
+    }
 }
 
 // a unit whose output waits for the build's room gives its unit-work place back. with one slot,
@@ -1420,13 +2086,14 @@ fn a_unit_waiting_for_its_output_s_room_holds_no_unit_work_place() {
         3,
         "outputs waiting for room without a unit-work place at once: {waiting:?}"
     );
-    one_place_each(&lines);
+    places_around_each_process(&lines);
 }
 
-// an output waiting for the build's room is a span of its own unit's, over the wait, so what a
-// unit holds while it waits can be told apart from a unit doing nothing. the three outputs the
-// held add makes wait for room each have one, from when their place went to their admission's
-// end, within the trace's scheduling bound.
+// an output waiting for the build's room is a span of its own unit's, over the wait, so a unit
+// whose output waits on the adder can be told apart from a unit doing nothing. the three outputs
+// the held add makes wait for room each have one, starting as their unit's last place went: no
+// later than that, and with nothing else of the unit's starting between the two. their unit's
+// admission went before it, as its process exited.
 #[test]
 fn an_output_waiting_for_room_is_a_span_of_its_unit_s() {
     let world = World::new();
@@ -1441,25 +2108,60 @@ fn an_output_waiting_for_room_is_a_span_of_its_unit_s() {
         3,
         "outputs that waited for room: {waiting:?}"
     );
-    let bound = shikumi_trace::SCHEDULING_BOUND_NS;
-    for (unit, from, to) in &waiting {
-        let spans = spans(&lines, Step::OutputWait, unit);
+    let (places, admitted) = (
+        holds_of(&lines, shikumi_trace::Resource::UnitWork),
+        holds_of(&lines, shikumi_trace::Resource::Admission),
+    );
+    // every start of each unit's spans and holds, to find what began between its place and wait.
+    let starts = |unit: &str| -> Vec<u64> {
+        let holds = lines.iter().filter_map(|line| match line {
+            Line::Unit(line) if line.unit.as_str() == unit => Some(&line.holds),
+            _ => None,
+        });
+        let spans = lines.iter().filter_map(|line| match line {
+            Line::Span(span) if span.unit().is_some_and(|of| of.as_str() == unit) => {
+                Some(span.start_ns())
+            }
+            _ => None,
+        });
+        holds
+            .flatten()
+            .map(|hold| hold.start_ns)
+            .chain(spans)
+            .collect()
+    };
+    let last_of = |holds: &[(String, shikumi_trace::Hold)], unit: &str| {
+        holds
+            .iter()
+            .filter(|(name, _)| name == unit)
+            .map(|(_, hold)| hold.end_ns)
+            .max()
+            .unwrap_or_else(|| panic!("{unit} held nothing of {holds:?}"))
+    };
+    for (unit, from, _) in &waiting {
         assert_eq!(
-            spans.len(),
+            spans(&lines, Step::OutputWait, unit).len(),
             1,
-            "{unit}'s wait for room is {} spans",
-            spans.len()
+            "{unit} waited for room more than once"
         );
-        let span = spans[0];
+        let place = last_of(&places, unit);
         assert!(
-            span.start_ns() + bound >= *from && span.start_ns() <= *from + bound,
-            "{unit}'s wait span starts at {}, its place went at {from}",
-            span.start_ns()
+            place <= *from,
+            "{unit}'s wait span starts at {from}, before its place went at {place}"
         );
+        let between: Vec<u64> = starts(unit)
+            .into_iter()
+            .filter(|start| place < *start && start < from)
+            .collect();
         assert!(
-            span.end_ns() <= *to && span.end_ns() + bound >= *to,
-            "{unit}'s wait span ends at {}, its admission at {to}",
-            span.end_ns()
+            between.is_empty(),
+            "{unit} started work at {between:?}, between its place going at {place} and its wait \
+             for room from {from}"
+        );
+        let admission = last_of(&admitted, unit);
+        assert!(
+            admission <= *from,
+            "{unit} kept its admission to {admission}, into its wait for room from {from}"
         );
     }
 }
@@ -1505,51 +2207,122 @@ fn the_adder_makes_room_from_the_mark_before_a_unit_waits() {
     );
 }
 
-// what waits for the build's room is bounded in count, outside unit-work: with one slot and the
-// first output's add held, the units admitted at once reach the engine's four per slot and no
-// more, however many more are ready, and the unit-work places stay at two per slot.
+// once what the adder holds passes the mark it drains to half the mark, so the batch carries
+// several outputs: with a room of 4096 bytes, `a` and `b`, about 1.4 KB each, pass the mark of
+// 2048 together, and draining to 1024 adds both in one batch, where bringing what's held just back
+// under the mark would add one. `w` waits inside its run until both have landed, so the room is
+// made while units run.
 #[test]
-fn outputs_waiting_for_room_stop_at_the_admitted_count() {
+fn making_room_drains_to_half_the_mark() {
+    let world = World::new();
+    let waiter = format!("shikumi-engine-drain-{}", std::process::id());
+    let waiting = format!("{}echo w > $out", programs::waiting(&waiter));
+    let plan = Arc::new(world.shells(&[
+        ("a", &[], "{bb} seq 1 300 > $out"),
+        ("b", &[], "{bb} seq 2 301 > $out"),
+        ("w", &[], &waiting),
+    ]));
+    let store = world.store.shared();
+    runtime().block_on(async {
+        let engine = world.engine_with(NonZeroUsize::new(3).unwrap(), ROOM).await;
+        let trace = Arc::new(Trace::start());
+        let ordering = shikumi_parallel::start_blocking(move || {
+            let wait = Duration::from_secs(10);
+            assert!(
+                shikumi_testing::within(wait, || programs::program(&waiter).is_some()),
+                "the waiter never ran"
+            );
+            // both outputs' NARs, while `w` still runs: one is about 1.4 KB.
+            let both = shikumi_testing::within(wait, || store.received() >= 2200);
+            programs::let_go(&waiter);
+            both
+        });
+        engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert!(
+            ordering.await.unwrap(),
+            "the room made while a unit ran added one output, not both"
+        );
+    });
+}
+
+// a unit gives its admission back as its process exits, not once its output has room, so outputs
+// waiting on a slow add keep no ready unit from starting. with one slot, so four admissions, and
+// the room-filling output's add held, the first four units' outputs wait for room, small enough
+// that the gate on new setups stays open, and the fifth and sixth units are still admitted, set
+// up, run and reach their output's queue before the add goes. kept to the room's grant, the four
+// waiting outputs' admissions would leave none for the fifth. admission still bounds the units
+// started and not past their process at four, and the places at two.
+#[test]
+fn outputs_waiting_on_a_held_add_keep_no_ready_unit_from_its_admission() {
     let world = World::new();
     let plan = Arc::new(Placed::new(after_room_filling(
         &world,
         &numbered(6, "echo {n} > $out"),
     )));
-    let lines = built_with_an_add_held(&world, plan, 1 + 4);
+    let lines = built_with_an_add_held(&world, plan, 1 + 6);
+    let waiting = parked(&lines);
+    assert!(
+        most_at_once(waiting.iter().map(|(_, from, to)| (*from, *to))) >= 5,
+        "fewer than five outputs waited for room at once, so a ready unit waited behind them: \
+         {waiting:?}"
+    );
     let admitted = holds_of(&lines, shikumi_trace::Resource::Admission);
-    assert_eq!(
+    assert!(
         most_at_once(
             admitted
                 .iter()
                 .map(|(_, hold)| (hold.start_ns, hold.end_ns))
-        ),
-        4,
-        "admitted at once, against four per slot: {admitted:?}"
+        ) <= 4,
+        "admitted at once past four per slot: {admitted:?}"
     );
     let places = holds_of(&lines, shikumi_trace::Resource::UnitWork);
     assert!(most_at_once(places.iter().map(|(_, hold)| (hold.start_ns, hold.end_ns))) <= 2);
-    one_place_each(&lines);
+    places_around_each_process(&lines);
 }
 
-// what waits for the build's room is bounded in bytes too: a place goes to a unit only while the
-// waiting outputs are under the room's size, so they never pass it plus the outputs of the units
-// holding the two places. each output here is a 3,494-byte file in a NAR's few hundred bytes of
-// framing, so with a 4,096-byte room that bound lets at most three wait at once, where the count
-// alone would let four.
+// the outputs waiting for the build's room bound new work by their bytes: a unit's place for its
+// setup goes to it only while they're under the room's size, so they're at most that size and an
+// output for each unit already past its setup, admission's four per slot and unit work's two
+// places per slot, which a unit whose process has exited takes ahead of any setup. each output
+// here is a 3,494-byte file in a NAR's few hundred bytes of framing, so with a 4,096-byte room no
+// unit's setup starts while two wait, and of eight units, all ready while the room-filling
+// output's add is held, at most the one under the room's size and six more ever wait at once.
 #[test]
-fn outputs_waiting_for_room_stop_at_the_room_s_size() {
+fn no_unit_s_setup_starts_while_the_outputs_waiting_pass_the_room_s_size() {
     let world = World::new();
     let plan = Arc::new(Placed::new(after_room_filling(
         &world,
-        &numbered(6, "{bb} seq 1 900 > $out; echo {n} >> $out"),
+        &numbered(8, "{bb} seq 1 900 > $out; echo {n} >> $out"),
     )));
     let lines = built_with_an_add_held(&world, plan, 1 + 2);
     let waiting = parked(&lines);
+    let bound = shikumi_trace::SCHEDULING_BOUND_NS;
+    let mut setups = std::collections::BTreeMap::<String, u64>::new();
+    for (unit, place) in holds_of(&lines, shikumi_trace::Resource::UnitWork) {
+        let first = setups.entry(unit).or_insert(u64::MAX);
+        *first = (*first).min(place.start_ns);
+    }
+    for (unit, start) in &setups {
+        let at: Vec<_> = waiting
+            .iter()
+            .filter(|(_, from, to)| from + bound < *start && start + bound < *to)
+            .collect();
+        assert!(
+            at.len() <= 1,
+            "{unit}'s setup started while {} outputs waited for room: {at:?}",
+            at.len()
+        );
+    }
+    let most = most_at_once(waiting.iter().map(|(_, from, to)| (*from, *to)));
     assert!(
-        most_at_once(waiting.iter().map(|(_, from, to)| (*from, *to))) <= 3,
-        "outputs waiting for room at once past the bytes' bound: {waiting:?}"
+        most <= 1 + 4 + 2,
+        "{most} outputs waited for room at once, past one under the room's size and one for each \
+         of four admissions and two places: {waiting:?}"
     );
-    one_place_each(&lines);
+    places_around_each_process(&lines);
 }
 
 /// the units of the fused pair numbered `n`, `meta{n}` then `code{n}`.
@@ -1611,13 +2384,14 @@ fn admitted_together(lines: &[Line], pairs: usize) {
     }
 }
 
-// a node's output and a fused pair's metadata output wait for room as a run's does, so each is
-// admitted: with the first add held, the units admitted at once, nodes and both halves of each
-// pair included, stay at four per slot. a codegen unit takes its pair's two admissions in one
-// grant before its place, so with four, after the first unit's, one pair runs and the next waits
-// for both.
+// a node's output and a fused pair's metadata output wait for room as a run's does, and neither
+// holds an admission while it waits: each is admitted for its own work, a node until it's written
+// and a metadata unit until its output is named and addressed. with the first add held, all four
+// wait for room, each after its admission went, and the units admitted at once, nodes and both
+// halves of each pair included, stay at four per slot. a codegen unit takes its pair's two
+// admissions in one grant before its place.
 #[test]
-fn nodes_and_fused_pairs_wait_for_room_inside_the_admitted_count() {
+fn nodes_and_fused_pairs_give_their_admission_back_before_they_wait_for_room() {
     let world = World::new();
     let mut units: Vec<(String, String)> = fused(0).into_iter().chain(fused(1)).collect();
     units.extend([
@@ -1629,13 +2403,32 @@ fn nodes_and_fused_pairs_wait_for_room_inside_the_admitted_count() {
         .paired(3, 4)
         .node(5)
         .node(6);
-    let lines = built_with_an_add_held(&world, Arc::new(Placed::new(shells)), 1 + 1);
+    // both metadata units, 1 and 3, reach their output's queue before the add goes, so both wait
+    // for room. a node's wait isn't awaited, since nothing it calls on the plan says it's queued:
+    // one that waited is held to the same order.
+    let what = "the pairs didn't both run and queue their metadata outputs while the add was held";
+    let settled = |plan: &Placed| plan.settled(1 + 2) && plan.has_queued(&[1, 3]);
+    let lines = built_with_an_add_held_until(&world, Arc::new(Placed::new(shells)), settled, what);
     let admitted = holds_of(&lines, shikumi_trace::Resource::Admission);
+    let waiting = parked(&lines);
     for unit in ["meta0", "meta1", "node0", "node1"] {
+        let gone = admitted
+            .iter()
+            .filter(|(name, _)| name == unit)
+            .map(|(_, hold)| hold.end_ns)
+            .max()
+            .unwrap_or_else(|| panic!("{unit} was never admitted: {admitted:?}"));
+        let wait = waiting.iter().find(|(name, _, _)| name == unit);
         assert!(
-            admitted.iter().any(|(name, _)| name == unit),
-            "{unit} waited for room without an admission: {admitted:?}"
+            wait.is_some() || unit.starts_with("node"),
+            "{unit}'s output never waited for room: {waiting:?}"
         );
+        if let Some((_, from, _)) = wait {
+            assert!(
+                gone <= *from,
+                "{unit} kept its admission to {gone}, into its wait for room from {from}"
+            );
+        }
     }
     assert!(
         most_at_once(
@@ -1646,20 +2439,21 @@ fn nodes_and_fused_pairs_wait_for_room_inside_the_admitted_count() {
         "admitted at once past four per slot: {admitted:?}"
     );
     admitted_together(&lines, 2);
-    one_place_each(&lines);
+    places_around_each_process(&lines);
 }
 
-// a fused pair is admitted for both its outputs in one grant. one slot, so four admissions: a
-// first build's four units take them all and wait for room while its first output's add is held,
-// and a second build's four pairs wait to be admitted. once the add lands, the four give their
-// admissions back in one burst, before any pair's task runs again; pairs admitted an output at a
-// time would each take one of the four and wait for a second nobody gives back.
+// a fused pair is admitted for both its units in one grant. one slot, so four admissions: a first
+// build's room-filling output's add is held, two of its outputs wait for room past the room's size,
+// so its gate holds back every setup, and four of its other units take the four admissions and
+// keep them at that gate, while a second build's four pairs wait to be admitted. once the add
+// lands, the first build's units run and give their admissions back one by one; pairs admitted a
+// unit at a time would each take one of the four and wait for a second nobody gives back.
 #[test]
 fn fused_pairs_waiting_at_once_are_each_admitted_for_both_outputs_together() {
     let world = World::new();
     let first = Arc::new(Placed::new(after_room_filling(
         &world,
-        &numbered(4, "echo {n} > $out"),
+        &numbered(12, "{bb} seq 1 900 > $out; echo {n} >> $out"),
     )));
     let units: Vec<(String, String)> = (0..4).flat_map(fused).collect();
     let leaves: Vec<(&str, &[usize], &str)> = units
@@ -1678,11 +2472,11 @@ fn fused_pairs_waiting_at_once_are_each_admitted_for_both_outputs_together() {
         let deadline = held_add_deadline();
         let first_build = engine.build(first.clone(), &one, shikumi_trace::Chain::start());
         tokio::pin!(first_build);
-        let what = "the first build's four units didn't all wait for room holding an admission";
+        let what = "the first build's outputs never waited for room past the room's size";
         settle(
             first_build.as_mut(),
             deadline,
-            || first.settled(1 + 4),
+            || first.settled(1 + 2),
             what,
         )
         .await;
@@ -1698,7 +2492,7 @@ fn fused_pairs_waiting_at_once_are_each_admitted_for_both_outputs_together() {
     });
     let lines = lines(two);
     admitted_together(&lines, 4);
-    one_place_each(&lines);
+    places_around_each_process(&lines);
 }
 
 /// a plan whose unit 0's warm state, which the engine asks for before its process runs, waits
@@ -1772,6 +2566,105 @@ fn a_unit_preparing_its_run_holds_no_build_slot() {
     );
 }
 
+/// a plan that records each unit that reached its warm state, which the engine asks for once the
+/// unit holds its place for unit work, before its sandbox's setup. unit 1 then waits there, holding
+/// its place, until the test lets it go, so it can't take the build slot before unit 0, the
+/// costliest and so first in every queue.
+struct Warmed {
+    shells: Shells,
+    go: std::sync::atomic::AtomicBool,
+    warmed: std::sync::Mutex<BTreeSet<usize>>,
+}
+
+impl Plan for Warmed {
+    fn units(&self) -> &[Unit] {
+        self.shells.units()
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        self.shells.action(unit, inputs)
+    }
+
+    fn cost(&self, unit: usize) -> std::num::NonZeroU32 {
+        let cost = if unit == 0 { 100 } else { 1 };
+        std::num::NonZeroU32::new(cost).expect("neither cost is zero")
+    }
+
+    fn warm(
+        &self,
+        unit: usize,
+        _: &[StorePath],
+        _: &Action,
+        _: &std::collections::BTreeMap<String, String>,
+        _: &dyn Fn(&StorePath) -> PathBuf,
+    ) -> Option<shikumi_engine::Warm> {
+        self.warmed.lock().unwrap().insert(unit);
+        if unit == 1 {
+            shikumi_testing::within(Duration::from_secs(10), || {
+                self.go.load(std::sync::atomic::Ordering::SeqCst)
+            });
+        }
+        None
+    }
+}
+
+// a unit's place for unit work covers its setup and its output, not its wait for a build slot or
+// its process: with one slot, and so places for two units' work, a takes the slot and never ends,
+// b is let go once a's process runs and waits for the slot, and c still sets up. a unit that kept
+// its place through its run, as a would, and through its wait for the slot, as b would, left c
+// none until a ended. whichever two units take the first places, c sets up once a has its slot.
+#[test]
+fn a_unit_waiting_for_a_slot_or_running_holds_no_place_for_unit_work() {
+    let world = World::new();
+    let marker = format!("shikumi-engine-places-{}", std::process::id());
+    let plan = Arc::new(Warmed {
+        shells: world.shells(&[
+            (
+                "a",
+                &[],
+                &format!("{}={marker} {{bb}} sleep 1000", shikumi_testing::MARKER),
+            ),
+            ("b", &[], "echo b > $out"),
+            ("c", &[], "echo c > $out"),
+        ]),
+        go: std::sync::atomic::AtomicBool::new(false),
+        warmed: std::sync::Mutex::new(BTreeSet::new()),
+    });
+    runtime().block_on(async {
+        let engine = world
+            .engine_with(NonZeroUsize::MIN, shikumi_engine::QUEUED)
+            .await;
+        let trace = Arc::new(Trace::start());
+        let build = engine.build(plan.clone(), &trace, shikumi_trace::Chain::start());
+        tokio::pin!(build);
+        // a never ends, so the build doesn't either; it's dropped once every unit has set up.
+        let all_set_up = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    ended = &mut build => panic!("the build ended by itself: {:?}", ended.map(|b| b.units)),
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+                let runs = !running(&marker).is_empty();
+                if runs {
+                    plan.go.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if runs && plan.warmed.lock().unwrap().len() == 3 {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(!running(&marker).is_empty(), "a ended before the check");
+        assert!(
+            all_set_up.is_ok(),
+            "only {:?} of the three units set up while a ran: a unit waiting for the slot or \
+             running kept its place for unit work",
+            plan.warmed.lock().unwrap()
+        );
+    });
+    assert_all_gone(&marker);
+}
+
 /// a plan whose unit `late` takes its action a while after the rest, so it asks for a build slot
 /// after them.
 struct AsksLate {
@@ -1792,10 +2685,10 @@ impl Plan for AsksLate {
     }
 }
 
-// a free build slot, and the room for a unit's work around its process, go to the unit with the
-// most work still depending on it, not to the one that asked first: with one slot and room for two
-// units, three ready leaves ask at once and the head of a chain three units long asks last, while
-// the first two leaves hold the room, and the head runs before the third leaf, which asked first.
+// a free build slot goes to the unit with the most work still depending on it, not to the one that
+// asked first: with one slot, three ready leaves ask at once and the head of a chain three units
+// long asks last, while the first leaf runs, and the head runs before the third leaf, which asked
+// first.
 #[test]
 fn a_free_slot_goes_to_the_head_of_the_longest_chain_however_late_it_asks() {
     let world = World::new();
@@ -2063,10 +2956,9 @@ fn a_line_read_with_its_programs_exit_falls_inside_its_compile() {
                     "code",
                     &[],
                     &format!(
-                        ": {token}; trap 'go=1' USR1; \
-                         while [ -z \"$go\" ]; do {{bb}} usleep 10000; done; \
-                         {{bb}} mkdir $out; echo interface > $out/lib.rmeta; \
-                         echo code > $out/lib.rlib; echo '{RELEASED}'"
+                        "{}{{bb}} mkdir $out; echo interface > $out/lib.rmeta; \
+                         echo code > $out/lib.rlib; echo '{RELEASED}'",
+                        programs::waiting(&token)
                     ),
                 ),
                 ("reader", &[0], "{bb} cat {input}/lib.rmeta > $out"),
@@ -2077,17 +2969,14 @@ fn a_line_read_with_its_programs_exit_falls_inside_its_compile() {
         let engine = world.engine().await;
         let trace = Arc::new(Trace::start());
         let holding = tokio::spawn(async move {
-            let pid = loop {
-                if let Some(pid) = program(&token) {
-                    break pid;
-                }
+            while programs::program(&token).is_none() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
-            };
+            }
             // from here the runtime's thread is this task's until the program has gone.
-            // SAFETY: kill takes plain values; the pid is the program this test started.
-            unsafe { libc::kill(pid, libc::SIGUSR1) };
-            let gone =
-                shikumi_testing::within(Duration::from_secs(30), || program(&token).is_none());
+            programs::let_go(&token);
+            let gone = shikumi_testing::within(Duration::from_secs(30), || {
+                programs::program(&token).is_none()
+            });
             assert!(gone, "the program never said its line and exited");
         });
         let built = engine
@@ -2106,20 +2995,6 @@ fn a_line_read_with_its_programs_exit_falls_inside_its_compile() {
         lines(trace)
     });
     compile_window(&lines, "code");
-}
-
-/// the process whose command line holds `token`, if one is running.
-fn program(token: &str) -> Option<libc::pid_t> {
-    std::fs::read_dir("/proc")
-        .ok()?
-        .flatten()
-        .find_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse().ok()?;
-            let line = std::fs::read(entry.path().join("cmdline")).ok()?;
-            line.windows(token.len())
-                .any(|window| window == token.as_bytes())
-                .then_some(pid)
-        })
 }
 
 // the pair's process takes one slot, its codegen unit's, from the moment the pair starts until
@@ -4392,17 +5267,8 @@ fn a_build_without_an_owner_adds_what_s_left_after_what_it_refers_to() {
 #[test]
 fn an_owner_adds_more_pending_paths_than_it_could_lock_at_once() {
     // nextest runs each test in a process of its own, so the lowered limit is this test's alone.
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit writes a whole rlimit into the one it's given, which lives for the call.
-    let got = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
-    assert_eq!(got, 0, "the test can't read its descriptor limit");
-    limit.rlim_cur = 200;
-    // SAFETY: setrlimit reads the rlimit it's given, which lives for the call.
-    let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
-    assert_eq!(set, 0, "the test can't lower its descriptor limit");
+    let hard = rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum;
+    shikumi_testing::set_descriptor_limit(Some(200), hard);
     let world = World::new();
     let rooting = handing_rooting(&world);
     let names: Vec<String> = (0..250).map(|unit| format!("user{unit}")).collect();
@@ -4470,7 +5336,7 @@ fn a_build_whose_last_adds_are_small_returns_without_waiting_on_them() {
     });
 }
 
-// a build's handover is a step of its own, which its rooting waits for: the rooting names a span
+// a build's handover is a step of its own, which its rooting waits for: the rooting waits on a span
 // that starts once every hold and add of the build has ended, so the time the handover takes is
 // never a wait its trace leaves unsaid.
 #[test]
@@ -4499,15 +5365,11 @@ fn a_build_s_rooting_waits_for_its_handover_and_says_so() {
             .unwrap_or(0);
         let rooted = spans
             .iter()
-            .find(|span| span.step() == shikumi_trace::Step::Rooting)
+            .position(|span| span.step() == shikumi_trace::Step::Rooting)
             .expect("a rooted build has a rooting step");
-        let named_after: Vec<&shikumi_trace::Span> = rooted
-            .released()
-            .iter()
-            .filter_map(|release| match release {
-                shikumi_trace::Release::After { span } => Some(&spans[span.index()]),
-                _ => None,
-            })
+        let named_after: Vec<&shikumi_trace::Span> = waited::on(&spans, rooted)
+            .into_iter()
+            .map(|index| &spans[index])
             .filter(|span| span.start_ns() >= adds_end)
             .collect();
         assert!(

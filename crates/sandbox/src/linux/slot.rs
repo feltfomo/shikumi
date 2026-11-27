@@ -448,11 +448,28 @@ struct Live {
     /// the directories the slot's process watches, as of its last run.
     watched: Watched,
     /// the view its process handed over, shared with the blocking pool while a run is worked
-    /// out there.
-    view: Arc<Opened>,
+    /// out there. only its drop takes it.
+    view: Option<Arc<Opened>>,
     members: Members,
     /// how many runs the slot has made.
     runs: u64,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        // the view's descriptor can be the last hold on its copy of the tmpfs, which closing it
+        // frees with whatever the last run left there, and the slot's records can name a whole
+        // closure's entries: neither is work for the thread dropping them, often a runtime's. the
+        // process is still ended here, so the slot's wait for its thread starts at once.
+        let view = self.view.take();
+        let records = (
+            std::mem::take(&mut self.members),
+            std::mem::take(&mut self.lasting),
+            std::mem::take(&mut self.written),
+            std::mem::take(&mut self.watched),
+        );
+        crate::after_drop(move || drop((view, records)));
+    }
 }
 
 /// the threads of a slot's processes that were ended, which come back once the kernel has ended
@@ -523,6 +540,9 @@ pub(crate) struct Slot {
     /// stand for a kernel slow to end the slot's namespaces.
     #[cfg(test)]
     hold: Option<Arc<tests::Hold>>,
+    /// where a test sees which threads open the slot's view and drop it.
+    #[cfg(test)]
+    seen: Option<Arc<tests::Seen>>,
 }
 
 impl Drop for Slot {
@@ -932,6 +952,7 @@ fn plan(
         .collect::<Result<_, _>>()?;
     let run = Run {
         stamps: Default::default(),
+        unmounts_cpu_ns: Default::default(),
         mode,
         unmounts,
         stale_files,
@@ -979,6 +1000,14 @@ fn plan(
         program: c(&spec.program)?,
         argv: Strings::new(argv),
         envp: Strings::new(envp),
+        // made as libc's rlimit, since the slot's process sets it through `sys`, whose failure
+        // report reads libc's errno: rustix's setrlimit makes the system call itself and returns
+        // its errno, leaving libc's as it was (rustix 1.1.6, the linux_raw backend Linux builds
+        // take), so a refusal would be reported with a stale one.
+        descriptor_limit: shikumi_descriptors::given_back().map(|limit| {
+            let (rlim_cur, rlim_max) = limit.raw();
+            libc::rlimit { rlim_cur, rlim_max }
+        }),
     };
     Ok(Planned {
         run,
@@ -1097,6 +1126,8 @@ fn flags(directory: impl AsFd) -> io::Result<Option<IFlags>> {
 pub(crate) struct Opened {
     fd: Arc<OwnedFd>,
     recorded: Recorded,
+    #[cfg(test)]
+    witness: Option<tests::Witness>,
 }
 
 impl Opened {
@@ -1110,7 +1141,16 @@ impl Opened {
         Ok(Self {
             fd: Arc::new(fd),
             recorded,
+            #[cfg(test)]
+            witness: None,
         })
+    }
+
+    /// the view, with `seen` told which thread this is and which drops it.
+    #[cfg(test)]
+    fn witnessed(mut self, seen: Option<Arc<tests::Seen>>) -> Self {
+        self.witness = seen.map(tests::Witness::new);
+        self
     }
 }
 
@@ -1194,6 +1234,8 @@ impl Slot {
             ending: Arc::default(),
             #[cfg(test)]
             hold: None,
+            #[cfg(test)]
+            seen: None,
         }
     }
 
@@ -1205,12 +1247,21 @@ impl Slot {
         slot
     }
 
-    /// ends the slot's process, if it has one, and waits until every process the slot has had,
+    /// ends each slot's process, if it has one, and waits until every process the slots have had,
     /// and every process their runs started, are gone, a run's whose future was dropped included.
-    /// it blocks for as long as the kernel takes to end them.
-    pub(crate) fn end(mut self) {
-        self.state = State::Ended;
-        self.ending.join();
+    /// every slot is ended before any is waited for, so the kernel takes their namespaces down
+    /// side by side. it blocks for as long as the kernel takes to end them, so what the slots'
+    /// drops leave, their views among it, is freed here too.
+    pub(crate) fn end_all(slots: impl IntoIterator<Item = Self>) {
+        crate::after_drop::here(|| {
+            let mut slots: Vec<Self> = slots.into_iter().collect();
+            for slot in &mut slots {
+                slot.state = State::Ended;
+            }
+            for slot in &slots {
+                slot.ending.join();
+            }
+        });
     }
 
     /// starts the slot's process, for a first run as `uid` and `gid`, with the entries it has,
@@ -1284,13 +1335,24 @@ impl Slot {
             ending: self.ending.clone(),
         };
         // the process sends its view before it takes its first command; one that ended first
-        // failed a step of its setup, which its report says.
+        // failed a step of its setup, which its report says. the view is opened in the job that
+        // receives it, and the descriptor it came in is closed there, off the runtime's thread.
         let commands = process.commands.try_clone().map_err(SandboxError::Run)?;
-        let handed = tokio::task::spawn_blocking(move || super::receive_view(&commands))
-            .await
-            .map_err(|e| SandboxError::Run(io::Error::other(e)))?
-            .map_err(SandboxError::Run)?;
-        let Some(fd) = handed else {
+        let in_view = at(&view);
+        #[cfg(test)]
+        let seen = self.seen.clone();
+        let handed = shikumi_parallel::start_blocking(move || {
+            let Some(fd) = super::receive_view(&commands).map_err(SandboxError::Run)? else {
+                return Ok(None);
+            };
+            let opened = Opened::new(fd).map_err(in_view)?;
+            #[cfg(test)]
+            let opened = opened.witnessed(seen);
+            Ok(Some(Arc::new(opened)))
+        })
+        .await
+        .map_err(|e| SandboxError::Run(io::Error::other(e)))??;
+        let Some(opened) = handed else {
             return Err(process
                 .why_ended(io::Error::other(
                     "the slot's process ended before it handed its view over",
@@ -1304,7 +1366,7 @@ impl Slot {
             lasting: Lasting::default(),
             written: Written::default(),
             watched: Watched::default(),
-            view: Arc::new(Opened::new(fd).map_err(at(&view))?),
+            view: Some(opened),
             members,
             runs: 0,
         })
@@ -1336,7 +1398,7 @@ impl Slot {
     #[cfg(test)]
     pub(crate) async fn view(&mut self, uid: u32, gid: u32) -> Result<Arc<OwnedFd>, SandboxError> {
         let live = self.live(uid, gid).await?;
-        let fd = live.view.fd.clone();
+        let fd = live.opened().fd.clone();
         self.state = State::Idle(live);
         Ok(fd)
     }
@@ -1405,6 +1467,12 @@ enum Next {
 }
 
 impl Live {
+    fn opened(&self) -> &Arc<Opened> {
+        self.view
+            .as_ref()
+            .expect("only a live slot's drop takes its view")
+    }
+
     /// one run. an error means the slot's state is unknown, and the slot ends.
     async fn run(&mut self, asked: Asked) -> Result<Done, SandboxError> {
         let Asked {
@@ -1422,7 +1490,7 @@ impl Live {
         let first = self.runs == 0;
         let lasting = std::mem::take(&mut self.lasting);
         let written = std::mem::take(&mut self.written);
-        let opened = self.view.clone();
+        let opened = self.opened().clone();
         let mut watched = std::mem::take(&mut self.watched);
         let mut members = std::mem::take(&mut self.members);
         // the last run ended cleanly, so the slot's process reads it no more, and the entries'
@@ -1433,7 +1501,7 @@ impl Live {
             .run
             .lock()
             .expect("no panic holds the slot's run") = None;
-        let (planned, carried) = tokio::task::spawn_blocking(move || {
+        let (planned, carried) = shikumi_parallel::start_blocking(move || {
             let previous = Previous {
                 lasting: &lasting,
                 written: &written,
@@ -1496,7 +1564,7 @@ impl Live {
         } else {
             Next::Idle
         };
-        let full = full(&self.view);
+        let full = full(self.opened());
         if !matches!(next, Next::Ended) {
             self.runs += 1;
             self.lasting = lasting;
@@ -1516,6 +1584,12 @@ impl Live {
                     setup_steps: std::array::from_fn(|step| {
                         run.stamps[step].load(std::sync::atomic::Ordering::Relaxed)
                     }),
+                    unmounts: crate::Unmounted {
+                        entries: u64::try_from(run.unmounts.len()).unwrap_or(u64::MAX),
+                        cpu_ns: run
+                            .unmounts_cpu_ns
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    },
                     setup_end_ns,
                     exit_ns,
                 },
@@ -2688,6 +2762,45 @@ mod tests {
         );
     }
 
+    /// set in the process [`a_run_s_program_gets_back_the_limit_shikumi_was_started_with`] runs
+    /// its run in.
+    const GIVEN_BACK: &str = "SHIKUMI_SLOT_GIVEN_BACK";
+
+    /// the soft limit on open descriptors that process starts with.
+    const STARTED_AT: u64 = 1000;
+
+    // a build raises its soft limit on open descriptors, and the program a run starts gets back
+    // the one the build was started with, through the slot's process as through any other.
+    #[test]
+    fn a_run_s_program_gets_back_the_limit_shikumi_was_started_with() {
+        shikumi_testing::passes_alone("linux::slot::tests::given_back_run", GIVEN_BACK);
+    }
+
+    /// one run, after this process lowers its soft limit to [`STARTED_AT`] and raises it as a build
+    /// does. it changes this process's limit, so it runs only in a process of its own.
+    #[test]
+    #[ignore = "run by a_run_s_program_gets_back_the_limit_shikumi_was_started_with alone"]
+    fn given_back_run() {
+        if std::env::var_os(GIVEN_BACK).is_none() {
+            return;
+        }
+        let hard = shikumi_descriptors::Limit::now().hard;
+        assert!(
+            hard.is_none_or(|hard| hard > STARTED_AT),
+            "the hard limit {hard:?} leaves nothing to raise"
+        );
+        shikumi_testing::set_descriptor_limit(Some(STARTED_AT), hard);
+        let raised = shikumi_descriptors::raise_limit();
+        assert!(raised.refused.is_none(), "{raised:?}");
+        assert_eq!(shikumi_descriptors::Limit::now().soft, hard);
+        let (printed, _) = two_runs(Leaks::default(), "ulimit -S -n", "true");
+        assert_eq!(
+            printed.trim(),
+            STARTED_AT.to_string(),
+            "the run's program didn't get back the limit Shikumi started with"
+        );
+    }
+
     /// three runs in one slot, the second with no descriptor free for its pipe: prints whether
     /// the third ran, and what it saw if it did. it changes this process's descriptor limit, so
     /// it runs only in a process of its own.
@@ -2714,26 +2827,15 @@ mod tests {
             assert!(first.exit.success());
             // the next run's spec is made first: making its input opens a file.
             let next = world.handed(&script, &mut handing, &["bbbb-b"]);
-            let mut limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: getrlimit writes one rlimit into a live local.
-            let got = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
-            assert_eq!(got, 0);
+            let limit = shikumi_descriptors::Limit::now();
             // SAFETY: dup takes a descriptor this process holds open and returns a new one.
             let free = unsafe { libc::dup(0) };
             // SAFETY: free was just opened by dup, and is closed once.
             unsafe { libc::close(free) };
-            let lowered = libc::rlimit {
-                rlim_cur: free as libc::rlim_t,
-                ..limit
-            };
-            // SAFETY: setrlimit reads one rlimit from a live local.
-            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+            let free = u64::try_from(free).expect("dup of standard input gave a descriptor");
+            shikumi_testing::set_descriptor_limit(Some(free), limit.hard);
             let second = slot.run(next, Mode::Run, None).await;
-            // SAFETY: as above, the limit as it was.
-            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+            shikumi_testing::set_descriptor_limit(limit.soft, limit.hard);
             assert!(
                 second.is_err(),
                 "the run made its pipe with no descriptor free"
@@ -2771,6 +2873,33 @@ mod tests {
                 assert!(t.spawn_ns <= t.setup_start_ns, "{t:?}");
                 assert!(t.setup_start_ns <= t.setup_end_ns, "{t:?}");
                 assert!(t.setup_end_ns <= t.exit_ns, "{t:?}");
+            }
+        });
+    }
+
+    // a run's unmounts say how many of the last run's entries it took down: none on the slot's
+    // first run, the one entry the next run dropped, and every bound entry on a run handed none.
+    // the slot's process's CPU time across them is within the step's wall time.
+    #[test]
+    fn a_run_s_unmounts_count_what_it_took_down_and_their_cpu() {
+        let world = World::new();
+        let mut slot = world.slot(Leaks::default());
+        let mut handing = Handing::default();
+        shikumi_testing::runtime().block_on(async {
+            let runs = [
+                (Some(&["aaaa-a", "bbbb-b", "cccc-c"][..]), 0),
+                (Some(&["bbbb-b", "cccc-c", "dddd-d"][..]), 1),
+                (None, 3),
+            ];
+            for (inputs, entries) in runs {
+                let spec = match inputs {
+                    Some(inputs) => world.handed("true", &mut handing, inputs),
+                    None => world.spec("true", Vec::new()),
+                };
+                let t = slot.run(spec, Mode::Run, None).await.unwrap().times;
+                assert_eq!(t.unmounts.entries, entries, "{t:?}");
+                let wall = t.setup_steps[0] - t.setup_start_ns;
+                assert!(t.unmounts.cpu_ns <= wall, "{t:?}");
             }
         });
     }
@@ -3264,13 +3393,6 @@ mod tests {
         println!("probed");
     }
 
-    /// what a program making its own system calls can do to its store view: in a user and mount
-    /// namespace of its own, it keeps the view as its working directory, pivots into a tmpfs and
-    /// lets go of the slot's tree, so the input's mountpoint is no mountpoint of its namespace. it
-    /// can then remove that directory, which takes the input's bind from every namespace (Linux
-    /// fs/namespace.c, `detach_mounts`), and leave a tree of its own at the input's name. a user
-    /// namespace takes a process with one thread, so the steps run in a forked child, with system
-    /// calls only, and its exit code is the step it stopped at.
     /// what a planting run does once it's out of the slot's tree: leave a tree of its own at an
     /// input's name, or, in place of its output directory's bind, at the output's name, the bind
     /// removed or moved aside.
@@ -3281,6 +3403,13 @@ mod tests {
         OutputMoved,
     }
 
+    /// what a program making its own system calls can do to its store view: in a user and mount
+    /// namespace of its own, it keeps the view as its working directory, pivots into a tmpfs and
+    /// lets go of the slot's tree, so the input's mountpoint is no mountpoint of its namespace. it
+    /// can then remove that directory, which takes the input's bind from every namespace (Linux
+    /// fs/namespace.c, `detach_mounts`), and leave a tree of its own at the input's name. a user
+    /// namespace takes a process with one thread, so the steps run in a forked child, with system
+    /// calls only, and its exit code is the step it stopped at.
     fn plant(planting: Planting) {
         // SAFETY: fork takes no memory; the child makes only system calls on static strings and
         // its own stack, as a child of a threaded process may.
@@ -3780,6 +3909,118 @@ mod tests {
         releaser.join().unwrap()
     }
 
+    /// the threads a slot's view was opened on and dropped on, as its [`Witness`] tells them.
+    #[derive(Debug, Default)]
+    pub(super) struct Seen {
+        threads: Mutex<(Option<std::thread::ThreadId>, Option<std::thread::ThreadId>)>,
+        changed: Condvar,
+    }
+
+    impl Seen {
+        fn threads(
+            &self,
+        ) -> std::sync::MutexGuard<'_, (Option<std::thread::ThreadId>, Option<std::thread::ThreadId>)>
+        {
+            self.threads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        fn opened_on(&self) -> Option<std::thread::ThreadId> {
+            self.threads().0
+        }
+
+        /// waits, bounded, for the view to be dropped, and gives the thread that dropped it.
+        fn dropped_on(&self) -> Option<std::thread::ThreadId> {
+            let threads = self.threads();
+            let (threads, _) = self
+                .changed
+                .wait_timeout_while(threads, Duration::from_secs(30), |threads| {
+                    threads.1.is_none()
+                })
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            threads.1
+        }
+    }
+
+    /// rides in a slot's view: made on the thread that opens it, and dropped after its
+    /// descriptor, on the thread that drops it.
+    #[derive(Debug)]
+    pub(super) struct Witness(Arc<Seen>);
+
+    impl Witness {
+        pub(super) fn new(seen: Arc<Seen>) -> Self {
+            seen.threads().0 = Some(std::thread::current().id());
+            Self(seen)
+        }
+    }
+
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            self.0.threads().1 = Some(std::thread::current().id());
+            self.0.changed.notify_all();
+        }
+    }
+
+    // a slot starts and ends on a runtime's thread, a build's worker, which opening the view's
+    // copy of the tmpfs and letting it go, with what the last run left in it, would hold up: both
+    // happen on the blocking pool, even when the slot is dropped from that thread.
+    #[test]
+    fn a_slot_opens_and_drops_its_view_off_the_thread_that_starts_and_drops_it() {
+        let world = World::new();
+        let seen = Arc::new(Seen::default());
+        let mut slot = world.slot(Leaks::default());
+        slot.seen = Some(seen.clone());
+        let spec = world.spec("true", Vec::new());
+        let runtime = shikumi_testing::runtime();
+        let caller = std::thread::current().id();
+        runtime.block_on(async {
+            drop(slot.view(spec.uid, spec.gid).await.unwrap());
+        });
+        let opened = seen.opened_on().expect("the slot never opened its view");
+        assert_ne!(
+            opened, caller,
+            "the view was opened on the thread starting the slot"
+        );
+        {
+            let _entered = runtime.enter();
+            drop(slot);
+        }
+        let dropped = seen
+            .dropped_on()
+            .expect("the slot's view was never dropped");
+        assert_ne!(
+            dropped, caller,
+            "the view was dropped on the thread dropping the slot"
+        );
+    }
+
+    // slots are ended where blocking is the caller's own work, as a build ends its slots in one
+    // job of the blocking pool: each view goes on that thread, not in a job of its own, which
+    // would start a pool thread for each when none is idle.
+    #[test]
+    fn ending_slots_drops_their_views_on_the_thread_ending_them() {
+        let world = World::new();
+        let seen = Arc::new(Seen::default());
+        let mut slot = world.slot(Leaks::default());
+        slot.seen = Some(seen.clone());
+        let spec = world.spec("true", Vec::new());
+        let runtime = shikumi_testing::runtime();
+        runtime.block_on(async {
+            drop(slot.view(spec.uid, spec.gid).await.unwrap());
+        });
+        let ending = std::thread::current().id();
+        {
+            let _entered = runtime.enter();
+            Slot::end_all([slot]);
+        }
+        assert_eq!(
+            seen.dropped_on(),
+            Some(ending),
+            "a slot's view was dropped in a job of its own, not by the thread ending the slot"
+        );
+    }
+
     /// a slot in `world` whose runs' threads come to `hold`, with a run of a long sleep started in
     /// it and its future dropped once the sleep runs, which ends the slot's process inside it.
     fn slot_with_a_dropped_run(world: &World, hold: &Arc<Hold>) -> Slot {
@@ -3807,7 +4048,7 @@ mod tests {
         let hold = Arc::new(Hold::default());
         let slot = slot_with_a_dropped_run(&world, &hold);
         assert!(
-            !returned_while_held(&hold, || slot.end()),
+            !returned_while_held(&hold, || Slot::end_all([slot])),
             "ending the slot didn't wait for the process ended inside the dropped run"
         );
     }

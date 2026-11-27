@@ -22,7 +22,43 @@ use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 use crate::steps::{Bucket, Step};
 
-contract_version!(RecordVersion, 12, 0);
+contract_version!(RecordVersion, 16, 1);
+
+shikumi_contract::closed_set! {
+    /// a record's version the bench reads, named `major.minor` as its `schema_version` has it.
+    /// they share one shape; what differs is what a critical path's waits mean.
+    ReadRecord {
+        Fourteen = "14.0": "each wait for queued resources on the critical path is charged whole, from what released its step, to the resource granted last",
+        Fifteen = "15.0": "each wait for a queued resource is charged from its own ask, or the grant before it, to its grant, and a step's time asking for nothing is unasked",
+        Sixteen = "16.0": "a wait behind a hold its trace's queues name, as a batch's for the write lock, is charged to what that holding step did, where 15.0 charged it to the resource with no holder",
+        SixteenOne = "16.1": "as 16.0, with each step past the late bound saying its runtime thread's wait for a CPU across its lateness, which the late rule takes off it",
+    }
+}
+
+impl ReadRecord {
+    /// the version the bench writes.
+    pub const CURRENT: Self = Self::SixteenOne;
+
+    /// the version's major and minor numbers, read from its name in the set.
+    pub fn numbers(self) -> (u32, u32) {
+        let (major, minor) = self
+            .as_str()
+            .split_once('.')
+            .expect("a version in the set is named major.minor");
+        (
+            major.parse().expect("a version's major is a number"),
+            minor.parse().expect("a version's minor is a number"),
+        )
+    }
+
+    /// the version a record's `schema_version` names, if the bench reads it.
+    fn of(major: u64, minor: u64) -> Option<Self> {
+        Self::ALL.iter().copied().find(|version| {
+            let (a, b) = version.numbers();
+            (u64::from(a), u64::from(b)) == (major, minor)
+        })
+    }
+}
 
 /// one measured build whose buckets, outcome and fixture agree with each other. it holds the
 /// record as written, checked, so writing it out never regenerates or re-checks anything.
@@ -30,6 +66,9 @@ contract_version!(RecordVersion, 12, 0);
 #[serde(try_from = "RawRecord", into = "RawRecord")]
 pub struct Record {
     raw: RawRecord,
+    /// the version the record was read at, which a record the bench makes is the current one.
+    /// it's no field of the line: serde reads and writes a record through [`RawRecord`].
+    read: ReadRecord,
 }
 
 /// what a writer fills to make a record. the unit count and graph depth aren't here: they come
@@ -127,16 +166,15 @@ struct RawRecord {
     peak_memory_bytes: Option<u64>,
     /// the shikumi package, toolchain and builder the measured checkout builds, and its tree's
     /// diff, which the bench refused any other binary or toolchain against. the package builds
-    /// with the flake's release profile. absent from a record of a run that measured no
-    /// checkout's shikumi, and from every record written before it was recorded, which is why
-    /// it's additive.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// with the flake's release profile. null for a run that measured no checkout's shikumi, and
+    /// absent from every record written before it was recorded, which is why it's additive.
+    #[serde(default)]
     built: Option<crate::identity::Built>,
     /// where a diagnostic run placed Shikumi's own directories, by the directory each was given;
-    /// absent for the layout Shikumi makes, which every campaign measures, and from every record
-    /// written before it was recorded, which is why it's additive. the verdict shows a row of a
-    /// placed run only as a diagnostic.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// null for the layout Shikumi makes, which every campaign measures, and absent from every
+    /// record written before it was recorded, which is why it's additive. the verdict shows a row
+    /// of a placed run only as a diagnostic.
+    #[serde(default)]
     placement: Option<crate::placement::Placement>,
 }
 
@@ -158,7 +196,10 @@ impl TryFrom<RawRecord> for Record {
             )));
         }
         check(&raw, &model)?;
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            read: ReadRecord::CURRENT,
+        })
     }
 }
 
@@ -550,26 +591,40 @@ pub enum Transport {
     SshNg,
 }
 
-/// whose CPU time a record counts over the build, with the whole machine's over the same window
-/// in every record, so the load the build ran under shows.
+/// the CPU time a record counts over the build: the job's, which is its own cgroup's and the
+/// daemon's together, so a build is charged for its work wherever it ran and for nothing else the
+/// machine ran meanwhile. the whole machine's over the same window is in every record beside it,
+/// so the load the build ran under shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "scope", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Cpu {
-    /// the measured process and every child it waited for, beside the machine's.
+    /// Cargo's: also its process and every child it waited for.
     ProcessTree {
         process_tree: CpuTime,
+        /// null where the job's cgroups can't be read, as inside a build sandbox.
+        job: Option<CpuTime>,
         machine: CpuTime,
     },
-    /// every CPU of the machine, which is the only scope that sees a daemon's work; it includes
-    /// whatever else ran meanwhile.
-    Machine { machine: CpuTime },
+    /// an executor's, or the store's own operations'.
+    Job {
+        /// null where the job's cgroups can't be read, as inside a build sandbox.
+        job: Option<CpuTime>,
+        machine: CpuTime,
+    },
 }
 
 impl Cpu {
+    /// the job's CPU time over the record's window, its cgroup's and the daemon's.
+    pub fn job(&self) -> Option<CpuTime> {
+        match *self {
+            Self::ProcessTree { job, .. } | Self::Job { job, .. } => job,
+        }
+    }
+
     /// the whole machine's CPU time over the record's window.
     pub fn machine(&self) -> CpuTime {
         match *self {
-            Self::ProcessTree { machine, .. } | Self::Machine { machine } => machine,
+            Self::ProcessTree { machine, .. } | Self::Job { machine, .. } => machine,
         }
     }
 }
@@ -1059,7 +1114,9 @@ impl Scenario {
     }
 }
 
-/// a step of a build's trace that started later than its recorded reasons allow, by how much.
+/// a step of a build's trace that started, or asked, more than the late bound after its
+/// recorded reasons allow, by how much, and how much of that its runtime thread spent waiting for
+/// a CPU. [`LateStep::is_late`] judges it by the trace's late rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LateStep {
@@ -1070,6 +1127,11 @@ pub struct LateStep {
     pub what: shikumi_trace::Lateness,
     /// how long after its reasons allowed it started, or asked, in nanoseconds.
     pub by_ns: u64,
+    /// the runtime thread's time runnable and waiting for a CPU across that stretch, in
+    /// nanoseconds; null where its trace read no counters at both its ends, and absent from a
+    /// record written before steps said, whose steps are judged whole.
+    #[serde(default)]
+    pub cpu_wait_ns: Option<u64>,
 }
 
 /// one kind of time on a build's critical path, as [`shikumi_trace::critical`] sums it.
@@ -1105,8 +1167,14 @@ impl LateStep {
             step: late.step,
             unit: late.unit.clone(),
             what: late.what,
-            by_ns: late.at_ns - late.allowed_ns,
+            by_ns: late.past_ns(),
+            cpu_wait_ns: late.cpu_wait_ns(),
         }
+    }
+
+    /// whether the step is late by the trace's rule, [`shikumi_trace::is_late`].
+    pub fn is_late(&self) -> bool {
+        shikumi_trace::is_late(self.by_ns, self.cpu_wait_ns)
     }
 }
 
@@ -1132,8 +1200,10 @@ pub enum Outcome {
         /// without incremental state, and for Cargo, whose session is its own target directory.
         #[serde(deserialize_with = "Option::deserialize")]
         warm: Option<Warm>,
-        /// every step of the build's trace that started, or asked for a resource, later than its
-        /// recorded reasons allow: a wait the build didn't say why it took, which fails the
+        /// every step of the build's trace that started, or asked for a resource, more than the
+        /// late bound after its recorded reasons allow, as [`shikumi_trace::past_bound`] finds
+        /// them. one still late once its runtime thread's wait for a CPU is taken off, by
+        /// [`LateStep::is_late`], waited for something the build didn't say, which fails the
         /// build's row whatever its wall time. null for a build that keeps no trace, as Cargo's,
         /// and absent from a record taken before traces were checked, which a later campaign
         /// still reads as its baseline.
@@ -1463,8 +1533,8 @@ fn check_context(raw: &RawRecord) -> Result<(), ContractError> {
             if raw.nix.is_none() || raw.transport.is_none() {
                 return fail("must name the Nix and the transport it ran against");
             }
-            if !matches!(raw.cpu, Cpu::Machine { .. }) {
-                return fail("must count the machine's CPU, where the daemon's work shows");
+            if !matches!(raw.cpu, Cpu::Job { .. }) {
+                return fail("must count the job's CPU, its cgroup's and the daemon's");
             }
             if raw.incremental.is_some() != raw.scenario.compiles() {
                 return fail("says whether its units are incremental exactly when it compiles");
@@ -1549,7 +1619,15 @@ impl Record {
             placement,
         };
         check(&raw, &model)?;
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            read: ReadRecord::CURRENT,
+        })
+    }
+
+    /// the version the record was read at: what its critical path's waits mean.
+    pub fn read_version(&self) -> ReadRecord {
+        self.read
     }
 
     pub fn fixture(&self) -> &Fixture {
@@ -1609,8 +1687,18 @@ impl Record {
         }
     }
 
+    /// the record as one line, at the version it was read at, so an older record written back
+    /// keeps the version that says what its critical path means.
     pub fn to_json_line(&self) -> String {
-        let mut line = serde_json::to_string(self).expect("a record always serializes");
+        let mut line = match self.read {
+            ReadRecord::CURRENT => serde_json::to_string(self).expect("a record always serializes"),
+            older => {
+                let mut value = serde_json::to_value(self).expect("a record always serializes");
+                let (major, minor) = older.numbers();
+                value["schema_version"] = serde_json::json!({ "major": major, "minor": minor });
+                value.to_string()
+            }
+        };
         line.push('\n');
         line
     }
@@ -1633,7 +1721,26 @@ impl Record {
                     .expect_err("a bare number is never a version")
             });
         }
-        serde_json::from_str(line)
+        // an older version the bench reads shares the current shape, so it's read as the current
+        // one and keeps the version it was written at.
+        let mut value: serde_json::Value = serde_json::from_str(line)?;
+        let named = &value["schema_version"];
+        let older = match (named["major"].as_u64(), named["minor"].as_u64()) {
+            (Some(major), Some(minor)) => {
+                ReadRecord::of(major, minor).filter(|&read| read != ReadRecord::CURRENT)
+            }
+            _ => None,
+        };
+        match older {
+            Some(read) => {
+                let (major, minor) = ReadRecord::CURRENT.numbers();
+                value["schema_version"] = serde_json::json!({ "major": major, "minor": minor });
+                let mut record: Self = serde_json::from_value(value)?;
+                record.read = read;
+                Ok(record)
+            }
+            None => serde_json::from_str(line),
+        }
     }
 }
 
@@ -1706,7 +1813,7 @@ pub(crate) mod tests {
     pub(crate) fn valid() -> Value {
         let digest = workspace().render().digest().to_string();
         json!({
-            "schema_version": { "major": 12, "minor": 0 },
+            "schema_version": { "major": RecordVersion::MAJOR, "minor": RecordVersion::MINOR },
             "started_at_unix_ms": 1_790_000_000_000u64,
             "machine": {
                 "name": "bench-host",
@@ -1737,6 +1844,7 @@ pub(crate) mod tests {
             "cpu": {
                 "scope": "process-tree",
                 "process_tree": { "user_ns": 2_000_000_000u64, "system_ns": 300_000_000u64 },
+                "job": { "user_ns": 2_100_000_000u64, "system_ns": 350_000_000u64 },
                 "machine": { "user_ns": 2_500_000_000u64, "system_ns": 400_000_000u64 }
             },
             "buckets": [
@@ -1758,7 +1866,9 @@ pub(crate) mod tests {
                 "trace_version": null
             },
             "store_valid_paths": null,
-            "peak_memory_bytes": null
+            "peak_memory_bytes": null,
+            "built": null,
+            "placement": null
         })
     }
 
@@ -1818,7 +1928,11 @@ pub(crate) mod tests {
         value["unit_count"] = json!(12);
         value["graph_depth"] = json!(11);
         value["incremental"] = json!(null);
-        value["cpu"] = json!({ "scope": "machine", "machine": value["cpu"]["machine"] });
+        value["cpu"] = json!({
+            "scope": "job",
+            "job": value["cpu"]["job"],
+            "machine": value["cpu"]["machine"]
+        });
         value["buckets"] = required(Mechanism::DerivationPerUnit, Scenario::LatencyFloor);
         value["outcome"] = json!({
             "kind": "build",
@@ -1839,6 +1953,103 @@ pub(crate) mod tests {
 
     fn parse(value: &Value) -> Result<Record, serde_json::Error> {
         Record::from_json_line(&value.to_string())
+    }
+
+    // a record of an older version the bench reads comes back in its own shape: it says the
+    // version it was read at, and written out it names that version, not the current one.
+    #[test]
+    fn an_older_record_reads_at_its_own_version_and_writes_back_at_it() {
+        for version in ReadRecord::ALL {
+            let mut line = valid();
+            let (major, minor) = version.numbers();
+            line["schema_version"] = json!({ "major": major, "minor": minor });
+            let record = parse(&line).unwrap();
+            assert_eq!(record.read_version(), *version);
+            assert_eq!(
+                serde_json::from_str::<Value>(&record.to_json_line()).unwrap(),
+                line,
+                "a {version} record round-trips at {version}"
+            );
+        }
+    }
+
+    // the bench writes the newest version it reads, so its version set always holds the record
+    // version it writes.
+    #[test]
+    fn the_version_set_s_current_version_is_the_one_the_bench_writes() {
+        assert_eq!(
+            ReadRecord::CURRENT.numbers(),
+            (RecordVersion::MAJOR, RecordVersion::MINOR)
+        );
+        assert_eq!(ReadRecord::ALL.last(), Some(&ReadRecord::CURRENT));
+    }
+
+    /// one of every kind of critical-path stretch. the match below the list has no wildcard, so a
+    /// kind added to [`shikumi_trace::Critical`] fails the build here, beside the list its sample
+    /// goes in.
+    fn every_critical() -> Vec<shikumi_trace::Critical> {
+        use shikumi_trace::{Activity, Critical, Resource, Step};
+        let all = vec![
+            Critical::Startup,
+            Critical::Step {
+                step: Step::Compile,
+            },
+            Critical::Tool {
+                step: Step::Compile,
+            },
+            Critical::Untimed {
+                step: Step::Compile,
+            },
+            Critical::Held {
+                resource: Resource::UnitWork,
+                activity: Activity::Idle,
+            },
+            Critical::Queued {
+                resource: Resource::Admission,
+            },
+            Critical::Unasked,
+            Critical::Between,
+            Critical::Unrecorded,
+            Critical::Ended,
+            Critical::Written,
+            Critical::Report,
+            Critical::Exit,
+        ];
+        for on in &all {
+            match on {
+                Critical::Startup
+                | Critical::Step { .. }
+                | Critical::Tool { .. }
+                | Critical::Untimed { .. }
+                | Critical::Held { .. }
+                | Critical::Queued { .. }
+                | Critical::Unasked
+                | Critical::Between
+                | Critical::Unrecorded
+                | Critical::Ended
+                | Critical::Written
+                | Critical::Report
+                | Critical::Exit => {}
+            }
+        }
+        all
+    }
+
+    // the published record schema names every kind a critical path's stretch can be.
+    #[test]
+    fn the_record_schema_names_every_kind_of_critical_path_stretch() {
+        let schema = serde_json::to_value(record_schema()).unwrap();
+        let kinds: Vec<&str> = schema["$defs"]["Critical"]["oneOf"]
+            .as_array()
+            .expect("the schema defines Critical as one of its kinds")
+            .iter()
+            .filter_map(|kind| kind["properties"]["kind"]["const"].as_str())
+            .collect();
+        for on in every_critical() {
+            let value = serde_json::to_value(on).unwrap();
+            let kind = value["kind"].as_str().unwrap();
+            assert!(kinds.contains(&kind), "the record schema lacks {kind}");
+        }
     }
 
     fn rejects_from(base: Value, mutate: impl FnOnce(&mut Value), expected: &str) {
@@ -1991,22 +2202,26 @@ pub(crate) mod tests {
             "predates the identity fields",
         );
         rejects(|v| v["schema_version"] = json!(4), "is a bare number");
-        // a version 4 record held executor rows to a model of rebuilds the product left behind,
-        // a 5.0 record's sized overhead outputs were zeros, which no 6.0 fixture makes, a 6.0
-        // Cargo row has no machine CPU to show its load by, a 7.0 critical path counts a wait for
-        // a full resource whole, without its holders, an 8.0 reader refuses a wait for the
-        // memory root's upkeep, a 9.0 reader refuses a wait for admission, a 10.0 record doesn't
-        // say which trace version its counts were read from, and an 11.0 reader refuses a bucket
-        // of outputs waiting for room, so the one reader is 12.0's.
-        for major in [4, 5, 6, 7, 8, 9, 10, 11] {
+        // a record is read only at the version its reader was written for: every earlier major
+        // since the first in this shape, and a later minor, is refused.
+        let supported = format!(
+            "not the supported version {}.{}",
+            RecordVersion::MAJOR,
+            RecordVersion::MINOR
+        );
+        let read: Vec<u32> = ReadRecord::ALL.iter().map(|v| v.numbers().0).collect();
+        for major in (4..RecordVersion::MAJOR).filter(|major| !read.contains(major)) {
             rejects(
                 |v| v["schema_version"] = json!({ "major": major, "minor": 0 }),
-                "not the supported version 12.0",
+                &supported,
             );
         }
         rejects(
-            |v| v["schema_version"] = json!({ "major": 12, "minor": 1 }),
-            "not the supported version 12.0",
+            |v| {
+                v["schema_version"] =
+                    json!({ "major": RecordVersion::MAJOR, "minor": RecordVersion::MINOR + 1 })
+            },
+            &supported,
         );
     }
 
@@ -2072,7 +2287,7 @@ pub(crate) mod tests {
             },
             "missing field `machine`",
         );
-        rejects(|v| v["cpu"]["scope"] = json!("machine"), "process_tree");
+        rejects(|v| v["cpu"]["scope"] = json!("job"), "process_tree");
     }
 
     #[test]
@@ -2080,7 +2295,11 @@ pub(crate) mod tests {
         rejects(|v| v["wall_time_s"] = json!(1.5), "unknown field");
         rejects(
             |v| v["schema_version"] = json!(1),
-            r#"written {"major": 12, "minor": 0}"#,
+            &format!(
+                r#"written {{"major": {}, "minor": {}}}"#,
+                RecordVersion::MAJOR,
+                RecordVersion::MINOR
+            ),
         );
         rejects(|v| v["scenario"] = json!("warm"), "unknown variant");
         rejects(
@@ -2276,7 +2495,7 @@ pub(crate) mod tests {
                 v["cpu"]["scope"] = json!("process-tree");
                 v["cpu"]["process_tree"] = json!({ "user_ns": 1, "system_ns": 1 });
             },
-            "machine's CPU, where the daemon's work shows",
+            "job's CPU, its cgroup's and the daemon's",
         );
         rejects_from(
             latency.clone(),
@@ -2363,7 +2582,10 @@ pub(crate) mod tests {
         );
         rejects_from(
             owned_row(),
-            |v| v["outcome"]["trace_version"] = json!("10.0"),
+            |v| {
+                let (major, _) = crate::traces::ReadVersion::CURRENT.numbers();
+                v["outcome"]["trace_version"] = json!(format!("{}.0", major + 1));
+            },
             "unknown variant",
         );
     }
@@ -2841,7 +3063,16 @@ pub(crate) mod tests {
             .map(|v| v.as_str().unwrap())
             .collect();
         let properties = schema["properties"].as_object().unwrap();
-        assert_eq!(required.len(), properties.len());
+        // the optional ones are those a record written before them lacks, each with a default.
+        let optional: Vec<&str> = properties
+            .iter()
+            .filter(|(name, _)| !required.contains(&name.as_str()))
+            .map(|(name, property)| {
+                assert!(property.get("default").is_some(), "{name} has no default");
+                name.as_str()
+            })
+            .collect();
+        assert_eq!(optional, ["built", "placement"]);
         for name in [
             "nix",
             "transport",

@@ -32,9 +32,15 @@ pub(crate) async fn hold<T: StoreTransport>(
 ) -> Result<(), HarnessError> {
     const CASE: &str = "hold";
     let file = work_dir.join(format!("held-{}", salt.as_str()));
-    tokio::fs::write(&file, format!("held by {}\n", salt.as_str()))
-        .await
-        .map_err(|source| HarnessError::Usage(format!("writing {}: {source}", file.display())))?;
+    shikumi_parallel::blocking({
+        let (file, text) = (file.clone(), format!("held by {}\n", salt.as_str()));
+        move || {
+            std::fs::write(&file, text).map_err(|source| {
+                HarnessError::Usage(format!("writing {}: {source}", file.display()))
+            })
+        }
+    })
+    .await?;
     let added = nix_store(&["--add".to_owned(), file.to_string_lossy().into_owned()]).await?;
     let path = dir.parse(added.trim())?;
     let hold = T::Hold::default();
@@ -273,7 +279,7 @@ async fn live(marker: &str, builders: &[u32]) -> Result<Vec<u32>, HarnessError> 
 /// is an error: it would otherwise read as every builder having stopped.
 pub(crate) async fn scan(marker: &str) -> Result<Vec<u32>, HarnessError> {
     let marker = marker.to_owned();
-    tokio::task::spawn_blocking(move || {
+    shikumi_parallel::blocking(move || {
         let entries = std::fs::read_dir("/proc")
             .map_err(|error| HarnessError::Usage(format!("can't list /proc: {error}")))?;
         let mut found: Vec<u32> = entries
@@ -290,7 +296,6 @@ pub(crate) async fn scan(marker: &str) -> Result<Vec<u32>, HarnessError> {
         Ok(found)
     })
     .await
-    .expect("scanning /proc doesn't panic")
 }
 
 /// the daemon's whole-store list, `QueryAllValidPaths`, against `nix path-info --all`, which the

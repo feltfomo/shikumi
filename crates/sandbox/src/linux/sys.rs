@@ -1,9 +1,9 @@
-//! the system calls the slot's processes make whose failure a setup step reports, each a safe
-//! function over one libc call. those processes share Shikumi's memory and may only make system
-//! calls on what was prepared before they use it, so every argument here is a reference to
-//! prepared memory or a plain value, and nothing here allocates. a call's failure is its return
-//! value; [`errno`] says why, and goes through the report pipe. the calls whose failure only
-//! decides what to look up go through rustix, at [`super::Changes`].
+//! the system calls the slot's processes make, each a safe function over one libc call: those
+//! whose failure a setup step reports, and the clock they read. those processes share Shikumi's
+//! memory and may only make system calls on what was prepared before they use it, so every
+//! argument here is a reference to prepared memory or a plain value, and nothing here allocates. a
+//! setup call's failure is its return value; [`errno`] says why, and goes through the report
+//! pipe.
 
 use std::ffi::CStr;
 use std::os::fd::RawFd;
@@ -60,6 +60,20 @@ pub(super) fn mount(
             pointer(data).cast(),
         )
     })
+}
+
+/// `clock`'s reading in nanoseconds, with one call. rustix's `clock_gettime` can't stand in: its
+/// first call in a process finds the vDSO's function, writing a static and reading the auxiliary
+/// vector, perhaps into an allocation or through /proc/self/auxv, and it panics on a failed read,
+/// none of which a slot's process may do.
+pub(super) fn clock_ns(clock: libc::clockid_t) -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one timespec into a live local.
+    unsafe { libc::clock_gettime(clock, &mut now) };
+    u64::try_from(now.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap_or(0)
 }
 
 pub(super) fn umount2(target: &CStr, flags: libc::c_int) -> bool {
@@ -182,6 +196,11 @@ pub(super) fn wait(pid: libc::pid_t) -> Option<libc::c_int> {
             return None;
         }
     }
+}
+
+pub(super) fn set_descriptor_limit(limit: &libc::rlimit) -> bool {
+    // SAFETY: setrlimit reads one rlimit, which lives as long as the run.
+    ok(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) })
 }
 
 pub(super) fn prctl(option: libc::c_int, value: libc::c_ulong) -> bool {

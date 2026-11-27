@@ -1,7 +1,7 @@
 [package]
 name = "shikumi-parallel"
 version = "0.1.0"
-description = "The process's one data-parallel pool, which Shikumi's CPU-bound batch work runs on"
+description = "Starting Shikumi's work off the async runtime, on the data-parallel pool or the blocking pool"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,10 @@ repository.workspace = true
 [dependencies]
 rayon.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+shikumi-testing.workspace = true
+tokio = { workspace = true, features = ["time"] }
 
 [lints]
 workspace = true

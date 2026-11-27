@@ -13,7 +13,7 @@ use shikumi_action::{Action, OUTPUT, output};
 use shikumi_derivation::{StoreDerivation, StorePath};
 use shikumi_outputs::{Readdressed, readdress_with};
 use shikumi_state::{Facts, OutputRecord, Provenance, Redistribution, StateError, Write};
-use shikumi_trace::{Chain, Resource, SpanId, Step, Trace, UnitName, monotonic_ns};
+use shikumi_trace::{Chain, Resource, SpanId, Step, Trace, UnitName};
 use shikumi_transport::{BuildTarget, ClientOptions, StoreTransport, Told};
 
 use crate::queue::Holder;
@@ -30,8 +30,8 @@ pub(crate) struct Derived {
 /// what one derivation build is of: a unit's action and its derivation, and whether an input
 /// rests on an output a source-reads hit gave the build, which stands for an action no sandbox
 /// ran and so makes the output asserted whatever the inputs' records say.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Deriving<'a> {
+#[derive(Debug)]
+pub(crate) struct Deriving<'a, 'p> {
     pub(crate) unit: &'a UnitName,
     pub(crate) action: &'a Action,
     pub(crate) drv: &'a StoreDerivation,
@@ -39,6 +39,9 @@ pub(crate) struct Deriving<'a> {
     /// the build slot the daemon's build takes, and only it: adding the derivation, holding its
     /// paths and recording what it gave work outside the slot.
     pub(crate) build_slot: crate::queue::Claim<'a>,
+    /// the unit's place for unit work, given back as it queues for its build slot and taken again
+    /// once the daemon's build returns; a confirmation's build has none.
+    pub(crate) place: Option<&'a mut crate::queue::Place<'p>>,
     /// the engine's pool of tokens and how many the build takes after its slot, for a build
     /// whose cores this machine's other work shares.
     pub(crate) tokens: Option<(&'a crate::jobserver::Jobserver, usize)>,
@@ -94,7 +97,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     /// the build, and what releases a step that reads its output once it returns.
     pub(crate) async fn run_derivation<R: Send + 'static>(
         &self,
-        deriving: Deriving<'_>,
+        deriving: Deriving<'_, '_>,
         hold: &T::Hold,
         trace: &Arc<Trace>,
         chain: &mut Chain,
@@ -106,6 +109,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             drv,
             rests,
             build_slot,
+            mut place,
             tokens,
         } = deriving;
         let name = Some(unit);
@@ -163,8 +167,11 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             outputs: BTreeSet::from([output().clone()]),
         };
         let holder = Holder { trace, unit };
+        if let Some(place) = place.as_deref_mut() {
+            place.give_back();
+        }
         let build_slot = build_slot.take(Resource::BuildSlot, chain, holder).await;
-        let asked = monotonic_ns();
+        let asked = trace.now();
         let _tokens = match tokens {
             Some((pool, count)) => {
                 let taken = pool
@@ -174,9 +181,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                         path: pool.path().to_owned(),
                         source,
                     })?;
-                let granted = monotonic_ns();
+                let granted = trace.now();
                 chain.queued(Resource::Core, asked, granted);
-                Some(holder.held(taken, Resource::Core, granted))
+                Some(holder.held(taken, Resource::Core, granted.ns()))
             }
             None => None,
         };
@@ -189,6 +196,11 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             )
             .await?;
         drop((build_slot, _tokens));
+        if let Some(place) = place {
+            place
+                .take_again(crate::queue::Stage::Finishing, chain)
+                .await;
+        }
         let output = reported
             .pop()
             .and_then(|mut outputs| outputs.remove(OUTPUT))

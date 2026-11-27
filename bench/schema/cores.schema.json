@@ -1,0 +1,1077 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Shikumi cores record line",
+  "description": "one line of a record.",
+  "oneOf": [
+    {
+      "description": "the first line, and only the first.",
+      "type": "object",
+      "properties": {
+        "child_pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "command": {
+          "description": "the recorded command and its arguments.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cpus": {
+          "description": "how many CPUs /proc/stat listed as the record started.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "daemon": {
+          "description": "where the Nix daemon's connections' CPU comes from, or why it isn't recorded.",
+          "$ref": "#/$defs/DaemonSource"
+        },
+        "job_cgroup": {
+          "description": "where the job's exact CPU comes from, or why it isn't recorded.",
+          "$ref": "#/$defs/JobCgroupSource"
+        },
+        "kind": {
+          "type": "string",
+          "const": "header"
+        },
+        "recorder_pid": {
+          "description": "the recorder's own pid, whose sampled CPU is a row of its own.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "run_time": {
+          "description": "where each CPU's run time comes from, or why it isn't recorded.",
+          "$ref": "#/$defs/RunTimeSource"
+        },
+        "schema_version": {
+          "$ref": "#/$defs/CoresVersion"
+        },
+        "started_at_ns": {
+          "description": "on the monotonic clock, as every time in the record is, in nanoseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ticks_per_second": {
+          "description": "the clock tick every CPU time in the record counts in.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "uid": {
+          "description": "the user the recorder and the command ran as.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "child_pid",
+        "command",
+        "cpus",
+        "daemon",
+        "job_cgroup",
+        "kind",
+        "recorder_pid",
+        "run_time",
+        "schema_version",
+        "started_at_ns",
+        "ticks_per_second",
+        "uid"
+      ]
+    },
+    {
+      "description": "what every CPU and every changed process had used at one moment.",
+      "type": "object",
+      "properties": {
+        "at_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cgroup_usec": {
+          "description": "the job's cgroup's `usage_usec`; null when the header's job cgroup is unavailable. a\nrecord at 2.0 leaves it and the step cgroups out, which is why they're additive.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "compaction": {
+          "description": "the kernel's memory compaction counters since boot, each /proc/vmstat lists, so a build\ncan be set beside the compaction in its time. null in a record before 2.2, which is why\nit's additive.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "compact_daemon_free_scanned": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "compact_daemon_migrate_scanned": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "compact_daemon_wake": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "compact_fail": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "compact_free_scanned": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "compact_isolated": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "compact_migrate_scanned": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "compact_stall": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "compact_success": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "pgmigrate_fail": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "pgmigrate_success": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "default": null
+        },
+        "cpus": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CpuBusy"
+          }
+        },
+        "gone": {
+          "description": "the processes listed before that have exited since the sample before this one.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProcessKey"
+          }
+        },
+        "kind": {
+          "type": "string",
+          "const": "sample"
+        },
+        "processes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Process"
+          }
+        },
+        "steps": {
+          "description": "the job's step cgroups, listed as the units are; always empty without a job cgroup.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/StepUsage"
+          }
+        },
+        "steps_gone": {
+          "description": "the step cgroups listed before that have been removed since the sample before this one.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Text"
+          }
+        },
+        "units": {
+          "description": "the daemon's connection units, each with its cgroup's `usage_usec`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UnitUsage"
+          }
+        },
+        "units_gone": {
+          "description": "the units listed before that have closed since the sample before this one.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Text"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "at_ns",
+        "cpus",
+        "gone",
+        "kind",
+        "processes",
+        "units",
+        "units_gone"
+      ]
+    },
+    {
+      "description": "a build activity started, as Nix reported it.",
+      "type": "object",
+      "properties": {
+        "at_ns": {
+          "description": "when the recorder received the line: Lix's internal-json lines carry no time.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "derivation": {
+          "$ref": "#/$defs/Text"
+        },
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string",
+          "const": "build-start"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "at_ns",
+        "derivation",
+        "id",
+        "kind"
+      ]
+    },
+    {
+      "description": "a build activity this record saw start stopped.",
+      "type": "object",
+      "properties": {
+        "at_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string",
+          "const": "build-stop"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "at_ns",
+        "id",
+        "kind"
+      ]
+    },
+    {
+      "description": "a job step started or ended, as a process in the command's tree marked it.",
+      "type": "object",
+      "properties": {
+        "at_ns": {
+          "description": "when the recorder received the line.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string",
+          "const": "step"
+        },
+        "mark": {
+          "$ref": "#/$defs/StepMark"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "at_ns",
+        "kind",
+        "mark"
+      ]
+    },
+    {
+      "description": "a line of the command's stderr other than a step mark, as it came. a record before 2.4\nhas none, which is why it's additive: no reading rests on them.",
+      "type": "object",
+      "properties": {
+        "at_ns": {
+          "description": "when the recorder received the line.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string",
+          "const": "stderr"
+        },
+        "text": {
+          "description": "the line without its newline. a byte that isn't UTF-8 is replaced with U+FFFD; Nix's\ninternal-json is UTF-8 throughout, so its lines come through byte for byte.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "at_ns",
+        "kind",
+        "text"
+      ]
+    },
+    {
+      "description": "the last line, and only the last.",
+      "type": "object",
+      "properties": {
+        "at_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "exit": {
+          "$ref": "#/$defs/Exit"
+        },
+        "kind": {
+          "type": "string",
+          "const": "end"
+        },
+        "recorder_cpu": {
+          "description": "the recorder's own CPU over the run, every thread of it, from `RUSAGE_SELF`. what the\nprocess used before the run is left out: `cargo run` execs the recorder in its own\nprocess, whose resolving and fingerprinting would otherwise be charged to it.",
+          "$ref": "#/$defs/CpuTime"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "at_ns",
+        "exit",
+        "kind",
+        "recorder_cpu"
+      ]
+    }
+  ],
+  "$defs": {
+    "Comm": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[ -~]*$"
+    },
+    "CoresVersion": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "const": 2
+        },
+        "minor": {
+          "type": "integer",
+          "maximum": 4,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "major",
+        "minor"
+      ]
+    },
+    "CpuBusy": {
+      "type": "object",
+      "properties": {
+        "busy_ticks": {
+          "description": "user, nice, system, irq and softirq ticks since boot.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cpu": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "run_ns": {
+          "description": "the nanoseconds tasks have run on this CPU since boot, from /proc/schedstat; null when the\nheader's run time is unavailable.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cpu",
+        "busy_ticks"
+      ]
+    },
+    "CpuTime": {
+      "description": "user and system CPU time, in nanoseconds.",
+      "type": "object",
+      "properties": {
+        "system_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "user_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "user_ns",
+        "system_ns"
+      ]
+    },
+    "DaemonSource": {
+      "description": "where a record's Nix daemon connections come from: the slice their units run in.",
+      "oneOf": [
+        {
+          "description": "the slice at `slice` under the cgroup v2 mount, every unit of which each sample reads.",
+          "type": "object",
+          "properties": {
+            "slice": {
+              "$ref": "#/$defs/Text"
+            },
+            "source": {
+              "type": "string",
+              "const": "units"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "slice"
+          ]
+        },
+        {
+          "description": "there's no daemon slice to read, for the reason given, so the samples carry no units.",
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "const": "unavailable"
+            },
+            "why": {
+              "$ref": "#/$defs/Text"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "why"
+          ]
+        }
+      ]
+    },
+    "Edge": {
+      "type": "string",
+      "enum": [
+        "start",
+        "end"
+      ]
+    },
+    "Exit": {
+      "description": "how the command ended: an exit code, or the signal that ended it.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "signal": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "signal"
+      ]
+    },
+    "JobCgroupSource": {
+      "description": "where a record's exact total for the job comes from: the cgroup v2 the command started in.\na job runs in a cgroup of its own, such as the scope a run queue or `systemd-run --scope`\ngives it, and the cgroup's cpu.stat counts every task in it, however short-lived, so the\nsampled rows inside it miss only what its remainder holds.",
+      "oneOf": [
+        {
+          "description": "the cgroup at `path` under the cgroup v2 mount, whose cpu.stat every sample reads.",
+          "type": "object",
+          "properties": {
+            "path": {
+              "$ref": "#/$defs/Text"
+            },
+            "source": {
+              "type": "string",
+              "const": "cpu-stat"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "path"
+          ]
+        },
+        {
+          "description": "the command's cgroup or its cpu.stat couldn't be read, for the reason given, so the\nsamples carry no total for the job.",
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "const": "unavailable"
+            },
+            "why": {
+              "$ref": "#/$defs/Text"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "why"
+          ]
+        }
+      ]
+    },
+    "Placement": {
+      "description": "which of a record's cgroups a process is in, read from /proc/<pid>/cgroup each time the process\nis listed, since a process can be moved, as `systemd-run --scope` moves the one it starts.",
+      "oneOf": [
+        {
+          "description": "the job's cgroup or one under it other than a step's, whose CPU its cpu.stat counts.",
+          "type": "string",
+          "const": "job"
+        },
+        {
+          "description": "a job step's cgroup under the job's, or one under that, whose CPU the step's row counts.",
+          "type": "string",
+          "const": "job-step"
+        },
+        {
+          "description": "a Nix daemon connection's unit or one under it.",
+          "type": "string",
+          "const": "daemon"
+        },
+        {
+          "description": "neither, or a cgroup the record doesn't read.",
+          "type": "string",
+          "const": "elsewhere"
+        }
+      ]
+    },
+    "Process": {
+      "type": "object",
+      "properties": {
+        "cgroup": {
+          "description": "the cgroup the process was in when it was listed.",
+          "$ref": "#/$defs/Placement"
+        },
+        "comm": {
+          "$ref": "#/$defs/Comm"
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "ppid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "start_ticks": {
+          "description": "when the process started, in ticks since boot, which tells a reused pid's processes apart.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "system_ticks": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "uid": {
+          "description": "the owner of `/proc/<pid>`, the process's effective user.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "user_ticks": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pid",
+        "start_ticks",
+        "ppid",
+        "uid",
+        "comm",
+        "user_ticks",
+        "system_ticks",
+        "cgroup"
+      ]
+    },
+    "ProcessKey": {
+      "type": "object",
+      "properties": {
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "start_ticks": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pid",
+        "start_ticks"
+      ]
+    },
+    "RunTimeSource": {
+      "description": "where a record's per-CPU run time comes from.",
+      "oneOf": [
+        {
+          "description": "/proc/schedstat, at the version named, gives every sample's CPUs their run time.",
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "const": "schedstat"
+            },
+            "version": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "version"
+          ]
+        },
+        {
+          "description": "/proc/schedstat couldn't be read in a version this knows, for the reason given, so the\nsamples carry no run time and a reading takes /proc/stat's busy ticks instead.",
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "const": "unavailable"
+            },
+            "why": {
+              "$ref": "#/$defs/Text"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "why"
+          ]
+        }
+      ]
+    },
+    "StepCgroup": {
+      "description": "what a counted step's mark says of its cgroup. a step's start says where it runs, or why it\nruns uncounted; its end carries the cgroup's final read, taken once the cgroup was emptied and\nbefore it was removed, or why there's none. the directory name ties the two together and to\nthe samples' reads, since a step's name may repeat.",
+      "oneOf": [
+        {
+          "description": "the step runs in the job cgroup's child `dir`.",
+          "type": "object",
+          "properties": {
+            "dir": {
+              "$ref": "#/$defs/Text"
+            },
+            "state": {
+              "type": "string",
+              "const": "made"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "dir"
+          ]
+        },
+        {
+          "description": "`dir`'s `usage_usec` once nothing was left in it.",
+          "type": "object",
+          "properties": {
+            "dir": {
+              "$ref": "#/$defs/Text"
+            },
+            "state": {
+              "type": "string",
+              "const": "read"
+            },
+            "usage_usec": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "dir",
+            "usage_usec"
+          ]
+        },
+        {
+          "description": "no row holds the step's CPU, for the reason given: on a start the step ran where its\nprocess was, and on an end, `dir` names the cgroup it ran in.",
+          "type": "object",
+          "properties": {
+            "dir": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Text"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "reason": {
+              "$ref": "#/$defs/Uncounted"
+            },
+            "state": {
+              "type": "string",
+              "const": "uncounted"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "reason"
+          ]
+        }
+      ]
+    },
+    "StepMark": {
+      "description": "what [`StepMark::PREFIX`] begins on a line of stderr: a job step starting or ending, written by\nany process in the recorded command's tree, by [`super::Marked`] in Shikumi's own. steps are\nnamed intervals that may nest and overlap; an end closes the latest start of the same name\nstill open.",
+      "type": "object",
+      "properties": {
+        "cgroup": {
+          "description": "the cgroup of its own a counted step runs in; null for a mark that counts nothing.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StepCgroup"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "edge": {
+          "$ref": "#/$defs/Edge"
+        },
+        "name": {
+          "$ref": "#/$defs/Text"
+        },
+        "writeback": {
+          "description": "what the kernel had yet to write as a flush step started, read just before its flush;\nnull on every other mark, and in a record before 2.3, which is why it's additive.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Writeback"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "edge",
+        "name"
+      ]
+    },
+    "StepUsage": {
+      "type": "object",
+      "properties": {
+        "dir": {
+          "description": "the step cgroup's directory name under the job's cgroup.",
+          "$ref": "#/$defs/Text"
+        },
+        "usage_usec": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "dir",
+        "usage_usec"
+      ]
+    },
+    "Text": {
+      "description": "non-blank text",
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "Uncounted": {
+      "description": "why a step's CPU isn't on a row of its own: the host fact, or the step's own failure, that\nkept it from a cgroup of its own or from its final read.",
+      "oneOf": [
+        {
+          "description": "the recorder has no job cgroup to make the step's cgroup in.",
+          "type": "object",
+          "properties": {
+            "why": {
+              "type": "string",
+              "const": "no-job-cgroup"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "why"
+          ]
+        },
+        {
+          "description": "the job's cgroup is the root, which every process on the machine shares.",
+          "type": "object",
+          "properties": {
+            "why": {
+              "type": "string",
+              "const": "job-is-root"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "why"
+          ]
+        },
+        {
+          "description": "the step's process is in the cgroup `at`, not the job's cgroup itself: inside another\nstep's, or somewhere the command moved it.",
+          "type": "object",
+          "properties": {
+            "at": {
+              "$ref": "#/$defs/Text"
+            },
+            "why": {
+              "type": "string",
+              "const": "outside-job"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "why",
+            "at"
+          ]
+        },
+        {
+          "description": "the cgroup filesystem is mounted read-only.",
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/Text"
+            },
+            "why": {
+              "type": "string",
+              "const": "read-only"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "why",
+            "error"
+          ]
+        },
+        {
+          "description": "this user may not make a cgroup in the job's.",
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/Text"
+            },
+            "why": {
+              "type": "string",
+              "const": "permission-denied"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "why",
+            "error"
+          ]
+        },
+        {
+          "description": "making the step's cgroup failed otherwise.",
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/Text"
+            },
+            "why": {
+              "type": "string",
+              "const": "make-failed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "why",
+            "error"
+          ]
+        },
+        {
+          "description": "the step's cgroup was made, and moving the step's process into it was refused.",
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/Text"
+            },
+            "why": {
+              "type": "string",
+              "const": "move-refused"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "why",
+            "error"
+          ]
+        },
+        {
+          "description": "at the step's end, the processes in its cgroup couldn't all be moved out, so no read of it\nis final.",
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/Text"
+            },
+            "why": {
+              "type": "string",
+              "const": "not-emptied"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "why",
+            "error"
+          ]
+        },
+        {
+          "description": "at the step's end, its cgroup's cpu.stat couldn't be read.",
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/Text"
+            },
+            "why": {
+              "type": "string",
+              "const": "read-failed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "why",
+            "error"
+          ]
+        }
+      ]
+    },
+    "UnitUsage": {
+      "type": "object",
+      "properties": {
+        "unit": {
+          "description": "the unit's name, its cgroup's directory under the daemon's slice.",
+          "$ref": "#/$defs/Text"
+        },
+        "usage_usec": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "unit",
+        "usage_usec"
+      ]
+    },
+    "Writeback": {
+      "description": "the dirty and under-writeback page cache /proc/meminfo's `Dirty` and `Writeback` lines gave\nas a flush started, which is what the flush waits on.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "dirty_bytes": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "state": {
+              "type": "string",
+              "const": "read"
+            },
+            "writeback_bytes": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "dirty_bytes",
+            "writeback_bytes"
+          ]
+        },
+        {
+          "description": "/proc/meminfo or its two lines couldn't be read, for the reason given.",
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "unread"
+            },
+            "why": {
+              "$ref": "#/$defs/Text"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "why"
+          ]
+        }
+      ]
+    }
+  }
+}

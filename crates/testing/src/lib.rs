@@ -1,8 +1,8 @@
 //! what Shikumi's tests share, and only its tests: the static program that sandboxed units run, a
 //! runtime to drive async code with, a way to tell that every process a test started is gone,
 //! bounded waits, a test binary run again as one of its own ignored tests and what it printed, a
-//! command run with a memory filesystem of its own size, the process's peak memory, and a file's
-//! mtime set by hand.
+//! command run with a memory filesystem of its own size, the process's peak memory, a process's or
+//! thread's scheduler state, and a file's mtime set by hand.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -62,6 +62,24 @@ fn carries(environ: &[u8], marker: &str) -> bool {
     environ
         .split(|&byte| byte == 0)
         .any(|candidate| candidate == entry.as_bytes())
+}
+
+/// the processes on this machine one of whose command-line arguments is `argument` whole, for a
+/// process whose environment a test can't set, such as a shell it starts from inside a script. a
+/// longer argument that holds `argument`, or starts with it, doesn't match.
+pub fn running_with_argument(argument: &std::ffi::OsStr) -> Vec<u32> {
+    let argument = argument.as_encoded_bytes();
+    std::fs::read_dir("/proc")
+        .expect("/proc lists the machine's processes")
+        .flatten()
+        .filter_map(|entry| {
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let line = std::fs::read(entry.path().join("cmdline")).ok()?;
+            line.split(|&byte| byte == 0)
+                .any(|candidate| candidate == argument)
+                .then_some(pid)
+        })
+        .collect()
 }
 
 /// how often a bounded wait looks again.
@@ -214,20 +232,47 @@ pub fn rerun_with_memory(name: &str, bytes: u64) -> std::process::Command {
 /// runs this test binary's ignored test `test` as [`rerun_with_memory`] does, and fails with what
 /// it printed if it fails, or if it didn't run, as a name that matches no test wouldn't.
 pub fn passes_with_memory(test: &str, bytes: u64) {
-    let ran = rerun_with_memory(test, bytes)
+    passes(rerun_with_memory(test, bytes), test);
+}
+
+/// runs this test binary's ignored test `test` in a process of its own, with `marker` set in its
+/// environment, which the test checks for so it runs only there, and fails as
+/// [`passes_with_memory`] does. for a test that changes its process, such as its limits.
+pub fn passes_alone(test: &str, marker: &str) {
+    let mut command = rerun(test);
+    command.env(marker, "1");
+    passes(command, test);
+}
+
+/// runs `command`, a rerun of the ignored test `test`, and fails with what it printed unless it
+/// ran that one test and it passed.
+fn passes(mut command: std::process::Command, test: &str) {
+    let ran = command
         .output()
-        .unwrap_or_else(|error| panic!("{test} couldn't start in a namespace of its own: {error}"));
+        .unwrap_or_else(|error| panic!("{test} couldn't start in a process of its own: {error}"));
     let (stdout, stderr) = (
         String::from_utf8_lossy(&ran.stdout),
         String::from_utf8_lossy(&ran.stderr),
     );
     assert!(
         ran.status.success() && stdout.contains("1 passed"),
-        "{test} failed in its namespace, {}:\n{stdout}\n{stderr}",
+        "{test} failed in a process of its own, {}:\n{stdout}\n{stderr}",
         ran.status
     );
     // what the test reports, as its own output would be shown.
     print!("{stdout}");
+}
+
+/// sets this process's limit on open descriptors, soft and hard, none being no limit.
+pub fn set_descriptor_limit(soft: Option<u64>, hard: Option<u64>) {
+    rustix::process::setrlimit(
+        rustix::process::Resource::Nofile,
+        rustix::process::Rlimit {
+            current: soft,
+            maximum: hard,
+        },
+    )
+    .expect("a process may lower its own limit, and raise its soft one to its hard one");
 }
 
 /// mounts the memory filesystem [`with_memory`] made again at `bytes`, from inside its namespace,
@@ -290,6 +335,19 @@ pub fn peak_rss() -> u64 {
     u64::try_from(usage.ru_maxrss).expect("a peak is never negative") * 1024
 }
 
+/// the scheduler state of the process or thread whose /proc directory is `dir`, such as
+/// `/proc/<pid>` or `/proc/self/task/<tid>`: proc(5)'s third field in its `stat`, the first after
+/// the last `)`, since the name before it is in parentheses and may hold spaces and parentheses
+/// itself. `S` is asleep in a blocking call, `T` stopped.
+pub fn scheduler_state(dir: impl AsRef<Path>) -> char {
+    let path = dir.as_ref().join("stat");
+    let stat = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
+    stat.rsplit_once(')')
+        .and_then(|(_, after)| after.trim_start().chars().next())
+        .unwrap_or_else(|| panic!("{} holds no state after its name: {stat}", path.display()))
+}
+
 /// sets the mtime of the file at `path` to `at`. its ctime becomes now, which no test can set.
 pub fn set_mtime(path: &Path, at: std::time::SystemTime) {
     std::fs::File::options()
@@ -333,6 +391,34 @@ mod tests {
     // markers end in the test process's PID, and test runs share a machine: one whose PID is 123
     // must not find a process that carries 1234's marker, or a run reports processes that outlived
     // their owner when they belong to another run.
+    // a thread parked in a blocking call reads as asleep however its name reads, one holding a
+    // space and a `)` included: a parse that took the first `)` would read the name's tail.
+    #[test]
+    fn a_scheduler_state_is_read_after_the_name_whatever_the_name_holds() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (tid_sent, tid) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("a ) b".to_owned())
+            .spawn(move || {
+                tid_sent
+                    .send(rustix::thread::gettid().as_raw_nonzero())
+                    .unwrap();
+                released.recv().ok();
+            })
+            .unwrap();
+        let tid = tid.recv().unwrap();
+        let dir = format!("/proc/self/task/{tid}");
+        let name = std::fs::read_to_string(format!("{dir}/comm")).unwrap();
+        assert_eq!(name.trim_end(), "a ) b");
+        assert!(
+            within(Duration::from_secs(10), || scheduler_state(&dir) == 'S'),
+            "the parked thread never read as asleep: {}",
+            scheduler_state(&dir)
+        );
+        drop(release);
+        thread.join().unwrap();
+    }
+
     #[test]
     fn a_marker_matches_only_its_own_entry() {
         let environ = format!("PATH=/bin\0{MARKER}=owned-1234\0HOME=/home\0");

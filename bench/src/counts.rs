@@ -12,7 +12,13 @@ use shikumi_sandbox::count::{Counts, Operation, Tally};
 
 use crate::record::{Candidate, Commit, Fixture, RunIdentity, Scenario, Selection};
 
-contract_version!(CountsVersion, 1, 0);
+contract_version!(
+    /// a count's version.
+    CountsVersion,
+    1,
+    1,
+    reads_minors_from = 0
+);
 
 /// one counted build.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -36,11 +42,11 @@ pub struct Counted {
     pub built: u32,
     pub operations: Operations,
     /// what the measured checkout builds, as the run's records say it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub checkout: Option<crate::identity::Built>,
     /// where a diagnostic run placed Shikumi's own directories, as the run's records say it;
-    /// absent for the layout Shikumi makes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// null for the layout Shikumi makes.
+    #[serde(default)]
     pub placement: Option<crate::placement::Placement>,
     /// each program's share of `operations`, by the name of the file it ran, such as `rustc`;
     /// `unknown` for calls whose caller had ended before it was named.

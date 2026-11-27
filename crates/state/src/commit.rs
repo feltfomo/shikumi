@@ -229,8 +229,8 @@ impl Drop for Committer {
         // stopped waiting for its answer, and nothing waits on it: the adder adds an output only
         // after its record's write has answered.
         match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn_blocking(move || thread.join());
+            Ok(_) => {
+                shikumi_parallel::start_blocking(move || thread.join());
             }
             Err(_) => {
                 let _ = thread.join();

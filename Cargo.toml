@@ -7,6 +7,8 @@ members = [
     "crates/outputs",
     "crates/transport",
     "tools/repo-check",
+    "tools/gate",
+    "tools/nixlog",
     "crates/state",
     "crates/push",
     "crates/parallel",
@@ -23,6 +25,7 @@ members = [
     "crates/lock",
     "crates/stat",
     "crates/tree",
+    "crates/descriptors",
 ]
 
 [workspace.package]
@@ -36,6 +39,7 @@ clap = { version = "4.6", features = ["derive", "env"] }
 # a build slot's entries by name, in the order its process reads their checks.
 indexmap = "2.14"
 libc = "0.2"
+nixlog = { path = "tools/nixlog" }
 pulldown-cmark = { version = "0.13", default-features = false }
 # the one data-parallel pool for CPU-bound batch work, owned by shikumi-parallel.
 rayon = "1.11"
@@ -51,6 +55,7 @@ shikumi-action = { path = "crates/action" }
 shikumi-bench = { path = "bench" }
 shikumi-contract = { path = "crates/contract" }
 shikumi-derivation = { path = "crates/derivation" }
+shikumi-descriptors = { path = "crates/descriptors" }
 shikumi-engine = { path = "crates/engine" }
 shikumi-lock = { path = "crates/lock" }
 shikumi-outputs = { path = "crates/outputs" }

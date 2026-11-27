@@ -17,7 +17,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, TransactionBehavior};
@@ -30,13 +30,11 @@ use crate::schema;
 /// how long a transaction waits for another command's write before it gives up. every write is
 /// a short batch, so a wait this long means a command is stuck, not busy.
 const WAIT: Duration = Duration::from_secs(60);
-/// connections kept open for reads between transactions, and how many reads async callers run at
-/// once. a build starts a lookup per unit as units become ready, and a wide graph readies a
+/// connections kept open for reads, and how many reads run at once: a read past them waits for one
+/// to come back. a build starts a lookup per unit as units become ready, and a wide graph readies a
 /// thousand at once: run together, each would open a connection of its own, three descriptors and
 /// a WAL handshake apiece, and run out of descriptors. they're all opened with the database, since
-/// a build reads while its compilers run, and opening one then is file work beside them. more than
-/// this run at once only when blocking callers read together, and those extra connections close
-/// when they finish.
+/// a build reads while its compilers run, and opening one then is file work beside them.
 const IDLE: usize = 8;
 
 /// called when a transaction finds another command holding the write lock and starts to wait,
@@ -51,15 +49,18 @@ pub struct Database {
 
 struct Inner {
     path: PathBuf,
+    /// the kept connections no read holds.
     idle: Mutex<Vec<Connection>>,
-    /// a permit per read an async caller has on the blocking pool, [`IDLE`] in all.
+    /// signalled as a read gives its connection back to `idle`.
+    returned: Condvar,
+    /// a permit per read an async caller has on the blocking pool, [`IDLE`] in all, so an async
+    /// read waits for its turn without holding a blocking thread.
     running: Arc<tokio::sync::Semaphore>,
-    on_contention: Option<Contention>,
     /// writes asked for through any handle on this database, failed ones included.
     writes: AtomicU64,
-    /// connections a read opened after the database was, for a test.
+    /// reads waiting for a kept connection to come back, for a test.
     #[cfg(test)]
-    opened_late: AtomicU64,
+    waiting: std::sync::atomic::AtomicUsize,
     committer: Committer,
 }
 
@@ -187,12 +188,12 @@ impl Database {
         let inner = Inner {
             path: path.to_owned(),
             idle: Mutex::new(idle),
+            returned: Condvar::new(),
             running: Arc::new(tokio::sync::Semaphore::new(IDLE)),
-            committer: Committer::start(connect(path, on_contention.clone())?, path)?,
-            on_contention,
+            committer: Committer::start(connect(path, on_contention)?, path)?,
             writes: AtomicU64::new(0),
             #[cfg(test)]
-            opened_late: AtomicU64::new(0),
+            waiting: std::sync::atomic::AtomicUsize::new(0),
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -226,7 +227,9 @@ impl Database {
         self.inner.committer.write_blocking(run)
     }
 
-    /// runs `run` in a read transaction, which sees one snapshot and never waits for a writer.
+    /// runs `run` in a read transaction, which sees one snapshot and never waits for a writer. it
+    /// waits for a kept connection when every one is lent, so `run` never reads the database
+    /// again itself: with every connection lent to such reads, none would come back.
     pub fn read<T>(
         &self,
         run: impl FnOnce(&Read<'_>) -> Result<T, StateError>,
@@ -273,7 +276,7 @@ impl Database {
             .await
             .expect("the database's semaphore is never closed");
         joined(
-            tokio::task::spawn_blocking(move || {
+            shikumi_parallel::start_blocking(move || {
                 let read = database.read(run);
                 drop(turn);
                 read
@@ -357,29 +360,52 @@ impl Inner {
         &self,
         run: impl FnOnce(&mut Connection) -> Result<T, StateError>,
     ) -> Result<T, StateError> {
-        let idle = self
-            .idle
+        let mut idle = self.idle();
+        let connection = loop {
+            if let Some(connection) = idle.pop() {
+                break connection;
+            }
+            #[cfg(test)]
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            idle = self
+                .returned
+                .wait(idle)
+                .expect("the connection list's lock is never poisoned");
+            #[cfg(test)]
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        };
+        drop(idle);
+        let mut lent = Lent {
+            inner: self,
+            connection: Some(connection),
+        };
+        let connection = lent
+            .connection
+            .as_mut()
+            .expect("a lent connection is held until it's given back");
+        run(connection).map_err(|error| waited(error, &self.path))
+    }
+
+    fn idle(&self) -> MutexGuard<'_, Vec<Connection>> {
+        self.idle
             .lock()
             .expect("the connection list's lock is never poisoned")
-            .pop();
-        let mut connection = match idle {
-            Some(connection) => connection,
-            None => {
-                #[cfg(test)]
-                self.opened_late.fetch_add(1, Ordering::Relaxed);
-                connect(&self.path, self.on_contention.clone())?
-            }
-        };
-        let result = run(&mut connection);
-        let mut idle = self
-            .idle
-            .lock()
-            .expect("the connection list's lock is never poisoned");
-        if idle.len() < IDLE {
-            idle.push(connection);
+    }
+}
+
+/// a kept connection a read holds. it goes back as the read ends, a panicking one included, since
+/// a connection lost would leave every later read past the rest waiting for it.
+struct Lent<'a> {
+    inner: &'a Inner,
+    connection: Option<Connection>,
+}
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            self.inner.idle().push(connection);
+            self.inner.returned.notify_one();
         }
-        drop(idle);
-        result.map_err(|error| waited(error, &self.path))
     }
 }
 
@@ -621,12 +647,12 @@ mod tests {
         );
     }
 
-    // a build reads the database while its compilers run, and opening a connection then is file
-    // work beside them: every connection reads use is opened with the database, so as many reads
-    // as run at once open none. each read here waits inside its transaction until all of them are
-    // in theirs, so they hold every connection at once.
+    // every connection reads use is opened with the database, and as many reads as it keeps run
+    // at once, none waiting for another: each read here waits inside its transaction until all of
+    // them are in theirs, so they hold every connection at once, and a read short of one would
+    // never end.
     #[test]
-    fn reads_as_many_as_run_at_once_open_no_connection_of_their_own() {
+    fn reads_as_many_as_the_connections_kept_run_at_once() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
         let together = Arc::new(std::sync::Barrier::new(IDLE));
@@ -650,10 +676,46 @@ mod tests {
                 joined.unwrap().unwrap();
             }
         });
-        let late = database.inner.opened_late.load(Ordering::Relaxed);
-        assert_eq!(
-            late, 0,
-            "{late} of {IDLE} reads at once opened a connection"
+    }
+
+    // a build's units decide on the data-parallel pool, each reading the database there, so as
+    // many reads as the pool has threads can start together, past the connections kept. each read
+    // here holds its connection until every read is either inside its transaction or waiting for
+    // a connection, so the reads past the kept ones are all started before any connection comes
+    // back: none of them opens one, and all of them end.
+    #[test]
+    fn sync_reads_past_the_connections_kept_wait_for_one() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let reads = 2 * IDLE;
+        let (inside, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let all_started = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..reads {
+                scope.spawn(|| {
+                    database
+                        .read(|_| {
+                            let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                            most.fetch_max(now, Ordering::SeqCst);
+                            while !all_started.load(Ordering::SeqCst) {
+                                let waiting = database.inner.waiting.load(Ordering::SeqCst);
+                                if inside.load(Ordering::SeqCst) + waiting == reads {
+                                    all_started.store(true, Ordering::SeqCst);
+                                }
+                                std::thread::yield_now();
+                            }
+                            inside.fetch_sub(1, Ordering::SeqCst);
+                            Ok(())
+                        })
+                        .unwrap();
+                });
+            }
+        });
+        let most = most.load(Ordering::SeqCst);
+        assert!(
+            most <= IDLE,
+            "{most} reads held a connection at once, past the {IDLE} kept"
         );
     }
 
@@ -689,9 +751,7 @@ mod tests {
                         .await
                 })
             };
-            tokio::task::spawn_blocking(move || running.recv().unwrap())
-                .await
-                .unwrap();
+            shikumi_parallel::blocking(move || running.recv().unwrap()).await;
             let mut queued = Vec::new();
             for name in ["b", "c", "d", "e"] {
                 let (database, row) = (database.clone(), path(name));
@@ -785,9 +845,7 @@ mod tests {
                         .await
                 }
             });
-            tokio::task::spawn_blocking(move || running.recv().unwrap())
-                .await
-                .unwrap();
+            shikumi_parallel::blocking(move || running.recv().unwrap()).await;
             // the caller gives up on its answer, which leaves the write queued and the handle
             // below the last one.
             queued.abort();

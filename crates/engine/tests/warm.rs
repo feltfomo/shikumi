@@ -21,6 +21,8 @@ use shikumi_transport::{MemoryHold, MemoryStore, Operation, StoreTransport};
 use tokio::io::AsyncReadExt;
 
 mod common;
+#[path = "common/late.rs"]
+mod late;
 
 /// where the unit finds its warm directory.
 /// the name the engine lends a run its directory under, inside its output.
@@ -609,11 +611,11 @@ fn a_handed_run_s_key_goes_beside_a_compiler_and_only_its_publish_waits() {
         // a key still held at the deadline fails here rather than hanging.
         let taken = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            tokio::task::spawn_blocking(move || shikumi_state::lock::take(&key, || {})),
+            shikumi_parallel::blocking(move || shikumi_state::lock::take(&key, |_| {})),
         )
         .await;
         assert!(
-            matches!(taken, Ok(Ok(Ok(_)))),
+            matches!(taken, Ok(Ok(_))),
             "the handed run's key stayed locked while a compiler ran"
         );
         drop(taken);
@@ -1259,11 +1261,7 @@ fn warm_work_that_waits_for_the_last_unit_says_why() {
             .await;
         assert!(built.is_err(), "the failing unit's build succeeded");
         let finished = trace.finish().unwrap();
-        let far: Vec<_> = shikumi_trace::late(&finished.spans)
-            .into_iter()
-            .filter(|late| late.at_ns - late.allowed_ns >= 50_000_000)
-            .collect();
-        assert_eq!(far, Vec::new());
+        assert_eq!(late::far(&finished.spans), Vec::new());
     });
 }
 
@@ -1319,9 +1317,7 @@ fn a_failed_build_s_wait_for_its_quiet_names_the_run_s_setup() {
             });
             if from_the_start {
                 asked += 1;
-                let names = span.released().iter().any(
-                    |release| matches!(release, Release::After { span } if span.index() == setup),
-                );
+                let names = span.after().any(|span| span.index() == setup);
                 assert!(
                     names && data >= set_up,
                     "a {:?} step asked for the quiet at the units' start without naming the run's setup",
@@ -1607,7 +1603,8 @@ fn a_build_seeding_from_a_snapshot_a_handing_build_staged_adds_it_first() {
         let sessions = world.sessions("a");
         std::fs::create_dir_all(&sessions).unwrap();
         let key = Sha256::from_bytes([1; 32]).to_hex();
-        let held = shikumi_state::lock::take(&sessions.join(format!("{key}.lock")), || {}).unwrap();
+        let held =
+            shikumi_state::lock::take(&sessions.join(format!("{key}.lock")), |_| {}).unwrap();
         let engine = world.engine(Some(sessions)).await;
         let mut first = engine
             .build_rooted(

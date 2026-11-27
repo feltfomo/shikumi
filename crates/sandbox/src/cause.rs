@@ -82,6 +82,8 @@ setup! {
     NoNewPrivileges => "dropping the right to gain privileges",
     /// keeping every descriptor the program would inherit from reaching it.
     Descriptors => "keeping inherited descriptors from the program",
+    /// giving the program the limit on open descriptors Shikumi was started with.
+    DescriptorLimit => "giving the program the descriptor limit Shikumi was started with",
 }
 
 /// a kernel setting that restricts user namespaces, by its sysctl name. each one's effect is as

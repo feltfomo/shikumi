@@ -18,7 +18,7 @@ use shikumi_derivation::{OutputName, Sha256, StoreDerivation, StoreDir, StorePat
 use self::implementation::Dialect;
 use self::process::{batches, describe, run, stream};
 use crate::binary_cache::{CacheEntry, Durability, FileCache};
-use crate::jobs::{run_all, run_graph};
+use crate::jobs::run_all;
 use crate::nar::{Lazy, Verified};
 use crate::{
     BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, Told, TransportError,
@@ -39,7 +39,7 @@ pub struct CliStore {
     dialect: Dialect,
     /// where throwaway binary caches are made. it must be readable by this user only.
     work_dir: PathBuf,
-    parallelism: usize,
+    parallelism: NonZeroUsize,
 }
 
 impl CliStore {
@@ -66,7 +66,7 @@ impl CliStore {
             implementation,
             dialect,
             work_dir,
-            parallelism: std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
+            parallelism: std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
         })
     }
 
@@ -186,7 +186,7 @@ impl StoreTransport for CliStore {
             })
             .collect();
         let args = self.nix_args(["derivation", "add"]);
-        let outputs = run_graph(self.parallelism, &waits_for, |i| {
+        let outputs = shikumi_parallel::batch::tasks(self.parallelism, &waits_for, |i| {
             let json = derivation_json::render(self.dialect, &self.store_dir, derivations[i]);
             let args = args.clone();
             async move { run("nix", &args, Some(json)).await }
@@ -227,7 +227,7 @@ impl StoreTransport for CliStore {
             .collect();
         // the cache lives only until `nix copy` has read it, below.
         let cache = FileCache::open(root.path(), &self.store_dir, Durability::Flushed).await?;
-        cache.put(entries, self.parallelism).await?;
+        cache.put(entries, self.parallelism.get()).await?;
         let from = cache.url();
         // sources that refer to each other have to arrive in order, so the batches run one after
         // another; `nix copy` orders the paths inside one batch by their references itself.
@@ -237,9 +237,8 @@ impl StoreTransport for CliStore {
             run("nix", &args, None).await?;
         }
         let path = root.path().to_owned();
-        tokio::task::spawn_blocking(move || root.close())
+        shikumi_parallel::blocking(move || root.close())
             .await
-            .expect("removing a directory doesn't panic")
             .map_err(TransportError::io(&path))
     }
 
@@ -432,7 +431,7 @@ mod tests {
             implementation: Implementation::parse("nix (Nix) 2.35.3").unwrap(),
             dialect: Dialect::V4,
             work_dir: PathBuf::from("/tmp"),
-            parallelism: 1,
+            parallelism: NonZeroUsize::MIN,
         }
     }
 

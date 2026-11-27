@@ -56,6 +56,18 @@
             "$ref": "#/$defs/Release"
           }
         },
+        "runtime_thread": {
+          "description": "the build's runtime thread's counters, read on it beside the run's start and end; null for\na run whose start or end was read on another thread or in another process. a trace from\nbefore spans said leaves it out.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scheduling"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "start_ns": {
           "description": "when the run started, in nanoseconds after the trace started.",
           "type": "integer",
@@ -94,6 +106,7 @@
         "holds": {
           "description": "each bounded resource the unit held, from its grant to its release, in the order they were\ngiven back: what a step queued for the resource waited behind.",
           "type": "array",
+          "default": [],
           "items": {
             "$ref": "#/$defs/Hold"
           }
@@ -108,12 +121,13 @@
         "parts": {
           "description": "the parts of the unit's setup and of its program's own work around its tool, each where its\nexecutor or its program timed it, in the order they were recorded. a part sits inside one of\nthe unit's sandbox-setup, process-start or compile spans, so no bucket counts it twice.",
           "type": "array",
+          "default": [],
           "items": {
             "$ref": "#/$defs/Part"
           }
         },
         "ran_out": {
-          "description": "why the unit ran again on disk after its run in the memory root failed, absent for a unit\nthat ran once: the build's memory filled, and the unit's spans before its last run are\nthat failed run's.",
+          "description": "why the unit ran again on disk after its run in the memory root failed, null for a unit\nthat ran once: the build's memory filled, and the unit's spans before its last run are\nthat failed run's.",
           "anyOf": [
             {
               "$ref": "#/$defs/RanOut"
@@ -121,10 +135,11 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "default": null
         },
         "tool": {
-          "description": "when the tool the unit's program runs, such as the compiler the Rust builder starts, ran:\nfrom its start to its exit, as the program read the clock. absent for a unit whose program\nsaid nothing of it, and from every trace before a program could say it, which is why it's\nadditive.",
+          "description": "when the tool the unit's program runs, such as the compiler the Rust builder starts, ran:\nfrom its start to its exit, as the program read the clock. null for a unit whose program\nsaid nothing of it, and absent from every trace before a program could say it, which is\nwhy it's additive.",
           "anyOf": [
             {
               "$ref": "#/$defs/Interval"
@@ -132,7 +147,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "default": null
         },
         "unit": {
           "$ref": "#/$defs/Text"
@@ -140,12 +156,8 @@
       },
       "additionalProperties": false,
       "required": [
-        "holds",
         "kind",
         "outcome",
-        "parts",
-        "ran_out",
-        "tool",
         "unit"
       ]
     },
@@ -238,6 +250,88 @@
       "required": [
         "added",
         "kind"
+      ]
+    },
+    {
+      "description": "a moment the build's runtime thread parked or came back, and what woke it, or its adder\ntook an input, in the order they happened, before the build or failed line.",
+      "type": "object",
+      "properties": {
+        "at_ns": {
+          "description": "when it happened, in nanoseconds after the trace started.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "by": {
+          "description": "what ended the park an unpark line marks; null on every other line. a trace from before\nunparks said leaves it out.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WokenBy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "kind": {
+          "type": "string",
+          "const": "wake"
+        },
+        "site": {
+          "description": "where the job whose wake ended the park was started, on an unpark woken by the blocking\npool or the data-parallel pool alone; null where no job's start named it. a trace from\nbefore wakes said leaves it out.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WakeSite"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "source": {
+          "$ref": "#/$defs/WakeSource"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "at_ns",
+        "kind",
+        "source"
+      ]
+    },
+    {
+      "description": "a wait for a lock file's lock that another holder had, in the order the waits ended, before\nthe wake lines. a lock taken at once has none, and a trace written before waits said has\nnone at all.",
+      "type": "object",
+      "properties": {
+        "asked_ns": {
+          "description": "when the taker found the lock held, in nanoseconds after the trace started.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "held_ns": {
+          "description": "when the taker held the lock, in nanoseconds after the trace started.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string",
+          "const": "lock-wait"
+        },
+        "path": {
+          "description": "the lock file, as its taker named it.",
+          "$ref": "#/$defs/Text"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "asked_ns",
+        "held_ns",
+        "kind",
+        "path"
       ]
     }
   ],
@@ -398,7 +492,7 @@
       ]
     },
     "Part": {
-      "description": "one part of a unit's setup or of its program's work around its tool.",
+      "description": "one part of a unit's setup or of its program's work around its tool. only the unmounts part\nsays what it took down and the CPU it spent, which reading a part checks; whether it has to is\nits trace's [`Unmounts`] rule.",
       "type": "object",
       "properties": {
         "end_ns": {
@@ -413,6 +507,18 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "unmounted": {
+          "description": "for the unmounts part, what it took down and the CPU it spent; null for every other part.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Unmounted"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "additionalProperties": false,
@@ -525,10 +631,34 @@
               "format": "uint64",
               "minimum": 0
             },
+            "asked_runtime_thread": {
+              "description": "the build's runtime thread's counters read beside the ask, which a late stretch that\nends at the ask is split by; null for an ask made on another thread. a trace from\nbefore queues said leaves it out.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Schedstat"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "granted_ns": {
               "type": "integer",
               "format": "uint64",
               "minimum": 0
+            },
+            "granted_runtime_thread": {
+              "description": "the same beside the grant, for a late stretch that begins there; null for a grant made\non another thread, such as a pool's thread taking up its job.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Schedstat"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "kind": {
               "type": "string",
@@ -544,6 +674,40 @@
             "resource",
             "asked_ns",
             "granted_ns"
+          ]
+        },
+        {
+          "description": "who held `resource` while the step's queue for it, the `queued` release beside this one,\nwaited: the step `span` of the same trace, from `start_ns` to `end_ns`, nanoseconds after\nthe trace started as written. it's the queue's detail rather than a reason of its own.",
+          "type": "object",
+          "properties": {
+            "end_ns": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "held-by"
+            },
+            "resource": {
+              "$ref": "#/$defs/Resource"
+            },
+            "span": {
+              "$ref": "#/$defs/SpanId"
+            },
+            "start_ns": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "resource",
+            "span",
+            "start_ns",
+            "end_ns"
           ]
         }
       ]
@@ -647,6 +811,46 @@
             "seeded"
           ]
         }
+      ]
+    },
+    "Schedstat": {
+      "description": "one reading of a thread's scheduler counters, as the kernel's schedstat for it gives them.",
+      "type": "object",
+      "properties": {
+        "on_cpu_ns": {
+          "description": "the thread's time on a CPU so far, in nanoseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "run_delay_ns": {
+          "description": "the thread's time runnable and waiting on a run queue for a CPU so far, in nanoseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "on_cpu_ns",
+        "run_delay_ns"
+      ]
+    },
+    "Scheduling": {
+      "description": "the build's runtime thread's counters at a span's start and at its end, read on that thread\nbeside the clock readings the span's times are. a counter only grows, so neither is lower at\nthe end, which reading one checks.",
+      "type": "object",
+      "properties": {
+        "end": {
+          "$ref": "#/$defs/Schedstat"
+        },
+        "start": {
+          "$ref": "#/$defs/Schedstat"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "end",
+        "start"
       ]
     },
     "SetupPart": {
@@ -819,6 +1023,31 @@
           "const": "set-aside"
         },
         {
+          "description": "the build's own work on what it made, with nothing to wait for.",
+          "type": "string",
+          "const": "results"
+        },
+        {
+          "description": "removing the run directories of outputs the build added to make room, once no running unit\nbinds them.",
+          "type": "string",
+          "const": "eviction"
+        },
+        {
+          "description": "writing the project model an editor reads, where the build was asked for one.",
+          "type": "string",
+          "const": "project-model"
+        },
+        {
+          "description": "naming the caller's variables a build's programs read and weren't given.",
+          "type": "string",
+          "const": "caller-variables"
+        },
+        {
+          "description": "placing the build's executables where the person runs them.",
+          "type": "string",
+          "const": "install"
+        },
+        {
           "description": "fetching paths from a binary cache into the store.",
           "type": "string",
           "const": "substitution"
@@ -839,16 +1068,87 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 9
+          "const": 12
         },
         "minor": {
-          "const": 0
+          "type": "integer",
+          "maximum": 6,
+          "minimum": 0
         }
       },
       "additionalProperties": false,
       "required": [
         "major",
         "minor"
+      ]
+    },
+    "Unmounted": {
+      "description": "a run's unmounts: how many of the slot's last run's entries it took down, and the slot's\nprocess's CPU time across them, which beside the part's wall time tells its work from its\nwaiting, on the kernel's mount lock among others.",
+      "type": "object",
+      "properties": {
+        "cpu_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "entries": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cpu_ns",
+        "entries"
+      ]
+    },
+    "WakeSite": {
+      "description": "where the job whose wake ended a park was started: the call that handed it to its pool.",
+      "type": "object",
+      "properties": {
+        "file": {
+          "description": "the source file as the compiler was given it, from the workspace's root for Shikumi's own\ncrates.",
+          "type": "string"
+        },
+        "line": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file",
+        "line"
+      ]
+    },
+    "WakeSource": {
+      "description": "what a wake line marks: the build's runtime thread parking and coming back, which its\nruntime's park and unpark hooks record, and which of the adder's inputs it took, which the\nadder records as it takes one.",
+      "type": "string",
+      "enum": [
+        "park",
+        "woke",
+        "ready",
+        "unmeasured",
+        "adder-arrival",
+        "adder-done",
+        "adder-need",
+        "adder-room",
+        "adder-joined",
+        "adder-stop"
+      ]
+    },
+    "WokenBy": {
+      "description": "what ended a park of the build's runtime thread: where a watched task's wake was fired,\nmarked as it's fired, or, with none, what the unpark hook finds of the rest.",
+      "type": "string",
+      "enum": [
+        "thread",
+        "blocking",
+        "pool",
+        "driver",
+        "unwatched",
+        "unseen"
       ]
     }
   }

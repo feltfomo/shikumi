@@ -31,10 +31,10 @@ use shikumi_trace::{BuildLine, Chain, Outcome as UnitOutcome, Step, Trace, monot
 use shikumi_transport::{CliStore, Endpoint, PathInfo, StoreTransport, Trust, WorkerStore};
 
 use crate::fixture::overhead::{self, Shape, UnitGraph};
-use crate::measure::machine_cpu;
+use crate::measure::CpuReading;
 use crate::record::{
-    Candidate, Cpu, CpuTime, Fixture, Identity, Machine, Mechanism, NixEnvironment, Outcome,
-    Record, RecordParts, RunIdentity, Scenario, Transport,
+    Candidate, Cpu, Fixture, Identity, Machine, Mechanism, NixEnvironment, Outcome, Record,
+    RecordParts, RunIdentity, Scenario, Transport,
 };
 use crate::steps;
 
@@ -374,8 +374,8 @@ impl Setup {
 struct Command {
     started_at_unix_ms: u64,
     wall_time_ns: u64,
-    /// the whole machine's CPU over the same time.
-    machine: CpuTime,
+    /// the job's and the whole machine's CPU over the same time.
+    cpu: CpuReading,
     trace: Trace,
     units: Vec<Produced>,
     infos: Vec<PathInfo>,
@@ -405,7 +405,7 @@ async fn command(
     let database = Database::open(&work.join("state.sqlite")).map_err(|e| e.to_string())?;
     let generations = Generations::new(work.join("roots"), NonZeroUsize::MIN);
     let started_at_unix_ms = unix_ms();
-    let machine = machine_cpu().map_err(|e| e.to_string())?;
+    let cpu = CpuReading::now().map_err(|e| e.to_string())?;
     let start_ns = monotonic_ns();
     let trace = Arc::new(Trace::starting_at(start_ns));
     let parts = async {
@@ -460,14 +460,17 @@ async fn command(
             .map_err(|e| format!("rooting the build: {e}"))?;
         drop(built.hold);
         let wall_time_ns = monotonic_ns() - start_ns;
-        let machine = machine_cpu().map_err(|e| e.to_string())?.since(machine);
+        let cpu = CpuReading::now()
+            .and_then(|now| now.since(cpu))
+            .map_err(|e| e.to_string())?;
         // the bench writes the build's roots itself, in a directory of this command's own, so every
         // path they link to is one it added; the engine recorded the rest.
         let (roots, store_dir) = (work.join("roots"), dir.clone());
-        let roots = tokio::task::spawn_blocking(move || shikumi_engine::linked(&roots, &store_dir))
-            .await
-            .expect("reading links doesn't panic")
-            .map_err(|e| format!("reading the build's roots: {e}"))?;
+        let roots =
+            shikumi_parallel::start_blocking(move || shikumi_engine::linked(&roots, &store_dir))
+                .await
+                .expect("reading links doesn't panic")
+                .map_err(|e| format!("reading the build's roots: {e}"))?;
         trace.added(roots);
         trace.build(BuildLine {
             memory: None,
@@ -489,10 +492,10 @@ async fn command(
             .close()
             .await
             .map_err(|e| e.to_string())?;
-        Ok((wall_time_ns, machine, built.units, infos, trust))
+        Ok((wall_time_ns, cpu, built.units, infos, trust))
     }
     .await;
-    let (wall_time_ns, machine, units, infos, trust) = match parts {
+    let (wall_time_ns, cpu, units, infos, trust) = match parts {
         Ok(parts) => parts,
         Err(error) => return Err(left(&trace, error, ran)),
     };
@@ -503,7 +506,7 @@ async fn command(
     Ok(Command {
         started_at_unix_ms,
         wall_time_ns,
-        machine,
+        cpu,
         trace,
         units,
         infos,
@@ -609,8 +612,9 @@ pub async fn measure(
                         .expect("a slot count above zero fits"),
                 ),
                 wall_time_ns: ran.wall_time_ns,
-                cpu: Cpu::Machine {
-                    machine: ran.machine,
+                cpu: Cpu::Job {
+                    job: ran.cpu.job,
+                    machine: ran.cpu.machine,
                 },
                 buckets: steps.buckets,
                 covered_ns: steps.covered_ns,
@@ -626,7 +630,7 @@ pub async fn measure(
                     },
                     warm: None,
                     late: Some(
-                        shikumi_trace::late(&finished.spans)
+                        shikumi_trace::past_bound(&finished.spans)
                             .iter()
                             .map(crate::record::LateStep::of)
                             .collect(),
@@ -691,7 +695,10 @@ pub async fn again(
             // the timed command's first commit syncs the database's directory, and on btrfs that
             // commits whatever metadata the untimed build left uncommitted beneath it, and waits for
             // writeback already in flight: the edit would pay for the build before it.
-            crate::measure::flush().await?;
+            crate::measure::flush_step(
+                Text::new("overhead flush").expect("a fixed step name is valid text"),
+            )
+            .await;
             let timed = command(overhead, &setup, Arc::new(second), &work, &mut job).await?;
             let finished = timed.trace.finish().map_err(|e| e.to_string())?;
             job.added.extend(added(&finished));
@@ -709,8 +716,8 @@ pub async fn again(
                 "iteration={iteration}\twall_ns={}\tmachine_user_ns={}\tmachine_system_ns={}\t\
                  ran={ran}\tunits={}\ttrace={}",
                 timed.wall_time_ns,
-                timed.machine.user_ns,
-                timed.machine.system_ns,
+                timed.cpu.machine.user_ns,
+                timed.cpu.machine.system_ns,
                 timed.units.len(),
                 path.display(),
             )

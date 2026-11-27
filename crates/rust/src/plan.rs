@@ -1702,6 +1702,9 @@ impl RustPlan {
                 .map(|(_, input, at)| (at.clone(), self.display(input)))
                 .collect(),
             nodes,
+            rpath: links(kind)
+                .then(|| self.toolchain.link_rpath.clone())
+                .flatten(),
         });
         let on = |set: bool| if set { "on" } else { "off" };
         let mut args = command.args();
@@ -2108,6 +2111,94 @@ mod tests {
             link(1) == link(cores),
             "lld gave other bytes on {cores} threads than on one"
         );
+    }
+
+    // lld's wrapper starts a `realpath -s` for every `-L` directory of every link. a link no build
+    // script names a library for takes the toolchain's rpath from Shikumi instead, so it starts
+    // none, and comes out byte for byte what the wrapper's search made: a proc-macro, which links
+    // as a shared object, and a test binary.
+    #[test]
+    fn a_link_no_script_names_a_library_for_starts_no_realpath_and_keeps_its_bytes() {
+        let variable = std::env::var_os(crate::TOOLCHAIN_VARIABLE)
+            .expect("SHIKUMI_RUST_TOOLCHAIN isn't set; run the tests in `nix develop`");
+        let dir = StoreDir::default();
+        let toolchain = Toolchain::from_links(Path::new(&variable), &dir).unwrap();
+        if toolchain.lld.is_none() {
+            return;
+        }
+        let rpath = toolchain
+            .link_rpath
+            .clone()
+            .expect("the toolchain has no link-rpath beside its lld; build it from this tree");
+        let work = tempfile::tempdir().unwrap();
+        let log = work.path().join("realpath.log");
+        // the wrapper sets its own PATH, so a realpath ahead of it on ours would never run. bash
+        // reads BASH_ENV before it runs a script, the wrapper's included, and a function shadows
+        // the program it's named for.
+        let counting = work.path().join("count.sh");
+        std::fs::write(
+            &counting,
+            format!(
+                "realpath() {{ echo >> '{}'; command realpath \"$@\"; }}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            work.path().join("m.rs"),
+            "extern crate proc_macro;\n#[proc_macro]\n\
+             pub fn m(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            work.path().join("t.rs"),
+            "#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n",
+        )
+        .unwrap();
+        let link = |shape: &[&str], source: &str, out: &str, given: bool| {
+            std::fs::write(&log, "").unwrap();
+            let out = work.path().join(out);
+            let mut command = std::process::Command::new(toolchain.rustc_program(&dir));
+            // a link runs with its action's environment and nothing of the test's: a dev shell's
+            // NIX_LDFLAGS carries an rpath the wrapper keeps with its search on and drops with
+            // it off, which no action sets.
+            command
+                .env_clear()
+                .env("BASH_ENV", &counting)
+                .args(link_args(&toolchain, &dir))
+                .args(shape)
+                .args(["--edition=2024", "-o"])
+                .arg(&out)
+                .arg(work.path().join(source));
+            if given {
+                rpath.give(&mut command);
+            }
+            assert!(
+                command.status().unwrap().success(),
+                "linking {source} failed"
+            );
+            let starts = std::fs::read_to_string(&log).unwrap().lines().count();
+            (std::fs::read(out).unwrap(), starts)
+        };
+        for (shape, source) in [
+            (&["--crate-type=proc-macro"][..], "m.rs"),
+            (&["--test"][..], "t.rs"),
+        ] {
+            let (searched, searched_starts) = link(shape, source, "searched", false);
+            let (given, given_starts) = link(shape, source, "given", true);
+            assert!(
+                searched_starts > 0,
+                "the wrapper's search started no realpath for {source}"
+            );
+            assert_eq!(
+                given_starts, 0,
+                "a link of {source} given its rpath still started realpath"
+            );
+            assert!(
+                searched == given,
+                "{source} linked to other bytes given the toolchain's rpath than the wrapper's search made"
+            );
+        }
     }
 
     fn key() -> SessionKey {

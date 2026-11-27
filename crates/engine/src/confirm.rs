@@ -82,6 +82,7 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
     // engine's builds by when it started.
     let priority = crate::queue::Priority {
         build: started,
+        stage: crate::queue::Stage::Starting,
         height: 1,
         unit: 0,
     };
@@ -110,6 +111,7 @@ pub(crate) async fn confirm<T: StoreTransport + Send + Sync + 'static>(
                     queue: &engine.slots,
                     priority,
                 },
+                place: None,
                 tokens: pool
                     .as_deref()
                     .map(|pool| (pool, engine.cores.get() as usize)),

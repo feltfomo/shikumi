@@ -480,9 +480,13 @@ struct Run {
     program: CString,
     argv: Strings,
     envp: Strings,
+    /// the limit on open descriptors the program starts with, when Shikumi raised its own.
+    descriptor_limit: Option<libc::rlimit>,
     /// when each of [`crate::SETUP_STEPS`] ended, written by the slot's process, which shares
     /// this memory, with a store each: no allocation and no lock.
     stamps: [std::sync::atomic::AtomicU64; crate::SETUP_STEPS.len()],
+    /// the slot's process's CPU time across its unmounts, written as `stamps` are.
+    unmounts_cpu_ns: std::sync::atomic::AtomicU64,
 }
 
 /// where a run's scratch shows the slot's view: its target, as the control namespace has it, and
@@ -528,16 +532,9 @@ struct Descriptors {
     _stdin: OwnedFd,
 }
 
-/// the monotonic clock, read with one system call, which is all a child may do. it's the clock
-/// a trace times its spans on.
+/// the monotonic clock, the one a trace times its spans on.
 fn now_ns() -> u64 {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: clock_gettime writes one timespec into a live local.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
-    u64::try_from(now.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap_or(0)
+    sys::clock_ns(libc::CLOCK_MONOTONIC)
 }
 
 /// writes one message in one call, which a pipe keeps whole below `PIPE_BUF`.
@@ -631,9 +628,10 @@ struct Held {
 ///   mountpoint's name, which `names` hears.
 ///
 /// neither says what changed, only that the binds have to be looked up again. it lives on the
-/// slot's process's stack, the one memory that process may write. its calls go through rustix,
-/// whose raw system calls report failure in their return and leave errno alone, which that
-/// process shares with the thread it was cloned from.
+/// slot's process's stack, the one memory that process may write. a failure of its calls only
+/// decides what's looked up, so no setup step reports it, and they go through rustix, whose raw
+/// system calls report failure in their return and leave errno alone, which that process shares
+/// with the thread it was cloned from.
 struct Changes {
     /// none before the first run, and while no instance could be made.
     names: Option<OwnedFd>,
@@ -1089,6 +1087,7 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
     let start = now_ns();
     let stamp =
         |step: usize| run.stamps[step].store(now_ns(), std::sync::atomic::Ordering::Relaxed);
+    let cpu = sys::clock_ns(libc::CLOCK_THREAD_CPUTIME_ID);
     for unmount in &run.unmounts {
         if !sys::umount2(&unmount.target, libc::MNT_DETACH) {
             fail(p, Setup::Unmount);
@@ -1104,6 +1103,10 @@ fn apply(p: &Prepared, run: &Run, held: &Held, changes: &mut Changes, log: RawFd
             fail(p, Setup::Unmount);
         }
     }
+    run.unmounts_cpu_ns.store(
+        sys::clock_ns(libc::CLOCK_THREAD_CPUTIME_ID).saturating_sub(cpu),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     stamp(0);
     for file in &run.stale_files {
         if !sys::unlink(file) && sys::errno() != libc::ENOENT {
@@ -1360,6 +1363,11 @@ extern "C" fn first_process(arg: *mut libc::c_void) -> libc::c_int {
     // works until the exec, which closes them all.
     if !sys::close_range(3, libc::c_uint::MAX, CLOSE_RANGE_CLOEXEC) {
         fail(p, Setup::Descriptors);
+    }
+    if let Some(limit) = &run.descriptor_limit
+        && !sys::set_descriptor_limit(limit)
+    {
+        fail(p, Setup::DescriptorLimit);
     }
     say(p.report, Message::Ready(first.start, now_ns()));
     if run.mode == Mode::Probe {

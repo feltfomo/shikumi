@@ -322,7 +322,7 @@ impl Cache {
     /// and temporary directories inside Shikumi's cache. nothing else of the caller's reaches it, so
     /// `builtins.getEnv` reads nothing.
     pub(crate) fn command(&self, program: &Path) -> Command {
-        let mut command = Command::new(program);
+        let mut command = shikumi_descriptors::command(program);
         command
             .env_clear()
             .env("NIX_CONF_DIR", self.dir.join(CONFIGURATION))

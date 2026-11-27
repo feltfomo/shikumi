@@ -16,14 +16,15 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::io::Write as _;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use shikumi_derivation::{ContentAddress, StoreDir, StorePath};
-use tokio::io::AsyncWriteExt;
+use tokio::io::AsyncReadExt;
 
-use crate::jobs::run_graph;
 use crate::{NarReader, PathInfo, TransportError};
 
 /// one path to put in a cache: what the store records for it, its content address if it has one,
@@ -71,12 +72,17 @@ impl FileCache {
         durability: Durability,
     ) -> Result<Self, TransportError> {
         let nar_dir = root.join("nar");
-        tokio::fs::create_dir_all(&nar_dir)
-            .await
-            .map_err(TransportError::io(&nar_dir))?;
         let info = root.join("nix-cache-info");
+        let found = shikumi_parallel::blocking({
+            let (nar_dir, info) = (nar_dir.clone(), info.clone());
+            move || {
+                std::fs::create_dir_all(&nar_dir).map_err(TransportError::io(&nar_dir))?;
+                Ok::<_, TransportError>(std::fs::read_to_string(&info))
+            }
+        })
+        .await?;
         let wanted = format!("StoreDir: {}\n", dir.as_str());
-        match tokio::fs::read_to_string(&info).await {
+        match found {
             Ok(found) if found == wanted => {}
             Ok(found) => {
                 return Err(TransportError::Unsupported(format!(
@@ -112,7 +118,7 @@ impl FileCache {
         paths: Vec<StorePath>,
     ) -> Result<BTreeSet<StorePath>, TransportError> {
         let cache = self.clone();
-        tokio::task::spawn_blocking(move || {
+        shikumi_parallel::blocking(move || {
             let mut listed = BTreeSet::new();
             for path in paths {
                 let narinfo = cache.narinfo_path(&path);
@@ -123,7 +129,6 @@ impl FileCache {
             Ok(listed)
         })
         .await
-        .expect("checking files doesn't panic")
     }
 
     /// writes every entry, at most `limit` NARs at once, and returns the NAR bytes written. an
@@ -150,7 +155,8 @@ impl FileCache {
             .collect();
         let written = Arc::new(AtomicU64::new(0));
         let mut entries: Vec<Option<CacheEntry>> = entries.into_iter().map(Some).collect();
-        run_graph(limit, &waits_for, |i| {
+        let limit = NonZeroUsize::new(limit).unwrap_or(NonZeroUsize::MIN);
+        shikumi_parallel::batch::tasks(limit, &waits_for, |i| {
             let entry = entries[i]
                 .take()
                 .expect("the scheduler starts each entry once");
@@ -159,7 +165,7 @@ impl FileCache {
             async move {
                 let size = cache.put_one(entry).await?;
                 written.fetch_add(size, Ordering::Relaxed);
-                Ok(())
+                Ok::<_, TransportError>(())
             }
         })
         .await?;
@@ -176,44 +182,48 @@ impl FileCache {
         let nar_name = format!("{}.nar", info.path.hash_part());
         let nar_path = self.root.join("nar").join(&nar_name);
         let partial = crate::links::temporary(&nar_path);
-        let mut file = tokio::fs::File::create(&partial)
-            .await
-            .map_err(TransportError::io(&partial))?;
-        let copied = tokio::io::copy(&mut nar, &mut file).await;
-        let size = match copied {
-            Ok(size) if size == info.nar_size => size,
-            Ok(size) => {
-                let _ = tokio::fs::remove_file(&partial).await;
-                return Err(TransportError::Nar {
-                    path: self.dir.display(&info.path),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("is {size} bytes, not its declared {}", info.nar_size),
-                    ),
-                });
-            }
-            Err(source) => {
-                let _ = tokio::fs::remove_file(&partial).await;
-                return Err(TransportError::Nar {
-                    path: self.dir.display(&info.path),
-                    source,
-                });
-            }
+        let file = shikumi_parallel::blocking({
+            let partial = partial.clone();
+            move || std::fs::File::create(partial)
+        })
+        .await
+        .map_err(TransportError::io(&partial))?;
+        let (file, copied) = copy_into(&mut nar, file).await;
+        let failed = match copied {
+            Ok(size) if size == info.nar_size => None,
+            Ok(size) => Some(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("is {size} bytes, not its declared {}", info.nar_size),
+            )),
+            Err(source) => Some(source),
         };
-        // tokio's file finishes its last write in the background; a reader must see all of it.
-        file.flush().await.map_err(TransportError::io(&partial))?;
-        if self.durability == Durability::Synced {
-            file.sync_all()
-                .await
-                .map_err(TransportError::io(&partial))?;
+        if let Some(source) = failed {
+            let partial = partial.clone();
+            shikumi_parallel::blocking(move || {
+                drop(file);
+                let _ = std::fs::remove_file(partial);
+            })
+            .await;
+            return Err(TransportError::Nar {
+                path: self.dir.display(&info.path),
+                source,
+            });
         }
-        drop(file);
-        tokio::fs::rename(&partial, &nar_path)
-            .await
-            .map_err(TransportError::io(&nar_path))?;
+        let synced = self.durability == Durability::Synced;
+        shikumi_parallel::blocking({
+            let (partial, nar_path) = (partial.clone(), nar_path.clone());
+            move || {
+                if synced {
+                    file.sync_all().map_err(TransportError::io(&partial))?;
+                }
+                drop(file);
+                std::fs::rename(&partial, &nar_path).map_err(TransportError::io(&nar_path))
+            }
+        })
+        .await?;
         let text = narinfo(&self.dir, &info, content_address.as_ref(), &nar_name);
         publish(&self.narinfo_path(&info.path), text.as_bytes()).await?;
-        Ok(size)
+        Ok(info.nar_size)
     }
 
     fn narinfo_path(&self, path: &StorePath) -> PathBuf {
@@ -256,13 +266,75 @@ fn narinfo(
 
 /// writes a small file whole and renames it into place, so a reader sees all of it or nothing.
 async fn publish(path: &Path, bytes: &[u8]) -> Result<(), TransportError> {
-    let partial = crate::links::temporary(path);
-    tokio::fs::write(&partial, bytes)
-        .await
-        .map_err(TransportError::io(&partial))?;
-    tokio::fs::rename(&partial, path)
-        .await
-        .map_err(TransportError::io(path))
+    let (path, bytes) = (path.to_owned(), bytes.to_owned());
+    shikumi_parallel::blocking(move || {
+        let partial = crate::links::temporary(&path);
+        std::fs::write(&partial, bytes).map_err(TransportError::io(&partial))?;
+        std::fs::rename(&partial, &path).map_err(TransportError::io(&path))
+    })
+    .await
+}
+
+/// how much of a NAR one write takes, read while the write before it runs.
+const CHUNK: usize = 1 << 20;
+
+/// copies all `reader` gives into `file`, each chunk written on the blocking pool while the next
+/// is read, and gives the file back with how many bytes went in, or the first read's or write's
+/// error.
+async fn copy_into(
+    reader: &mut NarReader,
+    file: std::fs::File,
+) -> (std::fs::File, std::io::Result<u64>) {
+    let mut file = Some(file);
+    let mut writing: Option<shikumi_parallel::Started<WroteChunk>> = None;
+    let mut buffer = Vec::with_capacity(CHUNK);
+    let mut copied = 0u64;
+    loop {
+        buffer.clear();
+        let read = (&mut *reader)
+            .take(CHUNK as u64)
+            .read_to_end(&mut buffer)
+            .await;
+        // the written chunk's buffer is the next read's, so the copy holds two at most.
+        let mut spare = None;
+        if let Some(wrote) = writing.take() {
+            let wrote = wrote
+                .await
+                .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+            if let Err(error) = wrote.written {
+                return (wrote.file, Err(error));
+            }
+            file = Some(wrote.file);
+            spare = Some(wrote.chunk);
+        }
+        let mut written = file
+            .take()
+            .expect("the file is back once its last write ended");
+        match read {
+            Err(error) => return (written, Err(error)),
+            Ok(0) => return (written, Ok(copied)),
+            Ok(read) => copied += read as u64,
+        }
+        let chunk = std::mem::replace(
+            &mut buffer,
+            spare.unwrap_or_else(|| Vec::with_capacity(CHUNK)),
+        );
+        writing = Some(shikumi_parallel::start_blocking(move || {
+            let result = written.write_all(&chunk);
+            WroteChunk {
+                file: written,
+                chunk,
+                written: result,
+            }
+        }));
+    }
+}
+
+/// what one chunk's write hands back: the file and the chunk's buffer, for the next.
+struct WroteChunk {
+    file: std::fs::File,
+    chunk: Vec<u8>,
+    written: std::io::Result<()>,
 }
 
 #[cfg(test)]

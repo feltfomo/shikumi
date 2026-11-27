@@ -21,7 +21,7 @@ pub(crate) async fn run(
     args: &[String],
     stdin: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, TransportError> {
-    let mut child = Command::new(program)
+    let mut child = Command::from(shikumi_descriptors::command(program))
         .args(args)
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -68,7 +68,7 @@ pub(crate) async fn run(
 /// dropped before it ends, and its stderr goes to this process's, so a failure's own message
 /// reaches whoever runs it.
 pub(crate) fn stream(program: &str, args: &[String]) -> io::Result<Streamed> {
-    let mut child = Command::new(program)
+    let mut child = Command::from(shikumi_descriptors::command(program))
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

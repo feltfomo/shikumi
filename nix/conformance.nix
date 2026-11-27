@@ -1,9 +1,9 @@
-# the conformance checks: one NixOS VM per Nix implementation, where an untrusted user runs
-# `shikumi-conformance` against that VM's daemon three times, once through each transport: the
-# CLI, the daemon's socket, and `ssh-ng`. the checks themselves live in the Rust harness; this file
-# only starts each machine with the right Nix and runs the binary.
+# the conformance checks: one NixOS test per Nix implementation, with one VM for each transport
+# (the CLI, the daemon's socket, and `ssh-ng`), where an untrusted user runs `shikumi-conformance`
+# against that VM's own daemon. the checks themselves live in the Rust harness; this file only
+# starts each machine with the right Nix and runs the binary.
 #
-# the `ssh-ng` run reaches the same machine, as the same untrusted user, through sshd. that proves
+# the `ssh-ng` run reaches its own machine, as the same untrusted user, through sshd. that proves
 # the client speaks to `nix-daemon --stdio` and that trust follows the user the far side logs in
 # as; it doesn't prove anything about a second store or a network between two machines.
 {
@@ -28,11 +28,18 @@ let
   # own and not a wrapper's.
   rustc = pkgs.rustc.unwrapped;
 
-  transports = [
-    "cli"
-    "socket"
-    "ssh"
-  ];
+  # each transport's run gets a machine, and so a store, of its own, so the three run side by side:
+  # in one store they couldn't, since each run reads the whole store and collects it (the
+  # harness's netzero and roots cases), and one run's collection would take what another's CLI
+  # added between two commands. the value is the machine's memory in MiB.
+  transports = {
+    cli = 2048;
+    # the memory root's case runs only here, and puts a build in memory only while the machine
+    # has 2 GiB available, the reserve, which a smaller VM never has. the case mounts a memory
+    # filesystem of its own, so the VM's /dev/shm doesn't matter to it.
+    socket = 4096;
+    ssh = 2048;
+  };
 
   # settings a derivation build tells the daemon, away from Nix's defaults, so the harness shows
   # each implementation's `nix config show` read gives the configuration's values.
@@ -45,6 +52,29 @@ let
   # core the engine tells each of its four slots on the VM's one core, so the harness can show
   # which of the two a builder saw.
   daemonCores = 3;
+
+  # the most memory the guest's processes held at once, sampled from inside it for its whole life,
+  # so a machine's size rests on a reading rather than a guess.
+  memoryPeak = pkgs.writeShellScript "memory-peak" ''
+    set -euo pipefail
+    shopt -s inherit_errexit
+    peak=0
+    while true; do
+      while read -r key value _; do
+        case $key in
+          MemTotal:) total=$value ;;
+          MemAvailable:) available=$value ;;
+        esac
+      done < /proc/meminfo
+      used=$((total - available))
+      if [ "$used" -gt "$peak" ]; then
+        peak=$used
+        printf '%s\n' "$peak" > /run/memory-peak-kib.new
+        mv /run/memory-peak-kib.new /run/memory-peak-kib
+      fi
+      sleep 0.2
+    done
+  '';
 
   vmTest =
     name:
@@ -77,7 +107,7 @@ let
     in
     pkgs.testers.runNixOSTest {
       name = "conformance-${name}";
-      nodes.machine = {
+      nodes = lib.mapAttrs (_: memorySize: {
         nix = {
           inherit package;
           settings = clientOptions // {
@@ -92,10 +122,7 @@ let
         };
         services.openssh.enable = true;
         users.users.alice.isNormalUser = true;
-        # the memory root's case puts a build in memory only while the machine has 2 GiB
-        # available, the reserve, which a smaller VM never has. the case mounts a memory
-        # filesystem of its own, so the VM's /dev/shm doesn't matter to it.
-        virtualisation.memorySize = 4096;
+        virtualisation.memorySize = memorySize;
         # the harness works and writes its reports on this disk. the size holds the largest a run
         # writes at once, with the cores below kept off it, and room to spare; the default is
         # smaller than that.
@@ -108,6 +135,11 @@ let
           Storage = "none";
           ProcessSizeMax = 0;
         };
+        systemd.services.memory-peak = {
+          wantedBy = [ "multi-user.target" ];
+          path = [ pkgs.coreutils ];
+          serviceConfig.ExecStart = memoryPeak;
+        };
         # each run ends by collecting garbage, and the test script's own programs are rooted only
         # by this.
         system.extraDependencies = [
@@ -117,28 +149,44 @@ let
           rustc
           run
         ];
-      };
+      }) transports;
+      # the three machines run their transports at once, each from a thread of its own: the
+      # driver talks to each machine over that machine's own shell.
       testScript = ''
-        transports = ${builtins.toJSON transports}
-        machine.wait_for_unit("multi-user.target")
-        machine.wait_for_unit("nix-daemon.socket")
-        machine.wait_for_unit("sshd.service")
-        machine.succeed("su - alice -c ${sshSetup}")
-        statuses = {}
-        for transport in transports:
-            statuses[transport], _ = machine.execute(f"su - alice -c '${run} {transport}'")
+        from concurrent.futures import ThreadPoolExecutor
+
+        nodes = {${
+          lib.concatMapStringsSep ", " (transport: "\"${transport}\": ${transport}") (
+            lib.attrNames transports
+          )
+        }}
+
+        def run(transport):
+            node = nodes[transport]
+            node.wait_for_unit("multi-user.target")
+            node.wait_for_unit("nix-daemon.socket")
+            node.wait_for_unit("sshd.service")
+            node.wait_for_unit("memory-peak.service")
+            if transport == "ssh":
+                node.succeed("su - alice -c ${sshSetup}")
+            status, _ = node.execute(f"su - alice -c '${run} {transport}'")
             for kind in ["report", "stderr"]:
-                machine.copy_from_machine(f"/home/alice/{kind}-{transport}.txt")
-            print(machine.succeed(f"cat /home/alice/report-{transport}.txt /home/alice/stderr-{transport}.txt"))
+                node.copy_from_machine(f"/home/alice/{kind}-{transport}.txt")
+            report = node.succeed(f"cat /home/alice/report-{transport}.txt")
+            print(report + node.succeed(f"cat /home/alice/stderr-{transport}.txt"))
+            peak = int(node.succeed("cat /run/memory-peak-kib"))
+            print(f"memory peak {transport}: {peak} KiB of {node.succeed('grep MemTotal /proc/meminfo').split()[1]} KiB")
+            return status, report
+
+        start_all()
+        with ThreadPoolExecutor(max_workers=len(nodes)) as runs:
+            done = dict(zip(nodes, runs.map(run, nodes)))
+        statuses = {transport: status for transport, (status, _) in done.items()}
         # one derivation every run builds alike: its output path and NAR hash have to be the same
-        # whichever transport built it.
+        # whichever transport's daemon built it.
         shared = {
-            transport: [
-                line
-                for line in machine.succeed(f"cat /home/alice/report-{transport}.txt").splitlines()
-                if "\tshared-derivation\t" in line
-            ]
-            for transport in transports
+            transport: [line for line in report.splitlines() if "\tshared-derivation\t" in line]
+            for transport, (_, report) in done.items()
         }
         assert shared["cli"] and all(lines == shared["cli"] for lines in shared.values()), shared
         assert all(status == 0 for status in statuses.values()), f"shikumi-conformance exited {statuses}"

@@ -245,14 +245,6 @@ mod tests {
         drop(shared);
     }
 
-    /// whether the process `pid` is stopped, as the state in `/proc/<pid>/stat` says: the field
-    /// after the name, which is in parentheses and may hold anything.
-    fn stopped(pid: i32) -> bool {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-        let after_name = &stat[stat.rfind(')').unwrap() + 1..];
-        after_name.split_whitespace().next() == Some("T")
-    }
-
     /// whether a lock request on the file with inode `inode` is waiting, as `/proc/locks` lists
     /// it: a blocked request's line has `->` before its type.
     fn waiting_on(inode: u64) -> bool {
@@ -300,7 +292,9 @@ mod tests {
         // stopped, its wait for the lock is given up until it's let go on, so nothing the kernel
         // does at the release can hand it the lock first: it holds only the queue.
         assert!(
-            shikumi_testing::within(WAIT, || stopped(raw)),
+            shikumi_testing::within(WAIT, || {
+                shikumi_testing::scheduler_state(format!("/proc/{raw}")) == 'T'
+            }),
             "the sharer never stopped"
         );
         drop(first);

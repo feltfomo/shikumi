@@ -60,11 +60,35 @@ impl TransportError {
         }
     }
 
+    /// the errno of this process's own system call that failed, where one did. a command's own
+    /// failure and the daemon's own words carry none, whatever they say.
+    pub fn raw_os_error(&self) -> Option<i32> {
+        match self {
+            Self::Spawn { source, .. }
+            | Self::Io { source, .. }
+            | Self::Connection { source, .. }
+            | Self::Nar { source, .. } => source.raw_os_error(),
+            Self::Failed { .. }
+            | Self::Output { .. }
+            | Self::Unsupported(_)
+            | Self::Protocol { .. }
+            | Self::Daemon { .. } => None,
+        }
+    }
+
     pub(crate) fn output(command: &str, detail: impl fmt::Display) -> Self {
         Self::Output {
             command: command.to_owned(),
             detail: detail.to_string(),
         }
+    }
+}
+
+/// a batch whose items wait on each other in a cycle has no item that can go first. Shikumi's own
+/// batches can't hold one, since a path is hashed with what it refers to.
+impl From<shikumi_parallel::batch::Cycle> for TransportError {
+    fn from(cycle: shikumi_parallel::batch::Cycle) -> Self {
+        Self::Unsupported(cycle.to_string())
     }
 }
 

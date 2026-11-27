@@ -22,7 +22,8 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "default": null
     },
     "commit": {
       "description": "the Shikumi commit whose code took the count.",
@@ -35,7 +36,7 @@
       "$ref": "#/$defs/Operations"
     },
     "placement": {
-      "description": "where a diagnostic run placed Shikumi's own directories, as the run's records say it;\nabsent for the layout Shikumi makes.",
+      "description": "where a diagnostic run placed Shikumi's own directories, as the run's records say it;\nnull for the layout Shikumi makes.",
       "anyOf": [
         {
           "$ref": "#/$defs/Placement"
@@ -43,7 +44,8 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "default": null
     },
     "programs": {
       "description": "each program's share of `operations`, by the name of the file it ran, such as `rustc`;\n`unknown` for calls whose caller had ended before it was named.",
@@ -72,11 +74,9 @@
   "required": [
     "built",
     "candidate",
-    "checkout",
     "commit",
     "fixture",
     "operations",
-    "placement",
     "programs",
     "repetition",
     "scenario",
@@ -211,7 +211,9 @@
           "const": 1
         },
         "minor": {
-          "const": 0
+          "type": "integer",
+          "maximum": 1,
+          "minimum": 0
         }
       },
       "additionalProperties": false,

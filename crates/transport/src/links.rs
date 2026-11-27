@@ -17,14 +17,13 @@ pub(crate) fn absolute(path: &Path) -> Result<PathBuf, TransportError> {
 /// the old root or the new one, never neither. the whole batch is one blocking task, since each
 /// link takes several filesystem calls.
 pub async fn make_links(links: Vec<(PathBuf, String)>) -> Result<Vec<PathBuf>, TransportError> {
-    tokio::task::spawn_blocking(move || {
+    shikumi_parallel::blocking(move || {
         links
             .into_iter()
             .map(|(link, target)| make_link(&link, &target))
             .collect()
     })
     .await
-    .expect("making links doesn't panic")
 }
 
 fn make_link(link: &Path, target: &str) -> Result<PathBuf, TransportError> {

@@ -35,3 +35,9 @@ working.
 
 - [Shikumi architecture](explanation/architecture.md): This page says how Shikumi is put together: who
   owns what, how a build and a shell entry flow, and which invariants hold.
+
+## Records
+
+- [Descriptor table](records/descriptor-table.md): How many descriptors `shikumi build` holds open at
+  once, on the benchmark's generated Rust workspace at three sizes, cold, on one 16-core Linux
+  machine.

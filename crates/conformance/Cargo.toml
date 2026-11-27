@@ -18,6 +18,7 @@ shikumi-bench.workspace = true
 shikumi-derivation.workspace = true
 shikumi-engine.workspace = true
 shikumi-outputs.workspace = true
+shikumi-parallel.workspace = true
 shikumi-push.workspace = true
 shikumi-rust.workspace = true
 shikumi-rust-builder.workspace = true

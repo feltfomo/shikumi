@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use shikumi_contract::Text;
 
-use crate::{Interval, Span, Step, UnitLine};
+use crate::{Interval, Moment, Schedstat, Span, Step, UnitLine};
 
 /// a span's place among a trace's spans, in the order they're written, which is the order they
 /// were recorded: a span is recorded when it ends, so whatever released one was recorded first.
@@ -23,66 +23,42 @@ impl SpanId {
     }
 }
 
-/// declares [`Resource`] once: the enum, [`Resource::ALL`] and [`Resource::name`] come from the
-/// one list below.
-macro_rules! resources {
-    ($($(#[doc = $doc:literal])* $resource:ident = $name:literal,)*) => {
-        /// a bounded resource a step can queue for once the data it needs exists. these and data
-        /// are the only reasons a step may wait.
-        #[derive(
-            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-            JsonSchema,
-        )]
-        pub enum Resource {
-            $($(#[doc = $doc])* #[serde(rename = $name)] $resource,)*
-        }
-
-        impl Resource {
-            /// every resource, in the list's order.
-            pub const ALL: &'static [Resource] = &[$(Resource::$resource,)*];
-
-            /// the resource's name, as traces and records write it.
-            pub const fn name(self) -> &'static str {
-                match self {
-                    $(Self::$resource => $name,)*
-                }
-            }
-        }
-    };
-}
-
-resources! {
-    /// a thread of the data-parallel pool or the runtime's blocking pool.
-    Core = "core",
-    /// a pooled connection to the daemon.
-    Connection = "connection",
-    /// the state database's write lock.
-    WriteLock = "write-lock",
-    /// one of the engine's build slots, which bound how many units' processes run at once: a
-    /// slot is held only for its process's run.
-    BuildSlot = "build-slot",
-    /// the engine's room for units' work around their processes' runs, outside any build slot:
-    /// seeding, setting up, waiting for inputs and addressing and queueing outputs. a unit whose
-    /// output waits for the build's output room gives its place back first.
-    UnitWork = "unit-work",
-    /// the engine's bound on outputs started and not yet done, every one waiting for the build's
-    /// output room included, which a unit takes before its unit-work place: one for a run's or a
-    /// node's output, two for a fused pair's.
-    Admission = "admission",
-    /// the build's quiet: while any of its units' processes runs, Shikumi does no file work of
-    /// its own that can wait, so such work queues for the last one to end.
-    Quiet = "quiet",
-    /// the build's room for the owned outputs it holds until its units are done.
-    OutputRoom = "output-room",
-    /// the lock on one key's warm session in the worktree.
-    SessionLock = "session-lock",
-    /// the worktree's ingest owner, adding what an earlier build in it returned before its adds
-    /// landed, which a build waits for before it reads the worktree's generations, and for one
-    /// chunk of its adds before its units start.
-    Ingest = "ingest",
-    /// the user's memory root's upkeep, which a build waits for one chunk of before it places its
-    /// work.
-    MemoryUpkeep = "memory-upkeep",
+shikumi_contract::closed_set! {
+    /// a bounded resource a step can queue for once the data it needs exists. these and data
+    /// are the only reasons a step may wait.
+    Resource {
+        /// a thread of the data-parallel pool or the runtime's blocking pool.
+        Core = "core",
+        /// a pooled connection to the daemon.
+        Connection = "connection",
+        /// the state database's write lock.
+        WriteLock = "write-lock",
+        /// one of the engine's build slots, which bound how many units' processes run at once: a
+        /// slot is held only for its process's run.
+        BuildSlot = "build-slot",
+        /// the engine's room for units' work around their processes' runs, outside any build slot:
+        /// seeding, setting up, waiting for inputs and addressing and queueing outputs. a unit whose
+        /// output waits for the build's output room gives its place back first.
+        UnitWork = "unit-work",
+        /// the engine's bound on outputs started and not yet done, every one waiting for the build's
+        /// output room included, which a unit takes before its unit-work place: one for a run's or a
+        /// node's output, two for a fused pair's.
+        Admission = "admission",
+        /// the build's quiet: while any of its units' processes runs, Shikumi does no file work of
+        /// its own that can wait, so such work queues for the last one to end.
+        Quiet = "quiet",
+        /// the build's room for the owned outputs it holds until its units are done.
+        OutputRoom = "output-room",
+        /// the lock on one key's warm session in the worktree.
+        SessionLock = "session-lock",
+        /// the worktree's ingest owner, adding what an earlier build in it returned before its adds
+        /// landed, which a build waits for before it reads the worktree's generations, and for one
+        /// chunk of its adds before its units start.
+        Ingest = "ingest",
+        /// the user's memory root's upkeep, which a build waits for one chunk of before it places its
+        /// work.
+        MemoryUpkeep = "memory-upkeep",
+    }
 }
 
 /// one reason a step started when it did.
@@ -103,6 +79,24 @@ pub enum Release {
         resource: Resource,
         asked_ns: u64,
         granted_ns: u64,
+        /// the build's runtime thread's counters read beside the ask, which a late stretch that
+        /// ends at the ask is split by; null for an ask made on another thread. a trace from
+        /// before queues said leaves it out.
+        #[serde(default)]
+        asked_runtime_thread: Option<Schedstat>,
+        /// the same beside the grant, for a late stretch that begins there; null for a grant made
+        /// on another thread, such as a pool's thread taking up its job.
+        #[serde(default)]
+        granted_runtime_thread: Option<Schedstat>,
+    },
+    /// who held `resource` while the step's queue for it, the `queued` release beside this one,
+    /// waited: the step `span` of the same trace, from `start_ns` to `end_ns`, nanoseconds after
+    /// the trace started as written. it's the queue's detail rather than a reason of its own.
+    HeldBy {
+        resource: Resource,
+        span: SpanId,
+        start_ns: u64,
+        end_ns: u64,
     },
 }
 
@@ -115,10 +109,14 @@ impl Release {
                 resource,
                 asked_ns,
                 granted_ns,
+                asked_runtime_thread,
+                granted_runtime_thread,
             } => Release::Queued {
                 resource,
                 asked_ns: map(asked_ns)?,
                 granted_ns: map(granted_ns)?,
+                asked_runtime_thread,
+                granted_runtime_thread,
             },
             Release::Partway {
                 step,
@@ -128,6 +126,17 @@ impl Release {
                 step,
                 unit: unit.clone(),
                 at_ns: map(at_ns)?,
+            },
+            Release::HeldBy {
+                resource,
+                span,
+                start_ns,
+                end_ns,
+            } => Release::HeldBy {
+                resource,
+                span,
+                start_ns: map(start_ns)?,
+                end_ns: map(end_ns)?,
             },
             Release::Start | Release::After { .. } => self.clone(),
         })
@@ -174,13 +183,40 @@ impl Chain {
         }
     }
 
-    /// the next step waits for a resource it asked for at `asked_ns` and was granted at
-    /// `granted_ns`, both monotonic-clock readings.
-    pub fn queued(&mut self, resource: Resource, asked_ns: u64, granted_ns: u64) {
+    /// the next step waits for a resource it asked for at `asked` and was granted at `granted`,
+    /// [`crate::Trace::now`]'s readings or bare monotonic-clock ones, keeping the runtime thread's
+    /// counters of each that has them.
+    pub fn queued(
+        &mut self,
+        resource: Resource,
+        asked: impl Into<Moment>,
+        granted: impl Into<Moment>,
+    ) {
+        let (asked, granted) = (asked.into(), granted.into());
         self.wait(Release::Queued {
             resource,
-            asked_ns,
-            granted_ns,
+            asked_ns: asked.ns(),
+            granted_ns: granted.ns(),
+            asked_runtime_thread: asked.counters(),
+            granted_runtime_thread: granted.counters(),
+        });
+    }
+
+    /// the next step waits for a resource it asked for at `asked` and was granted at `granted`,
+    /// as [`Chain::queued`] takes them, which the step `holder` held from `held_ns` to
+    /// `let_go_ns`, both monotonic-clock readings.
+    pub fn queued_behind(
+        &mut self,
+        resource: Resource,
+        (asked, granted): (impl Into<Moment>, impl Into<Moment>),
+        (holder, held_ns, let_go_ns): (SpanId, u64, u64),
+    ) {
+        self.queued(resource, asked, granted);
+        self.wait(Release::HeldBy {
+            resource,
+            span: holder,
+            start_ns: held_ns,
+            end_ns: let_go_ns,
         });
     }
 
@@ -216,11 +252,23 @@ impl Chain {
 }
 
 /// how late a step may start after what released it, for the runtime to schedule its task and
-/// for the bookkeeping no span names in between. a later start means the step waited for
-/// something it didn't record.
+/// for the bookkeeping no span names in between, once the time its runtime thread spent waiting
+/// for a CPU is taken off. a later start means the step waited for something it didn't record.
 pub const SCHEDULING_BOUND_NS: u64 = 5_000_000;
 
-/// a step that started later than its recorded reasons allow.
+/// whether a step `past_ns` past its recorded reasons is late: what's left once `cpu_wait_ns`,
+/// its runtime thread's time runnable and waiting for a CPU across the same stretch, is taken off
+/// passes [`SCHEDULING_BOUND_NS`]. a wait the operating system imposed isn't one the build made,
+/// and it moves with the machine's load and its scheduler, so it isn't held against the step. a
+/// stretch with no wait recorded, every stretch of a trace written before spans read their
+/// thread's counters among them, is judged by its whole. this is the late rule's one definition.
+pub fn is_late(past_ns: u64, cpu_wait_ns: Option<u64>) -> bool {
+    past_ns.saturating_sub(cpu_wait_ns.unwrap_or(0)) > SCHEDULING_BOUND_NS
+}
+
+/// a step that started, or asked for a resource, more than [`SCHEDULING_BOUND_NS`] after its
+/// recorded reasons allow, with its runtime thread's counters across that stretch where they were
+/// read. [`Late::is_late`] says whether it's late once its wait for a CPU is taken off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Late {
     pub span: SpanId,
@@ -231,6 +279,57 @@ pub struct Late {
     pub allowed_ns: u64,
     /// when it started, or asked.
     pub at_ns: u64,
+    pub counters: Counted,
+}
+
+/// the build's runtime thread's counters at a late stretch's ends: where it began, the end of the
+/// span whose end let the step go on or the grant after it, and where it ended, the step's own
+/// start or its ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Counted {
+    Read { start: Schedstat, end: Schedstat },
+    Unread(Unread),
+}
+
+/// why a late stretch has no counters at its ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Unread {
+    /// its lateness began at a release part way through a step or at the command's start,
+    /// neither of which carries a reading.
+    NoSpan,
+    /// the span whose end it waited from wasn't timed on the runtime thread.
+    ReleaseElsewhere,
+    /// the grant it waited from wasn't made on the runtime thread, as a pool's thread taking up
+    /// its job isn't, or its trace is from before queues read the counters.
+    GrantElsewhere,
+    /// its own start wasn't read on the runtime thread.
+    StartElsewhere,
+    /// its ask wasn't made on the runtime thread, or its trace is from before queues read the
+    /// counters.
+    AskElsewhere,
+    /// the counters at its end are below those where it began, so they weren't one thread's.
+    Fell,
+}
+
+impl Late {
+    /// how long after its reasons allowed it started, or asked.
+    pub fn past_ns(&self) -> u64 {
+        self.at_ns - self.allowed_ns
+    }
+
+    /// its runtime thread's time runnable and waiting for a CPU across the stretch, where its
+    /// counters were read.
+    pub fn cpu_wait_ns(&self) -> Option<u64> {
+        match self.counters {
+            Counted::Read { start, end } => Some(end.run_delay_ns - start.run_delay_ns),
+            Counted::Unread(_) => None,
+        }
+    }
+
+    /// whether the step is late by [`is_late`].
+    pub fn is_late(&self) -> bool {
+        is_late(self.past_ns(), self.cpu_wait_ns())
+    }
 }
 
 /// which moment of a step was late.
@@ -249,22 +348,34 @@ impl std::fmt::Display for Late {
             Lateness::Started => "started",
             Lateness::Asked => "queued",
         };
-        write!(f, "span {} ({}", self.span.0, self.step.name())?;
+        write!(f, "span {} ({}", self.span.0, self.step.as_str())?;
         if let Some(unit) = &self.unit {
             write!(f, " of {}", unit.as_str())?;
         }
         write!(
             f,
             ") {what} {:.3} ms after its recorded reasons allowed",
-            (self.at_ns - self.allowed_ns) as f64 / 1e6
-        )
+            self.past_ns() as f64 / 1e6
+        )?;
+        if let Some(wait) = self.cpu_wait_ns() {
+            write!(f, ", {:.3} ms of it waiting for a CPU", wait as f64 / 1e6)?;
+        }
+        Ok(())
     }
 }
 
-/// every step in `spans` that started, or asked for a resource, more than
-/// [`SCHEDULING_BOUND_NS`] after its recorded reasons allow. `spans` are a read trace's, whose
-/// releases [`crate::read`] has checked name earlier spans.
+/// every step in `spans` late by [`is_late`]. `spans` are a read trace's, whose releases
+/// [`crate::read`] has checked name earlier spans.
 pub fn late(spans: &[Span]) -> Vec<Late> {
+    let mut late = past_bound(spans);
+    late.retain(Late::is_late);
+    late
+}
+
+/// every step in `spans` that started, or asked for a resource, more than
+/// [`SCHEDULING_BOUND_NS`] after its recorded reasons allow, before any wait for a CPU is taken
+/// off: the steps [`late`] judges, which a reader shows beside the late ones.
+pub fn past_bound(spans: &[Span]) -> Vec<Late> {
     let mut late = Vec::new();
     for (index, span) in spans.iter().enumerate() {
         let data = span
@@ -274,21 +385,25 @@ pub fn late(spans: &[Span]) -> Vec<Late> {
                 Release::Start => Some(0),
                 Release::After { span } => Some(spans[span.index()].end_ns()),
                 Release::Partway { at_ns, .. } => Some(*at_ns),
-                Release::Queued { .. } => None,
+                Release::Queued { .. } | Release::HeldBy { .. } => None,
             })
             .max()
             .unwrap_or(0);
         // resources taken in turn, as a slot and then a token, are released in that order: each
         // is asked for once the data exists and every resource before it was granted.
         let mut allowed = data;
+        let mut began = Began::Data;
         for release in span.released() {
             if let Release::Queued {
                 asked_ns,
                 granted_ns,
+                asked_runtime_thread,
+                granted_runtime_thread,
                 ..
             } = *release
             {
-                if asked_ns > allowed + SCHEDULING_BOUND_NS {
+                if is_late(asked_ns.saturating_sub(allowed), None) {
+                    let at = asked_runtime_thread.ok_or(Unread::AskElsewhere);
                     late.push(Late {
                         span: SpanId(index as u32),
                         step: span.step(),
@@ -296,12 +411,20 @@ pub fn late(spans: &[Span]) -> Vec<Late> {
                         what: Lateness::Asked,
                         allowed_ns: allowed,
                         at_ns: asked_ns,
+                        counters: counted(began.reading(spans, span, data), at),
                     });
                 }
-                allowed = allowed.max(granted_ns);
+                if granted_ns > allowed {
+                    allowed = granted_ns;
+                    began = Began::Grant(granted_runtime_thread);
+                }
             }
         }
-        if span.start_ns() > allowed + SCHEDULING_BOUND_NS {
+        if is_late(span.start_ns().saturating_sub(allowed), None) {
+            let at = span
+                .runtime_thread()
+                .map(|counters| counters.start())
+                .ok_or(Unread::StartElsewhere);
             late.push(Late {
                 span: SpanId(index as u32),
                 step: span.step(),
@@ -309,10 +432,57 @@ pub fn late(spans: &[Span]) -> Vec<Late> {
                 what: Lateness::Started,
                 allowed_ns: allowed,
                 at_ns: span.start_ns(),
+                counters: counted(began.reading(spans, span, data), at),
             });
         }
     }
     late
+}
+
+/// what a late stretch began at: its data's last arrival, or the grant that came after it.
+#[derive(Clone, Copy)]
+enum Began {
+    Data,
+    Grant(Option<Schedstat>),
+}
+
+impl Began {
+    /// the runtime thread's counters where the stretch began: at the end of a span whose end was
+    /// `data`, the data's last arrival, or beside the grant.
+    fn reading(self, spans: &[Span], span: &Span, data: u64) -> Result<Schedstat, Unread> {
+        match self {
+            Self::Grant(reading) => reading.ok_or(Unread::GrantElsewhere),
+            Self::Data => {
+                let released = span
+                    .released()
+                    .iter()
+                    .find_map(|release| match release {
+                        Release::After { span } if spans[span.index()].end_ns() == data => {
+                            Some(&spans[span.index()])
+                        }
+                        _ => None,
+                    })
+                    .ok_or(Unread::NoSpan)?;
+                released
+                    .runtime_thread()
+                    .map(|counters| counters.end())
+                    .ok_or(Unread::ReleaseElsewhere)
+            }
+        }
+    }
+}
+
+/// the runtime thread's counters across a late stretch, from the reading where it began to the
+/// one where it ended, the step's start or its ask.
+fn counted(start: Result<Schedstat, Unread>, end: Result<Schedstat, Unread>) -> Counted {
+    let (start, end) = match (start, end) {
+        (Ok(start), Ok(end)) => (start, end),
+        (Err(why), _) | (_, Err(why)) => return Counted::Unread(why),
+    };
+    if end.on_cpu_ns < start.on_cpu_ns || end.run_delay_ns < start.run_delay_ns {
+        return Counted::Unread(Unread::Fell);
+    }
+    Counted::Read { start, end }
 }
 
 /// each unit's spans of each step, which a release part way through one names: a release looks
@@ -377,7 +547,11 @@ impl Activity {
             | Step::ClientConfiguration
             | Step::SourceScan
             | Step::IncrementalState
-            | Step::SetAside => Self::FileWork,
+            | Step::SetAside
+            | Step::ProjectModel
+            | Step::CallerVariables
+            | Step::Install
+            | Step::Eviction => Self::FileWork,
             Step::OutputAdd if build => Self::Daemon,
             Step::OutputAdd => Self::FileWork,
             Step::Connect
@@ -390,19 +564,17 @@ impl Activity {
             | Step::Rooting
             | Step::Substitution
             | Step::GarbageCollection => Self::Daemon,
-            Step::Evaluation | Step::Planning | Step::DrvSynthesis | Step::ReadsKey => {
-                Self::Compute
-            }
+            Step::Evaluation
+            | Step::Planning
+            | Step::DrvSynthesis
+            | Step::ReadsKey
+            | Step::Results => Self::Compute,
             // a holder whose output waits for room runs nothing of its own.
             Step::OutputWait => Self::Idle,
         }
     }
 
     const COUNT: usize = Self::ALL.len();
-
-    fn index(self) -> usize {
-        self as usize
-    }
 }
 
 /// what a stretch of a build's critical path was spent on.
@@ -432,6 +604,9 @@ pub enum Critical {
     /// a bounded resource that was full, at instants no holder the trace records accounts for:
     /// the part of a wait [`Critical::Held`] can't attribute.
     Queued { resource: Resource },
+    /// after what released a step, or one of its waits for a resource was granted, before it asked
+    /// for the next resource it waited on: no queue holds that time, so it isn't any resource's.
+    Unasked,
     /// between what released a step and its start, within [`SCHEDULING_BOUND_NS`]: the runtime
     /// getting from one step to the next.
     Between,
@@ -500,9 +675,9 @@ impl Critical {
 /// `wall_ns`, the build's whole time. a span released part way through another counts that one
 /// only up to the release, and a compile or link counts its tool's run, by `units`' lines, apart
 /// from the rest. a wait for a full resource counts as what that resource's holders, by `units`'
-/// holds, were doing over it. with `tail`, the time after the last step is told apart into the
-/// trace's writing, the report and the command's exit. the stretches sum to `wall_ns`, or to the
-/// path's end if that's later.
+/// holds and the holds `spans`' queues name, were doing over it. with `tail`, the time after the
+/// last step is told apart into the trace's writing, the report and the command's exit. the
+/// stretches sum to `wall_ns`, or to the path's end if that's later.
 pub fn critical(
     spans: &[Span],
     units: &[UnitLine],
@@ -540,24 +715,84 @@ pub fn critical(
         .iter()
         .filter_map(|unit| Some((unit.unit.as_str(), unit.tool?)))
         .collect();
-    let covering = Covering::new(spans);
     // each wait for a full resource on the path, attributed once the walk has found them all.
     let mut waits: Vec<Wait> = Vec::new();
-    let (mut at, mut until) = (last, spans[last].end_ns());
-    loop {
-        let span = &spans[at];
+    for leg in path(spans) {
+        let span = &spans[leg.span];
         let tool = span
             .unit()
             .and_then(|unit| tools.get(unit.as_str()))
             .copied();
-        let to = until.min(span.end_ns());
-        for (on, ns) in Critical::split(span.step(), tool, span.start_ns(), to) {
+        for (on, ns) in Critical::split(span.step(), tool, span.start_ns(), leg.until_ns) {
             add(on, ns);
         }
-        // the data that came last, and the span it leads back to: an earlier one, or one that
-        // started earlier, so the walk ends.
+        let mut allowed = leg.data_ns;
+        for wait in leg.waits {
+            add(Critical::Unasked, wait.from - allowed);
+            allowed = wait.to;
+            waits.push(wait);
+        }
+        let gap = span.start_ns().saturating_sub(allowed);
+        add(
+            if gap <= SCHEDULING_BOUND_NS {
+                Critical::Between
+            } else {
+                Critical::Unrecorded
+            },
+            gap,
+        );
+        if leg.last {
+            // a release that names no span, such as one part way through a step the trace
+            // doesn't have, leaves what came before it unexplained.
+            add(Critical::Unrecorded, leg.data_ns);
+        }
+    }
+    Holders::new(spans, units, &tools).attribute(&mut waits, &mut add);
+    spent.into_iter().collect()
+}
+
+/// one span on a build's critical path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leg {
+    /// the span's index in the trace's spans.
+    pub span: usize,
+    /// where the path leaves the span: its end, or the moment the span after it on the path was
+    /// released, if that's earlier.
+    pub until_ns: u64,
+    /// when the data that released the span last came, the start of the waits below.
+    pub data_ns: u64,
+    /// its waits for full resources, in the order it asked for them.
+    pub waits: Vec<Wait>,
+    /// whether the path ends here, at a release that names no span.
+    pub last: bool,
+}
+
+/// a wait on the critical path for a full resource, from when the step asked for it, or its wait
+/// before was granted if that's later, until the resource was granted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wait {
+    pub resource: Resource,
+    pub from: u64,
+    pub to: u64,
+}
+
+/// `spans`' critical path, walked back from the span that ended last through whatever released
+/// each span last: the data that came last, and the span it leads back to, an earlier one or one
+/// that started earlier, so the walk ends. a step's queues are taken in the order it asked them,
+/// each charged from its ask, or from the grant before it where that's later, to its own grant: a
+/// unit asks for admission and only then for its unit-work place, and the place's wait is only the
+/// part after admission's grant. the legs come back from the path's end to its start.
+pub fn path(spans: &[Span]) -> Vec<Leg> {
+    let Some(last) = (0..spans.len()).max_by_key(|&index| spans[index].end_ns()) else {
+        return Vec::new();
+    };
+    let covering = Covering::new(spans);
+    let mut legs = Vec::new();
+    let (mut at, mut until) = (last, spans[last].end_ns());
+    loop {
+        let span = &spans[at];
         let mut data: (u64, Option<usize>) = (0, None);
-        let mut queued: Option<(Resource, u64)> = None;
+        let mut queued: Vec<(u64, u64, Resource)> = Vec::new();
         for release in span.released() {
             let (time, next) = match *release {
                 Release::Start => (0, None),
@@ -569,66 +804,61 @@ pub fn critical(
                 } => (at_ns, covering.covering(step, unit, at_ns)),
                 Release::Queued {
                     resource,
+                    asked_ns,
                     granted_ns,
                     ..
                 } => {
-                    if queued.is_none_or(|(_, granted)| granted_ns > granted) {
-                        queued = Some((resource, granted_ns));
-                    }
+                    queued.push((asked_ns, granted_ns, resource));
                     continue;
                 }
+                // a holder is attributed apart, by `Holders`; it releases nothing.
+                Release::HeldBy { .. } => continue,
             };
             if time > data.0 || data.1.is_none() && next.is_some() && time == data.0 {
                 data = (time, next);
             }
         }
-        let allowed = match queued {
-            Some((resource, granted)) if granted > data.0 => {
-                waits.push(Wait {
-                    resource,
-                    from: data.0,
-                    to: granted,
-                });
-                granted
+        queued.sort_unstable();
+        let mut allowed = data.0;
+        let mut waits = Vec::new();
+        for (asked, granted, resource) in queued {
+            if granted <= allowed {
+                continue;
             }
-            _ => data.0,
-        };
-        let gap = span.start_ns().saturating_sub(allowed);
-        add(
-            if gap <= SCHEDULING_BOUND_NS {
-                Critical::Between
-            } else {
-                Critical::Unrecorded
-            },
-            gap,
-        );
+            waits.push(Wait {
+                resource,
+                from: asked.max(allowed),
+                to: granted,
+            });
+            allowed = granted;
+        }
+        legs.push(Leg {
+            span: at,
+            until_ns: until.min(span.end_ns()),
+            data_ns: data.0,
+            waits,
+            last: data.1.is_none(),
+        });
         match data.1 {
             Some(next) => (at, until) = (next, data.0),
-            None => {
-                // a release that names no span, such as one part way through a step the trace
-                // doesn't have, leaves what came before it unexplained.
-                add(Critical::Unrecorded, data.0);
-                break;
-            }
+            None => return legs,
         }
     }
-    Holders::new(spans, units, &tools).attribute(&mut waits, &mut add);
-    spent.into_iter().collect()
 }
 
-/// a wait on the critical path for a full resource, from when the step's data allowed it to
-/// start until the resource was granted.
-#[derive(Debug, Clone, Copy)]
-struct Wait {
-    resource: Resource,
-    from: u64,
-    to: u64,
+/// who held a resource over one of its holds.
+#[derive(Clone, Copy)]
+enum Holder<'a> {
+    /// a unit, by its line's holds, doing whatever its spans and its tool were.
+    Unit(&'a str),
+    /// one step, by a queue's [`Release::HeldBy`], doing that step.
+    Step(&'a Span),
 }
 
 /// who held each resource when, and what each holder was doing, for attributing the path's waits.
 struct Holders<'a> {
-    /// each resource's holds, by when they started: the holding unit's name, start and end.
-    holds: std::collections::HashMap<Resource, Vec<(&'a str, u64, u64)>>,
+    /// each resource's holds, by when they started: the holder, start and end.
+    holds: std::collections::HashMap<Resource, Vec<(Holder<'a>, u64, u64)>>,
     /// each unit's spans.
     spans: std::collections::HashMap<&'a str, Vec<&'a Span>>,
     /// the whole build's spans, by when they started.
@@ -644,14 +874,14 @@ impl<'a> Holders<'a> {
         units: &'a [UnitLine],
         tools: &'a std::collections::HashMap<&'a str, Interval>,
     ) -> Self {
-        let mut holds: std::collections::HashMap<Resource, Vec<(&str, u64, u64)>> =
+        let mut holds: std::collections::HashMap<Resource, Vec<(Holder, u64, u64)>> =
             std::collections::HashMap::new();
         let mut threads: std::collections::HashMap<u32, Vec<(u64, u64)>> =
             std::collections::HashMap::new();
         for unit in units {
             for hold in &unit.holds {
                 holds.entry(hold.resource).or_default().push((
-                    unit.unit.as_str(),
+                    Holder::Unit(unit.unit.as_str()),
                     hold.start_ns,
                     hold.end_ns,
                 ));
@@ -660,6 +890,29 @@ impl<'a> Holders<'a> {
                         .entry(thread)
                         .or_default()
                         .push((hold.start_ns, hold.end_ns));
+                }
+            }
+        }
+        // a hold is a fact about its resource, so it accounts for every wait over it, not only the
+        // queue that named it: a waiter's own holder may cover only the end of its wait. several
+        // queues can name one hold, so each is counted once.
+        let mut named = std::collections::HashSet::new();
+        for span in spans {
+            for release in span.released() {
+                if let Release::HeldBy {
+                    resource,
+                    span: by,
+                    start_ns,
+                    end_ns,
+                } = *release
+                    && let Some(holder) = spans.get(by.index())
+                    && named.insert((resource, by, start_ns, end_ns))
+                {
+                    holds.entry(resource).or_default().push((
+                        Holder::Step(holder),
+                        start_ns,
+                        end_ns,
+                    ));
                 }
             }
         }
@@ -694,7 +947,7 @@ impl<'a> Holders<'a> {
     fn attribute(&self, waits: &mut [Wait], add: &mut impl FnMut(Critical, u64)) {
         waits.sort_unstable_by_key(|wait| wait.from);
         let mut next: std::collections::HashMap<Resource, usize> = std::collections::HashMap::new();
-        let mut active: std::collections::HashMap<Resource, Vec<(&str, u64, u64)>> =
+        let mut active: std::collections::HashMap<Resource, Vec<(Holder, u64, u64)>> =
             std::collections::HashMap::new();
         let none = Vec::new();
         for wait in waits.iter() {
@@ -708,12 +961,25 @@ impl<'a> Holders<'a> {
             active.retain(|&(_, _, end)| end > wait.from);
             // when each holder starts and stops each activity over the wait.
             let mut changes: Vec<(u64, Activity, i32)> = Vec::new();
-            for &(unit, start, end) in active.iter() {
+            for &(holder, start, end) in active.iter() {
                 let (start, end) = (start.max(wait.from), end.min(wait.to));
-                if start < end {
-                    let spans = self.spans.get(unit).map_or(&[][..], Vec::as_slice);
-                    let tool = self.tools.get(unit).copied();
-                    timeline(spans, tool, false, start, end, &mut changes);
+                if start >= end {
+                    continue;
+                }
+                match holder {
+                    Holder::Unit(unit) => {
+                        let spans = self.spans.get(unit).map_or(&[][..], Vec::as_slice);
+                        let tool = self.tools.get(unit).copied();
+                        timeline(spans, tool, false, start, end, &mut changes);
+                    }
+                    Holder::Step(span) => {
+                        let tool = span
+                            .unit()
+                            .and_then(|unit| self.tools.get(unit.as_str()))
+                            .copied();
+                        let build = span.unit().is_none();
+                        timeline(&[span], tool, build, start, end, &mut changes);
+                    }
                 }
             }
             // the build's quiet is held by its own steps as well as its units: whatever of the
@@ -948,6 +1214,8 @@ mod tests {
             resource,
             asked_ns: asked * MS,
             granted_ns: granted * MS,
+            asked_runtime_thread: None,
+            granted_runtime_thread: None,
         }
     }
 
@@ -1055,6 +1323,60 @@ mod tests {
         assert_eq!(sum(&path), 120 * MS);
     }
 
+    // a unit takes admission, then its unit-work place, so one span's releases queue for both:
+    // each queue is charged from its own ask to its grant, never the whole wait to the one
+    // granted last.
+    #[test]
+    fn each_queued_release_of_a_span_is_charged_from_its_own_ask() {
+        let spans = planted_asks();
+        let path = critical(&spans, &[], 0, 90 * MS, Tail::default());
+        let queued = |resource| spent(&path, Critical::Queued { resource });
+        assert_eq!(queued(Resource::Admission), 30 * MS);
+        assert_eq!(queued(Resource::UnitWork), 10 * MS);
+        assert_eq!(queued(Resource::BuildSlot), 15 * MS);
+        assert_eq!(sum(&path), 90 * MS);
+    }
+
+    // a step released before it asks for a resource spends that time in no queue, so the time
+    // goes to neither the resource asked for next nor the one granted before.
+    #[test]
+    fn the_time_before_a_step_s_ask_is_unasked() {
+        let spans = planted_asks();
+        let path = critical(&spans, &[], 0, 90 * MS, Tail::default());
+        assert_eq!(spent(&path, Critical::Unasked), 5 * MS);
+        assert_eq!(sum(&path), 90 * MS);
+    }
+
+    /// a planning span, a unit's setup that asked for admission at its release and for its
+    /// unit-work place once admitted, and its compile, released by the setup's end, that asked for
+    /// a build slot 5 ms after it: no unit holds anything, so each wait is its queue's remainder.
+    fn planted_asks() -> [Span; 3] {
+        [
+            of(Step::Planning, None, 0, 10, vec![Release::Start]),
+            of(
+                Step::SandboxSetup,
+                Some("u"),
+                50,
+                60,
+                vec![
+                    Release::After { span: SpanId(0) },
+                    queued(Resource::Admission, 10, 40),
+                    queued(Resource::UnitWork, 40, 50),
+                ],
+            ),
+            of(
+                Step::Compile,
+                Some("u"),
+                80,
+                90,
+                vec![
+                    Release::After { span: SpanId(1) },
+                    queued(Resource::BuildSlot, 65, 80),
+                ],
+            ),
+        ]
+    }
+
     // two holders at once share each instant evenly, and an instant no hold covers is the
     // resource's remainder; the parts still sum to the wait, and the path to the build's time.
     #[test]
@@ -1107,6 +1429,92 @@ mod tests {
         assert_eq!(sum(&path), 70 * MS);
     }
 
+    fn held_by(resource: Resource, span: u32, start: u64, end: u64) -> Release {
+        Release::HeldBy {
+            resource,
+            span: SpanId(span),
+            start_ns: start * MS,
+            end_ns: end * MS,
+        }
+    }
+
+    /// the build's record writes, each queued for the write lock behind the one before: the last
+    /// asks at 20 ms and waits until 70 ms, behind its own holder from 40 ms and, before that,
+    /// behind the hold its holder waited for, which ends at 35 ms.
+    fn queued_writes() -> Vec<Span> {
+        let lock = Resource::WriteLock;
+        vec![
+            of(Step::Planning, None, 0, 10, vec![Release::Start]),
+            of(
+                Step::State,
+                None,
+                10,
+                35,
+                vec![Release::After { span: SpanId(0) }],
+            ),
+            of(
+                Step::State,
+                None,
+                40,
+                70,
+                vec![
+                    Release::After { span: SpanId(0) },
+                    queued(lock, 10, 40),
+                    held_by(lock, 1, 10, 35),
+                ],
+            ),
+            of(
+                Step::State,
+                None,
+                70,
+                80,
+                vec![
+                    Release::After { span: SpanId(0) },
+                    queued(lock, 20, 70),
+                    held_by(lock, 2, 40, 70),
+                ],
+            ),
+        ]
+    }
+
+    // a queue whose holder its trace names waited behind what that holder did, and behind the
+    // holds its holder waited for in turn; only the instants no named hold covers stay the
+    // resource's remainder.
+    #[test]
+    fn a_wait_behind_a_named_holder_is_what_the_holder_did() {
+        let path = critical(&queued_writes(), &[], 0, 80 * MS, Tail::default());
+        let lock = Resource::WriteLock;
+        assert_eq!(spent(&path, held(lock, Activity::FileWork)), 45 * MS);
+        assert_eq!(spent(&path, Critical::Queued { resource: lock }), 5 * MS);
+        assert_eq!(spent(&path, Critical::Unasked), 10 * MS);
+        assert_eq!(sum(&path), 80 * MS);
+    }
+
+    // queues behind one hold all name it, and it's still one holder: a unit compiling while it
+    // holds the lock beside it shares the instants evenly with it, not a third to two.
+    #[test]
+    fn a_hold_several_queues_name_is_one_holder() {
+        let lock = Resource::WriteLock;
+        let mut spans = queued_writes();
+        spans.push(of(
+            Step::State,
+            None,
+            75,
+            80,
+            vec![
+                Release::After { span: SpanId(0) },
+                queued(lock, 30, 75),
+                held_by(lock, 2, 40, 70),
+            ],
+        ));
+        let units = [line("a", ran(40, 70), vec![(lock, 40, 70)])];
+        let path = critical(&spans, &units, 0, 80 * MS, Tail::default());
+        // 30-35 ms the first write's alone, 40-70 ms shared by the second write and a's rustc.
+        assert_eq!(spent(&path, held(lock, Activity::Tool)), 15 * MS);
+        assert_eq!(spent(&path, held(lock, Activity::FileWork)), 20 * MS);
+        assert_eq!(sum(&path), 80 * MS);
+    }
+
     // a share that isn't a whole nanosecond is rounded so the wait's parts still sum to it.
     #[test]
     fn shares_of_an_odd_wait_sum_to_it() {
@@ -1123,6 +1531,8 @@ mod tests {
                         resource: Resource::Core,
                         asked_ns: 10,
                         granted_ns: 17,
+                        asked_runtime_thread: None,
+                        granted_runtime_thread: None,
                     },
                 ],
             )
@@ -1326,6 +1736,8 @@ mod tests {
                     resource: Resource::BuildSlot,
                     asked_ns: 40 * ms,
                     granted_ns: 50 * ms,
+                    asked_runtime_thread: None,
+                    granted_runtime_thread: None,
                 },
             ],
         );
@@ -1345,6 +1757,8 @@ mod tests {
                     resource: Resource::Connection,
                     asked_ns: 29 * ms,
                     granted_ns: 30 * ms,
+                    asked_runtime_thread: None,
+                    granted_runtime_thread: None,
                 },
             ],
         );
@@ -1370,11 +1784,15 @@ mod tests {
                         resource: Resource::BuildSlot,
                         asked_ns: ms,
                         granted_ns: 20 * ms,
+                        asked_runtime_thread: None,
+                        granted_runtime_thread: None,
                     },
                     Release::Queued {
                         resource: Resource::Core,
                         asked_ns: token_asked_ns,
                         granted_ns: 50 * ms,
+                        asked_runtime_thread: None,
+                        granted_runtime_thread: None,
                     },
                 ],
             )
@@ -1452,6 +1870,8 @@ mod tests {
                         resource: Resource::BuildSlot,
                         asked_ns: 30 * ms,
                         granted_ns: 32 * ms,
+                        asked_runtime_thread: None,
+                        granted_runtime_thread: None,
                     },
                 ],
             )
@@ -1635,5 +2055,187 @@ mod tests {
             vec![Release::After { span: SpanId(0) }],
         );
         assert_eq!(late(&[data, past]).len(), 1);
+    }
+
+    /// a span from `start` to `end` released by `released`, its runtime thread's run delay
+    /// `delay_ms` at its start and its end, its time on a CPU 1 ms at both.
+    fn counted(start: u64, end: u64, released: Vec<Release>, delay_ms: (u64, u64)) -> Span {
+        let at = |run_delay_ms: u64| Schedstat {
+            on_cpu_ns: 1_000_000,
+            run_delay_ns: run_delay_ms * 1_000_000,
+        };
+        span(start, end, released).with_runtime_thread(Some(
+            crate::Scheduling::new(at(delay_ms.0), at(delay_ms.1)).unwrap(),
+        ))
+    }
+
+    // the late rule takes the runtime thread's wait for a CPU off the stretch past a step's
+    // reasons: a step 20 ms late that spent all of it waiting for a CPU isn't late, one that
+    // spent it all parked is, and one that spent 12 ms waiting and 8 ms parked is late only
+    // because its park alone passes the bound, which 3 ms of park doesn't.
+    #[test]
+    fn a_step_is_late_by_its_park_and_not_by_its_wait_for_a_cpu() {
+        let ms = 1_000_000;
+        let judged = |waited_ms: u64, late_ms: u64| {
+            let data = counted(0, 10 * ms, vec![Release::Start], (0, 100));
+            let next = counted(
+                (10 + late_ms) * ms,
+                (11 + late_ms) * ms,
+                vec![Release::After { span: SpanId(0) }],
+                (100 + waited_ms, 100 + waited_ms),
+            );
+            let spans = [data, next];
+            let [past] = past_bound(&spans)
+                .try_into()
+                .expect("one step past the bound");
+            assert_eq!(past.cpu_wait_ns(), Some(waited_ms * ms));
+            (past.is_late(), late(&spans).len())
+        };
+        assert_eq!(judged(20, 20), (false, 0), "all of it a wait for a CPU");
+        assert_eq!(judged(0, 20), (true, 1), "all of it parked");
+        assert_eq!(judged(12, 20), (true, 1), "8 ms parked passes the bound");
+        assert_eq!(judged(12, 15), (false, 0), "3 ms parked doesn't");
+    }
+
+    /// a runtime thread's counters with its run delay `run_delay_ms`, its time on a CPU 1 ms.
+    fn reading(run_delay_ms: u64) -> Schedstat {
+        Schedstat {
+            on_cpu_ns: 1_000_000,
+            run_delay_ns: run_delay_ms * 1_000_000,
+        }
+    }
+
+    // a step late in asking for a resource is split by the counters at its release's end and at
+    // its ask, so it's judged by its park alone, as a late start is.
+    #[test]
+    fn a_step_late_in_asking_is_late_by_its_park_and_not_by_its_wait_for_a_cpu() {
+        let ms = 1_000_000;
+        let judged = |waited_ms: u64, late_ms: u64| {
+            let data = counted(0, 10 * ms, vec![Release::Start], (0, 100));
+            let asked = (10 + late_ms) * ms;
+            let next = counted(
+                asked + 2 * ms,
+                asked + 3 * ms,
+                vec![
+                    Release::After { span: SpanId(0) },
+                    Release::Queued {
+                        resource: Resource::BuildSlot,
+                        asked_ns: asked,
+                        granted_ns: asked + ms,
+                        asked_runtime_thread: Some(reading(100 + waited_ms)),
+                        granted_runtime_thread: None,
+                    },
+                ],
+                (100 + waited_ms, 100 + waited_ms),
+            );
+            let spans = [data, next];
+            let [past] = past_bound(&spans)
+                .try_into()
+                .expect("one step past the bound");
+            assert_eq!(past.what, Lateness::Asked);
+            assert_eq!(past.cpu_wait_ns(), Some(waited_ms * ms));
+            (past.is_late(), late(&spans).len())
+        };
+        assert_eq!(judged(20, 20), (false, 0), "all of it a wait for a CPU");
+        assert_eq!(judged(0, 20), (true, 1), "all of it parked");
+        assert_eq!(judged(12, 20), (true, 1), "8 ms parked passes the bound");
+        assert_eq!(judged(12, 15), (false, 0), "3 ms parked doesn't");
+    }
+
+    // a stretch a grant released is split by the counters at the grant and at the step's start.
+    #[test]
+    fn a_step_late_after_its_grant_is_late_by_its_park_and_not_by_its_wait_for_a_cpu() {
+        let ms = 1_000_000;
+        let judged = |waited_ms: u64, late_ms: u64| {
+            let data = counted(0, 10 * ms, vec![Release::Start], (0, 50));
+            let granted = 12 * ms;
+            let next = counted(
+                granted + late_ms * ms,
+                granted + (late_ms + 1) * ms,
+                vec![
+                    Release::After { span: SpanId(0) },
+                    Release::Queued {
+                        resource: Resource::BuildSlot,
+                        asked_ns: 10 * ms,
+                        granted_ns: granted,
+                        asked_runtime_thread: Some(reading(50)),
+                        granted_runtime_thread: Some(reading(100)),
+                    },
+                ],
+                (100 + waited_ms, 100 + waited_ms),
+            );
+            let spans = [data, next];
+            let [past] = past_bound(&spans)
+                .try_into()
+                .expect("one step past the bound");
+            assert_eq!((past.what, past.allowed_ns), (Lateness::Started, granted));
+            assert_eq!(past.cpu_wait_ns(), Some(waited_ms * ms));
+            (past.is_late(), late(&spans).len())
+        };
+        assert_eq!(judged(20, 20), (false, 0), "all of it a wait for a CPU");
+        assert_eq!(judged(0, 20), (true, 1), "all of it parked");
+        assert_eq!(judged(12, 20), (true, 1), "8 ms parked passes the bound");
+        assert_eq!(judged(12, 15), (false, 0), "3 ms parked doesn't");
+    }
+
+    // a stretch with no counters at both its ends is judged whole, as a trace that records none
+    // is, and says why it has none.
+    #[test]
+    fn a_stretch_without_counters_is_judged_whole() {
+        let past = 2 * SCHEDULING_BOUND_NS;
+        let data = span(0, 10, vec![Release::Start]);
+        let after = span(
+            10 + past,
+            20 + past,
+            vec![Release::After { span: SpanId(0) }],
+        );
+        let found = late(&[data.clone(), after]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].counters, Counted::Unread(Unread::ReleaseElsewhere));
+        let granted = counted(
+            12 + past,
+            20 + past,
+            vec![
+                Release::After { span: SpanId(0) },
+                Release::Queued {
+                    resource: Resource::BuildSlot,
+                    asked_ns: 10,
+                    granted_ns: 11,
+                    asked_runtime_thread: None,
+                    granted_runtime_thread: None,
+                },
+            ],
+            (0, 0),
+        );
+        let found = late(&[counted(0, 10, vec![Release::Start], (0, 0)), granted]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].allowed_ns, found[0].counters),
+            (11, Counted::Unread(Unread::GrantElsewhere))
+        );
+        let asked = counted(
+            12 + past,
+            20 + past,
+            vec![
+                Release::After { span: SpanId(0) },
+                Release::Queued {
+                    resource: Resource::BuildSlot,
+                    asked_ns: 11 + past,
+                    granted_ns: 12 + past,
+                    asked_runtime_thread: None,
+                    granted_runtime_thread: None,
+                },
+            ],
+            (0, 0),
+        );
+        let found = late(&[counted(0, 10, vec![Release::Start], (0, 0)), asked]);
+        assert_eq!(
+            (found[0].what, found[0].counters),
+            (Lateness::Asked, Counted::Unread(Unread::AskElsewhere))
+        );
+        let started = late(&[span(past, past + 1, vec![Release::Start])]);
+        assert_eq!(started[0].counters, Counted::Unread(Unread::NoSpan));
+        assert!(is_late(SCHEDULING_BOUND_NS + 1, None));
+        assert!(!is_late(SCHEDULING_BOUND_NS, None));
     }
 }

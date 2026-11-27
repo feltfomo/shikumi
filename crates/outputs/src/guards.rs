@@ -30,20 +30,22 @@ impl Generations {
     /// none when a unit wasn't found, of units whose snapshots are named `names`, with a plan
     /// that came from its cache when `cached`; else the first guard that fails. such a build
     /// publishes no snapshot, so it roots what [`Rooted::new`] keeps of the newest generation's.
-    /// checked under the directory's lock, so no writer moves a link meanwhile.
-    pub async fn rooted(
+    /// checked under the directory's lock, so no writer moves a link meanwhile, `on_wait` called on
+    /// a wait for it as [`shikumi_state::lock::take`] calls it.
+    pub async fn rooted<H: shikumi_state::lock::Held>(
         &self,
         dir: &StoreDir,
         local: Option<LocalRoots>,
         cached: bool,
         outputs: Option<BTreeSet<StorePath>>,
         names: &BTreeSet<StoreName>,
+        on_wait: impl FnOnce(&std::path::Path) -> H + Send + 'static,
     ) -> Result<Generation, Guard> {
         let local = local.ok_or(Guard::Store)?;
         if !cached {
             return Err(Guard::Plan);
         }
-        let held = self.lock(dir, || {}).await.map_err(|_| Guard::Links)?;
+        let held = self.lock(dir, on_wait).await.map_err(|_| Guard::Links)?;
         let manifests: Vec<StorePath> = held
             .generations
             .iter()
@@ -155,6 +157,7 @@ mod tests {
                 cached,
                 Some(self.live.clone()),
                 &BTreeSet::new(),
+                |_| {},
             ))
         }
 
@@ -215,6 +218,7 @@ mod tests {
                             cached,
                             Some(other),
                             &BTreeSet::new(),
+                            |_| {},
                         ));
                     assert_eq!(failed.unwrap_err(), guard);
                     let unfound =
@@ -224,6 +228,7 @@ mod tests {
                             cached,
                             None,
                             &BTreeSet::new(),
+                            |_| {},
                         ));
                     assert_eq!(unfound.unwrap_err(), guard);
                     continue;
@@ -255,6 +260,7 @@ mod tests {
             true,
             Some(world.live.clone()),
             &BTreeSet::new(),
+            |_| {},
         ));
         assert_eq!(rooted.unwrap_err(), Guard::Registered);
         let generation = world.write(&to);

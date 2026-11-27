@@ -361,13 +361,7 @@ pub(crate) async fn window(
         .join(crate::rust::first_crate(&root)?)
         .join("src")
         .join("lib.rs");
-    let text = tokio::fs::read_to_string(&lib).await.map_err(io(&lib))?;
-    tokio::fs::write(
-        &lib,
-        format!("{text}\npub fn window_edit() -> u64 {{ 7 }}\n"),
-    )
-    .await
-    .map_err(io(&lib))?;
+    crate::rust::append(&lib, "\npub fn window_edit() -> u64 { 7 }\n".to_owned()).await?;
     let marker = work.join(HELD_BACK);
     std::fs::write(&marker, "").map_err(io(&marker))?;
     let edited = shikumi_rust::build(request("edited.trace")).await;
@@ -481,13 +475,7 @@ pub(crate) async fn printed(
         .last()
         .ok_or_else(|| HarnessError::Usage("the workspace has no crates".to_owned()))?;
     let lib = crates.join(top).join("src").join("lib.rs");
-    let text = tokio::fs::read_to_string(&lib).await.map_err(io(&lib))?;
-    tokio::fs::write(
-        &lib,
-        format!("{text}\npub fn printed_edit() -> u64 {{ 7 }}\n"),
-    )
-    .await
-    .map_err(io(&lib))?;
+    crate::rust::append(&lib, "\npub fn printed_edit() -> u64 { 7 }\n".to_owned()).await?;
     let marker = work.join(KILLED);
     std::fs::write(&marker, "").map_err(io(&marker))?;
     let edited = shikumi_rust::build(request("edited.trace"))
@@ -636,37 +624,40 @@ pub(crate) async fn unplaced(
     // every test executable holds a blob, large enough that whichever links last is still being
     // added when the units are done, so the build hands an executable over.
     let crates = root.join("crates");
-    let mut blobs = Vec::new();
-    let mut entries = tokio::fs::read_dir(&crates).await.map_err(io(&crates))?;
-    while let Some(krate) = entries.next_entry().await.map_err(io(&crates))? {
-        let src = krate.path().join("src");
-        let lib = src.join("lib.rs");
-        let text = tokio::fs::read_to_string(&lib).await.map_err(io(&lib))?;
-        tokio::fs::write(&lib, format!("{text}\n{BLOB_TEST}"))
-            .await
-            .map_err(io(&lib))?;
-        blobs.push(src.join("blob.bin"));
-    }
+    let blobs = shikumi_parallel::blocking({
+        let crates = crates.clone();
+        move || {
+            let mut blobs = Vec::new();
+            for krate in std::fs::read_dir(&crates).map_err(io(&crates))? {
+                let src = krate.map_err(io(&crates))?.path().join("src");
+                let lib = src.join("lib.rs");
+                let text = std::fs::read_to_string(&lib).map_err(io(&lib))?;
+                std::fs::write(&lib, format!("{text}\n{BLOB_TEST}")).map_err(io(&lib))?;
+                blobs.push(src.join("blob.bin"));
+            }
+            Ok::<_, HarnessError>(blobs)
+        }
+    })
+    .await?;
     // the integration test executable holds its crate's blob too.
     let runtime = crates
         .join(crate::rust::first_crate(&root)?)
         .join("tests")
         .join("runtime.rs");
-    let text = tokio::fs::read_to_string(&runtime)
-        .await
-        .map_err(io(&runtime))?;
     let held = BLOB_TEST.replace("\"blob.bin\"", "\"../src/blob.bin\"");
-    tokio::fs::write(&runtime, format!("{text}\n{held}"))
-        .await
-        .map_err(io(&runtime))?;
+    crate::rust::append(&runtime, format!("\n{held}")).await?;
     let bin = root.join(".shikumi").join("bin");
     // a directory nothing can be made in, so every install there fails while the build can
     // still read it.
-    tokio::fs::create_dir_all(&bin).await.map_err(io(&bin))?;
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o555);
-    tokio::fs::set_permissions(&bin, mode)
-        .await
-        .map_err(io(&bin))?;
+    shikumi_parallel::blocking({
+        let bin = bin.clone();
+        move || {
+            std::fs::create_dir_all(&bin).map_err(io(&bin))?;
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o555);
+            std::fs::set_permissions(&bin, mode).map_err(io(&bin))
+        }
+    })
+    .await?;
     let owner = std::env::current_exe().map_err(|error| HarnessError::Usage(error.to_string()))?;
     let request = |trace: PathBuf| shikumi_rust::Request {
         manifest: root.join("Cargo.toml"),
@@ -692,9 +683,13 @@ pub(crate) async fn unplaced(
     for attempt in 0..8_u64 {
         // new blobs give every test executable new bytes, so each build links them all again.
         let bytes = blob_bytes(attempt);
-        for blob in &blobs {
-            tokio::fs::write(blob, &bytes).await.map_err(io(blob))?;
-        }
+        let written = blobs.clone();
+        shikumi_parallel::blocking(move || {
+            written
+                .iter()
+                .try_for_each(|blob| std::fs::write(blob, &bytes).map_err(io(blob)))
+        })
+        .await?;
         let built = shikumi_rust::build(request(work.join(format!("build-{attempt}.trace"))))
             .await
             .map_err(engine_error)?;

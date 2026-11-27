@@ -388,6 +388,7 @@ impl Measured {
             start_ns,
             wall_time_ns,
             process_tree,
+            job,
             machine: machine_cpu,
             peak_memory_bytes,
         } = measurement;
@@ -417,6 +418,7 @@ impl Measured {
             wall_time_ns,
             cpu: Cpu::ProcessTree {
                 process_tree,
+                job,
                 machine: machine_cpu,
             },
             buckets: steps.buckets,

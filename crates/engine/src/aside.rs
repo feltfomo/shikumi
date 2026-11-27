@@ -57,7 +57,7 @@ pub fn remove_set_aside(parent: &Path) -> io::Result<usize> {
     if !aside.exists() {
         return Ok(0);
     }
-    let lock = shikumi_state::lock::take(&parent.join(SET_ASIDE_LOCK), || {})?;
+    let lock = shikumi_state::lock::take(&parent.join(SET_ASIDE_LOCK), |_| {})?;
     let entries = match fs::read_dir(&aside) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),

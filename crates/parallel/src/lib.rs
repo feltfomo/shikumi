@@ -1,22 +1,28 @@
-//! the process's one data-parallel pool. waiting, on the daemon's socket, a child process or the
-//! disk, stays on the Tokio runtime; Shikumi's own CPU-bound batch work, such as hashing and
-//! serializing manifests, runs here instead, across every core the process may use, so it never
-//! holds one of the runtime's threads and never runs on one core when the machine has more.
+//! starting Shikumi's work off the Tokio runtime's threads, on the data-parallel pool or the
+//! runtime's blocking pool, and building a runtime whose blocking pool is ready before its first
+//! job.
 //!
-//! the pool is Rayon's global one. Rayon sizes it from `available_parallelism` when it's first
-//! used, which respects CPU affinity and cgroup quotas, so the size comes from the machine at run
-//! time. [`limit`] lowers it for a user who wants fewer cores used, and has to come first.
-//!
-//! work that yields a contract, such as a manifest tree's addresses, keeps input order: Rayon's
-//! indexed iterators collect in the order they were given, whatever order the work finishes in.
+//! every job either pool runs from here carries the file and line of the call that started it.
+//! [`site`] reads it on the thread running the job, and on the thread firing the wake that hands
+//! the job's result over, so a wake the job ends with names where it came from, and no other
+//! wake does.
 
+use std::cell::Cell;
 use std::num::NonZeroUsize;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::{AssertUnwindSafe, Location, catch_unwind, resume_unwind};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::Duration;
 
 pub use rayon;
 
-/// limits the pool to at most `cores` threads, or to what the machine allows if that's fewer. it
-/// works only before the pool's first use, since Rayon builds its global pool once, and says so
+pub mod batch;
+
+/// limits the data-parallel pool to at most `cores` threads, or to what the machine allows if
+/// that's fewer, for a user who wants fewer cores used. Rayon otherwise sizes it from
+/// `available_parallelism` at its first use, which respects CPU affinity and cgroup quotas. it
+/// works only before that first use, since Rayon builds its global pool once, and says so
 /// otherwise.
 pub fn limit(cores: NonZeroUsize) -> Result<(), rayon::ThreadPoolBuildError> {
     let available = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
@@ -48,18 +54,26 @@ pub fn threads() -> usize {
     rayon::current_num_threads()
 }
 
-/// starts `work` on the pool and returns a future that waits for it without holding the calling
-/// thread, so async code hands its CPU-bound batches here. `work` parallelizes itself with Rayon's
-/// iterators. a panic in it carries on in the caller, as it would have if the work had run there.
+/// starts `work` on the data-parallel pool, Rayon's global one, and returns a future that waits
+/// for it without holding the calling thread, so async code hands its CPU-bound batches, such as
+/// hashing and serializing manifests, here. `work` parallelizes itself with Rayon's iterators,
+/// whose indexed ones collect in input order whatever order the work finishes in, so a result
+/// that's a contract, such as a manifest tree's addresses, keeps it. a panic in it carries on in
+/// the caller, as it would have if the work had run there.
 ///
 /// the work starts now, not at the future's first poll, so a caller can hand off a batch and go
 /// on with its own work while the pool runs it. dropping the future doesn't stop the work: it's
 /// CPU-bound and finishes on its own, and its result is dropped.
+#[track_caller]
 pub fn run<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = T> + Send + 'static {
+    let site = Location::caller();
     let (sender, receiver) = tokio::sync::oneshot::channel();
     rayon::spawn(move || {
+        // the send is the wake the batch ends with, so it goes out while the site is the
+        // thread's.
+        let _site = Named::to(site);
         let _ = sender.send(catch_unwind(AssertUnwindSafe(work)));
     });
     async move {
@@ -81,8 +95,221 @@ pub fn run<T: Send + 'static>(
 /// it isn't split across the pool: what the pool made was allocated by many threads, and freeing
 /// it from many more makes each free take the arena of the thread that allocated it, so the
 /// threads queue on each other's arenas and spend more CPU than one thread freeing it all.
+#[track_caller]
 pub fn free<T: Send + 'static>(value: T) -> impl Future<Output = ()> + Send + 'static {
     run(move || drop(value))
+}
+
+thread_local! {
+    static SITE: Cell<Option<&'static Location<'static>>> = const { Cell::new(None) };
+}
+
+/// the file and line of the call that started the job this thread runs, or whose result's wake
+/// this thread fires: none anywhere else.
+pub fn site() -> Option<&'static Location<'static>> {
+    SITE.try_with(Cell::get).ok().flatten()
+}
+
+/// while it lives, its site is the thread's. dropped, the thread's site is the one before it, so
+/// a pool thread waiting inside Rayon's `join`, which runs other jobs on the same stack, gets its
+/// own back, and a blocking thread keeps none for the next job, which may be one Tokio started
+/// itself, such as one of `tokio::fs`'s, and sets none.
+struct Named {
+    outer: Option<&'static Location<'static>>,
+}
+
+impl Named {
+    fn to(site: &'static Location<'static>) -> Self {
+        let outer = SITE
+            .try_with(|cell| cell.replace(Some(site)))
+            .ok()
+            .flatten();
+        Self { outer }
+    }
+}
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        let _ = SITE.try_with(|cell| cell.set(self.outer));
+    }
+}
+
+/// a waker that names `site` as its thread's while it wakes the task's latest waker. Tokio fires
+/// the wake that hands a blocking job's result over on the job's thread once the job has returned
+/// (tokio 1.54.1, runtime/task/harness.rs, `Harness::complete`), after anything the job set on
+/// the thread is gone, so the job's site rides on the waker its awaiter registered.
+struct Naming {
+    site: &'static Location<'static>,
+    /// the waker of the last poll, none before the first. it's swapped in place rather than a new
+    /// `Naming` made, since the poll that changes it runs on the runtime's thread. a mutex rather
+    /// than a lock-free slot because the wake takes it once per job, and std's allocates nothing.
+    latest: Mutex<Option<Waker>>,
+}
+
+impl Wake for Naming {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        // cloned out so the task's wake runs with the slot free for a poll racing it.
+        let latest = self
+            .latest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(latest) = latest {
+            let _site = Named::to(self.site);
+            latest.wake();
+        }
+    }
+}
+
+/// the [`Naming`] waker a future awaiting jobs from `site` polls with. it's made once, with the
+/// future, so whatever polls the future, however its waker changes, allocates nothing.
+struct NamingWaker {
+    naming: Arc<Naming>,
+    waker: Waker,
+}
+
+impl NamingWaker {
+    fn new(site: &'static Location<'static>) -> Self {
+        let naming = Arc::new(Naming {
+            site,
+            latest: Mutex::new(None),
+        });
+        Self {
+            waker: Waker::from(Arc::clone(&naming)),
+            naming,
+        }
+    }
+
+    /// the waker to poll with under `cx`. the task's waker goes in before the poll it's for, so a
+    /// job that ends after that poll looked wakes it, and one that ended before is seen by the
+    /// poll itself.
+    fn waker(&mut self, cx: &Context<'_>) -> &Waker {
+        let mut latest = self
+            .naming
+            .latest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let replaced = match &*latest {
+            Some(waker) if waker.will_wake(cx.waker()) => None,
+            _ => latest.replace(cx.waker().clone()),
+        };
+        drop(latest);
+        // a waker's drop may run arbitrary code, so it runs outside the lock.
+        drop(replaced);
+        &self.waker
+    }
+}
+
+/// builds `builder`'s runtime with its blocking pool's threads already started, one for each core
+/// the process may use, counted by `available_parallelism`, which respects CPU affinity and cgroup
+/// quotas, and keeps every blocking thread for the runtime's life. the count isn't a cap: a job
+/// finding no idle thread past it still starts one, which stays as well. dropping the runtime
+/// wakes and ends them all.
+pub fn runtime(builder: &mut tokio::runtime::Builder) -> std::io::Result<tokio::runtime::Runtime> {
+    // an idle blocking thread otherwise ends after Tokio's ten-second keep-alive, and the next
+    // burst starts it again (tokio 1.54.1, runtime/blocking/pool.rs, `KEEP_ALIVE` and
+    // `LockedImpl::run_worker`).
+    let runtime = builder.thread_keep_alive(Duration::MAX).build()?;
+    let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    // Tokio starts a blocking thread only when a job finds none idle, on the thread spawning the
+    // job (the same file, `Spawner::spawn_task` and `LockedImpl::spawn_task`), which during a
+    // build is the runtime's one thread, and has no setting to start them ahead.
+    start_blocking_threads(runtime.handle(), cores);
+    Ok(runtime)
+}
+
+/// makes the blocking pool start `threads` threads. Tokio makes each one on the spot, inside the
+/// spawn that finds no thread idle (tokio 1.54.1, runtime/blocking/pool.rs,
+/// `Spawner::spawn_thread`), so they all exist when this returns, though some may not have been
+/// scheduled yet. every job waits behind a gate held shut until the last spawn, so none of the
+/// threads goes idle and takes a later job in place of a new thread. the gate opens however the
+/// spawns end, so a job Tokio queued instead, when the system refused a thread for the moment,
+/// still runs once a thread is free.
+fn start_blocking_threads(handle: &tokio::runtime::Handle, threads: usize) {
+    let gate = Arc::new(RwLock::new(()));
+    let _shut = gate.write().unwrap_or_else(PoisonError::into_inner);
+    for _ in 0..threads {
+        let gate = Arc::clone(&gate);
+        // the handle is let go: the job ends as soon as the gate opens, and the runtime joins
+        // its thread when it's dropped.
+        drop(handle.spawn_blocking(move || drop(gate.read())));
+    }
+}
+
+/// `work`, made to name `site` as its thread's while it runs on the blocking pool.
+fn sited<R: Send + 'static>(
+    site: &'static Location<'static>,
+    work: impl FnOnce() -> R + Send + 'static,
+) -> impl FnOnce() -> R + Send + 'static {
+    move || {
+        let _site = Named::to(site);
+        work()
+    }
+}
+
+/// runs `work`, a blocking call such as a file operation or a lock taken on disk, on the
+/// runtime's blocking pool, whose threads may wait without holding a core another job needs, and
+/// gives back what it returns. a panic there is a bug in Shikumi, so it goes on as a panic of the
+/// task awaiting it, as one in that task would. the job starts at the future's first poll, on the
+/// runtime polling it.
+#[track_caller]
+pub fn blocking<R: Send + 'static>(
+    work: impl FnOnce() -> R + Send + 'static,
+) -> impl Future<Output = R> + Send + 'static {
+    let site = Location::caller();
+    async move {
+        match start(site, work).await {
+            Ok(done) => done,
+            Err(error) => resume_unwind(error.into_panic()),
+        }
+    }
+}
+
+/// starts `work` on the current runtime's blocking pool now, for a caller that keeps the handle:
+/// to map a failed job its own way, or to let it run on unawaited. it panics outside a runtime,
+/// as Tokio's `spawn_blocking` does.
+#[track_caller]
+pub fn start_blocking<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> Started<R> {
+    start(Location::caller(), work)
+}
+
+fn start<R: Send + 'static>(
+    site: &'static Location<'static>,
+    work: impl FnOnce() -> R + Send + 'static,
+) -> Started<R> {
+    Started {
+        handle: tokio::task::spawn_blocking(sited(site, work)),
+        waker: NamingWaker::new(site),
+    }
+}
+
+/// a job [`start_blocking`] started, which ends with what the job returned, or how it failed.
+/// dropping it lets the job run on.
+pub struct Started<R> {
+    handle: tokio::task::JoinHandle<R>,
+    waker: NamingWaker,
+}
+
+impl<R> std::fmt::Debug for Started<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Started")
+            .field("site", &self.waker.naming.site)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R> Future for Started<R> {
+    type Output = Result<R, tokio::task::JoinError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let waker = this.waker.waker(cx);
+        Pin::new(&mut this.handle).poll(&mut Context::from_waker(waker))
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +350,234 @@ mod tests {
         let start = starting.recv_timeout(std::time::Duration::from_secs(10));
         drop(future);
         assert!(start.is_ok(), "the work waited for its future to be polled");
+    }
+
+    /// the file and line after the one calling this.
+    fn next_line(line: u32) -> (&'static str, u32) {
+        (file!(), line + 1)
+    }
+
+    fn located(site: Option<&'static Location<'static>>) -> Option<(&'static str, u32)> {
+        site.map(|site| (site.file(), site.line()))
+    }
+
+    // each start names its own call, on the thread running the job, whichever pool runs it; the
+    // lazy one names where it was made, not where it was first polled.
+    #[test]
+    fn a_job_runs_with_the_site_that_started_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let started = next_line(line!());
+            let ran = start_blocking(|| located(site())).await.unwrap();
+            assert_eq!(ran, Some(started));
+            let started = next_line(line!());
+            let made = blocking(|| located(site()));
+            assert_eq!(made.await, Some(started));
+            let started = next_line(line!());
+            let placed = batch::side_by_side(vec![()], NonZeroUsize::MIN, |()| located(site()));
+            assert_eq!(placed.await, [Some(started)]);
+            let started = next_line(line!());
+            assert_eq!(run(|| located(site())).await, Some(started));
+        });
+    }
+
+    /// the sites a [`Seeing`] waker saw, from polling `future` with one until it ends.
+    async fn seen_by<T>(future: impl Future<Output = T>) -> Vec<Option<(&'static str, u32)>> {
+        let mut future = std::pin::pin!(future);
+        let mut seeing: Option<Arc<Seeing>> = None;
+        std::future::poll_fn(|cx| {
+            let seeing = seeing.get_or_insert_with(|| {
+                Arc::new(Seeing {
+                    seen: std::sync::Mutex::new(Vec::new()),
+                    inner: cx.waker().clone(),
+                })
+            });
+            let waker = Waker::from(Arc::clone(seeing));
+            future
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .map(|_| seeing.seen.lock().unwrap().clone())
+        })
+        .await
+    }
+
+    /// whether `future` was pending at a poll, which leaves its waker registered.
+    async fn pending_once<F: Future>(future: Pin<&mut F>) -> bool {
+        let mut future = Some(future);
+        std::future::poll_fn(|cx| {
+            let future = future.take().expect("polled once");
+            Poll::Ready(future.poll(cx).is_pending())
+        })
+        .await
+    }
+
+    // the wake that hands a blocking job's result over fires once the job has returned, and
+    // names the call that started it, however the job was started. each gate opens only once
+    // the awaiter has registered, so the wake has a waker to fire.
+    #[test]
+    fn a_blocking_job_s_result_is_handed_over_by_a_wake_naming_its_site() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (open, gate) = std::sync::mpsc::channel::<()>();
+            let started = next_line(line!());
+            let held = start_blocking(move || gate.recv().unwrap());
+            let seen = seen_by(async {
+                let mut held = std::pin::pin!(held);
+                assert!(pending_once(held.as_mut()).await);
+                open.send(()).unwrap();
+                held.await.unwrap();
+            });
+            assert_eq!(seen.await, [Some(started)]);
+            let (open, gate) = std::sync::mpsc::channel::<()>();
+            let started = next_line(line!());
+            let placed = batch::side_by_side(vec![gate], NonZeroUsize::MIN, |gate| gate.recv());
+            let seen = seen_by(async {
+                let mut placed = std::pin::pin!(placed);
+                assert!(pending_once(placed.as_mut()).await);
+                open.send(()).unwrap();
+                placed.await;
+            });
+            assert_eq!(seen.await, [Some(started)]);
+        });
+    }
+
+    // a pool thread takes no site from a job it ran once that job is done, so work it runs
+    // outside one isn't named after it.
+    #[test]
+    fn a_pool_thread_keeps_no_site_past_its_job() {
+        let at = block_on(run(rayon::current_thread_index));
+        let found = rayon::broadcast(|context| (context.index(), site()));
+        let (_, left) = found
+            .into_iter()
+            .find(|(index, _)| Some(*index) == at)
+            .expect("the job ran on a pool thread");
+        assert_eq!(left, None);
+    }
+
+    // a grant made during a build finds a thread waiting rather than starting one on the runtime's
+    // thread. every pool thread runs Tokio's start hook with no job submitted, so the runtime's
+    // build started them; once each has gone back to sleeping in Tokio's wait, a burst of as many
+    // jobs, each held until all of them run at once so no thread can take two, starts no more. a
+    // thread still between its warm-up job and that wait would make the burst start one for a
+    // reason the test isn't about. a thread takes its name only once it first runs, so the names
+    // are counted after the hooks, not as the runtime returns. the runtime's threads carry a name
+    // of their own, so the count is of them alone whatever other tests run beside it. only Linux
+    // lists a process's threads and their states.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_blocking_pool_s_threads_exist_before_the_first_job() {
+        use std::sync::{Barrier, Mutex};
+
+        // at most fifteen bytes, which is what the kernel keeps of a thread's name.
+        const NAME: &str = "pool-ahead-test";
+
+        fn named() -> usize {
+            std::fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+                .filter(|comm| comm.trim_end() == NAME)
+                .count()
+        }
+
+        let cores = std::thread::available_parallelism().unwrap().get();
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.thread_name(NAME).on_thread_start({
+            let started = Arc::clone(&started);
+            move || {
+                let tid = std::fs::read_link("/proc/thread-self").unwrap();
+                let tid = tid.file_name().unwrap().to_string_lossy().into_owned();
+                started.lock().unwrap().push(tid);
+            }
+        });
+        let runtime = super::runtime(&mut builder).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let started = started.lock().unwrap().clone();
+            if started.len() == cores
+                && started.iter().all(|tid| {
+                    shikumi_testing::scheduler_state(format!("/proc/self/task/{tid}")) == 'S'
+                })
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the blocking pool's threads didn't all go back to waiting: {started:?}"
+            );
+            drop(started);
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            named(),
+            cores,
+            "the runtime's build started other than one blocking thread per core"
+        );
+        let together = Arc::new(Barrier::new(cores));
+        runtime.block_on(async {
+            let jobs: Vec<_> = (0..cores)
+                .map(|_| {
+                    let together = Arc::clone(&together);
+                    start_blocking(move || {
+                        together.wait();
+                    })
+                })
+                .collect();
+            for job in jobs {
+                job.await.unwrap();
+            }
+        });
+        assert_eq!(
+            named(),
+            cores,
+            "a burst of one job per core started a thread"
+        );
+    }
+
+    /// a waker that keeps the site its thread names at each wake, then wakes `inner`.
+    struct Seeing {
+        seen: std::sync::Mutex<Vec<Option<(&'static str, u32)>>>,
+        inner: std::task::Waker,
+    }
+
+    impl std::task::Wake for Seeing {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.seen.lock().unwrap().push(located(site()));
+            self.inner.wake_by_ref();
+        }
+    }
+
+    // a job Tokio starts itself, such as one of `tokio::fs`'s, runs on the blocking thread a job
+    // from here ran on just before, and its wake names no site rather than that job's. the read's
+    // job queues behind the held one on the pool's one thread, which runs them in that order.
+    #[test]
+    fn a_job_tokio_starts_itself_names_no_site_after_a_job_from_here() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let seen = runtime.block_on(async {
+            let (open, gate) = std::sync::mpsc::channel::<()>();
+            let held = start_blocking(move || gate.recv().unwrap());
+            let seen = seen_by(async {
+                let mut reading = std::pin::pin!(tokio::fs::metadata("/"));
+                assert!(pending_once(reading.as_mut()).await);
+                open.send(()).unwrap();
+                reading.await.unwrap();
+            })
+            .await;
+            held.await.unwrap();
+            seen
+        });
+        assert_eq!(seen, [None]);
     }
 
     #[test]

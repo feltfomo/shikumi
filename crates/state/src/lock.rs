@@ -38,15 +38,34 @@ pub fn try_take(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// the lock at `path`, waiting for whoever holds it; `on_wait` is called first if anyone does.
-/// it blocks, so async code calls it off the runtime's workers.
-pub fn take(path: &Path, on_wait: impl FnOnce()) -> io::Result<File> {
+/// what a taker does once it holds a lock it waited for: nothing, or what its `on_wait` returned
+/// to call, such as a trace's record of the wait.
+pub trait Held {
+    fn held(self);
+}
+
+impl Held for () {
+    fn held(self) {}
+}
+
+impl<F: FnOnce()> Held for F {
+    fn held(self) {
+        self()
+    }
+}
+
+/// the lock at `path`, waiting for whoever holds it. if anyone does, `on_wait` is called with
+/// `path` as the wait starts, and what it returns once the lock is held, so a taker with a trace
+/// records which lock it waited for and how long. it blocks, so async code calls it off the
+/// runtime's workers.
+pub fn take<H: Held>(path: &Path, on_wait: impl FnOnce(&Path) -> H) -> io::Result<File> {
     let file = open(path)?;
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
-            on_wait();
+            let waiting = on_wait(path);
             file.lock()?;
+            waiting.held();
         }
         Err(std::fs::TryLockError::Error(error)) => return Err(error),
     }
@@ -73,14 +92,31 @@ mod tests {
         let path = directory.path().join("dir").join("lock");
         let held = try_take(&path).unwrap().expect("a new lock is free");
         assert!(try_take(&path).unwrap().is_none());
-        let mut waited = false;
+        let mut held_after = false;
+        let held_on = &mut held_after;
+        let (waiting, waited) = std::sync::mpsc::channel();
         let taker = std::thread::scope(|scope| {
-            let taking = scope.spawn(|| take(&path, || waited = true));
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            let taking = scope.spawn(|| {
+                take(&path, move |on| {
+                    waiting.send(on.to_owned()).unwrap();
+                    move || *held_on = true
+                })
+            });
+            // the holder lets go only once the taker says it waits, so the taker can't find the
+            // lock free however late it starts.
+            let on = waited
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the taker didn't say it waited for the held lock");
+            assert_eq!(on, path, "the taker said it waited for another lock");
             drop(held);
             taking.join().unwrap().unwrap()
         });
-        assert!(waited, "the taker didn't say it waited");
+        assert!(held_after, "the taker didn't say it held the lock");
+        // a lock taken at once calls no hook.
+        drop(taker);
+        let mut waited_on_free = false;
+        let taker = take(&path, |_| waited_on_free = true).unwrap();
+        assert!(!waited_on_free, "a free lock was waited for");
         drop(taker);
         assert!(try_take(&path).unwrap().is_some());
     }

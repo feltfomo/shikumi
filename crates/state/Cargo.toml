@@ -13,6 +13,7 @@ rusqlite.workspace = true
 rustix.workspace = true
 shikumi-contract.workspace = true
 shikumi-derivation.workspace = true
+shikumi-parallel.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

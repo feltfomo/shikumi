@@ -65,9 +65,15 @@ this:
   an error, not something to ignore.
 - A field that doesn't apply is `null`, never an empty string or a zero. Newtypes such as `Text` and
   `Identifier` reject the sentinels a loose `String` would let through, with `try_from` in serde.
+- A contract's writer writes every field, `null` or empty where it has nothing, and never skips one.
+  A field a later minor added carries `#[serde(default)]` so older documents still read. schemars
+  drops the `default` of a field `skip_serializing_if` would skip, so the schema would require a
+  field the writer leaves out; the bench's contract walk test refuses that.
 - A rule that spans fields lives in a `TryFrom<Raw…>` conversion: serde reads the raw shape, and the
   public type can only be built through the check.
-- A contract records its version in the document, as a type that rejects any other version.
+- A contract records its version in the document, as a type that rejects any other version. A
+  reader that still takes what older minors of its major wrote names the oldest with
+  `contract_version!`'s `reads_minors_from`, and rejects every version outside that span.
 
 ## One definition per shape
 
@@ -126,8 +132,10 @@ says. The store transport's operations are async, and the conformance harness dr
 current-thread runtime. Independent CLI invocations and daemon requests run as tasks in a `JoinSet`
 with a bounded number in flight, owned by the call that started them. A child process is killed, and
 a daemon connection closed, when the future that holds it is dropped; a connection goes back to its
-pool only after an operation finished cleanly. Blocking file work in async code goes through
-`tokio::fs` or `spawn_blocking`.
+pool only after an operation finished cleanly. Blocking work in async code goes to the blocking pool
+through [shikumi-parallel](../../crates/parallel/src/lib.rs), which names the call that started each
+job in the trace's wake lines, and the gate's `lint-blocking` check fails a `spawn_blocking` or a
+`tokio::fs` call anywhere else, since Tokio runs those on the same pool without a site.
 
 ## Algorithms
 

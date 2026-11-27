@@ -116,9 +116,8 @@ struct Args {
     child: Option<engine::Child>,
 }
 
-/// a suffix on every name a run gives a path, so a run in a store an earlier run used, such as
-/// the next transport's run in the same VM, adds and builds everything afresh instead of finding
-/// it valid.
+/// a suffix on every name a run gives a path, so a run in a store an earlier run used adds and
+/// builds everything afresh instead of finding it valid.
 #[derive(Debug)]
 pub(crate) struct Salt(String);
 
@@ -251,8 +250,8 @@ fn complain(error: &HarnessError) {
 }
 
 /// the file in a run's work directory that says a run started there and hasn't finished, holding
-/// that run's transport. each transport's run in a conformance VM shares one work directory, so a
-/// run that stops early leaves it for the next run to find.
+/// that run's transport. a run that stops early leaves it for the next run in that work directory
+/// to find.
 const UNFINISHED: &str = "unfinished-run";
 
 /// looks for an earlier run's marker in `work_dir`, failing a check if it's there, and leaves this

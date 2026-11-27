@@ -72,6 +72,30 @@ pub struct Compile {
     /// the [`crate::Node`] of each direct library that has one, by store path: the builder
     /// gives rustc every library they reach as it gives the direct ones.
     pub nodes: Vec<String>,
+    /// the rpath a link takes when no build script names a library or a search directory for
+    /// it, which the builder gives itself in place of the linker wrapper's search.
+    pub rpath: Option<Rpath>,
+}
+
+/// the rpath the toolchain's wrapped linker gives a link that names no library of its own, and
+/// the variable that turns the wrapper's own search off. the wrapper (nixpkgs' bintools
+/// ld-wrapper) otherwise starts a `realpath -s` for every `-L` directory of every link, and keeps
+/// only the store directories holding a library the link names; with no build script's library
+/// or directory in a link, those are the toolchain's own, the same for every link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rpath {
+    pub switch: String,
+    pub dirs: Vec<String>,
+}
+
+impl Rpath {
+    /// gives `command`, a rustc that links, this rpath and turns the wrapper's search off.
+    pub fn give(&self, command: &mut std::process::Command) {
+        command.env(&self.switch, "1");
+        for dir in &self.dirs {
+            command.arg(format!("-Clink-arg=-Wl,-rpath,{dir}"));
+        }
+    }
 }
 
 /// where in its working directory the builder links a compile's source.
@@ -108,6 +132,8 @@ const SOURCE_FLAG: &str = "--source";
 const INCREMENTAL: &str = "--incremental";
 const LIBRARY: &str = "--library";
 const NODE: &str = "--node";
+const RPATH_SWITCH: &str = "--rpath-switch";
+const RPATH: &str = "--rpath";
 
 impl Command {
     /// the builder's arguments, up to the separator.
@@ -140,6 +166,12 @@ impl Command {
                 for node in &compile.nodes {
                     args.extend([NODE.to_owned(), node.clone()]);
                 }
+                if let Some(rpath) = &compile.rpath {
+                    args.extend([RPATH_SWITCH.to_owned(), rpath.switch.clone()]);
+                    for dir in &rpath.dirs {
+                        args.extend([RPATH.to_owned(), dir.clone()]);
+                    }
+                }
                 args.insert(0, COMPILE.to_owned());
             }
             Self::RunBuildScript(script) => {
@@ -168,6 +200,7 @@ impl Command {
                 let (mut build_script, mut link_search) = (None, Vec::new());
                 let (mut source, mut incremental) = (None, None);
                 let (mut libraries, mut nodes) = (Vec::new(), Vec::new());
+                let (mut switch, mut dirs) = (None, Vec::new());
                 while let Ok(flag) = next("a flag") {
                     match flag.as_str() {
                         STAGE => stage = Some(value(&STAGES, &next(STAGE)?, "stage")?),
@@ -179,9 +212,16 @@ impl Command {
                         INCREMENTAL => incremental = Some(next(INCREMENTAL)?),
                         LIBRARY => libraries.push((next(LIBRARY)?, next(LIBRARY)?)),
                         NODE => nodes.push(next(NODE)?),
+                        RPATH_SWITCH => switch = Some(next(RPATH_SWITCH)?),
+                        RPATH => dirs.push(next(RPATH)?),
                         other => return Err(format!("unknown flag {other}")),
                     }
                 }
+                let rpath = match switch {
+                    Some(switch) => Some(Rpath { switch, dirs }),
+                    None if dirs.is_empty() => None,
+                    None => return Err(format!("{RPATH} without {RPATH_SWITCH}")),
+                };
                 Ok(Self::Compile(Compile {
                     stage: stage.ok_or("no --stage")?,
                     kind: kind.ok_or("no --kind")?,
@@ -192,6 +232,7 @@ impl Command {
                     incremental,
                     libraries,
                     nodes,
+                    rpath,
                 }))
             }
             RUN_BUILD_SCRIPT => {
@@ -242,6 +283,10 @@ mod tests {
                         ("/s/.shikumi-b".to_owned(), "/s/y-b".to_owned()),
                     ],
                     nodes: vec!["/s/n-a-node".to_owned(), "/s/m-b-node".to_owned()],
+                    rpath: Some(Rpath {
+                        switch: "NIX_DONT_SET_RPATH_x".to_owned(),
+                        dirs: vec!["/s/c/lib".to_owned(), "/s/g/lib".to_owned()],
+                    }),
                 }));
             }
         }
@@ -255,11 +300,18 @@ mod tests {
             incremental: None,
             libraries: Vec::new(),
             nodes: Vec::new(),
+            rpath: None,
         }));
         for command in commands {
             assert_eq!(Command::parse(&command.args()), Ok(command.clone()));
         }
         assert!(Command::parse(&["compile".to_owned(), "--stage".to_owned()]).is_err());
+        // a directory with no switch to say whose rpath it is would be given to rustc with the
+        // wrapper's search still on, and so twice.
+        let lone = [
+            "compile", "--stage", "full", "--kind", "bin", "--target", "t", "--rpath", "/s",
+        ];
+        assert!(Command::parse(&lone.map(str::to_owned)).is_err());
         assert!(Command::parse(&["link".to_owned()]).is_err());
         assert!(Command::parse(&["wait".to_owned(), "--stage".to_owned()]).is_err());
     }

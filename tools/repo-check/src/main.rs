@@ -3,13 +3,13 @@
 //! and a developer pipes `git ls-files -z`. both run the same code over the same kind of list.
 
 mod attributes;
+mod confined;
 mod errexit;
 mod history;
 mod links;
 mod manifests;
 mod names;
 mod pipes;
-mod removal;
 mod rust;
 mod shell;
 
@@ -40,6 +40,10 @@ enum Command {
     Errexit,
     /// trees removed outside shikumi-tree.
     Removal,
+    /// commands made outside shikumi-descriptors.
+    Spawns,
+    /// blocking jobs started outside shikumi-parallel, by Tokio's spawner or `tokio::fs`.
+    Blocking,
     /// crate manifests that don't take the workspace's lints.
     Manifests,
     /// prints the digest line for a name to add to the private-name list.
@@ -68,7 +72,7 @@ impl Command {
     /// every command, in the order the help lists them. the help and the parsing both read this, so
     /// a command can't be parsed without being listed, and a variant left out of it is never
     /// constructed, which the gate's Clippy refuses.
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 11] = [
         Self::Links,
         Self::Names,
         Self::History,
@@ -76,6 +80,8 @@ impl Command {
         Self::Pipes,
         Self::Errexit,
         Self::Removal,
+        Self::Spawns,
+        Self::Blocking,
         Self::Manifests,
         Self::Digest,
     ];
@@ -89,6 +95,8 @@ impl Command {
             Self::Pipes => "pipes",
             Self::Errexit => "errexit",
             Self::Removal => "removal",
+            Self::Spawns => "spawns",
+            Self::Blocking => "blocking",
             Self::Manifests => "manifests",
             Self::Digest => "digest",
         }
@@ -103,6 +111,8 @@ impl Command {
             | Self::Pipes
             | Self::Errexit
             | Self::Removal
+            | Self::Spawns
+            | Self::Blocking
             | Self::Manifests => Input::TrackedPaths,
             Self::Digest => Input::Name,
         }
@@ -212,31 +222,33 @@ fn main() -> ExitCode {
         eprintln!("{}", usage());
         return ExitCode::from(2);
     };
-    let findings =
-        match command {
-            Command::Digest => return digest(),
-            Command::Links => tracked_paths().and_then(|paths| check_links(&paths)),
-            Command::Names => tracked_paths().and_then(|paths| {
-                let matcher = names::Matcher::protected();
-                check_each(
-                    &paths,
-                    |_| true,
-                    |path, contents| names::check(&matcher, path, contents),
-                )
-            }),
-            Command::History => tracked_paths()
-                .and_then(|paths| check_each(&paths, history::applies, history::check)),
-            Command::Attributes => tracked_paths()
-                .and_then(|paths| check_each(&paths, rust::applies, attributes::check)),
-            Command::Removal => tracked_paths()
-                .and_then(|paths| check_each(&paths, removal::applies, removal::check)),
-            Command::Manifests => tracked_paths()
-                .and_then(|paths| check_each(&paths, manifests::applies, manifests::check)),
-            Command::Pipes => {
-                tracked_paths().and_then(|paths| check_each(&paths, shell::applies, pipes::check))
-            }
-            Command::Errexit => tracked_paths().and_then(|paths| check_errexit(&paths)),
-        };
+    let findings = match command {
+        Command::Digest => return digest(),
+        Command::Links => tracked_paths().and_then(|paths| check_links(&paths)),
+        Command::Names => tracked_paths().and_then(|paths| {
+            let matcher = names::Matcher::protected();
+            check_each(
+                &paths,
+                |_| true,
+                |path, contents| names::check(&matcher, path, contents),
+            )
+        }),
+        Command::History => {
+            tracked_paths().and_then(|paths| check_each(&paths, history::applies, history::check))
+        }
+        Command::Attributes => {
+            tracked_paths().and_then(|paths| check_each(&paths, rust::applies, attributes::check))
+        }
+        Command::Removal => tracked_paths().and_then(|paths| confine(&paths, confined::REMOVAL)),
+        Command::Spawns => tracked_paths().and_then(|paths| confine(&paths, confined::SPAWNS)),
+        Command::Blocking => tracked_paths().and_then(|paths| confine(&paths, confined::BLOCKING)),
+        Command::Manifests => tracked_paths()
+            .and_then(|paths| check_each(&paths, manifests::applies, manifests::check)),
+        Command::Pipes => {
+            tracked_paths().and_then(|paths| check_each(&paths, shell::applies, pipes::check))
+        }
+        Command::Errexit => tracked_paths().and_then(|paths| check_errexit(&paths)),
+    };
     match findings {
         Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,
         Ok(findings) => {
@@ -291,6 +303,14 @@ fn check_each(
         Ok(check(path, &contents))
     });
     flatten(per_file)
+}
+
+fn confine(paths: &[String], confinement: confined::Confinement) -> io::Result<Vec<Finding>> {
+    check_each(
+        paths,
+        |path| confinement.applies(path),
+        |path, contents| confinement.check(path, contents),
+    )
 }
 
 fn check_errexit(paths: &[String]) -> io::Result<Vec<Finding>> {
@@ -401,6 +421,8 @@ mod tests {
         assert_eq!(parse(&["attributes"]), Some(Command::Attributes));
         assert_eq!(parse(&["errexit"]), Some(Command::Errexit));
         assert_eq!(parse(&["removal"]), Some(Command::Removal));
+        assert_eq!(parse(&["spawns"]), Some(Command::Spawns));
+        assert_eq!(parse(&["blocking"]), Some(Command::Blocking));
         assert_eq!(parse(&["manifests"]), Some(Command::Manifests));
         assert_eq!(parse(&["link"]), None);
         assert_eq!(parse(&[]), None);
@@ -414,7 +436,7 @@ mod tests {
         let help = usage();
         assert_eq!(
             help,
-            "usage: repo-check <links|names|history|attributes|pipes|errexit|removal|manifests> \
+            "usage: repo-check <links|names|history|attributes|pipes|errexit|removal|spawns|blocking|manifests> \
              < NUL-separated tracked paths\n       \
              repo-check digest < name"
         );

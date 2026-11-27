@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
+use std::panic::Location;
 use std::sync::{Arc, Mutex};
 
 use shikumi_action::{Action, Family, Program, Template, Work, Writes};
@@ -507,6 +508,124 @@ fn what_a_derivation_builds_on_an_output_found_by_its_reads_is_asserted() {
                 provenance: Provenance::Asserted,
             },
             "a derivation built on an output found by its reads was recorded built"
+        );
+    });
+}
+
+/// a unit and a dependent keyed by its reads, which notes each thread that makes its key, and
+/// the pool job each of its actions and keys is made in, by the job's site.
+struct Keyed {
+    store: common::Store,
+    units: Vec<Unit>,
+    keyed_on: Mutex<Vec<std::thread::ThreadId>>,
+    made_in: Mutex<Vec<(usize, Option<&'static Location<'static>>)>>,
+}
+
+impl Keyed {
+    fn new(store: common::Store) -> Self {
+        Self {
+            store,
+            units: vec![
+                Unit {
+                    name: "made".to_owned(),
+                    inputs: vec![],
+                },
+                Unit {
+                    name: "keyed".to_owned(),
+                    inputs: vec![0],
+                },
+            ],
+            keyed_on: Mutex::new(Vec::new()),
+            made_in: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn made_in(&self, unit: usize) {
+        self.made_in
+            .lock()
+            .unwrap()
+            .push((unit, shikumi_parallel::site()));
+    }
+}
+
+impl Plan for Keyed {
+    fn units(&self) -> &[Unit] {
+        &self.units
+    }
+
+    fn action(&self, unit: usize, inputs: &[StorePath]) -> Result<Action, String> {
+        self.made_in(unit);
+        let bb = self.store.busybox_program();
+        let script = match unit {
+            0 => format!("{bb} mkdir $out; echo made > $out/data"),
+            _ => format!(
+                "{bb} mkdir $out; {bb} cat {}/data > $out/data",
+                self.store.dir().display(&inputs[0])
+            ),
+        };
+        shell(&self.store, &self.units[unit].name, script, &[], inputs)
+    }
+
+    fn source_reads_key(&self, unit: usize, _: &[StorePath], _: &Action) -> Option<Sha256> {
+        self.keyed_on
+            .lock()
+            .unwrap()
+            .push(std::thread::current().id());
+        self.made_in(unit);
+        (unit == 1).then(|| Sha256::digest(b"dependent"))
+    }
+}
+
+// a unit whose input the build makes is looked up as its task starts, and its key, which hashes
+// its whole action, is made then on the pool, as the walk makes the keys of the units it looks
+// up: the runtime's one thread, here the test's, runs every unit's task and makes no key.
+#[test]
+fn a_unit_s_reads_key_is_made_off_the_runtime_s_thread() {
+    let runtime_thread = std::thread::current().id();
+    runtime().block_on(async {
+        let world = World::new().await;
+        let plan = Arc::new(Keyed::new(world.store.clone()));
+        let built = world.build(&plan).await;
+        assert_eq!(ran(&built), [true, true]);
+        let keyed_on = plan.keyed_on.lock().unwrap().clone();
+        assert_eq!(keyed_on.len(), 2, "each unit's key was made once");
+        assert!(
+            !keyed_on.contains(&runtime_thread),
+            "a unit's key was made on the runtime's thread"
+        );
+    });
+}
+
+// a unit the walk didn't look up makes its action and, once the index misses it, its key in one
+// job of the pool: each job ends in a wake the runtime's thread is scheduled for, and a unit's
+// decision hands back to it once. each site starts one job of a unit's decision, so the unit's
+// sites count its jobs.
+#[test]
+fn a_unit_s_action_and_key_are_made_in_one_job_of_the_pool() {
+    runtime().block_on(async {
+        let world = World::new().await;
+        let plan = Arc::new(Keyed::new(world.store.clone()));
+        let built = world.build(&plan).await;
+        assert_eq!(ran(&built), [true, true]);
+        let made_in = plan.made_in.lock().unwrap().clone();
+        let sites: Vec<_> = made_in.iter().filter(|(unit, _)| *unit == 1).collect();
+        assert_eq!(
+            sites.len(),
+            2,
+            "the unit's action and key were each made once"
+        );
+        assert!(
+            sites.iter().all(|(_, site)| site.is_some()),
+            "the unit's action or key was made outside a job of the pool: {sites:?}"
+        );
+        let jobs: BTreeSet<_> = sites
+            .iter()
+            .filter_map(|(_, site)| site.map(|site| (site.file(), site.line())))
+            .collect();
+        assert_eq!(
+            jobs.len(),
+            1,
+            "the unit's action and key were made in more than one job, each handing back: {jobs:?}"
         );
     });
 }

@@ -19,8 +19,8 @@ docs/
   records/           what a measurement, investigation or audit found
 ```
 
-Create a type directory only when it has a page to hold. `how-to/`, `tutorials/` and `records/` don't
-exist yet, because nothing they'd describe is built or measured.
+Create a type directory only when it has a page to hold. `how-to/` and `tutorials/` don't exist yet,
+because nothing they'd describe is built.
 
 ## Which page type
 

@@ -153,6 +153,11 @@ pub enum EngineError {
     Handed(String),
     /// a build asked to stop, which stopped its compilers and saved what it had finished.
     Interrupted,
+    /// a unit's process with its codegen unit released nothing for the metadata unit.
+    Unreleased {
+        unit: String,
+        why: Unreleased,
+    },
     /// a build that failed, with what went wrong with its warm state on the way.
     Warned {
         error: Box<EngineError>,
@@ -171,6 +176,10 @@ impl fmt::Display for EngineError {
             Self::Sandbox(error) => error.fmt(f),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Unit { unit, detail } => write!(f, "unit {unit}: {detail}"),
+            Self::Unreleased { unit, why } => write!(
+                f,
+                "unit {unit}: the process it shares with its codegen unit released nothing: {why}"
+            ),
             Self::Unadded { unit, missing } => {
                 write!(
                     f,
@@ -225,6 +234,21 @@ impl From<ReaddressError> for EngineError {
     }
 }
 
+/// why a codegen unit's process released nothing for its metadata unit: what went wrong, and the
+/// errno of the build's own system call that failed, where one did. a program's failure carries
+/// none, whatever its log says.
+#[derive(Debug)]
+pub struct Unreleased {
+    pub what: String,
+    pub errno: Option<i32>,
+}
+
+impl fmt::Display for Unreleased {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.what)
+    }
+}
+
 impl From<SandboxError> for EngineError {
     fn from(error: SandboxError) -> Self {
         Self::Sandbox(error)
@@ -232,6 +256,26 @@ impl From<SandboxError> for EngineError {
 }
 
 impl EngineError {
+    /// the errno of the build's own system call that failed, where the error is one. a unit's
+    /// program that failed isn't, whatever it printed.
+    pub fn os_error(&self) -> Option<i32> {
+        match self {
+            Self::Io { source, .. } => source.raw_os_error(),
+            Self::Sandbox(error) => error.raw_os_error(),
+            Self::Transport(error) => error.raw_os_error(),
+            Self::Unreleased { why, .. } => why.errno,
+            Self::Warned { error, .. } => error.os_error(),
+            Self::Plan(_)
+            | Self::Action(_)
+            | Self::State(_)
+            | Self::Readdress(_)
+            | Self::Unit { .. }
+            | Self::Unadded { .. }
+            | Self::Handed(_)
+            | Self::Interrupted => None,
+        }
+    }
+
     pub(crate) fn self_reference(unit: &str, error: SelfReference) -> Self {
         Self::Unit {
             unit: unit.to_owned(),
@@ -422,7 +466,9 @@ impl Spent {
         self.0.push(Box::new(value));
     }
 
-    /// frees what's kept on the data-parallel pool; the future ends once it's freed.
+    /// frees what's kept on the data-parallel pool; the future ends once it's freed. the job
+    /// carries its caller's site, not this line's.
+    #[track_caller]
     pub fn free(mut self) -> impl Future<Output = ()> + Send + 'static {
         shikumi_parallel::free(std::mem::take(&mut self.0))
     }
@@ -491,9 +537,9 @@ pub(crate) struct Core<T> {
     /// with its own, while that work, which waits on disks and the daemon, can't queue without
     /// bound.
     pub(crate) units: Arc<queue::Queue>,
-    /// one permit per output started and not yet done, granted in the slots' order before a
-    /// unit-work place: four times the slots. what it bounds is in docs/explanation/architecture.md,
-    /// under Execution.
+    /// one permit per unit started and not yet past its process, granted in the slots' order
+    /// before a unit-work place: four times the slots. what it bounds is in
+    /// docs/explanation/architecture.md, under Early cutoff.
     pub(crate) admission: Arc<queue::Queue>,
     /// how many builds and confirmations have started on the engine, which orders their claims on
     /// its slots.
@@ -533,7 +579,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
         config: Config,
     ) -> Result<(Self, Option<Fallback>), EngineError> {
         let root = config.work_dir.dir.join("root");
-        tokio::fs::create_dir_all(&root)
+        let making = root.clone();
+        shikumi_parallel::blocking(move || std::fs::create_dir_all(making))
             .await
             .map_err(|source| EngineError::Io {
                 path: root.clone(),
@@ -551,7 +598,10 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
                         // the sweep of ended engines' leftovers is blocking file work.
                         let made = {
                             let into = config.work_dir.clone();
-                            blocking(move || Owned::new(sandbox, &into, warm, available)).await
+                            shikumi_parallel::blocking(move || {
+                                Owned::new(sandbox, &into, warm, available)
+                            })
+                            .await
                         };
                         let owned = made.map_err(|source| EngineError::Io {
                             path: config.work_dir.dir,
@@ -712,16 +762,6 @@ pub(crate) fn added<'a>(
     paths: impl IntoIterator<Item = &'a StorePath>,
 ) {
     trace.added(paths.into_iter().map(|path| dir.display(path)));
-}
-
-/// runs blocking work on the runtime's blocking pool, off its workers, and gives back what it
-/// returns. a panic there is a bug in Shikumi, so it goes on as a panic of the task awaiting it,
-/// as one in that task would.
-pub(crate) async fn blocking<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> R {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(done) => done,
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    }
 }
 
 #[cfg(test)]

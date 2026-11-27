@@ -456,7 +456,8 @@ pub(crate) async fn self_reference<T: StoreTransport>(
 
 /// one derivation every transport's run builds under the same name, so the reports of all three
 /// hold the same output path and NAR hash for it, each from a build the daemon did for that run:
-/// the collection that ends each run takes the output, unrooted, before the next run.
+/// each run has a store of its own, and in a store an earlier run used, that run's closing
+/// collection took the output, unrooted.
 pub(crate) async fn shared<T: StoreTransport>(
     store: &T,
     dir: &StoreDir,
@@ -474,8 +475,8 @@ pub(crate) async fn shared<T: StoreTransport>(
         None,
     )?;
     store.add_derivations(&[&drv]).await?;
-    // nothing roots it, so the collection that ended the previous run took it, and this run's
-    // daemon has to build it.
+    // nothing roots it, so this run's daemon has to build it: a store no run used never held it,
+    // and an earlier run's closing collection took it.
     report.push(
         CASE,
         "output before its build",

@@ -151,7 +151,7 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 4
+          "const": 5
         },
         "minor": {
           "const": 0
@@ -307,6 +307,20 @@
           "required": [
             "kind",
             "resource"
+          ]
+        },
+        {
+          "description": "after what released a step, or one of its waits for a resource was granted, before it asked\nfor the next resource it waited on: no queue holds that time, so it isn't any resource's.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unasked"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
           ]
         },
         {
@@ -963,6 +977,31 @@
           "description": "setting a build's run directories aside once its units are done, off every unit's path,\nfor the worktree's ingest owner to remove.",
           "type": "string",
           "const": "set-aside"
+        },
+        {
+          "description": "the build's own work on what it made, with nothing to wait for.",
+          "type": "string",
+          "const": "results"
+        },
+        {
+          "description": "removing the run directories of outputs the build added to make room, once no running unit\nbinds them.",
+          "type": "string",
+          "const": "eviction"
+        },
+        {
+          "description": "writing the project model an editor reads, where the build was asked for one.",
+          "type": "string",
+          "const": "project-model"
+        },
+        {
+          "description": "naming the caller's variables a build's programs read and weren't given.",
+          "type": "string",
+          "const": "caller-variables"
+        },
+        {
+          "description": "placing the build's executables where the person runs them.",
+          "type": "string",
+          "const": "install"
         },
         {
           "description": "fetching paths from a binary cache into the store.",

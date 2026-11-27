@@ -35,6 +35,19 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> HarnessError + '_ {
     move |error| HarnessError::Usage(format!("{}: {error}", path.display()))
 }
 
+/// adds `text` to the end of the file at `path`, on the blocking pool, as a case's edit does.
+#[track_caller]
+pub(crate) fn append(
+    path: &Path,
+    text: String,
+) -> impl Future<Output = Result<(), HarnessError>> + Send + 'static {
+    let path = path.to_owned();
+    shikumi_parallel::blocking(move || {
+        let before = std::fs::read_to_string(&path).map_err(io(&path))?;
+        std::fs::write(&path, format!("{before}{text}")).map_err(io(&path))
+    })
+}
+
 /// writes the workspace, with the run's salt in each crate so every run builds afresh, and its
 /// lock, which Cargo writes offline since nothing in it comes from a registry.
 pub(crate) async fn workspace(
@@ -56,41 +69,37 @@ pub(crate) async fn workspace(
         },
     )
     .map_err(engine_error)?;
-    for (path, contents) in workspace.render().files() {
-        let target = root.join(path);
-        let parent = target.parent().expect("a file is in a directory");
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(io(parent))?;
-        tokio::fs::write(&target, contents)
-            .await
-            .map_err(io(&target))?;
-        if path.ends_with("/Cargo.toml") {
-            let salted = parent.join("salt");
-            tokio::fs::write(&salted, salt).await.map_err(io(&salted))?;
+    let rendered = workspace.render();
+    let (written, salt) = (root.to_owned(), salt.to_owned());
+    shikumi_parallel::blocking(move || {
+        for (path, contents) in rendered.files() {
+            let target = written.join(path);
+            let parent = target.parent().expect("a file is in a directory");
+            std::fs::create_dir_all(parent).map_err(io(parent))?;
+            std::fs::write(&target, contents).map_err(io(&target))?;
+            if path.ends_with("/Cargo.toml") {
+                let salted = parent.join("salt");
+                std::fs::write(&salted, &salt).map_err(io(&salted))?;
+            }
         }
-    }
+        Ok::<_, HarnessError>(())
+    })
+    .await?;
     // one crate has a build script that generates code into OUT_DIR and sets a variable for rustc,
     // which the crate reads, so its session records reads that only the build script's output
     // gives.
     let scripted = root.join("crates").join(first_crate(root)?);
     let script = scripted.join("build.rs");
-    tokio::fs::write(&script, BUILD_SCRIPT)
-        .await
-        .map_err(io(&script))?;
-    let lib = scripted.join("src/lib.rs");
-    let text = tokio::fs::read_to_string(&lib).await.map_err(io(&lib))?;
-    tokio::fs::write(&lib, format!("{text}\n{FROM_SCRIPT}"))
-        .await
-        .map_err(io(&lib))?;
+    shikumi_parallel::blocking(move || std::fs::write(&script, BUILD_SCRIPT).map_err(io(&script)))
+        .await?;
+    append(&scripted.join("src/lib.rs"), format!("\n{FROM_SCRIPT}")).await?;
     let runtime = scripted.join("tests/runtime.rs");
-    let parent = runtime.parent().expect("a file is in a directory");
-    tokio::fs::create_dir_all(parent)
-        .await
-        .map_err(io(parent))?;
-    tokio::fs::write(&runtime, AT_RUN_TIME)
-        .await
-        .map_err(io(&runtime))?;
+    shikumi_parallel::blocking(move || {
+        let parent = runtime.parent().expect("a file is in a directory");
+        std::fs::create_dir_all(parent).map_err(io(parent))?;
+        std::fs::write(&runtime, AT_RUN_TIME).map_err(io(&runtime))
+    })
+    .await?;
     let status = tokio::process::Command::new(&toolchain.cargo)
         .args(["generate-lockfile", "--offline"])
         .current_dir(root)
@@ -555,9 +564,11 @@ async fn lints<T: StoreTransport + Send + Sync + 'static>(
 ) -> Result<(), HarnessError> {
     let root = work.join("lints");
     let member = root.join("a");
-    tokio::fs::create_dir_all(member.join("src"))
-        .await
-        .map_err(io(&member))?;
+    shikumi_parallel::blocking({
+        let member = member.clone();
+        move || std::fs::create_dir_all(member.join("src")).map_err(io(&member))
+    })
+    .await?;
     let manifest = |level: &str| {
         format!(
             "[workspace]\nresolver = \"3\"\nmembers = [\"a\"]\n\n\
@@ -581,9 +592,12 @@ async fn lints<T: StoreTransport + Send + Sync + 'static>(
         ),
         (root.join("Cargo.toml"), manifest("deny")),
     ];
-    for (path, text) in files {
-        tokio::fs::write(&path, text).await.map_err(io(&path))?;
-    }
+    shikumi_parallel::blocking(move || {
+        files
+            .into_iter()
+            .try_for_each(|(path, text)| std::fs::write(&path, text).map_err(io(&path)))
+    })
+    .await?;
     let status = tokio::process::Command::new(&toolchain.cargo)
         .args(["generate-lockfile", "--offline"])
         .current_dir(&root)
@@ -617,9 +631,8 @@ async fn lints<T: StoreTransport + Send + Sync + 'static>(
         },
     );
     let path = root.join("Cargo.toml");
-    tokio::fs::write(&path, manifest("warn"))
-        .await
-        .map_err(io(&path))?;
+    let warn = manifest("warn");
+    shikumi_parallel::blocking(move || std::fs::write(&path, warn).map_err(io(&path))).await?;
     let warned = owned
         .build(
             plan(context, toolchain, &root).await?,

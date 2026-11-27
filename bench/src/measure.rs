@@ -19,6 +19,8 @@ pub struct Measurement {
     pub wall_time_ns: u64,
     /// the measured child's and every descendant's it waited for.
     pub process_tree: CpuTime,
+    /// the job's over the same window, its own cgroup's and the daemon's, from [`CpuReading`].
+    pub job: Option<CpuTime>,
     /// the whole machine's over the same window, from [`machine_cpu`].
     pub machine: CpuTime,
     /// the most memory the measuring process's cgroup held at once over the build, from
@@ -38,12 +40,29 @@ pub struct Measurement {
 #[derive(Debug)]
 pub struct PeakMemory(std::fs::File);
 
+/// the cgroups a measurement charges, as `/proc/self/cgroup` lists them: under a recorder, the
+/// job's cgroup it names in [`crate::cores::JOB_CGROUP_VAR`], since a counted step runs the
+/// measured build in a child cgroup of the job's, which has no `memory.peak` and holds none of the
+/// rest of the job; else this process's own.
+fn measured_cgroups(job: Option<String>, own: impl FnOnce() -> String) -> String {
+    match job {
+        Some(job) if !job.is_empty() => format!("0::{job}\n"),
+        _ => own(),
+    }
+}
+
+fn this_measurement_s_cgroups() -> String {
+    measured_cgroups(std::env::var(crate::cores::JOB_CGROUP_VAR).ok(), || {
+        std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default()
+    })
+}
+
 impl PeakMemory {
-    /// the mark, reset now; none where this process's cgroup has no `memory.peak` that a write
+    /// the mark, reset now; none where the measured cgroup has no `memory.peak` that a write
     /// resets.
     pub fn start() -> Option<Self> {
         use std::io::Write;
-        let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let cgroups = this_measurement_s_cgroups();
         let path = Self::file(&cgroups)?;
         let mut file = std::fs::File::options()
             .read(true)
@@ -75,33 +94,152 @@ impl PeakMemory {
     }
 }
 
-/// user and system CPU time summed over every CPU of the machine, from `/proc/stat`. it's the
-/// only CPU measure that sees work a daemon does on a client's behalf, so it's what a build
-/// through the store is charged with; it includes whatever else the machine ran meanwhile.
-pub fn machine_cpu() -> io::Result<CpuTime> {
-    let stat = std::fs::read_to_string("/proc/stat")?;
-    // SAFETY: sysconf only reads a configuration value.
-    let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    cpu_times(&stat, u64::try_from(per_second).unwrap_or(100).max(1))
+/// the daemon's cgroup, by its path in the unified hierarchy, which [`charge_daemon`] sets once
+/// for the process.
+static DAEMON_CGROUP: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// names the daemon's cgroup, whose CPU every measurement from now on charges to the job beside
+/// the job's own. a daemon's work for a build runs in the daemon's cgroup, never the client's,
+/// and how it's placed is the host's: one service, or a slice of one per connection. the cgroup
+/// is charged whole, every other client's work in it too, so the figure is the build's alone
+/// only while nothing else uses the daemon. two readings can't pick out the build's own
+/// connections: one service has none to pick, and a connection that closes inside the window
+/// takes its unit's cgroup with it before the second reading; `cores record` samples the units
+/// for that.
+pub fn charge_daemon(cgroup: std::path::PathBuf) {
+    let _ = DAEMON_CGROUP.set(cgroup);
 }
 
-/// user and system time from `/proc/stat`'s first line: user and nice are user time, system, irq
-/// and softirq system time, in ticks of `per_second`.
+/// a reading of the CPU a measurement charges: the job's, its own cgroup's and the daemon's
+/// together, and the machine's beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuReading {
+    /// none where either cgroup's `cpu.stat` can't be read, or no daemon cgroup was named.
+    pub job: Option<CpuTime>,
+    pub machine: CpuTime,
+}
+
+impl CpuReading {
+    pub fn now() -> io::Result<Self> {
+        let cgroups = this_measurement_s_cgroups();
+        Ok(Self {
+            job: job_cpu(
+                std::path::Path::new("/sys/fs/cgroup"),
+                &cgroups,
+                DAEMON_CGROUP.get().map(std::path::PathBuf::as_path),
+            ),
+            machine: machine_cpu()?,
+        })
+    }
+
+    /// what was spent between `earlier` and this reading. a counter that went backwards, as a
+    /// cgroup removed and made again under the same path does, has lost what it counted in
+    /// between, so it's refused rather than read as nothing spent.
+    pub fn since(self, earlier: Self) -> io::Result<Self> {
+        let spent = |what: &str, now: CpuTime, then: CpuTime| match now.user_ns >= then.user_ns
+            && now.system_ns >= then.system_ns
+        {
+            true => Ok(now.since(then)),
+            false => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{what}'s CPU counter went backwards, from {then:?} to {now:?}"),
+            )),
+        };
+        Ok(Self {
+            job: self
+                .job
+                .zip(earlier.job)
+                .map(|(now, then)| spent("the job", now, then))
+                .transpose()?,
+            machine: spent("the machine", self.machine, earlier.machine)?,
+        })
+    }
+}
+
+/// the CPU the cgroup `cgroups` names as this process's, and `daemon`, spent in all, from each
+/// `cpu.stat` under `root`; none if either can't be read or the daemon's is the job's own or
+/// inside it, where its work would count twice.
+fn job_cpu(
+    root: &std::path::Path,
+    cgroups: &str,
+    daemon: Option<&std::path::Path>,
+) -> Option<CpuTime> {
+    let own = cgroups.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let own = std::path::Path::new(own.trim_start_matches('/'));
+    let daemon = daemon?.strip_prefix("/").ok()?;
+    if daemon.starts_with(own) || own.starts_with(daemon) {
+        return None;
+    }
+    let stat = |cgroup: &std::path::Path| -> Option<CpuTime> {
+        let text = std::fs::read_to_string(root.join(cgroup).join("cpu.stat")).ok()?;
+        let field = |name: &str| {
+            text.lines().find_map(|line| {
+                line.strip_prefix(name)?
+                    .strip_prefix(' ')?
+                    .parse::<u64>()
+                    .ok()
+            })
+        };
+        Some(CpuTime {
+            user_ns: field("user_usec")? * 1_000,
+            system_ns: field("system_usec")? * 1_000,
+        })
+    };
+    let (a, b) = (stat(own)?, stat(daemon)?);
+    Some(CpuTime {
+        user_ns: a.user_ns + b.user_ns,
+        system_ns: a.system_ns + b.system_ns,
+    })
+}
+
+/// user and system CPU time summed over every CPU of the machine, from `/proc/stat`. it sees
+/// everything the machine ran over a window, whatever ran it, so it stands beside the job's as
+/// the load the build ran under.
+pub fn machine_cpu() -> io::Result<CpuTime> {
+    let stat = std::fs::read_to_string("/proc/stat")?;
+    cpu_times(&stat, ticks_per_second()?.get())
+}
+
+/// the kernel's clock ticks a second, which /proc's CPU times count in.
+pub(crate) fn ticks_per_second() -> io::Result<std::num::NonZeroU64> {
+    // SAFETY: sysconf only reads a configuration value.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    u64::try_from(ticks)
+        .ok()
+        .and_then(std::num::NonZeroU64::new)
+        .ok_or_else(|| io::Error::other("sysconf gives no clock tick rate"))
+}
+
+/// a `/proc/stat` cpu line's busy ticks from its fields after the name, as user and system time:
+/// user and nice are user time, system, irq and softirq system time, and idle, iowait and steal
+/// are left out. every reader of /proc/stat charges busy time this way.
+pub(crate) fn busy_ticks(fields: impl Iterator<Item = u64>) -> (u64, u64) {
+    let mut busy = (0, 0);
+    for (index, ticks) in fields.take(7).enumerate() {
+        match index {
+            0 | 1 => busy.0 += ticks,
+            2 | 5 | 6 => busy.1 += ticks,
+            _ => {}
+        }
+    }
+    busy
+}
+
+/// user and system time from `/proc/stat`'s first line, in ticks of `per_second`.
 fn cpu_times(stat: &str, per_second: u64) -> io::Result<CpuTime> {
     let line = stat
         .lines()
         .find(|line| line.starts_with("cpu "))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "/proc/stat has no cpu line"))?;
-    let ticks: Vec<u64> = line
-        .split_ascii_whitespace()
-        .skip(1)
-        .map(|field| field.parse().unwrap_or(0))
-        .collect();
-    let field = |index: usize| ticks.get(index).copied().unwrap_or(0);
+    let (user, system) = busy_ticks(
+        line.split_ascii_whitespace()
+            .skip(1)
+            .map(|field| field.parse().unwrap_or(0)),
+    );
     let ns = |ticks: u64| ticks * (1_000_000_000 / per_second);
     Ok(CpuTime {
-        user_ns: ns(field(0) + field(1)),
-        system_ns: ns(field(2) + field(5) + field(6)),
+        user_ns: ns(user),
+        system_ns: ns(system),
     })
 }
 
@@ -116,7 +254,7 @@ pub fn run_measured(
     counted: bool,
 ) -> io::Result<(Measurement, Output, Option<Counts>)> {
     let tree = children_rusage()?;
-    let machine = machine_cpu()?;
+    let cpu = CpuReading::now()?;
     let peak = PeakMemory::start();
     let started_at_unix_ms = unix_ms();
     let start_ns = monotonic_ns();
@@ -128,12 +266,14 @@ pub fn run_measured(
         false => (command.output()?, None),
     };
     let wall_time_ns = monotonic_ns() - start_ns;
+    let cpu = CpuReading::now()?.since(cpu)?;
     let measurement = Measurement {
         started_at_unix_ms,
         start_ns,
         wall_time_ns,
         process_tree: children_rusage()?.since(tree),
-        machine: machine_cpu()?.since(machine),
+        job: cpu.job,
+        machine: cpu.machine,
         peak_memory_bytes: peak.and_then(PeakMemory::read),
     };
     Ok((measurement, output, counts))
@@ -141,10 +281,15 @@ pub fn run_measured(
 
 /// the CPU time of every child this process has waited for, and their descendants it waited for.
 fn children_rusage() -> io::Result<CpuTime> {
+    rusage(libc::RUSAGE_CHILDREN)
+}
+
+/// `getrusage(who)`'s user and system time.
+pub(crate) fn rusage(who: libc::c_int) -> io::Result<CpuTime> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: getrusage writes a complete rusage into the pointer it's given and reads nothing from
     // it; the buffer is zeroed, properly aligned and lives for the call.
-    let status = unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, usage.as_mut_ptr()) };
+    let status = unsafe { libc::getrusage(who, usage.as_mut_ptr()) };
     if status != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -203,19 +348,136 @@ fn cpu_model() -> Option<Text> {
 }
 
 /// has the kernel write every dirty page to the disk and waits for it, off the runtime's workers,
-/// so a timed job doesn't pay for the writeback of whatever ran before it.
-pub async fn flush() -> Result<(), String> {
-    tokio::task::spawn_blocking(|| {
-        // SAFETY: sync takes no arguments and can't fail.
-        unsafe { libc::sync() }
+/// so a timed job doesn't pay for the writeback of whatever ran before it. it runs as the job step
+/// `step`, whose start mark carries what there was to write, read just before the flush.
+pub async fn flush_step(step: Text) {
+    shikumi_parallel::blocking(move || {
+        let _step = crate::cores::Marked::flushing(step, writeback());
+        sync();
     })
     .await
-    .map_err(|e| format!("flushing the disk before a timed job: {e}"))
+}
+
+fn sync() {
+    // SAFETY: sync takes no arguments and can't fail.
+    unsafe { libc::sync() }
+}
+
+/// how many bytes of /proc/meminfo a writeback reading takes. the whole file was 1.7 KB on a
+/// Linux 7.3 host, with `Dirty` and `Writeback` its 19th and 20th lines, about 530 bytes in, so a
+/// file that outgrows this still has them inside it.
+const MEMINFO_BYTES: usize = 4096;
+
+/// what the kernel has yet to write, from one read of /proc/meminfo into a buffer on the stack.
+fn writeback() -> crate::cores::Writeback {
+    use std::io::Read as _;
+    let mut buffer = [0u8; MEMINFO_BYTES];
+    let read = std::fs::File::open("/proc/meminfo").and_then(|mut file| {
+        let mut len = 0;
+        while len < buffer.len() {
+            match file.read(&mut buffer[len..]) {
+                Ok(0) => break,
+                Ok(n) => len += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(len)
+    });
+    match read {
+        Ok(len) => meminfo_writeback(&buffer[..len]),
+        Err(e) => unread(&format!("reading /proc/meminfo: {e}")),
+    }
+}
+
+/// `Dirty` and `Writeback` from /proc/meminfo's text, whose kB are KiB: the kernel shifts pages
+/// by `PAGE_SHIFT - 10` to print them.
+fn meminfo_writeback(meminfo: &[u8]) -> crate::cores::Writeback {
+    let mut dirty = None;
+    let mut writeback = None;
+    for line in meminfo.split(|&b| b == b'\n') {
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let (key, value) = (&line[..colon], &line[colon + 1..]);
+        let field = match key {
+            b"Dirty" => &mut dirty,
+            b"Writeback" => &mut writeback,
+            _ => continue,
+        };
+        *field = std::str::from_utf8(value)
+            .ok()
+            .and_then(|value| value.trim().strip_suffix(" kB"))
+            .and_then(|kib| kib.trim_end().parse::<u64>().ok())
+            .and_then(|kib| kib.checked_mul(1024));
+    }
+    match (dirty, writeback) {
+        (Some(dirty_bytes), Some(writeback_bytes)) => crate::cores::Writeback::Read {
+            dirty_bytes,
+            writeback_bytes,
+        },
+        _ => unread("/proc/meminfo has no Dirty and Writeback lines in kB that parse"),
+    }
+}
+
+fn unread(why: &str) -> crate::cores::Writeback {
+    crate::cores::Writeback::Unread {
+        why: Text::new(why).expect("a reason for an unread writeback is never blank"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // a flush's writeback is /proc/meminfo's `Dirty` and `Writeback` in bytes, never
+    // `WritebackTmp`, and a file that lacks either, or gives one in another unit, is unread
+    // rather than zero.
+    #[test]
+    fn a_flush_s_writeback_is_meminfo_s_dirty_and_writeback_in_bytes() {
+        use crate::cores::Writeback;
+        let meminfo = b"MemTotal:       65536 kB\nDirty:              1104 kB\n\
+                        Writeback:            12 kB\nWritebackTmp:     999 kB\n";
+        assert_eq!(
+            meminfo_writeback(meminfo),
+            Writeback::Read {
+                dirty_bytes: 1104 * 1024,
+                writeback_bytes: 12 * 1024,
+            }
+        );
+        for broken in [
+            &b"Dirty:  1104 kB\nWritebackTmp:  0 kB\n"[..],
+            b"Dirty:  1104 pages\nWriteback:  0 kB\n",
+            b"",
+        ] {
+            assert!(
+                matches!(meminfo_writeback(broken), Writeback::Unread { .. }),
+                "{}",
+                String::from_utf8_lossy(broken)
+            );
+        }
+        // this host's own file reads, whatever it holds.
+        if cfg!(target_os = "linux") {
+            assert!(matches!(writeback(), Writeback::Read { .. }));
+        }
+    }
+
+    // under a recorder, a build measured inside its step's cgroup charges the job's cgroup, which
+    // has the job's memory.peak and cpu.stat; with no recorder, or one with no job cgroup, it's
+    // the process's own.
+    #[test]
+    fn a_measurement_inside_a_counted_step_reads_the_job_s_cgroup() {
+        let own = || "0::/app.slice/job.scope/shikumi-step-7-0-build\n".to_owned();
+        let job = measured_cgroups(Some("/app.slice/job.scope".to_owned()), own);
+        assert_eq!(
+            PeakMemory::file(&job),
+            Some(std::path::PathBuf::from(
+                "/sys/fs/cgroup/app.slice/job.scope/memory.peak"
+            ))
+        );
+        assert_eq!(measured_cgroups(Some(String::new()), own), own());
+        assert_eq!(measured_cgroups(None, own), own());
+    }
 
     // the peak is read from the unified hierarchy's line alone, whatever the v1 controllers say,
     // and a process with no unified cgroup has none.
@@ -229,6 +491,123 @@ mod tests {
             ))
         );
         assert_eq!(PeakMemory::file("12:memory:/legacy\n"), None);
+    }
+
+    // a build is charged the job's CPU, its own cgroup's and the daemon's. a hog outside both, here
+    // this test's own spinning thread and another cgroup's counter growing, moves the machine's
+    // figure and leaves the job's where it was; a daemon cgroup inside the job's would count its
+    // work twice, so no job's figure is read at all.
+    #[test]
+    fn a_hog_outside_the_job_moves_the_machine_s_cpu_and_not_the_job_s() {
+        let root = tempfile::tempdir().unwrap();
+        let stat = |cgroup: &str, user_usec: u64, system_usec: u64| {
+            let dir = root.path().join(cgroup);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("cpu.stat"),
+                format!(
+                    "usage_usec {}\nuser_usec {user_usec}\nsystem_usec {system_usec}\n",
+                    user_usec + system_usec
+                ),
+            )
+            .unwrap();
+        };
+        stat("job.scope", 100, 50);
+        stat("system.slice/daemon.slice", 10, 5);
+        stat("other.scope", 0, 0);
+        let cgroups = "0::/job.scope\n";
+        let daemon = std::path::Path::new("/system.slice/daemon.slice");
+        let read = || {
+            (
+                job_cpu(root.path(), cgroups, Some(daemon)),
+                machine_cpu().unwrap(),
+            )
+        };
+        let (job_before, machine_before) = read();
+        let spun = std::time::Instant::now();
+        let mut n = 0u64;
+        while spun.elapsed() < std::time::Duration::from_millis(200) {
+            n = std::hint::black_box(n.wrapping_add(1));
+        }
+        stat("other.scope", 200_000, 0);
+        let (job_after, machine_after) = read();
+        assert_eq!(
+            job_before,
+            Some(CpuTime {
+                user_ns: 110_000,
+                system_ns: 55_000
+            })
+        );
+        assert_eq!(
+            job_after, job_before,
+            "a hog outside the job moved the job's CPU"
+        );
+        let spent = machine_after.since(machine_before);
+        assert!(
+            spent.user_ns + spent.system_ns > 0,
+            "the hog didn't move the machine's CPU"
+        );
+        assert_eq!(
+            job_cpu(root.path(), "0::/system.slice\n", Some(daemon)),
+            None,
+            "a daemon cgroup inside the job's would count its work twice"
+        );
+    }
+
+    // a cgroup's counter that went backwards between two readings, as a daemon slice systemd
+    // removed and made again does, has no spend over the window to give: the reading refuses it
+    // rather than clamping it to nothing.
+    #[test]
+    fn a_counter_that_went_backwards_is_refused() {
+        let cpu = |ns: u64| CpuTime {
+            user_ns: ns,
+            system_ns: ns,
+        };
+        let reading = |job: u64, machine: u64| CpuReading {
+            job: Some(cpu(job)),
+            machine: cpu(machine),
+        };
+        let refused = |spent: io::Result<CpuReading>, what: &str| {
+            let error = spent.expect_err("a counter that went backwards was clamped");
+            assert!(error.to_string().starts_with(what), "{error}");
+        };
+        refused(reading(5, 20).since(reading(10, 10)), "the job's");
+        refused(reading(20, 5).since(reading(10, 10)), "the machine's");
+        assert_eq!(
+            reading(20, 30).since(reading(10, 10)).unwrap(),
+            reading(10, 20)
+        );
+    }
+
+    // the daemon's cgroup is charged whole, as `charge_daemon` says: on a daemon whose
+    // connections each run in a unit of their own under it, another client's connection is in
+    // the job's figure too.
+    #[test]
+    fn the_daemon_s_cgroup_is_charged_with_every_client_s_work_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let stat = |cgroup: &str, usage_usec: u64| {
+            let dir = root.path().join(cgroup);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("cpu.stat"),
+                format!("usage_usec {usage_usec}\nuser_usec {usage_usec}\nsystem_usec 0\n"),
+            )
+            .unwrap();
+        };
+        stat("job.scope", 100);
+        stat("daemon.slice/nix-daemon@0-1-100_0-1000.service", 10);
+        stat("daemon.slice/nix-daemon@0-2-200_0-1001.service", 7);
+        stat("daemon.slice", 17);
+        let job = job_cpu(
+            root.path(),
+            "0::/job.scope\n",
+            Some(std::path::Path::new("/daemon.slice")),
+        );
+        assert_eq!(
+            job.map(|cpu| cpu.user_ns),
+            Some(117_000),
+            "the job is charged its own cgroup and the daemon's whole"
+        );
     }
 
     #[test]

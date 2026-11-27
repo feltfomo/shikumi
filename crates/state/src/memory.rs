@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use shikumi_derivation::Sha256;
 
+use crate::lock::Held;
 use crate::turns::{Shared, Turns};
 use crate::{StateDir, beside};
 
@@ -273,8 +274,9 @@ impl Root {
         room_at(&self.dir)
     }
 
-    fn lock(&self) -> io::Result<File> {
-        crate::lock::take(&self.dir.join(LOCK), || {})
+    /// the root's lock, `on_wait` called on a wait as [`crate::lock::take`] calls it.
+    fn lock<H: Held>(&self, on_wait: impl FnOnce(&Path) -> H) -> io::Result<File> {
+        crate::lock::take(&self.dir.join(LOCK), on_wait)
     }
 
     /// the user's build lock, which builds share and the upkeep takes whole only for a step a
@@ -299,7 +301,7 @@ impl Root {
     /// every record in the root, in no order. one that doesn't read is skipped: the next build
     /// of its worktree writes it again.
     pub fn records(&self) -> io::Result<Vec<Record>> {
-        let _lock = self.lock()?;
+        let _lock = self.lock(|_| {})?;
         let mut records = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -316,7 +318,7 @@ impl Root {
     /// writes the size the worktree whose sessions are at `sessions` takes, as its owner measured
     /// it, keeping the rest of its record.
     pub fn set_size(&self, sessions: &Path, size: u64) -> io::Result<()> {
-        let _lock = self.lock()?;
+        let _lock = self.lock(|_| {})?;
         let at = self.record_of(sessions);
         if let Some(Recorded::Sessions(mut record)) = read_record(&at)? {
             record.size = size;
@@ -384,7 +386,7 @@ impl Root {
         direction: Direction,
         since: u64,
     ) -> io::Result<Option<PathBuf>> {
-        let _lock = self.lock()?;
+        let _lock = self.lock(|_| {})?;
         let at = self.record_of(sessions);
         let Some(Recorded::Sessions(mut record)) = read_record(&at)? else {
             return Ok(None);
@@ -439,7 +441,7 @@ impl Root {
     /// move that stopped part way left under the root, a copy into memory of sessions still on
     /// disk, since a build placed on that worktree could make its directory there anew.
     pub fn orphans(&self, _upkeep: &Upkeeping) -> io::Result<Vec<PathBuf>> {
-        let _lock = self.lock()?;
+        let _lock = self.lock(|_| {})?;
         let mut going = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -510,22 +512,25 @@ impl Root {
 /// loses them; and anything already on disk stays there until the upkeep moves it. a build that
 /// can't use memory works on disk, and says why.
 /// `root` comes with the root's build lock, which the build took first, since its wait for the
-/// upkeep is the build's to time.
-pub fn place(
+/// upkeep is the build's to time. a wait for the root's own lock calls `on_wait` as
+/// [`crate::lock::take`] calls it, once for each.
+pub fn place<H: Held>(
     root: Option<(&Root, Building)>,
     state: &StateDir,
     sessions: &Path,
+    on_wait: impl FnOnce(&Path) -> H + Clone,
 ) -> io::Result<Placed> {
     let room = root.as_ref().and_then(|(root, _)| root.room());
-    place_in(root, room, state, sessions)
+    place_in(root, room, state, sessions, on_wait)
 }
 
 /// [`place`] with what's free given.
-fn place_in(
+fn place_in<H: Held>(
     root: Option<(&Root, Building)>,
     room: Option<Room>,
     state: &StateDir,
     sessions: &Path,
+    on_wait: impl FnOnce(&Path) -> H + Clone,
 ) -> io::Result<Placed> {
     let on_disk = Dirs {
         engine: state.engine(),
@@ -545,9 +550,13 @@ fn place_in(
         // the user's other builds may use memory now; only a build that runs alone can take its
         // worktree out, and one that can't goes on in memory, where a full filesystem sends its
         // units to disk.
-        left = building.0.alone(|| leave(root, sessions))?.unwrap_or(false);
+        let on_wait = on_wait.clone();
+        left = building
+            .0
+            .alone(|| leave(root, sessions, on_wait))?
+            .unwrap_or(false);
     }
-    let _lock = root.lock()?;
+    let _lock = root.lock(on_wait)?;
     let work = match record_build(root, sessions, roomy && !left)? {
         Kind::Disk(why) => Work::OnDisk(on_disk, why),
         Kind::Memory => {
@@ -603,8 +612,12 @@ fn home_on_disk(sessions: &Path) -> io::Result<()> {
 /// takes the worktree whose sessions are at `sessions` out of memory: the path becomes an empty
 /// directory on disk, and its directory in memory is taken out of use for a sweep. the caller
 /// holds the user's build lock whole, so no build uses them meanwhile.
-fn leave(root: &Root, sessions: &Path) -> io::Result<bool> {
-    let _lock = root.lock()?;
+fn leave<H: Held>(
+    root: &Root,
+    sessions: &Path,
+    on_wait: impl FnOnce(&Path) -> H,
+) -> io::Result<bool> {
+    let _lock = root.lock(on_wait)?;
     let Ok(target) = std::fs::read_link(sessions) else {
         return Ok(false);
     };
@@ -907,7 +920,13 @@ mod tests {
         state: &StateDir,
         sessions: &Path,
     ) -> io::Result<Placed> {
-        place_in(Some((root, root.building()?)), room, state, sessions)
+        place_in(
+            Some((root, root.building()?)),
+            room,
+            state,
+            sessions,
+            |_| {},
+        )
     }
 
     fn record(root: &Root, sessions: &Path) -> Record {
@@ -1040,7 +1059,7 @@ mod tests {
         let (_, state, sessions) = setup(directory.path());
         std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(directory.path().join("gone"), &sessions).unwrap();
-        let placed = place_in(None, None, &state, &sessions).unwrap();
+        let placed = place_in(None, None, &state, &sessions, |_| {}).unwrap();
         assert_eq!(placed.work, Work::NoRoot(on_disk(&state)));
         assert!(
             !std::fs::symlink_metadata(&sessions)

@@ -2,7 +2,7 @@
 //! baseline times `cargo`. it's the one path from a real build to a record: [`row`] times a
 //! [`Job`] in a [`Session`] and makes its record, which both `shikumi-bench backend` and the bar
 //! take their rows from, with [`Lineage`] following which outputs a seeded run made and
-//! [`Reference`] what they're held to.
+//! [`Pending`] holding a row's record until the [`reference`] build its outputs are held to is in.
 //!
 //! what a record says comes from what the command left: its trace for the buckets, which units
 //! ran and the bytes sent, and its state database for each unit's output. `shikumi-bench backend`
@@ -21,10 +21,11 @@ use shikumi_state::{Database, StateDir};
 use shikumi_trace::{Executor, Line, Outcome as UnitOutcome, Run, Trace, monotonic_ns, unix_ms};
 use shikumi_transport::{CliStore, Endpoint, StoreTransport, WorkerStore};
 
+use crate::bar::{Part, Parts};
 use crate::fixture::rust_workspace::{RustWorkspace, RustWorkspaceParams};
-use crate::measure::machine_cpu;
+use crate::measure::CpuReading;
 use crate::record::{
-    Candidate, Cpu, CpuTime, Fixture, Identity, LateStep, Machine, Mechanism, NixEnvironment,
+    Candidate, Cpu, Fixture, Identity, LateStep, Machine, Mechanism, NixEnvironment,
     NixImplementation, Outcome, Record, RecordParts, RunIdentity, Scenario, Stretch, Transport,
     Warm,
 };
@@ -66,7 +67,7 @@ pub(crate) struct Timed {
     started_at_unix_ms: u64,
     start_ns: u64,
     wall_time_ns: u64,
-    machine: CpuTime,
+    cpu: CpuReading,
     /// how long the worktree's ingest owner was waited for after the command, outside its wall
     /// time; none for an executor no owner follows.
     owner_wait_ns: Option<u64>,
@@ -121,19 +122,14 @@ impl Session {
         self.store.close().await.map_err(|e| e.to_string())
     }
 
-    /// writes `root`'s `Cargo.lock`, which planning reads with `--locked`, before any timer.
-    pub(crate) async fn lock(&self, root: &Path) -> Result<(), String> {
-        lock(&self.toolchain, root).await
+    /// writes `root`'s `Cargo.lock`, which planning reads with `--locked`, before any timer. the
+    /// future owns what it reads, so a caller can run the locks of several copies side by side.
+    pub(crate) fn lock(
+        &self,
+        root: &Path,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        lock(self.toolchain.cargo.clone(), root.to_owned())
     }
-}
-
-/// where a build's outputs are held to when none of its units was seeded.
-pub(crate) enum Reference<'a> {
-    /// the digest an earlier reference build of the same state gave.
-    Known(Sha256),
-    /// a build by the other executor, untimed, of the workspace at `root`, as it stands, from an
-    /// empty start: with its state under `state`, which holds no action index yet.
-    Build { root: &'a Path, state: &'a Path },
 }
 
 /// one timed `shikumi build` and what its record names.
@@ -196,15 +192,98 @@ impl Lineage {
     }
 }
 
-/// a timed job's record, and the reference digest it was compared with, if it was.
+/// a timed job's record, waiting on its reference build if its outputs are held to one.
 pub(crate) struct Row {
-    pub(crate) record: Record,
+    pub(crate) record: Pending,
     /// the timed build's calls, when the job counted them.
     pub(crate) counts: Option<Counts>,
-    pub(crate) reference: Option<Sha256>,
-    /// every store path the row's builds added, the reference build's included, which the job
-    /// deletes once its record is written and nothing it keeps roots them.
+    /// every store path the row's timed build added, its owners' included, which the job deletes
+    /// once its record is written and nothing it keeps roots them.
     pub(crate) added: Vec<String>,
+}
+
+/// a row's record before the digest its outputs are held to is in. it's checked as the record
+/// when it's made, with its own digest standing in for the reference, so a build whose record is
+/// refused for anything else stops its job as soon as it's timed; [`Pending::finish`] checks it
+/// again with the reference.
+#[derive(Debug)]
+pub(crate) struct Pending {
+    /// the record's parts, an outcome of a build among them, whose identity [`Pending::finish`]
+    /// fills.
+    parts: RecordParts,
+    /// the outputs' digest, held to a reference; none when a seeded run made one of them.
+    outputs: Option<Sha256>,
+    /// the executor the timed build ran under: its reference is the other's.
+    executor: Executor,
+}
+
+impl Pending {
+    pub(crate) fn new(
+        parts: RecordParts,
+        outputs: Option<Sha256>,
+        executor: Executor,
+    ) -> Result<Self, RowError> {
+        if !matches!(parts.outcome, Outcome::Build { .. }) {
+            return Err(RowError::Failed(
+                "a row's record is of a build, so its outcome is a build's".to_owned(),
+            ));
+        }
+        let pending = Self {
+            parts,
+            outputs,
+            executor,
+        };
+        pending.record(outputs)?;
+        Ok(pending)
+    }
+
+    /// whether the record waits on a reference build's digest.
+    pub(crate) fn needs_reference(&self) -> bool {
+        self.outputs.is_some()
+    }
+
+    pub(crate) fn scenario(&self) -> Scenario {
+        self.parts.scenario
+    }
+
+    pub(crate) fn candidate(&self) -> &Candidate {
+        &self.parts.candidate
+    }
+
+    /// the executor its reference builds with, the timed build's other.
+    pub(crate) fn reference_executor(&self) -> Executor {
+        match self.executor {
+            Executor::OwnedSandbox => Executor::Derivation,
+            Executor::Derivation => Executor::OwnedSandbox,
+        }
+    }
+
+    /// the record, its outputs held to `reference`, the digest a reference build of the state
+    /// it built gave, which a record that needs none has none of.
+    pub(crate) fn finish(self, reference: Option<Sha256>) -> Result<Record, RowError> {
+        match (self.outputs.is_some(), reference.is_some()) {
+            (true, true) | (false, false) => self.record(reference),
+            (true, false) => Err(RowError::Failed(
+                "a record held to a reference was finished with none".to_owned(),
+            )),
+            (false, true) => Err(RowError::Failed(
+                "a record whose outputs a seeded run made was given a reference".to_owned(),
+            )),
+        }
+    }
+
+    /// the record with its identity: its outputs held to `reference`, or seeded with none.
+    fn record(&self, reference: Option<Sha256>) -> Result<Record, RowError> {
+        let identity = match (self.outputs, reference) {
+            (Some(outputs), Some(reference)) => Identity::Compared { outputs, reference },
+            _ => Identity::Seeded,
+        };
+        let mut parts = self.parts.clone();
+        if let Outcome::Build { identity: held, .. } = &mut parts.outcome {
+            *held = identity;
+        }
+        Record::new(parts).map_err(|e| RowError::Refused(e.to_string()))
+    }
 }
 
 /// why a timed job gave no row.
@@ -231,16 +310,18 @@ impl From<RowError> for String {
     }
 }
 
-/// times `job`'s build and makes its record from what the build left behind. its outputs are
-/// held to `reference` unless a seeded run made one of them.
+/// times `job`'s build and makes its record from what the build left behind, marking each part
+/// of the job in `parts`. its outputs are held to a reference build unless a seeded run made one
+/// of them, which the record waits on.
 pub(crate) async fn row(
     shikumi: &Shikumi,
     session: &Session,
     job: &Job<'_>,
     lineage: &mut Lineage,
-    reference: Reference<'_>,
+    parts: &mut Parts,
 ) -> Result<Row, RowError> {
-    let timed = build(
+    parts.next(Part::Timed);
+    let timed = run(
         shikumi,
         job.root,
         job.executor,
@@ -249,6 +330,17 @@ pub(crate) async fn row(
         job.counted,
     )
     .await?;
+    parts.next(Part::OwnerWait);
+    let timed = owner_waited(
+        shikumi,
+        job.root,
+        job.executor,
+        job.state,
+        Some(job.trace),
+        timed,
+    )
+    .await?;
+    parts.next(Part::Trace);
     // read at once, while the clocks the conversion pairs have drifted least.
     let tail = shikumi_trace::Tail {
         written_ns: written(job.trace, timed.start_ns),
@@ -257,14 +349,15 @@ pub(crate) async fn row(
             .and_then(|said| said.checked_sub(timed.start_ns)),
     };
     // counted before any reference build, which may keep sessions of its own.
-    let work_products = tokio::task::spawn_blocking({
+    let work_products = shikumi_parallel::start_blocking({
         let sessions = shikumi_rust::sessions_dir(job.root);
         move || work_products(&sessions)
     })
     .await
     .expect("counting files doesn't panic")
     .map_err(|e| format!("counting the build's work products: {e}"))?;
-    let text = tokio::fs::read_to_string(job.trace)
+    let path = job.trace.to_owned();
+    let text = shikumi_parallel::blocking(move || std::fs::read_to_string(path))
         .await
         .map_err(|e| format!("reading {}: {e}", job.trace.display()))?;
     let (version, lines) = crate::traces::read(&text)?;
@@ -278,7 +371,8 @@ pub(crate) async fn row(
     let owned = owners_for(job.trace, job.lead, sent, nar_sizes).await?;
     let owner_reused = owned.reused.filter(|_| version.owner_has_reused());
     added.extend(owned.added);
-    let (entries, families) = tokio::task::spawn_blocking({
+    parts.next(Part::Outputs);
+    let (entries, families) = shikumi_parallel::start_blocking({
         let state = job.state.to_owned();
         move || {
             state_copy(&state, |database| {
@@ -299,34 +393,8 @@ pub(crate) async fn row(
         owner_reused,
     )?;
     let seeded = warm.is_some_and(|warm| warm.seeded_outputs > 0);
-    let (identity, reference) = if seeded {
-        (Identity::Seeded, None)
-    } else {
-        let reference = match reference {
-            Reference::Known(digest) => digest,
-            Reference::Build { root, state } => {
-                let other = match job.executor {
-                    Executor::OwnedSandbox => Executor::Derivation,
-                    Executor::Derivation => Executor::OwnedSandbox,
-                };
-                let [_, traced] = row_traces(job.trace);
-                build(shikumi, root, other, state, Some(&traced), false).await?;
-                added.extend(added_by(&traced).await?);
-                let state = state.to_owned();
-                tokio::task::spawn_blocking(move || state_copy(&state, outputs))
-                    .await
-                    .expect("reading a state database doesn't panic")
-                    .map(|entries| identity(&entries))?
-            }
-        };
-        (
-            Identity::Compared {
-                outputs: identity(&entries),
-                reference,
-            },
-            Some(reference),
-        )
-    };
+    let digest = (!seeded).then(|| identity(&entries));
+    parts.next(Part::Record);
     let model = job.fixture.model().map_err(|e| e.to_string())?;
     let units = model.graph.units;
     let expected = job
@@ -337,7 +405,7 @@ pub(crate) async fn row(
         Executor::OwnedSandbox => Mechanism::OwnedSandbox,
         Executor::Derivation => Mechanism::DerivationPerUnit,
     };
-    let record = Record::new(RecordParts {
+    let parts = RecordParts {
         started_at_unix_ms: timed.started_at_unix_ms,
         machine: shikumi.machine.clone(),
         nix: Some(session.nix.clone()),
@@ -359,8 +427,9 @@ pub(crate) async fn row(
                 .expect("a slot count above zero fits"),
         ),
         wall_time_ns: timed.wall_time_ns,
-        cpu: Cpu::Machine {
-            machine: timed.machine,
+        cpu: Cpu::Job {
+            job: timed.cpu.job,
+            machine: timed.cpu.machine,
         },
         buckets: steps.buckets,
         covered_ns: steps.covered_ns,
@@ -370,7 +439,8 @@ pub(crate) async fn row(
             expected_built: expected,
             source_bytes_sent: sent.source_bytes_sent + owned.source_bytes,
             output_bytes_sent: sent.output_bytes_sent + owned.output_bytes,
-            identity,
+            // the identity is the pending record's to fill.
+            identity: Identity::Seeded,
             warm,
             late: Some(late),
             critical_path: Some(critical_path),
@@ -379,14 +449,32 @@ pub(crate) async fn row(
         },
         store_valid_paths: None,
         peak_memory_bytes: timed.peak_memory_bytes,
-    })
-    .map_err(|e| RowError::Refused(e.to_string()))?;
+    };
     Ok(Row {
-        record,
+        record: Pending::new(parts, digest, job.executor)?,
         counts: timed.counts,
-        reference,
         added,
     })
+}
+
+/// a reference build: the workspace at `root` built by `executor`, untimed, from an empty start,
+/// with its state under `state`, which holds no action index yet, and its trace at `trace`. it
+/// gives the digest of the outputs it recorded, and every store path it added.
+pub(crate) async fn reference(
+    shikumi: &Shikumi,
+    root: &Path,
+    executor: Executor,
+    state: &Path,
+    trace: &Path,
+) -> Result<(Sha256, Vec<String>), String> {
+    build(shikumi, root, executor, state, Some(trace), false).await?;
+    let added = added_by(trace).await?;
+    let state = state.to_owned();
+    let digest = shikumi_parallel::start_blocking(move || state_copy(&state, outputs))
+        .await
+        .expect("reading a state database doesn't panic")
+        .map(|entries| identity(&entries))?;
+    Ok((digest, added))
 }
 
 /// one cold record per iteration, each of a workspace new to the store, held to a build of the
@@ -408,7 +496,7 @@ pub async fn measure(
             parameters: backend.params.clone(),
             digest: rendered.digest(),
         };
-        tokio::task::spawn_blocking({
+        shikumi_parallel::start_blocking({
             let root = root.clone();
             move || rendered.write_new(&root)
         })
@@ -416,7 +504,7 @@ pub async fn measure(
         .expect("writing a workspace doesn't panic")
         .map_err(|e| format!("writing the workspace to {}: {e}", root.display()))?;
         session.lock(&root).await?;
-        let root = tokio::fs::canonicalize(&root)
+        let root = shikumi_parallel::blocking(move || std::fs::canonicalize(root))
             .await
             .map_err(|e| e.to_string())?;
         let crates = workspace.unit_prefixes();
@@ -445,14 +533,24 @@ pub async fn measure(
                 &session,
                 &job,
                 &mut Lineage::default(),
-                Reference::Build {
-                    root: &root,
-                    state: &reference_state,
-                },
+                &mut Parts::unmarked(),
             )
             .await?;
             ran.added = row.added;
-            write(&row.record)
+            // one job is one row, so its reference builds as soon as it's timed.
+            let digest = match row.record.needs_reference() {
+                true => {
+                    let [_, traced] = row_traces(&trace);
+                    let executor = row.record.reference_executor();
+                    let (digest, added) =
+                        reference(&backend.shikumi, &root, executor, &reference_state, &traced)
+                            .await?;
+                    ran.added.extend(added);
+                    Some(digest)
+                }
+                false => None,
+            };
+            write(&row.record.finish(digest)?)
         }
         .await;
         // the workspace's roots keep what its builds added live; the trace and the state stay.
@@ -612,13 +710,13 @@ fn objects(dir: &Path) -> std::io::Result<u32> {
 }
 
 /// writes the workspace's `Cargo.lock`, which planning reads with `--locked`, before any timer.
-async fn lock(toolchain: &Toolchain, root: &Path) -> Result<(), String> {
-    let output = tokio::process::Command::new(&toolchain.cargo)
+async fn lock(cargo: PathBuf, root: PathBuf) -> Result<(), String> {
+    let output = tokio::process::Command::new(&cargo)
         .args(["generate-lockfile", "--offline"])
         .current_dir(root)
         .output()
         .await
-        .map_err(|e| format!("running {}: {e}", toolchain.cargo.display()))?;
+        .map_err(|e| format!("running {}: {e}", cargo.display()))?;
     if output.status.success() {
         Ok(())
     } else {
@@ -641,6 +739,19 @@ pub(crate) async fn build(
     counted: bool,
 ) -> Result<Timed, String> {
     let timed = run(backend, root, executor, state, trace, counted).await?;
+    owner_waited(backend, root, executor, state, trace, timed).await
+}
+
+/// `timed`, a build [`run`] ran, once its worktree's owner has been waited for, as [`build`]
+/// waits, with how long the wait took.
+async fn owner_waited(
+    backend: &Shikumi,
+    root: &Path,
+    executor: Executor,
+    state: &Path,
+    trace: Option<&Path>,
+    timed: Timed,
+) -> Result<Timed, String> {
     let owner_wait_ns = match executor {
         Executor::OwnedSandbox => Some(wait_for_owner(backend, root, state, trace).await?),
         Executor::Derivation => None,
@@ -682,7 +793,8 @@ pub(crate) fn row_traces(trace: &Path) -> [PathBuf; 2] {
 /// what the build whose trace is at `trace` added, whether it finished or failed, its worktree's
 /// owner's adds included, once every owner of the worktree is done.
 pub(crate) async fn added_by(trace: &Path) -> Result<Vec<String>, String> {
-    let text = tokio::fs::read_to_string(trace)
+    let path = trace.to_owned();
+    let text = shikumi_parallel::blocking(move || std::fs::read_to_string(path))
         .await
         .map_err(|e| format!("reading {}: {e}", trace.display()))?;
     let (_, lines) = crate::traces::read(&text)?;
@@ -713,12 +825,12 @@ async fn run(
     let mut command = command(backend, root, executor, state, trace)?;
     let peak = crate::measure::PeakMemory::start();
     let started_at_unix_ms = unix_ms();
-    let machine = machine_cpu().map_err(|e| e.to_string())?;
+    let cpu = CpuReading::now().map_err(|e| e.to_string())?;
     let start_ns = monotonic_ns();
     let running = |error: std::io::Error| format!("running {}: {error}", backend.shikumi.display());
     let (output, counts, said_ns) = match counted {
         true => {
-            let (output, counts) = tokio::task::spawn_blocking(move || {
+            let (output, counts) = shikumi_parallel::start_blocking(move || {
                 shikumi_sandbox::count::count(|| command.output())
             })
             .await
@@ -732,13 +844,16 @@ async fn run(
         }
     };
     let wall_time_ns = monotonic_ns() - start_ns;
-    let machine = machine_cpu().map_err(|e| e.to_string())?.since(machine);
+    let cpu = CpuReading::now()
+        .and_then(|now| now.since(cpu))
+        .map_err(|e| e.to_string())?;
     let peak_memory_bytes = peak.and_then(crate::measure::PeakMemory::read);
     // what the build said beside its trace, outside the timer: its warnings and where its
     // incremental sessions came from, which no record carries.
     if let Some(trace) = trace {
         let said = trace.with_extension("stderr");
-        tokio::fs::write(&said, &output.stderr)
+        let (to, stderr) = (said.clone(), output.stderr.clone());
+        shikumi_parallel::blocking(move || std::fs::write(to, stderr))
             .await
             .map_err(|e| format!("writing {}: {e}", said.display()))?;
     }
@@ -762,7 +877,7 @@ async fn run(
         started_at_unix_ms,
         start_ns,
         wall_time_ns,
-        machine,
+        cpu,
         owner_wait_ns: None,
         counts,
         said_ns,
@@ -857,7 +972,7 @@ pub(crate) async fn traced(
 ) -> Result<Vec<shikumi_sandbox::count::Followed>, String> {
     let mut command = command(backend, root, Executor::OwnedSandbox, state, Some(trace))?;
     let running = |error: std::io::Error| format!("running {}: {error}", backend.shikumi.display());
-    let (output, _, followed) = tokio::task::spawn_blocking(move || {
+    let (output, _, followed) = shikumi_parallel::start_blocking(move || {
         shikumi_sandbox::count::trace(|| command.output(), follow)
     })
     .await
@@ -891,7 +1006,7 @@ async fn wait_for_owner(
         trace: trace.map(|trace| shikumi_rust::OwnerTrace::Waited.of(trace)),
         wait: true,
         set_aside_only: false,
-        keeps: Vec::new(),
+        keeps: None,
         hold_sockets: Vec::new(),
     };
     let start_ns = monotonic_ns();
@@ -923,7 +1038,9 @@ async fn owner_added(trace: &Path) -> Result<Owned, String> {
         shikumi_rust::OwnerTrace::Started.of(trace),
         shikumi_rust::OwnerTrace::Waited.of(trace),
     ] {
-        let text = match tokio::fs::read_to_string(&path).await {
+        let reading = path.clone();
+        let text = match shikumi_parallel::blocking(move || std::fs::read_to_string(reading)).await
+        {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(format!("reading {}: {error}", path.display())),
@@ -1018,7 +1135,8 @@ struct Owned {
 
 /// deletes what a failed build's trace at `trace` says it added.
 async fn delete_failed(trace: &Path) -> Result<(), String> {
-    let text = tokio::fs::read_to_string(trace)
+    let path = trace.to_owned();
+    let text = shikumi_parallel::blocking(move || std::fs::read_to_string(path))
         .await
         .map_err(|e| format!("reading {}: {e}", trace.display()))?;
     let (_, lines) = crate::traces::read(&text)?;
@@ -1098,14 +1216,14 @@ fn rebuild(
                 }
             }
             Line::Header(_) => return Err("the trace has a second header".to_owned()),
-            Line::Build(_) | Line::Failed(_) => {}
+            Line::Build(_) | Line::Failed(_) | Line::Wake(_) | Line::LockWait(_) => {}
         }
     }
     Ok((trace, ran, late))
 }
 
-/// what a build's trace says of its waits: every late step, and its critical path over the build's
-/// `wall_ns`, whose trace started `before_ns` after the timer did.
+/// what a build's trace says of its waits: every step past the late bound, and its critical path
+/// over the build's `wall_ns`, whose trace started `before_ns` after the timer did.
 fn waits(
     lines: &[Line],
     before_ns: u64,
@@ -1113,7 +1231,7 @@ fn waits(
     tail: shikumi_trace::Tail,
 ) -> (Vec<LateStep>, Vec<Stretch>) {
     let spans = steps::spans(lines);
-    let late = shikumi_trace::late(&spans)
+    let late = shikumi_trace::past_bound(&spans)
         .iter()
         .map(LateStep::of)
         .collect();
@@ -1156,7 +1274,7 @@ fn crates_built(prefixes: &[String], ran: &[String]) -> u32 {
 /// the first's outputs in the store, and its rows would measure a warm store as a cold one.
 pub(crate) async fn distinct_outputs(states: &[PathBuf]) -> Result<(), String> {
     let states = states.to_vec();
-    tokio::task::spawn_blocking(move || {
+    shikumi_parallel::start_blocking(move || {
         let recorded = states
             .iter()
             .map(|state| {
@@ -1278,6 +1396,17 @@ fn shifted(release: &shikumi_trace::Release, shift: u64) -> shikumi_trace::Relea
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::CpuTime;
+
+    /// a trace's header line at the trace crate's own version.
+    fn header(started_ms: u64, monotonic_ns: u64) -> String {
+        format!(
+            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":{},\"minor\":{}}},\
+             \"started_at_unix_ms\":{started_ms},\"started_at_monotonic_ns\":{monotonic_ns}}}",
+            shikumi_trace::TraceVersion::MAJOR,
+            shikumi_trace::TraceVersion::MINOR
+        )
+    }
 
     /// a trace of one build line that sent `output_bytes`, added `added` and handed `pending` over.
     fn trace_with(output_bytes: u64, added: &[&str], pending: &[&str]) -> String {
@@ -1288,8 +1417,9 @@ mod tests {
             list(pending)
         };
         format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":9,\"minor\":0}},\"started_at_unix_ms\":0,\"started_at_monotonic_ns\":0}}\n\
+            "{}\n\
              {{\"kind\":\"build\",\"source_bytes_sent\":0,\"output_bytes_sent\":{output_bytes},\"reused\":null,\"added\":{},\"pending\":{pending},\"memory\":null}}\n",
+            header(0, 0),
             list(added)
         )
     }
@@ -1424,13 +1554,13 @@ mod tests {
     fn lines(started_ms: u64, run: &str) -> Vec<Line> {
         let monotonic = started_ms * 1_000_000;
         let text = format!(
-            "{{\"kind\":\"header\",\"schema_version\":{{\"major\":9,\"minor\":0}},\
-             \"started_at_unix_ms\":{started_ms},\"started_at_monotonic_ns\":{monotonic}}}\n\
+            "{}\n\
              {{\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
              \"released\":[{{\"kind\":\"start\"}}]}}\n\
              {{\"kind\":\"span\",\"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\
              \"start_ns\":200,\"end_ns\":900,\"released\":[{{\"kind\":\"after\",\"span\":0}}]}}\n\
-             {{\"kind\":\"unit\",\"unit\":\"c0001-0.1.0-codegen\",\"outcome\":{{\"kind\":\"ran\",\"run\":{run},\"provenance\":\"asserted\"}}}}\n"
+             {{\"kind\":\"unit\",\"unit\":\"c0001-0.1.0-codegen\",\"outcome\":{{\"kind\":\"ran\",\"run\":{run},\"provenance\":\"asserted\"}}}}\n",
+            header(started_ms, monotonic)
         );
         shikumi_trace::read(&text).unwrap()
     }
@@ -1443,7 +1573,10 @@ mod tests {
             started_at_unix_ms: started_ms,
             start_ns: started_ms * 1_000_000,
             wall_time_ns,
-            machine: CpuTime::default(),
+            cpu: CpuReading {
+                job: None,
+                machine: CpuTime::default(),
+            },
             owner_wait_ns: None,
             counts: None,
             said_ns: None,
@@ -1503,17 +1636,17 @@ mod tests {
     // still names a span that covers it.
     #[test]
     fn a_release_part_way_through_a_compile_survives_the_placing() {
-        let lines = shikumi_trace::read(
-            "{\"kind\":\"header\",\"schema_version\":{\"major\":9,\"minor\":0},\
-             \"started_at_unix_ms\":1000,\"started_at_monotonic_ns\":1000000000}\n\
-             {\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
-             \"released\":[{\"kind\":\"start\"}]}\n\
-             {\"kind\":\"span\",\"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\
-             \"start_ns\":200,\"end_ns\":900,\"released\":[{\"kind\":\"after\",\"span\":0}]}\n\
-             {\"kind\":\"span\",\"step\":\"output-add\",\"unit\":\"c0001-0.1.0-codegen\",\
-             \"start_ns\":500,\"end_ns\":600,\"released\":[{\"kind\":\"partway\",\
-             \"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\"at_ns\":500}]}\n",
-        )
+        let lines = shikumi_trace::read(&format!(
+            "{}\n\
+             {{\"kind\":\"span\",\"step\":\"connect\",\"unit\":null,\"start_ns\":0,\"end_ns\":100,\
+             \"released\":[{{\"kind\":\"start\"}}]}}\n\
+             {{\"kind\":\"span\",\"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\
+             \"start_ns\":200,\"end_ns\":900,\"released\":[{{\"kind\":\"after\",\"span\":0}}]}}\n\
+             {{\"kind\":\"span\",\"step\":\"output-add\",\"unit\":\"c0001-0.1.0-codegen\",\
+             \"start_ns\":500,\"end_ns\":600,\"released\":[{{\"kind\":\"partway\",\
+             \"step\":\"compile\",\"unit\":\"c0001-0.1.0-codegen\",\"at_ns\":500}}]}}\n",
+            header(1_000, 1_000_000_000)
+        ))
         .unwrap();
         let (trace, _, _) =
             rebuild(&lines, &timed(1_000, 3_000_000_000), Executor::OwnedSandbox).unwrap();

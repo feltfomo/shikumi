@@ -100,9 +100,8 @@ where
     let mut named = added(&store, context, Choice::Derivations, "derivations").await?;
     named.extend(added(&store, context, Choice::Edit, "owned").await?);
     close(store).await?;
-    tokio::task::spawn_blocking(shikumi_bench::store::settle)
+    shikumi_parallel::blocking(shikumi_bench::store::settle)
         .await
-        .expect("waiting for the daemon's workers doesn't panic")
         .map_err(HarnessError::Usage)?;
     let named: BTreeSet<String> = named.into_iter().collect();
     let gained: BTreeSet<String> = valid().await?.difference(&before).cloned().collect();

@@ -1,9 +1,8 @@
 //! the owned sandbox as an executor: a unit's program runs in one of the build's slots, in
 //! Shikumi's own sandbox, seeing exactly what a daemon's Linux sandbox would show the action's
-//! derivation's builder, and its output is addressed by content and added to the store. the
-//! output is asserted: no derivation produced it, so it stays local until one confirms it. what a
-//! run sees, its slot's view and what bounds the view are in docs/explanation/architecture.md,
-//! under Execution.
+//! derivation's builder, and its output is addressed by content and added to the store, asserted
+//! as docs/explanation/architecture.md says under Provenance. what a run sees, its slot's view and
+//! what bounds the view are there too, under Execution.
 //!
 //! [`Staging`] owns the run directories outputs are written in, and where a dependent binds an
 //! output from until the store has it. when each directory goes is under Execution too. it also
@@ -24,21 +23,23 @@ use shikumi_derivation::{
     Hashing, ReferenceScanner, References, Sha256, SourceAddress, StoreDerivation, StoreDir,
     StorePath,
 };
+use shikumi_parallel::blocking;
 use shikumi_sandbox::{Bind, Entries, Entry, Full, Sandbox, Slot, Spec, View, Watch, WatchLimit};
-use shikumi_trace::{Chain, Resource, SetupPart, Step, Trace, UnitName, monotonic_ns};
+use shikumi_trace::{Chain, Moment, Resource, SetupPart, Step, Trace, UnitName, monotonic_ns};
 use shikumi_transport::StoreTransport;
 use tokio::sync::oneshot;
 
+use crate::closure::Closure;
 use crate::jobserver::{self, Jobserver};
 use crate::queue::Holder;
 use crate::warm::{Loan, WarmDir, WarmStore};
 use crate::workdir::{Claim, WorkDir};
-use crate::{Core, EngineError, blocking};
+use crate::{Core, EngineError};
 
-/// the trace's part for each of [`shikumi_sandbox::SETUP_STEPS`], in its order; the array's type
-/// holds the two to one length.
-const SANDBOX_PARTS: [SetupPart; shikumi_sandbox::SETUP_STEPS.len()] = [
-    SetupPart::Unmounts,
+/// the trace's part for each of [`shikumi_sandbox::SETUP_STEPS`] after the first, the unmounts,
+/// which [`Trace::unmounts`] records with what it took down, in its order; the array's type holds
+/// the two to one length.
+const SANDBOX_PARTS: [SetupPart; shikumi_sandbox::SETUP_STEPS.len() - 1] = [
     SetupPart::StaleFiles,
     SetupPart::Files,
     SetupPart::Binds,
@@ -136,8 +137,9 @@ pub(crate) enum Handoff {
         /// the admission the codegen unit took for the metadata unit's output, in its own grant.
         admitted: crate::queue::Share,
     },
-    /// a file couldn't be copied out.
-    Failed(String),
+    /// a file couldn't be copied out, or the program ended without saying its metadata was
+    /// written.
+    Failed(crate::Unreleased),
     /// the codegen unit runs, or was reused, without the metadata unit.
     Alone,
 }
@@ -241,9 +243,10 @@ fn view_filled(view: &View, full: Full) -> String {
     )
 }
 
-/// what a build lends each owned unit it runs: its run directories and its slots.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Lending<'a> {
+/// what a build lends each owned unit it runs: its run directories and its slots, and the unit's
+/// claims on what bounds its run.
+#[derive(Debug)]
+pub(crate) struct Lending<'a, 'p> {
     pub(crate) staging: &'a Staging,
     /// where the run's directory goes, which its warm directory was seeded for.
     pub(crate) placement: Placement,
@@ -253,17 +256,19 @@ pub(crate) struct Lending<'a> {
     /// the unit's claim on a build slot, taken just before its process starts and given back
     /// when it exits.
     pub(crate) build_slot: crate::queue::Claim<'a>,
+    /// the unit's place for unit work, given back as it queues for its build slot and taken again
+    /// as its process exits; a fused pair's metadata unit has none.
+    pub(crate) place: Option<&'a mut crate::queue::Place<'p>>,
+    /// the unit's admission, given back as its process exits.
+    pub(crate) admitted: &'a mut crate::queue::Admission<'p>,
 }
 
 /// `closures` ordered by how many paths each differs from `closure` by, fewest first: the bind and
 /// unmount count a run on a slot that last had it would cost. each comparison walks both in order
 /// and stops once it's past the best so far.
-fn nearest_first(
-    closures: Vec<Arc<BTreeSet<StorePath>>>,
-    closure: &BTreeSet<StorePath>,
-) -> Vec<Arc<BTreeSet<StorePath>>> {
+fn nearest_first(closures: Vec<Arc<Closure>>, closure: &Closure) -> Vec<Arc<Closure>> {
     let mut best = usize::MAX;
-    let mut scored: Vec<(usize, Arc<BTreeSet<StorePath>>)> = closures
+    let mut scored: Vec<(usize, Arc<Closure>)> = closures
         .into_iter()
         .map(|had| {
             let differs = differing(&had, closure, best);
@@ -277,7 +282,7 @@ fn nearest_first(
 
 /// how many paths are in one of `a` and `b` and not the other, counted no further than past
 /// `bound`.
-fn differing(a: &BTreeSet<StorePath>, b: &BTreeSet<StorePath>, bound: usize) -> usize {
+fn differing(a: &Closure, b: &Closure, bound: usize) -> usize {
     let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
     let mut differs = 0;
     while differs <= bound {
@@ -334,7 +339,7 @@ pub(crate) struct Lent {
 /// failed goes with its lent slot, so this is only ever what the slot has.
 #[derive(Debug, Default)]
 struct Handed {
-    closure: Arc<BTreeSet<StorePath>>,
+    closure: Arc<Closure>,
     staged: HashMap<StorePath, PathBuf>,
     /// the named inputs' entries, by entry name, each with where it was bound from.
     named: BTreeMap<OsString, PathBuf>,
@@ -348,7 +353,7 @@ impl Handed {
     /// a named entry whose input changed, which is the one bind an edit that rebuilt it costs.
     fn entries(
         &self,
-        closure: &Arc<BTreeSet<StorePath>>,
+        closure: &Arc<Closure>,
         sources: &OnDisk,
         named: &BTreeMap<OsString, PathBuf>,
     ) -> Entries {
@@ -368,7 +373,7 @@ impl Handed {
                     .keys()
                     .filter(|path| !self.staged.contains_key(*path)),
             )
-            .filter(|path| self.closure.contains(*path) && closure.contains(*path));
+            .filter(|path| self.closure.contains(path) && closure.contains(path));
         for path in moved {
             removed.push(path);
             added.push(path);
@@ -415,14 +420,44 @@ impl Lent {
 
 impl Drop for Lent {
     fn drop(&mut self) {
-        // the claim goes only once the slot's processes have: a program still running may write
-        // what it was bound.
-        let (slot, claim) = (self.slot.take(), self.claim.clone());
+        // only a slot a unit held as it failed or was dropped gets here with its sandbox: the
+        // build's end takes every other one's out first. the claim goes only once the slot's
+        // processes have, since a program still running may write what it was bound.
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        let claim = self.claim.clone();
         shikumi_sandbox::after_drop(move || {
-            if let Some(slot) = slot {
-                slot.end();
-            }
+            Slot::end_all([slot]);
             drop(claim);
+        });
+    }
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        let lent = std::mem::take(
+            self.free
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if lent.is_empty() {
+            return;
+        }
+        // the build's slots end together in one job, which frees what each held as well: a job
+        // for each, queued at once from the runtime's thread, starts a blocking thread for each
+        // the pool has none idle for, under the pool's lock the next job's start then waits on.
+        shikumi_sandbox::after_drop(move || {
+            let mut claims = Vec::with_capacity(lent.len());
+            let slots: Vec<Slot> = lent
+                .into_iter()
+                .filter_map(|mut lent| {
+                    claims.push(Arc::clone(&lent.claim));
+                    lent.slot.take()
+                })
+                .collect();
+            Slot::end_all(slots);
+            drop(claims);
         });
     }
 }
@@ -432,8 +467,8 @@ impl Slots {
     /// unmounts the difference, or a new one whose view is at the store's directory `store`. the
     /// comparison grows with the closures, so it runs off the runtime's thread, on the closures
     /// the free slots had when it began; one another unit took meanwhile is passed over.
-    async fn take(&self, owned: &Owned, store: &str, closure: &Arc<BTreeSet<StorePath>>) -> Lent {
-        let had: Vec<Arc<BTreeSet<StorePath>>> = self
+    async fn take(&self, owned: &Owned, store: &str, closure: &Arc<Closure>) -> Lent {
+        let had: Vec<Arc<Closure>> = self
             .free
             .lock()
             .expect("no panic holds the slots")
@@ -1021,11 +1056,15 @@ fn remove_dirs(dirs: &[PathBuf]) {
 
 /// removes the run directories of outputs the build added to make room, on the blocking pool:
 /// the one removal a build makes while its units run, past its room, since running out of disk
-/// is worse than a slower compile.
-pub(crate) async fn evicted(dirs: Vec<PathBuf>) {
-    if !dirs.is_empty() {
-        blocking(move || remove_dirs(&dirs)).await;
+/// is worse than a slower compile. it says when the removal started and ended, by `trace`'s
+/// clock, for its caller's span, and with nothing to remove it does nothing and says nothing.
+pub(crate) async fn evicted(trace: &Trace, dirs: Vec<PathBuf>) -> Option<(Moment, Moment)> {
+    if dirs.is_empty() {
+        return None;
     }
+    let start = trace.now();
+    blocking(move || remove_dirs(&dirs)).await;
+    Some((start, trace.now()))
 }
 
 impl Owned {
@@ -1060,7 +1099,7 @@ impl Owned {
         staging: &Staging,
         from: Writing<'_>,
         files: &[String],
-    ) -> Result<(u64, PathBuf), String> {
+    ) -> Result<(u64, PathBuf), crate::Unreleased> {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         let dir = staging.begin(number, staging.placement());
         let (released, files, written) = (dir.join(RELEASED), files.to_vec(), from.dir);
@@ -1081,9 +1120,12 @@ impl Owned {
         .await;
         if let Err((file, error)) = copied {
             let name = from.name;
-            return Err(match file {
-                Some(file) => format!("copying {file} out of {name}: {error}"),
-                None => format!("opening {name} to copy out of it: {error}"),
+            return Err(crate::Unreleased {
+                what: match file {
+                    Some(file) => format!("copying {file} out of {name}: {error}"),
+                    None => format!("opening {name} to copy out of it: {error}"),
+                },
+                errno: error.raw_os_error(),
             });
         }
         Ok((number, dir))
@@ -1106,7 +1148,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     pub(crate) async fn run_owned(
         &self,
         owned: &Owned,
-        lent: Lending<'_>,
+        lent: Lending<'_, '_>,
         running: Running<'_>,
         release: Option<Release>,
         trace: &Arc<Trace>,
@@ -1129,6 +1171,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             slots,
             jobserver,
             build_slot,
+            mut place,
+            admitted,
         } = lent;
         let dir = &self.dir;
         let path = drv
@@ -1137,8 +1181,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             .clone();
         // working out the run, its closure, run directory, slot and binds, is the first of its
         // sandbox's setup; a query the closure makes is a step inside it.
-        let setting_up = monotonic_ns();
-        let mut at = setting_up;
+        let setting_up = trace.now();
+        let mut at = setting_up.ns();
         let mut step = |part: SetupPart| {
             let now = monotonic_ns();
             trace.part(unit, part, at, now);
@@ -1157,7 +1201,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         step(SetupPart::Closure);
         let number = owned.next.fetch_add(1, Ordering::Relaxed);
         let run_dir = staging.begin(number, placement);
-        tokio::fs::create_dir_all(&run_dir)
+        let making = run_dir.clone();
+        blocking(move || std::fs::create_dir_all(&making))
             .await
             .map_err(|source| EngineError::Io {
                 path: run_dir.clone(),
@@ -1169,7 +1214,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         // the program writes its output into this directory on disk, bound at its output path in
         // the slot's view for the run.
         let written = run_dir.join(path.base_name());
-        if let Err(source) = tokio::fs::create_dir(&written).await {
+        let making = written.clone();
+        if let Err(source) = blocking(move || std::fs::create_dir(&making)).await {
             return Err(EngineError::Io {
                 path: written,
                 source,
@@ -1239,7 +1285,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             Step::SandboxSetup,
             Some(unit),
             setting_up,
-            monotonic_ns(),
+            trace.now(),
         );
         // the build slot is the process's alone: everything before this and after its exit works
         // outside it, so nothing that waits on a disk or the daemon holds a slot meant for a
@@ -1248,18 +1294,23 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         // any other holds one for as long as it runs. either way it's taken after the slot, in
         // the one order everything that takes both keeps.
         let holder = Holder { trace, unit };
+        // the place for unit work covers the work around the process, not the wait for a slot or
+        // the process itself, so a unit set up and waiting keeps no other unit from its setup.
+        if let Some(place) = place.as_deref_mut() {
+            place.give_back();
+        }
         let build_slot = build_slot.take(Resource::BuildSlot, chain, holder).await;
         let token = if tool.takes_tokens() {
             None
         } else {
-            let asked = monotonic_ns();
+            let asked = trace.now();
             let token = jobserver.take().await.map_err(|source| EngineError::Io {
                 path: jobserver.path().to_owned(),
                 source,
             })?;
-            let granted = monotonic_ns();
+            let granted = trace.now();
             chain.queued(Resource::Core, asked, granted);
-            Some(holder.held(token, Resource::Core, granted))
+            Some(holder.held(token, Resource::Core, granted.ns()))
         };
         let mut handed_span = None;
         // the line a pair's program says to release its metadata unit, and the one it says its
@@ -1339,16 +1390,23 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 handed_span = handed;
                 if let Some(to) = unsent {
                     let why = match &ran {
-                        Ok(ran) if ran.exit.success() => {
-                            "its program finished without saying its metadata was written"
-                                .to_owned()
-                        }
-                        Ok(ran) => format!(
-                            "its program ended with {}:\n{}",
-                            ran.exit,
-                            String::from_utf8_lossy(&ran.log)
-                        ),
-                        Err(error) => error.to_string(),
+                        Ok(ran) if ran.exit.success() => crate::Unreleased {
+                            what: "its program finished without saying its metadata was written"
+                                .to_owned(),
+                            errno: None,
+                        },
+                        Ok(ran) => crate::Unreleased {
+                            what: format!(
+                                "its program ended with {}:\n{}",
+                                ran.exit,
+                                String::from_utf8_lossy(&ran.log)
+                            ),
+                            errno: None,
+                        },
+                        Err(error) => crate::Unreleased {
+                            what: error.to_string(),
+                            errno: error.raw_os_error(),
+                        },
                     };
                     let _ = to.send(Handoff::Failed(why));
                 }
@@ -1357,10 +1415,27 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         };
         drop(token);
         drop(build_slot);
-        evicted(staging.release(lease)).await;
+        // admission bounds the units starting and running, not the outputs waiting for room,
+        // which the build's gate on new setups bounds: an output that kept its unit's admission
+        // while the adder made room would keep a ready unit from starting with nothing running.
+        admitted.give_back();
+        // the inputs' run directories go back as the process exits, before the wait for a place:
+        // one the adder evicted already gave its room back, so a unit holding it while it waits
+        // would keep more on disk than the room. the unit's run is recorded on its chain once
+        // it's addressed, so its removal of what was evicted under it is timed here and recorded
+        // after the run.
+        let eviction = evicted(trace, staging.release(lease)).await;
+        // the wait for the place goes on the unit's chain once the run's own steps are recorded,
+        // since they started before it.
+        let mut retaken = Chain::of(Vec::new());
+        if let Some(place) = place {
+            place
+                .take_again(crate::queue::Stage::Finishing, &mut retaken)
+                .await;
+        }
         // giving the owner back what the program took off its output is the first of addressing
         // it.
-        let addressing_start = monotonic_ns();
+        let addressing_start = trace.now();
         // a slot whose run couldn't set up, or ended any other way than its program's, has ended,
         // and goes; one whose program failed is lent again.
         // the session comes back out of the output however the run ended, once the output is the
@@ -1409,8 +1484,15 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                     trace.part(unit, SetupPart::Plan, t.live_ns, t.planned_ns);
                     trace.part(unit, SetupPart::Send, t.planned_ns, t.spawn_ns);
                     trace.part(unit, SetupPart::ProcessStart, t.spawn_ns, t.setup_start_ns);
-                    let mut from = t.setup_start_ns;
-                    for (part, end) in SANDBOX_PARTS.into_iter().zip(t.setup_steps) {
+                    // the sandbox's count is copied rather than shared: the sandbox doesn't know
+                    // the trace's contract.
+                    let unmounted = shikumi_trace::Unmounted {
+                        entries: t.unmounts.entries,
+                        cpu_ns: t.unmounts.cpu_ns,
+                    };
+                    trace.unmounts(unit, t.setup_start_ns, t.setup_steps[0], unmounted);
+                    let mut from = t.setup_steps[0];
+                    for (part, &end) in SANDBOX_PARTS.into_iter().zip(&t.setup_steps[1..]) {
                         trace.part(unit, part, from, end);
                         from = end;
                     }
@@ -1420,9 +1502,13 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                     let setup = (t.setup_start_ns, t.setup_end_ns);
                     trace.step(chain, Step::SandboxSetup, of, setup.0, setup.1);
                     trace.step(chain, action.work().step(), of, t.setup_end_ns, t.exit_ns);
+                    if let Some((start, end)) = eviction {
+                        trace.step(chain, Step::Eviction, of, start, end);
+                    }
                     if let Some(span) = handed_span {
                         chain.wait_for(span);
                     }
+                    chain.join(&retaken);
                     if ran.exit.success() {
                         let read = (written.clone(), path, addressing_start);
                         self.address(unit, read, &closure, trace, chain).await
@@ -1485,9 +1571,10 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         let written = dir.join(path.base_name());
         // naming the released files as the output and working out what its references can be
         // are the first of addressing it; a query the closure makes is a step inside it.
-        let start = monotonic_ns();
+        let start = trace.now();
         let adopted = async {
-            tokio::fs::rename(dir.join(RELEASED), &written)
+            let (released, naming) = (dir.join(RELEASED), written.clone());
+            blocking(move || std::fs::rename(released, naming))
                 .await
                 .map_err(|source| EngineError::Io {
                     path: written.clone(),
@@ -1547,12 +1634,12 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
 
     /// addresses the output a program wrote at `written`, the derivation's output `path`, on the
     /// blocking pool, where its NAR is read through a buffer and hashed and scanned as it goes.
-    /// the step started at `start`, a monotonic-clock reading, with whatever made `written` ready.
+    /// the step started at `start`, with whatever made `written` ready.
     async fn address(
         &self,
         unit: &UnitName,
-        (written, path, start): (PathBuf, StorePath, u64),
-        closure: &Arc<BTreeSet<StorePath>>,
+        (written, path, start): (PathBuf, StorePath, Moment),
+        closure: &Arc<Closure>,
         trace: &Trace,
         chain: &mut Chain,
     ) -> Result<Staged, EngineError> {
@@ -1573,7 +1660,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             })
             .await
         };
-        trace.step(chain, Step::OutputAdd, Some(unit), start, monotonic_ns());
+        trace.step(chain, Step::OutputAdd, Some(unit), start, trace.now());
         let staged = addressed?;
         self.closures
             .insert(staged.address.path().clone(), staged.address.references());
@@ -1804,7 +1891,7 @@ fn read_through<H: std::io::Write + Send, S: std::io::Write + Send>(
 fn read_output(
     written: &std::path::Path,
     own: &StorePath,
-    closure: &BTreeSet<StorePath>,
+    closure: &Closure,
 ) -> std::io::Result<Read> {
     let (hashing, scanner) = read_through(
         written,
@@ -1866,6 +1953,9 @@ fn names_no_space(error: &EngineError) -> bool {
     match error {
         EngineError::Io { source, .. } => source.raw_os_error() == Some(libc::ENOSPC),
         EngineError::Unit { detail, .. } => detail.contains(NO_SPACE),
+        EngineError::Unreleased { why, .. } => {
+            why.errno == Some(libc::ENOSPC) || why.what.contains(NO_SPACE)
+        }
         EngineError::Warned { error, .. } => names_no_space(error),
         other => other.to_string().contains(NO_SPACE),
     }
@@ -1907,7 +1997,7 @@ mod tests {
             .unwrap();
         let tiles: Vec<(SetupPart, u64, u64)> = parts
             .iter()
-            .map(|part| (part.part, part.start_ns, part.end_ns))
+            .map(|part| (part.part(), part.start_ns(), part.end_ns()))
             .collect();
         assert_eq!(
             tiles,
@@ -1934,7 +2024,7 @@ mod tests {
     #[test]
     fn a_ready_unit_goes_to_the_slot_whose_last_closure_differs_least() {
         let set =
-            |names: &[&str]| Arc::new(names.iter().map(|name| path(name)).collect::<BTreeSet<_>>());
+            |names: &[&str]| Arc::new(names.iter().map(|name| path(name)).collect::<Closure>());
         let (near, far, empty) = (set(&["a", "b", "c"]), set(&["x", "y"]), set(&[]));
         let wanted = set(&["a", "b", "d"]);
         assert_eq!(differing(&near, &wanted, usize::MAX), 2);
@@ -2005,7 +2095,7 @@ mod tests {
     #[test]
     fn a_named_entry_follows_its_input_by_its_name() {
         let dir = StoreDir::default();
-        let closure: Arc<BTreeSet<StorePath>> = Arc::new(BTreeSet::from([path("a")]));
+        let closure: Arc<Closure> = Arc::new([path("a")].into_iter().collect());
         let on_disk = OnDisk {
             staged: HashMap::new(),
             dir: dir.clone(),
@@ -2231,6 +2321,106 @@ mod tests {
         }
     }
 
+    // a build's end lets go of all its slots at once, from the runtime's thread: they end in the
+    // job one blocking thread runs, with every view they free, so however many slots the build
+    // had, the end starts no blocking thread while the pool has one idle. the slots here are more
+    // than the pool's threads, and each has a running process and a view, as a slot that ran does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_build_s_slots_end_without_starting_a_blocking_thread() {
+        const SLOTS: usize = 6;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let busybox = shikumi_testing::busybox_package();
+        let spec = Spec {
+            program: shikumi_testing::busybox(),
+            arg0: OsString::from("busybox"),
+            args: vec![OsString::from("true")],
+            env: Vec::new(),
+            binds: vec![Bind {
+                source: busybox.clone(),
+                target: busybox,
+                writable: false,
+            }],
+            entries: None,
+            output: None,
+            files: Vec::new(),
+            dirs: vec![PathBuf::from("/build")],
+            cwd: PathBuf::from("/build"),
+            hostname: "localhost".to_owned(),
+            uid: 1000,
+            gid: 100,
+        };
+        let engines = directory
+            .path()
+            .join("work")
+            .join(crate::workdir::layout::ENGINES);
+        let work = WorkDir::claim_in(&directory.path().join("work"), |_| {}).unwrap();
+        let sandbox = Sandbox::new(root);
+        let started = Arc::new(Mutex::new(Vec::<String>::new()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .thread_keep_alive(std::time::Duration::MAX)
+            .on_thread_start({
+                let started = Arc::clone(&started);
+                move || {
+                    let tid = std::fs::read_link("/proc/thread-self").unwrap();
+                    let tid = tid.file_name().unwrap().to_string_lossy().into_owned();
+                    started.lock().unwrap().push(tid);
+                }
+            })
+            .build()
+            .unwrap();
+        let slots = Slots::default();
+        // one run at a time, so the pool keeps the few threads one run's jobs take.
+        runtime.block_on(async {
+            for _ in 0..SLOTS {
+                let mut lent = Lent {
+                    slot: Some(sandbox.slot(view("/view"))),
+                    claim: work.claim(),
+                    handed: Handed::default(),
+                };
+                let ran = tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    lent.slot().run(spec.clone(), None),
+                )
+                .await
+                .expect("a run ended within a minute")
+                .expect("the slot ran");
+                assert!(ran.exit.success(), "busybox's true failed in its slot");
+                slots.give_back(lent);
+            }
+        });
+        drop(work);
+        // a thread still between its last job and its wait would make the end start one for a
+        // reason the test isn't about.
+        let idle = shikumi_testing::within(std::time::Duration::from_secs(60), || {
+            started.lock().unwrap().iter().all(|tid| {
+                shikumi_testing::scheduler_state(format!("/proc/self/task/{tid}")) == 'S'
+            })
+        });
+        assert!(
+            idle,
+            "the blocking pool's threads didn't all go back to waiting"
+        );
+        let threads = started.lock().unwrap().len();
+        assert!(
+            (1..SLOTS).contains(&threads),
+            "the runs left {threads} blocking threads, not fewer than the {SLOTS} slots"
+        );
+        runtime.block_on(async move { drop(slots) });
+        let claimed = || std::fs::read_dir(&engines).unwrap().count() > 0;
+        let ended = shikumi_testing::within(std::time::Duration::from_secs(60), || !claimed());
+        assert!(ended, "the build's slots never ended");
+        assert_eq!(
+            started.lock().unwrap().len(),
+            threads,
+            "ending the build's slots started blocking threads"
+        );
+        drop(runtime);
+    }
+
     /// one side of a reading. each piece large enough for the pool waits for the other side to
     /// reach its own, so run one after the other, the first waits in vain; a smaller piece runs
     /// alone, and its bytes are counted.
@@ -2310,7 +2500,7 @@ mod tests {
             }
             std::fs::write(&written, &contents).unwrap();
             let nar = shikumi_derivation::dump(&written).unwrap();
-            let read = read_output(&written, &own, &closure).unwrap();
+            let read = read_output(&written, &own, &closure.iter().cloned().collect()).unwrap();
             assert_eq!(read.hash, Sha256::digest(&nar), "{size}");
             assert_eq!(read.size, nar.len() as u64, "{size}");
             assert_eq!(

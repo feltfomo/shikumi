@@ -36,9 +36,27 @@ impl Default for Labelled {
 }
 
 impl Labelled {
+    /// writes `label`, a space, `value`'s length in decimal, a space, `value` and a newline,
+    /// piece by piece, since a key hashes a field for every argument and input of an action and
+    /// an allocation each would take the allocator's lock as often.
     pub fn field(&mut self, label: &str, value: &str) {
-        self.0
-            .update(format!("{label} {} {value}\n", value.len()).as_bytes());
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        let mut length = value.len();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (length % 10) as u8;
+            length /= 10;
+            if length == 0 {
+                break;
+            }
+        }
+        self.0.update(label.as_bytes());
+        self.0.update(b" ");
+        self.0.update(&digits[at..]);
+        self.0.update(b" ");
+        self.0.update(value.as_bytes());
+        self.0.update(b"\n");
     }
 
     pub fn finish(self) -> Sha256 {
@@ -176,6 +194,23 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    // a field is hashed as the line it always was, so every key recorded before still matches;
+    // the lengths cross each count of decimal digits.
+    #[test]
+    fn a_field_hashes_as_its_labelled_line() {
+        for length in [0, 1, 9, 10, 99, 100, 12345] {
+            let value = "v".repeat(length);
+            let mut labelled = super::Labelled::default();
+            labelled.field("arg", &value);
+            let line = format!("arg {} {value}\n", value.len());
+            assert_eq!(
+                labelled.finish(),
+                super::Sha256::digest(line.as_bytes()),
+                "a field of {length} bytes hashed other bytes than its line"
+            );
+        }
+    }
 
     // a digest reads back from the file it was written to, and one that isn't a digest is refused
     // when the file is read.

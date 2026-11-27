@@ -154,11 +154,13 @@ pub(crate) async fn prepare<T: StoreTransport>(
     let kept_tree = Generations::for_worktree(&worktrees.join("kept"), two);
     let removed_tree = Generations::for_worktree(&worktrees.join("removed"), two);
     // made here rather than by the first root, so a run without roots deletes the same tree.
-    for tree in [&kept_tree, &removed_tree] {
-        tokio::fs::create_dir_all(tree.dir())
-            .await
-            .map_err(|error| HarnessError::Usage(format!("making a worktree: {error}")))?;
-    }
+    let made = [kept_tree.dir().to_owned(), removed_tree.dir().to_owned()];
+    shikumi_parallel::blocking(move || {
+        made.iter()
+            .try_for_each(std::fs::create_dir_all)
+            .map_err(|error| HarnessError::Usage(format!("making a worktree: {error}")))
+    })
+    .await?;
     for (n, path) in generations.iter().enumerate() {
         let mut live = BTreeSet::from([path.clone()]);
         if n == generations.len() - 1 {
@@ -175,9 +177,8 @@ pub(crate) async fn prepare<T: StoreTransport>(
     )
     .await?;
     let removed = worktrees.join("removed");
-    tokio::task::spawn_blocking(move || shikumi_tree::remove_tree(&removed))
+    shikumi_parallel::blocking(move || shikumi_tree::remove_tree(&removed))
         .await
-        .expect("removing a worktree doesn't panic")
         .map_err(|error| HarnessError::Usage(format!("removing a worktree: {error}")))?;
     const GENERATIONS: &str = "root-generations";
     rooted.expect(

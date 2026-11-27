@@ -9,7 +9,6 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use shikumi_lock::DIRECTORY as LOCK;
 
@@ -26,7 +25,7 @@ impl Tracked {
     /// lists the tracked files under `root` with the `git` on the caller's `PATH`. `root` can be a
     /// directory inside a larger repository; only what's under it is listed, relative to it.
     pub(crate) fn list(root: &Path) -> Result<Self, TrackedError> {
-        let output = Command::new("git")
+        let output = shikumi_descriptors::command("git")
             .arg("-C")
             .arg(root)
             .args(["ls-files", "-z", "--cached", "--"])

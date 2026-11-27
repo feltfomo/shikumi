@@ -1,17 +1,18 @@
-//! the build trace, whose lines docs/explanation/architecture.md describes under Contracts. the
-//! benchmark harness reads the same spans to fill a record's buckets, so a cost the product pays
-//! can't hide from a measurement of it. times are nanoseconds on the monotonic clock, as offsets
-//! from the trace's start, so a span recorded in another process on the same machine lines up
-//! with the rest.
+//! the build trace, whose lines, their times and their readers docs/explanation/architecture.md
+//! describes under Contracts.
 //!
 //! [`Line`] is the contract's one definition: the schema is generated from it, and a trace is
 //! read back, and checked, through it.
 
 mod release;
+mod sched;
 mod step;
+mod wake;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
 use schemars::{JsonSchema, Schema};
@@ -19,17 +20,20 @@ use serde::{Deserialize, Serialize};
 use shikumi_contract::{ContractError, Text, contract_version};
 
 pub use release::{
-    Activity, Chain, Critical, Late, Lateness, Release, Resource, SCHEDULING_BOUND_NS, SpanId,
-    Tail, critical, late,
+    Activity, Chain, Counted, Critical, Late, Lateness, Leg, Release, Resource,
+    SCHEDULING_BOUND_NS, SpanId, Tail, Unread, Wait, critical, is_late, late, past_bound, path,
 };
+pub use sched::{Moment, Schedstat, Scheduling};
 pub use shikumi_contract::Provenance;
 pub use step::Step;
+pub use wake::{Waking, Watched, watch_wakes, watch_wakes_then};
 
 contract_version!(
     /// the trace contract's version.
     TraceVersion,
-    9,
-    0
+    12,
+    6,
+    reads_minors_from = 0
 );
 
 /// where the trace's schema is tracked, from the repository's root.
@@ -37,6 +41,7 @@ pub const SCHEMA_PATH: &str = "crates/trace/schema/trace.schema.json";
 
 /// nanoseconds on the monotonic clock. it's shared by every process on the machine, so a child can
 /// report readings a parent's trace accepts, which `Instant` can't carry across a process.
+/// hand-written, since one call isn't worth a dependency in a contract crate.
 pub fn monotonic_ns() -> u64 {
     let mut now = libc::timespec {
         tv_sec: 0,
@@ -127,6 +132,294 @@ pub enum Line {
     /// the build failed, and what it added to the store before it stopped: a trace has this or a
     /// build line, never both.
     Failed(FailedLine),
+    /// a moment the build's runtime thread parked or came back, and what woke it, or its adder
+    /// took an input, in the order they happened, before the build or failed line.
+    Wake(WakeLine),
+    /// a wait for a lock file's lock that another holder had, in the order the waits ended, before
+    /// the wake lines. a lock taken at once has none, and a trace written before waits said has
+    /// none at all.
+    LockWait(LockWaitLine),
+}
+
+shikumi_contract::closed_set! {
+    /// what a wake line marks: the build's runtime thread parking and coming back, which its
+    /// runtime's park and unpark hooks record, and which of the adder's inputs it took, which the
+    /// adder records as it takes one.
+    WakeSource {
+        Park = "park": "the runtime thread is about to park, with no task it can run",
+        Woke = "woke": "the runtime thread came back from a park in which it blocked: the kernel counted a voluntary switch of the thread while it was parked",
+        Ready = "ready": "the runtime thread came back from a park without blocking: the runtime had work pending, or its driver had events ready at once",
+        Unmeasured = "unmeasured": "the runtime thread came back from a park, on a platform whose kernel doesn't say whether it blocked",
+        AdderArrival = "adder-arrival": "the adder took owned outputs the units sent",
+        AdderDone = "adder-done": "the adder took the units' end: every unit is done, so what it held for after the compilers can go",
+        AdderNeed = "adder-need": "the adder took a derivation build's ask for the outputs it reads",
+        AdderRoom = "adder-room": "the adder took an output's ask for the build's room",
+        AdderJoined = "adder-joined": "the adder took the end of a batch's hold and add",
+        AdderStop = "adder-stop": "the adder took the build's stop",
+    }
+}
+
+impl WakeSource {
+    /// whether the line marks the runtime thread coming back from a park, which alone says what
+    /// woke it.
+    pub fn unparks(self) -> bool {
+        match self {
+            Self::Woke | Self::Ready | Self::Unmeasured => true,
+            Self::Park
+            | Self::AdderArrival
+            | Self::AdderDone
+            | Self::AdderNeed
+            | Self::AdderRoom
+            | Self::AdderJoined
+            | Self::AdderStop => false,
+        }
+    }
+}
+
+shikumi_contract::closed_set! {
+    /// what ended a park of the build's runtime thread: where a watched task's wake was fired,
+    /// marked as it's fired, or, with none, what the unpark hook finds of the rest.
+    WokenBy {
+        Thread = "thread": "a watched task was woken from a thread outside the runtime and the data-parallel pool, such as one of Shikumi's own",
+        Blocking = "blocking": "a watched task was woken from the runtime's blocking pool: a job given to it finished, or fired a wake as it ran",
+        Pool = "pool": "a watched task was woken from the data-parallel pool: a batch handed to it finished, or fired a wake as it ran",
+        Driver = "driver": "a watched task was woken by the runtime's driver, on the runtime thread while it was parked: an I/O resource turned ready, a signal arrived or a timer fired, which the runtime doesn't say",
+        Unwatched = "unwatched": "no watched task was woken, and a task no wrapper watches waited in the runtime's queue for wakes from other threads",
+        Unseen = "unseen": "no watched task was woken, and no task waited in the runtime's queue for wakes from other threads: an unwatched task's driver wake, the driver's own wake as a timer or an I/O resource is registered, or a wake whose task had run before the park",
+    }
+}
+
+impl WokenBy {
+    /// whether the wake came from a job one of the process's pools ran, whose start names a site.
+    pub fn runs_jobs(self) -> bool {
+        match self {
+            Self::Blocking | Self::Pool => true,
+            Self::Thread | Self::Driver | Self::Unwatched | Self::Unseen => false,
+        }
+    }
+}
+
+/// where the job whose wake ended a park was started: the call that handed it to its pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WakeSite {
+    /// the source file as the compiler was given it, from the workspace's root for Shikumi's own
+    /// crates.
+    pub file: Cow<'static, str>,
+    pub line: NonZeroU32,
+}
+
+/// a wake line. only an unpark says what woke the thread, and only one woken by a pool's job
+/// where that job was started, which reading one checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawWakeLine", into = "RawWakeLine")]
+pub struct WakeLine {
+    pub source: WakeSource,
+    /// when it happened, in nanoseconds after the trace started.
+    pub at_ns: u64,
+    /// what ended the park an unpark line marks; none for every other line, and for an unpark in
+    /// a trace written before unparks said.
+    pub by: Option<WokenBy>,
+    /// where the job whose wake ended the park was started; none for a wake no job of
+    /// shikumi-parallel's fired, and in a trace written before wakes said.
+    pub site: Option<WakeSite>,
+}
+
+/// a wake line as written, before its rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawWakeLine {
+    source: WakeSource,
+    /// when it happened, in nanoseconds after the trace started.
+    at_ns: u64,
+    /// what ended the park an unpark line marks; null on every other line. a trace from before
+    /// unparks said leaves it out.
+    #[serde(default)]
+    by: Option<WokenBy>,
+    /// where the job whose wake ended the park was started, on an unpark woken by the blocking
+    /// pool or the data-parallel pool alone; null where no job's start named it. a trace from
+    /// before wakes said leaves it out.
+    #[serde(default)]
+    site: Option<WakeSite>,
+}
+
+impl TryFrom<RawWakeLine> for WakeLine {
+    type Error = ContractError;
+
+    fn try_from(raw: RawWakeLine) -> Result<Self, Self::Error> {
+        match (raw.by, &raw.site) {
+            (Some(by), _) if !raw.source.unparks() => Err(ContractError::new(format!(
+                "a {} wake line says it was woken by {by}, which only an unpark says",
+                raw.source
+            ))),
+            (by, Some(site)) if !by.is_some_and(WokenBy::runs_jobs) => {
+                Err(ContractError::new(format!(
+                    "a wake line woken by {} names the site {}:{}, which only a wake from a pool's \
+                     job has",
+                    by.map_or("nothing", WokenBy::as_str),
+                    site.file,
+                    site.line
+                )))
+            }
+            (_, Some(site)) if !shikumi_contract::is_text(&site.file) => Err(ContractError::new(
+                format!("a wake line's site names the blank file {:?}", site.file),
+            )),
+            _ => Ok(Self {
+                source: raw.source,
+                at_ns: raw.at_ns,
+                by: raw.by,
+                site: raw.site,
+            }),
+        }
+    }
+}
+
+impl From<WakeLine> for RawWakeLine {
+    fn from(line: WakeLine) -> Self {
+        Self {
+            source: line.source,
+            at_ns: line.at_ns,
+            by: line.by,
+            site: line.site,
+        }
+    }
+}
+
+/// a lock wait line: which lock, and how long its taker waited, which ends no earlier than it
+/// starts, as reading one checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawLockWaitLine", into = "RawLockWaitLine")]
+pub struct LockWaitLine {
+    path: Text,
+    asked_ns: u64,
+    held_ns: u64,
+}
+
+impl LockWaitLine {
+    pub fn new(path: Text, asked_ns: u64, held_ns: u64) -> Result<Self, ContractError> {
+        Self::try_from(RawLockWaitLine {
+            path,
+            asked_ns,
+            held_ns,
+        })
+    }
+
+    /// the lock file, as its taker named it.
+    pub fn path(&self) -> &Text {
+        &self.path
+    }
+
+    /// when the taker found the lock held.
+    pub fn asked_ns(&self) -> u64 {
+        self.asked_ns
+    }
+
+    /// when the taker held the lock.
+    pub fn held_ns(&self) -> u64 {
+        self.held_ns
+    }
+}
+
+/// a lock wait line as written, before its rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+struct RawLockWaitLine {
+    /// the lock file, as its taker named it.
+    path: Text,
+    /// when the taker found the lock held, in nanoseconds after the trace started.
+    asked_ns: u64,
+    /// when the taker held the lock, in nanoseconds after the trace started.
+    held_ns: u64,
+}
+
+impl TryFrom<RawLockWaitLine> for LockWaitLine {
+    type Error = ContractError;
+
+    fn try_from(raw: RawLockWaitLine) -> Result<Self, Self::Error> {
+        if raw.held_ns < raw.asked_ns {
+            return Err(ContractError::new(format!(
+                "a wait for the lock {} was held at {} ns, before it was asked for at {} ns",
+                raw.path.as_str(),
+                raw.held_ns,
+                raw.asked_ns
+            )));
+        }
+        Ok(Self {
+            path: raw.path,
+            asked_ns: raw.asked_ns,
+            held_ns: raw.held_ns,
+        })
+    }
+}
+
+impl From<LockWaitLine> for RawLockWaitLine {
+    fn from(line: LockWaitLine) -> Self {
+        Self {
+            path: line.path,
+            asked_ns: line.asked_ns,
+            held_ns: line.held_ns,
+        }
+    }
+}
+
+/// where a build's lock waits are recorded from, on any thread, a blocking job's included, apart
+/// from the trace's own lock so a job holds no reference to the trace. a wait recorded after the
+/// trace is finished isn't the build's, so it's left out, as a wake is.
+#[derive(Debug, Clone)]
+pub struct LockWaits {
+    start_ns: u64,
+    log: Arc<Mutex<LockLog>>,
+}
+
+#[derive(Debug, Default)]
+struct LockLog {
+    waits: Vec<LockWaitLine>,
+    closed: bool,
+}
+
+impl LockWaits {
+    fn log(&self) -> std::sync::MutexGuard<'_, LockLog> {
+        self.log
+            .lock()
+            .expect("no panic holds a trace's lock waits")
+    }
+
+    /// records a wait for the lock file at `path`, between two monotonic-clock readings: when its
+    /// taker found it held and when it held it. one from before the trace's start is left out, as
+    /// a tool's is.
+    pub fn record(&self, path: &std::path::Path, asked_ns: u64, held_ns: u64) {
+        let (Some(asked), Some(held)) = (
+            asked_ns.checked_sub(self.start_ns),
+            held_ns.max(asked_ns).checked_sub(self.start_ns),
+        ) else {
+            return;
+        };
+        // a lock's path is never blank, and a wait isn't worth failing the build over.
+        let Ok(line) =
+            Text::new(path.to_string_lossy()).and_then(|path| LockWaitLine::new(path, asked, held))
+        else {
+            return;
+        };
+        let mut log = self.log();
+        if !log.closed {
+            log.waits.push(line);
+        }
+    }
+
+    /// `shikumi_state::lock::take`'s `on_wait`, which records the wait for the lock it's given: it
+    /// reads the clock as the wait starts, and what it returns reads it again and records the wait
+    /// once the lock is held. boxed, since a closure can't name the closure it returns; it's made
+    /// only on a wait.
+    pub fn on_wait(
+        &self,
+    ) -> impl FnOnce(&std::path::Path) -> Box<dyn FnOnce() + Send> + Clone + Send + 'static {
+        let waits = self.clone();
+        move |path| {
+            let (path, asked_ns) = (path.to_owned(), monotonic_ns());
+            Box::new(move || waits.record(&path, asked_ns, monotonic_ns()))
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -154,6 +447,7 @@ pub struct Span {
     start_ns: u64,
     end_ns: u64,
     released: Vec<Release>,
+    runtime_thread: Option<Scheduling>,
 }
 
 impl Span {
@@ -170,7 +464,16 @@ impl Span {
             start_ns,
             end_ns,
             released,
+            runtime_thread: None,
         })
+    }
+
+    /// the span, with the build's runtime thread's counters at its start and end.
+    pub fn with_runtime_thread(self, runtime_thread: Option<Scheduling>) -> Self {
+        Self {
+            runtime_thread,
+            ..self
+        }
     }
 
     pub fn step(&self) -> Step {
@@ -195,6 +498,20 @@ impl Span {
     pub fn released(&self) -> &[Release] {
         &self.released
     }
+
+    /// the build's runtime thread's counters at the run's start and end; none for a run whose
+    /// start or end wasn't read on that thread, and in a trace written before spans said.
+    pub fn runtime_thread(&self) -> Option<Scheduling> {
+        self.runtime_thread
+    }
+
+    /// the earlier spans whose end let the run start.
+    pub fn after(&self) -> impl Iterator<Item = SpanId> + '_ {
+        self.released.iter().filter_map(|release| match release {
+            Release::After { span } => Some(*span),
+            _ => None,
+        })
+    }
 }
 
 /// a span as written, before its rules.
@@ -212,6 +529,11 @@ struct RawSpan {
     end_ns: u64,
     /// what let the run start.
     released: Vec<Release>,
+    /// the build's runtime thread's counters, read on it beside the run's start and end; null for
+    /// a run whose start or end was read on another thread or in another process. a trace from
+    /// before spans said leaves it out.
+    #[serde(default)]
+    runtime_thread: Option<Scheduling>,
 }
 
 impl TryFrom<RawSpan> for Span {
@@ -240,6 +562,7 @@ impl TryFrom<RawSpan> for Span {
                 resource,
                 asked_ns,
                 granted_ns,
+                ..
             } = *release
                 && !(asked_ns <= granted_ns && granted_ns <= raw.start_ns)
             {
@@ -249,6 +572,24 @@ impl TryFrom<RawSpan> for Span {
                     raw.step, raw.start_ns
                 )));
             }
+            if let Release::HeldBy {
+                resource,
+                start_ns,
+                end_ns,
+                ..
+            } = *release
+            {
+                let queued = raw.released.iter().any(|queued| {
+                    matches!(*queued, Release::Queued { resource: queue, .. } if queue == resource)
+                });
+                if !queued || start_ns > end_ns {
+                    return Err(ContractError::new(format!(
+                        "a {:?} span names {resource:?} held from {start_ns} ns to {end_ns} ns, \
+                         which isn't a hold its queue for {resource:?} waited behind",
+                        raw.step
+                    )));
+                }
+            }
         }
         Ok(Self {
             step: raw.step,
@@ -256,6 +597,7 @@ impl TryFrom<RawSpan> for Span {
             start_ns: raw.start_ns,
             end_ns: raw.end_ns,
             released: raw.released,
+            runtime_thread: raw.runtime_thread,
         })
     }
 }
@@ -268,6 +610,7 @@ impl From<Span> for RawSpan {
             start_ns: span.start_ns,
             end_ns: span.end_ns,
             released: span.released,
+            runtime_thread: span.runtime_thread,
         }
     }
 }
@@ -278,24 +621,24 @@ pub struct UnitLine {
     pub unit: Text,
     pub outcome: Outcome,
     /// when the tool the unit's program runs, such as the compiler the Rust builder starts, ran:
-    /// from its start to its exit, as the program read the clock. absent for a unit whose program
-    /// said nothing of it, and from every trace before a program could say it, which is why it's
-    /// additive.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// from its start to its exit, as the program read the clock. null for a unit whose program
+    /// said nothing of it, and absent from every trace before a program could say it, which is
+    /// why it's additive.
+    #[serde(default)]
     pub tool: Option<Interval>,
     /// the parts of the unit's setup and of its program's own work around its tool, each where its
     /// executor or its program timed it, in the order they were recorded. a part sits inside one of
     /// the unit's sandbox-setup, process-start or compile spans, so no bucket counts it twice.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub parts: Vec<Part>,
     /// each bounded resource the unit held, from its grant to its release, in the order they were
     /// given back: what a step queued for the resource waited behind.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub holds: Vec<Hold>,
-    /// why the unit ran again on disk after its run in the memory root failed, absent for a unit
+    /// why the unit ran again on disk after its run in the memory root failed, null for a unit
     /// that ran once: the build's memory filled, and the unit's spans before its last run are
     /// that failed run's.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub ran_out: Option<RanOut>,
 }
 
@@ -334,13 +677,108 @@ pub struct Hold {
     pub thread: Option<u32>,
 }
 
-/// one part of a unit's setup or of its program's work around its tool.
+/// one part of a unit's setup or of its program's work around its tool. only the unmounts part
+/// says what it took down and the CPU it spent, which reading a part checks; whether it has to is
+/// its trace's [`Unmounts`] rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawPart", into = "RawPart")]
+pub struct Part {
+    part: SetupPart,
+    start_ns: u64,
+    end_ns: u64,
+    unmounted: Option<Unmounted>,
+}
+
+impl Part {
+    pub fn part(&self) -> SetupPart {
+        self.part
+    }
+
+    pub fn start_ns(&self) -> u64 {
+        self.start_ns
+    }
+
+    pub fn end_ns(&self) -> u64 {
+        self.end_ns
+    }
+
+    /// what the unmounts part took down and the CPU it spent; none for any other part.
+    pub fn unmounted(&self) -> Option<Unmounted> {
+        self.unmounted
+    }
+
+    fn check(&self, unmounts: Unmounts) -> Result<(), ContractError> {
+        match (self.part, self.unmounted, unmounts) {
+            (SetupPart::Unmounts, None, Unmounts::Measured) => Err(ContractError::new(
+                "an unmounts part doesn't say what it took down".to_owned(),
+            )),
+            (SetupPart::Unmounts, Some(_), Unmounts::Unmeasured) => Err(ContractError::new(
+                "an unmounts part says what it took down, in a trace from before any did"
+                    .to_owned(),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// whether a trace's unmounts parts say what they took down: each one does in this version's
+/// traces, and none did in a trace written before runs measured their unmounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unmounts {
+    Measured,
+    Unmeasured,
+}
+
+/// a part as written, before its rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Part {
-    pub part: SetupPart,
-    pub start_ns: u64,
-    pub end_ns: u64,
+struct RawPart {
+    part: SetupPart,
+    start_ns: u64,
+    end_ns: u64,
+    /// for the unmounts part, what it took down and the CPU it spent; null for every other part.
+    #[serde(default)]
+    unmounted: Option<Unmounted>,
+}
+
+impl TryFrom<RawPart> for Part {
+    type Error = ContractError;
+
+    fn try_from(raw: RawPart) -> Result<Self, Self::Error> {
+        match (raw.part, raw.unmounted) {
+            (part, Some(_)) if part != SetupPart::Unmounts => Err(ContractError::new(format!(
+                "a {part} part says what an unmounts part took down"
+            ))),
+            _ => Ok(Self {
+                part: raw.part,
+                start_ns: raw.start_ns,
+                end_ns: raw.end_ns,
+                unmounted: raw.unmounted,
+            }),
+        }
+    }
+}
+
+impl From<Part> for RawPart {
+    fn from(part: Part) -> Self {
+        Self {
+            part: part.part,
+            start_ns: part.start_ns,
+            end_ns: part.end_ns,
+            unmounted: part.unmounted,
+        }
+    }
+}
+
+/// a run's unmounts: how many of the slot's last run's entries it took down, and the slot's
+/// process's CPU time across them, which beside the part's wall time tells its work from its
+/// waiting, on the kernel's mount lock among others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct Unmounted {
+    pub entries: u64,
+    pub cpu_ns: u64,
 }
 
 shikumi_contract::closed_set! {
@@ -489,6 +927,11 @@ pub fn line_schema() -> Schema {
 /// each unit's outcome at most once, one build or failed line at most, and a span released by
 /// another's data naming one written before it that ended by its start.
 pub fn read(text: &str) -> Result<Vec<Line>, ContractError> {
+    read_with(text, Unmounts::Measured)
+}
+
+/// a trace's lines read as [`read`] reads them, holding its unmounts parts to `unmounts`.
+pub fn read_with(text: &str, unmounts: Unmounts) -> Result<Vec<Line>, ContractError> {
     let mut lines = Vec::new();
     let mut units = std::collections::HashSet::new();
     let mut ended = false;
@@ -501,6 +944,12 @@ pub fn read(text: &str) -> Result<Vec<Line>, ContractError> {
             follows(&spans, span)
                 .map_err(|error| ContractError::new(format!("line {}: {error}", number + 1)))?;
             spans.push(span.clone());
+        }
+        if let Line::Unit(unit) = &line {
+            for part in &unit.parts {
+                part.check(unmounts)
+                    .map_err(|error| ContractError::new(format!("line {}: {error}", number + 1)))?;
+            }
         }
         match (&line, number) {
             (Line::Header(_), 0) => {}
@@ -542,13 +991,22 @@ pub fn read(text: &str) -> Result<Vec<Line>, ContractError> {
 }
 
 /// checks that each span `span`'s data was released by is among `before`, the spans written
-/// before it, and ended by its start.
+/// before it, and ended by its start, and that each holder its queues name is among them too.
 fn follows(before: &[Span], span: &Span) -> Result<(), ContractError> {
     let named = |span: &Span| match span.unit() {
         Some(unit) => format!("{:?} of {}", span.step(), unit.as_str()),
         None => format!("{:?}", span.step()),
     };
     for release in span.released() {
+        if let Release::HeldBy { span: by, .. } = release
+            && before.get(by.index()).is_none()
+        {
+            return Err(ContractError::new(format!(
+                "a {} span's queue names span {} as its holder, which isn't written before it",
+                named(span),
+                by.index()
+            )));
+        }
         if let Release::After { span: by } = release {
             match before.get(by.index()) {
                 Some(by) if by.end_ns() <= span.start_ns() => {}
@@ -605,6 +1063,7 @@ fn partway(spans: &[&Span]) -> Result<(), ContractError> {
 pub enum TraceError {
     BeforeStart(Step),
     Span(ContractError),
+    Part(ContractError),
 }
 
 impl fmt::Display for TraceError {
@@ -615,6 +1074,7 @@ impl fmt::Display for TraceError {
                 "a {step:?} step started before the trace did, so the trace can't place it"
             ),
             Self::Span(error) => write!(f, "a recorded span breaks the trace's rules: {error}"),
+            Self::Part(error) => write!(f, "a recorded part breaks the trace's rules: {error}"),
         }
     }
 }
@@ -630,6 +1090,9 @@ pub struct Trace {
     start_ns: u64,
     started_at_unix_ms: u64,
     recorded: Mutex<Recorded>,
+    /// apart from `recorded`, so marking a wake, on whichever thread fires it, takes no lock.
+    woken: Arc<wake::Woken>,
+    locks: LockWaits,
 }
 
 #[derive(Debug, Default)]
@@ -648,6 +1111,11 @@ struct Recorded {
     failed: bool,
     added: std::collections::BTreeSet<String>,
     before_start: Option<Step>,
+    /// each wake, its time already an offset, in the order recorded.
+    wakes: Vec<WakeLine>,
+    /// set once the trace is finished, after which a wake is no longer recorded: the runtime's hooks
+    /// go on firing as the command ends, and the written trace must stay what it was.
+    closed: bool,
 }
 
 /// one span as recorded, its times already offsets from the trace's start.
@@ -658,6 +1126,7 @@ struct Recording {
     start_ns: u64,
     end_ns: u64,
     released: Vec<Release>,
+    runtime_thread: Option<Scheduling>,
 }
 
 /// a unit's name as a trace records it: checked once, when the unit's handle is made, and shared
@@ -697,6 +1166,8 @@ pub struct Finished {
     pub header: Header,
     pub spans: Vec<Span>,
     pub units: Vec<UnitLine>,
+    pub wakes: Vec<WakeLine>,
+    pub lock_waits: Vec<LockWaitLine>,
     /// none for a trace whose recorder had no whole build to say it of, such as an engine's own.
     pub end: Option<End>,
 }
@@ -738,7 +1209,17 @@ impl Trace {
             start_ns,
             started_at_unix_ms: unix_ms(),
             recorded: Mutex::default(),
+            woken: Arc::default(),
+            locks: LockWaits {
+                start_ns,
+                log: Arc::default(),
+            },
         }
+    }
+
+    /// where the build's lock waits are recorded from.
+    pub fn lock_waits(&self) -> &LockWaits {
+        &self.locks
     }
 
     fn recorded(&self) -> std::sync::MutexGuard<'_, Recorded> {
@@ -755,18 +1236,22 @@ impl Trace {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// records one run of `step` between two monotonic-clock readings, for `unit` or for the
-    /// whole build, released by `released`, whose queued times are readings too. readings can come
-    /// from another process on this machine, since the clock is shared. the span's id is what a
-    /// step its data releases names.
+    /// records one run of `step` between two readings, [`Trace::now`]'s or bare monotonic-clock
+    /// ones, for `unit` or for the whole build, released by `released`, whose queued times are
+    /// monotonic-clock readings too. a bare reading can come from another process on this
+    /// machine, since the clock is shared. the span keeps the runtime thread's counters where both
+    /// its readings were taken on it. its id is what a step its data releases names.
     pub fn record(
         &self,
         step: Step,
         unit: Option<&UnitName>,
         released: &[Release],
-        start_ns: u64,
-        end_ns: u64,
+        start: impl Into<Moment>,
+        end: impl Into<Moment>,
     ) -> SpanId {
+        let (start, end) = (start.into(), end.into());
+        let (start_ns, end_ns) = (start.ns(), end.ns());
+        let runtime_thread = Moment::scheduling(start, end);
         // made before the trace's lock is taken, which every step of the build shares.
         let since = |at: u64| at.checked_sub(self.start_ns);
         let released: Option<Vec<Release>> = released
@@ -786,8 +1271,23 @@ impl Trace {
             start_ns: start,
             end_ns: end_ns.max(start_ns) - self.start_ns,
             released,
+            runtime_thread,
         });
         id
+    }
+
+    /// a monotonic-clock reading now, with the build's runtime thread's counters read just after
+    /// it when this is that thread: what a step on it is timed with. a span read on any other
+    /// thread carries no counters rather than its own, since its lateness is a wait of the
+    /// runtime thread, which another thread's counters don't measure, and two threads' counters
+    /// don't subtract.
+    pub fn now(&self) -> Moment {
+        let ns = monotonic_ns();
+        if wake::is_runtime_thread_of(self) {
+            Moment::on_this_thread(ns)
+        } else {
+            ns.into()
+        }
     }
 
     /// times `run` as one run of `step` for the whole build.
@@ -797,9 +1297,9 @@ impl Trace {
         released: &[Release],
         run: impl FnOnce() -> T,
     ) -> (T, SpanId) {
-        let start = monotonic_ns();
+        let start = self.now();
         let value = run();
-        let span = self.record(step, None, released, start, monotonic_ns());
+        let span = self.record(step, None, released, start, self.now());
         (value, span)
     }
 
@@ -812,23 +1312,24 @@ impl Trace {
         released: &[Release],
         run: impl Future<Output = T>,
     ) -> (T, SpanId) {
-        let start = monotonic_ns();
+        let start = self.now();
         let value = run.await;
-        let span = self.record(step, unit, released, start, monotonic_ns());
+        let span = self.record(step, unit, released, start, self.now());
         (value, span)
     }
 
-    /// records a step of `chain`'s sequence between two monotonic-clock readings, released by
-    /// what the chain says, and makes it the data the chain's next step waits for.
+    /// records a step of `chain`'s sequence between two readings, [`Trace::now`]'s or a bare
+    /// monotonic-clock reading's, released by what the chain says, and makes it the data the
+    /// chain's next step waits for.
     pub fn step(
         &self,
         chain: &mut Chain,
         step: Step,
         unit: Option<&UnitName>,
-        start_ns: u64,
-        end_ns: u64,
+        start: impl Into<Moment>,
+        end: impl Into<Moment>,
     ) -> SpanId {
-        let span = self.record(step, unit, chain.released(), start_ns, end_ns);
+        let span = self.record(step, unit, chain.released(), start, end);
         chain.followed(span);
         span
     }
@@ -841,9 +1342,9 @@ impl Trace {
         unit: Option<&UnitName>,
         run: impl Future<Output = T>,
     ) -> T {
-        let start = monotonic_ns();
+        let start = self.now();
         let value = run.await;
-        self.step(chain, step, unit, start, monotonic_ns());
+        self.step(chain, step, unit, start, self.now());
         value
     }
 
@@ -871,7 +1372,25 @@ impl Trace {
 
     /// records a part of `unit`'s setup or its program's work around its tool, between two
     /// monotonic-clock readings; one from before the trace's start is left out, as a tool's is.
+    /// the unmounts part goes through [`Trace::unmounts`].
     pub fn part(&self, unit: &UnitName, part: SetupPart, start_ns: u64, end_ns: u64) {
+        self.record_part(unit, part, start_ns, end_ns, None);
+    }
+
+    /// records `unit`'s unmounts part as [`Trace::part`] records any other, with what it took
+    /// down.
+    pub fn unmounts(&self, unit: &UnitName, start_ns: u64, end_ns: u64, unmounted: Unmounted) {
+        self.record_part(unit, SetupPart::Unmounts, start_ns, end_ns, Some(unmounted));
+    }
+
+    fn record_part(
+        &self,
+        unit: &UnitName,
+        part: SetupPart,
+        start_ns: u64,
+        end_ns: u64,
+        unmounted: Option<Unmounted>,
+    ) {
         let (Some(start), Some(end)) = (
             start_ns.checked_sub(self.start_ns),
             end_ns.max(start_ns).checked_sub(self.start_ns),
@@ -884,6 +1403,7 @@ impl Trace {
                 part,
                 start_ns: start,
                 end_ns: end,
+                unmounted,
             },
         ));
     }
@@ -910,6 +1430,27 @@ impl Trace {
                 thread,
             },
         ));
+    }
+
+    /// records `source` happening now. a wake from before the trace's start, or after it's
+    /// finished, isn't the build's, so it's left out.
+    pub fn wake(&self, source: WakeSource) {
+        self.record_wake(source, None, None);
+    }
+
+    fn record_wake(&self, source: WakeSource, by: Option<WokenBy>, site: Option<WakeSite>) {
+        let Some(at_ns) = monotonic_ns().checked_sub(self.start_ns) else {
+            return;
+        };
+        let mut recorded = self.recorded();
+        if !recorded.closed {
+            recorded.wakes.push(WakeLine {
+                source,
+                at_ns,
+                by,
+                site,
+            });
+        }
     }
 
     /// records that `unit` runs again on disk, for its unit's line, since its run in the memory
@@ -943,7 +1484,17 @@ impl Trace {
     /// recorded, so a failed build's caller can finish it while a task it stopped still holds a
     /// handle.
     pub fn finish(&self) -> Result<Finished, TraceError> {
-        let recorded = std::mem::take(&mut *self.recorded());
+        let recorded = {
+            let mut recorded = self.recorded();
+            let taken = std::mem::take(&mut *recorded);
+            recorded.closed = true;
+            taken
+        };
+        let lock_waits = {
+            let mut log = self.locks.log();
+            log.closed = true;
+            std::mem::take(&mut log.waits)
+        };
         if let Some(step) = recorded.before_start {
             return Err(TraceError::BeforeStart(step));
         }
@@ -957,7 +1508,8 @@ impl Trace {
                 recording.end_ns,
                 recording.released,
             )
-            .map_err(TraceError::Span)?;
+            .map_err(TraceError::Span)?
+            .with_runtime_thread(recording.runtime_thread);
             follows(&spans, &span).map_err(TraceError::Span)?;
             spans.push(span);
         }
@@ -970,6 +1522,8 @@ impl Trace {
         let mut parts: std::collections::HashMap<Text, Vec<Part>> =
             std::collections::HashMap::new();
         for (unit, part) in recorded.parts {
+            let part = Part::try_from(RawPart::from(part)).map_err(TraceError::Part)?;
+            part.check(Unmounts::Measured).map_err(TraceError::Part)?;
             parts.entry(text(unit)).or_default().push(part);
         }
         let mut holds: std::collections::HashMap<Text, Vec<Hold>> =
@@ -1004,6 +1558,8 @@ impl Trace {
                     }
                 })
                 .collect(),
+            wakes: recorded.wakes,
+            lock_waits,
             end: match (recorded.failed, recorded.build) {
                 (true, _) => Some(End::Failed(FailedLine {
                     added: recorded.added.into_iter().collect(),
@@ -1019,7 +1575,8 @@ impl Trace {
 }
 
 impl Finished {
-    /// writes the trace as JSON lines: the header, the spans, the units, then the build's line.
+    /// writes the trace as JSON lines: the header, the spans, the units, the lock waits, the wakes,
+    /// then the build's line, which a reader takes as the last.
     /// a large build's spans and units are most of its trace, so they're serialized in chunks on
     /// the data-parallel pool and written in their order.
     pub fn write(&self, out: &mut impl io::Write) -> io::Result<()> {
@@ -1052,6 +1609,12 @@ impl Finished {
             out.write_all(&chunk)?;
         }
         for chunk in chunked(&self.units, |unit| Line::Unit(unit.clone()))? {
+            out.write_all(&chunk)?;
+        }
+        for chunk in chunked(&self.lock_waits, |wait| Line::LockWait(wait.clone()))? {
+            out.write_all(&chunk)?;
+        }
+        for chunk in chunked(&self.wakes, |wake| Line::Wake(wake.clone()))? {
             out.write_all(&chunk)?;
         }
         if let Some(end) = &self.end {
@@ -1134,10 +1697,25 @@ mod tests {
                             resource: Resource::BuildSlot,
                             asked_ns: 0,
                             granted_ns: 1,
+                            asked_runtime_thread: None,
+                            granted_runtime_thread: None,
                         },
                     ],
                 )
-                .unwrap(),
+                .unwrap()
+                .with_runtime_thread(Some(
+                    Scheduling::new(
+                        Schedstat {
+                            on_cpu_ns: 1,
+                            run_delay_ns: 2,
+                        },
+                        Schedstat {
+                            on_cpu_ns: 3,
+                            run_delay_ns: 4,
+                        },
+                    )
+                    .unwrap(),
+                )),
             ),
             Line::Span(
                 Span::new(
@@ -1152,6 +1730,19 @@ mod tests {
                             unit: unit.clone(),
                             at_ns: 1,
                         },
+                        Release::Queued {
+                            resource: Resource::WriteLock,
+                            asked_ns: 1,
+                            granted_ns: 2,
+                            asked_runtime_thread: None,
+                            granted_runtime_thread: None,
+                        },
+                        Release::HeldBy {
+                            resource: Resource::WriteLock,
+                            span: SpanId(0),
+                            start_ns: 1,
+                            end_ns: 2,
+                        },
                     ],
                 )
                 .unwrap(),
@@ -1164,11 +1755,23 @@ mod tests {
                     start_ns: 1,
                     end_ns: 2,
                 }),
-                parts: vec![Part {
-                    part: SetupPart::Binds,
-                    start_ns: 1,
-                    end_ns: 2,
-                }],
+                parts: vec![
+                    Part {
+                        part: SetupPart::Unmounts,
+                        start_ns: 1,
+                        end_ns: 2,
+                        unmounted: Some(Unmounted {
+                            entries: 3,
+                            cpu_ns: 1,
+                        }),
+                    },
+                    Part {
+                        part: SetupPart::Binds,
+                        start_ns: 1,
+                        end_ns: 2,
+                        unmounted: None,
+                    },
+                ],
                 holds: vec![Hold {
                     resource: Resource::BuildSlot,
                     start_ns: 1,
@@ -1187,7 +1790,107 @@ mod tests {
             Line::Failed(FailedLine {
                 added: vec!["/nix/store/00000000000000000000000000000000-a".to_owned()],
             }),
+            Line::Wake(WakeLine {
+                source: WakeSource::Woke,
+                at_ns: 7,
+                by: Some(WokenBy::Blocking),
+                site: Some(WakeSite {
+                    file: "crates/a/src/lib.rs".into(),
+                    line: NonZeroU32::MIN,
+                }),
+            }),
+            Line::LockWait(
+                LockWaitLine::new(Text::new("/run/user/1/shikumi/lock").unwrap(), 2, 5).unwrap(),
+            ),
         ]
+    }
+
+    // a wait recorded through `on_wait` names the lock it was given and runs from the hook's call
+    // to the lock being held, and reads back as written; one recorded after the trace is finished
+    // isn't the build's, and isn't written.
+    #[test]
+    fn a_lock_wait_names_its_lock_and_runs_from_its_wait_to_its_hold() {
+        let trace = Trace::start();
+        let before = monotonic_ns() - trace.start_ns;
+        let held = (trace.lock_waits().on_wait())(std::path::Path::new("/state/ingest.lock"));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        held();
+        let after = monotonic_ns() - trace.start_ns;
+        let finished = trace.finish().unwrap();
+        (trace.lock_waits().on_wait())(std::path::Path::new("/late.lock"))();
+        assert_eq!(trace.finish().unwrap().lock_waits, Vec::new());
+        let mut bytes = Vec::new();
+        finished.write(&mut bytes).unwrap();
+        let lines = read(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        let waits: Vec<&LockWaitLine> = lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::LockWait(wait) => Some(wait),
+                _ => None,
+            })
+            .collect();
+        let [wait] = waits.as_slice() else {
+            panic!("one wait was recorded: {waits:?}");
+        };
+        assert_eq!(wait.path().as_str(), "/state/ingest.lock");
+        assert!(
+            before <= wait.asked_ns()
+                && wait.asked_ns() + 2_000_000 <= wait.held_ns()
+                && wait.held_ns() <= after,
+            "{wait:?} isn't the wait from {before} ns to {after} ns"
+        );
+    }
+
+    // a lock wait held before it was asked for is refused, and a 12.2 trace, which says nothing of
+    // lock waits, reads.
+    #[test]
+    fn a_lock_wait_ends_no_earlier_than_it_starts() {
+        let header = header();
+        let wait = |asked: u64, held: u64| {
+            read(&format!(
+                r#"{header}
+{{"kind":"lock-wait","path":"/a/lock","asked_ns":{asked},"held_ns":{held}}}
+"#
+            ))
+        };
+        assert!(wait(3, 3).is_ok());
+        let refused = wait(4, 3).unwrap_err().to_string();
+        assert!(refused.contains("before it was asked for"), "{refused}");
+        let older = header.replace(r#""minor":3"#, r#""minor":2"#);
+        assert!(read(&format!("{older}\n")).is_ok());
+    }
+
+    // a holder says whom a queue waited behind, so one beside no queue for its resource, or
+    // whose hold ends before it starts, says nothing true and is refused.
+    #[test]
+    fn a_holder_beside_no_queue_for_its_resource_is_refused() {
+        let held = |queued, (start_ns, end_ns)| {
+            Span::new(
+                Step::State,
+                None,
+                3,
+                4,
+                vec![
+                    Release::Start,
+                    Release::Queued {
+                        resource: queued,
+                        asked_ns: 1,
+                        granted_ns: 2,
+                        asked_runtime_thread: None,
+                        granted_runtime_thread: None,
+                    },
+                    Release::HeldBy {
+                        resource: Resource::WriteLock,
+                        span: SpanId(0),
+                        start_ns,
+                        end_ns,
+                    },
+                ],
+            )
+        };
+        assert!(held(Resource::WriteLock, (1, 2)).is_ok());
+        assert!(held(Resource::Core, (1, 2)).is_err());
+        assert!(held(Resource::WriteLock, (2, 1)).is_err());
     }
 
     // the drift check proves the tracked file matches its generator, not that the generator
@@ -1226,7 +1929,7 @@ mod tests {
                 rendered.contains(&name),
                 "the schema has no resource {name}"
             );
-            assert_eq!(name, format!("\"{}\"", resource.name()));
+            assert_eq!(name, format!("\"{}\"", resource.as_str()));
         }
         // every kind of release the schema allows is one a written line carries.
         let released: std::collections::BTreeSet<String> = schema["$defs"]["Release"]["oneOf"]
@@ -1256,8 +1959,177 @@ mod tests {
             .collect();
         assert_eq!(released, carried);
         for step in Step::ALL {
-            assert_eq!(serde_json::to_value(step).unwrap(), step.name(), "{step:?}");
+            assert_eq!(
+                serde_json::to_value(step).unwrap(),
+                step.as_str(),
+                "{step:?}"
+            );
         }
+        let sources: std::collections::BTreeSet<&str> = schema["$defs"]["WakeSource"]["enum"]
+            .as_array()
+            .expect("a wake's source is one of its names")
+            .iter()
+            .map(|name| name.as_str().expect("each source is a name"))
+            .collect();
+        for source in WakeSource::ALL {
+            assert!(
+                sources.contains(source.as_str()),
+                "the schema has no wake source {source}"
+            );
+        }
+        assert_eq!(sources.len(), WakeSource::ALL.len());
+        let woken: std::collections::BTreeSet<&str> = schema["$defs"]["WokenBy"]["enum"]
+            .as_array()
+            .expect("what woke a park is one of its names")
+            .iter()
+            .map(|name| name.as_str().expect("each is a name"))
+            .collect();
+        let named: std::collections::BTreeSet<&str> =
+            WokenBy::ALL.iter().map(|by| by.as_str()).collect();
+        assert_eq!(woken, named);
+    }
+
+    // only an unpark says what woke the thread; a park or an adder's line saying it is refused,
+    // and an unpark that doesn't is one a 12.0 trace wrote, which reads.
+    #[test]
+    fn only_an_unpark_line_says_what_woke_it() {
+        let header = serde_json::to_string(&Line::Header(Header {
+            schema_version: TraceVersion,
+            started_at_unix_ms: 0,
+            started_at_monotonic_ns: 0,
+        }))
+        .unwrap();
+        for source in WakeSource::ALL {
+            let said = format!(r#"{{"kind":"wake","source":"{source}","at_ns":1,"by":"driver"}}"#);
+            let read = read(&format!("{header}\n{said}\n"));
+            if source.unparks() {
+                let lines = read.unwrap();
+                assert!(
+                    matches!(
+                        lines[1],
+                        Line::Wake(WakeLine {
+                            by: Some(WokenBy::Driver),
+                            ..
+                        })
+                    ),
+                    "{lines:?}"
+                );
+            } else {
+                assert!(
+                    read.unwrap_err()
+                        .to_string()
+                        .contains("only an unpark says"),
+                    "a {source} line said what woke it"
+                );
+            }
+        }
+        let older = header.replace(r#""minor":2"#, r#""minor":0"#);
+        let lines = read(&format!(
+            "{older}\n{}\n",
+            r#"{"kind":"wake","source":"woke","at_ns":1}"#
+        ))
+        .unwrap();
+        assert!(
+            matches!(lines[1], Line::Wake(WakeLine { by: None, .. })),
+            "{lines:?}"
+        );
+    }
+
+    // a site comes only with an unpark a pool's job ended, and names a file and a line; any other
+    // wake naming one is refused.
+    #[test]
+    fn only_a_wake_from_a_pool_s_job_names_where_it_started() {
+        let header = serde_json::to_string(&Line::Header(Header {
+            schema_version: TraceVersion,
+            started_at_unix_ms: 0,
+            started_at_monotonic_ns: 0,
+        }))
+        .unwrap();
+        let wake = |source: &str, by: &str, site: &str| {
+            read(&format!(
+                r#"{header}
+{{"kind":"wake","source":"{source}","at_ns":1,"by":{by},"site":{site}}}
+"#
+            ))
+        };
+        let site = r#"{"file":"crates/a/src/lib.rs","line":3}"#;
+        for &by in WokenBy::ALL {
+            let read = wake("woke", &format!(r#""{by}""#), site);
+            if by.runs_jobs() {
+                let lines = read.unwrap();
+                let Line::Wake(line) = &lines[1] else {
+                    panic!("{lines:?}");
+                };
+                assert_eq!(
+                    line.site,
+                    Some(WakeSite {
+                        file: "crates/a/src/lib.rs".into(),
+                        line: NonZeroU32::new(3).unwrap(),
+                    })
+                );
+            } else {
+                let error = read.unwrap_err().to_string();
+                assert!(
+                    error.contains("only a wake from a pool's job"),
+                    "{by}: {error}"
+                );
+            }
+        }
+        assert!(wake("park", "null", site).is_err());
+        assert!(wake("woke", "null", site).is_err());
+        assert!(wake("woke", r#""pool""#, r#"{"file":" ","line":3}"#).is_err());
+        assert!(wake("woke", r#""pool""#, r#"{"file":"a.rs","line":0}"#).is_err());
+        assert!(wake("woke", r#""pool""#, "null").is_ok());
+    }
+
+    // a wake is the trace's only while the trace is open: one from after `finish`, as the runtime's
+    // hooks fire while the command ends, isn't written anywhere.
+    #[test]
+    fn a_wake_after_the_trace_is_finished_is_left_out() {
+        let trace = Trace::start();
+        trace.wake(WakeSource::AdderArrival);
+        let first = trace.finish().unwrap();
+        trace.wake(WakeSource::AdderDone);
+        let second = trace.finish().unwrap();
+        assert_eq!(
+            first
+                .wakes
+                .iter()
+                .map(|wake| wake.source)
+                .collect::<Vec<_>>(),
+            vec![WakeSource::AdderArrival]
+        );
+        assert!(second.wakes.is_empty(), "{:?}", second.wakes);
+    }
+
+    // wake lines come before the build's line, which every reader takes as the trace's last, and
+    // read back as written.
+    #[test]
+    fn wake_lines_come_before_the_build_line_and_read_back() {
+        let trace = Trace::start();
+        let ((), _) = trace.time(Step::Connect, &[Release::Start], || ());
+        trace.wake(WakeSource::Park);
+        trace.wake(WakeSource::Woke);
+        trace.build(BuildLine {
+            source_bytes_sent: 0,
+            output_bytes_sent: 0,
+            reused: None,
+            added: Vec::new(),
+            pending: None,
+            memory: None,
+        });
+        let mut bytes = Vec::new();
+        trace.finish().unwrap().write(&mut bytes).unwrap();
+        let lines = read(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert!(matches!(lines.last(), Some(Line::Build(_))), "{lines:?}");
+        let wakes: Vec<WakeSource> = lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::Wake(wake) => Some(wake.source),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(wakes, vec![WakeSource::Park, WakeSource::Woke]);
     }
 
     // the tracked schema is generated from [`Line`]; this fails when it drifts, and
@@ -1291,6 +2163,8 @@ mod tests {
                     resource: Resource::BuildSlot,
                     asked_ns: asked,
                     granted_ns: granted,
+                    asked_runtime_thread: None,
+                    granted_runtime_thread: None,
                 },
             ],
             monotonic_ns(),
@@ -1342,9 +2216,79 @@ mod tests {
         assert_eq!(written.last(), Some(&Line::Build(line)));
     }
 
+    /// a header line at the trace crate's own version.
+    fn header() -> String {
+        format!(
+            r#"{{"kind":"header","schema_version":{{"major":{},"minor":{}}},"started_at_unix_ms":1,"started_at_monotonic_ns":1}}"#,
+            TraceVersion::MAJOR,
+            TraceVersion::MINOR
+        )
+    }
+
+    // only the unmounts part says what it took down, and in this version it always does: a reader
+    // refuses any other part that says it and an unmounts part that doesn't, a reader of an older
+    // trace refuses an unmounts part that does, and a trace whose unmounts part was recorded
+    // without it doesn't finish.
+    #[test]
+    fn only_the_unmounts_part_says_what_it_took_down() {
+        let header = header();
+        let read_part = |part: &str| {
+            read(&format!(
+                r#"{header}
+{{"kind":"unit","unit":"a","outcome":{{"kind":"reused"}},"parts":[{part}]}}"#
+            ))
+        };
+        let measure = r#""unmounted":{"entries":2,"cpu_ns":1}"#;
+        let unmounts = format!(r#"{{"part":"unmounts","start_ns":1,"end_ns":2,{measure}}}"#);
+        assert!(read_part(&unmounts).is_ok());
+        let on_binds = format!(r#"{{"part":"binds","start_ns":1,"end_ns":2,{measure}}}"#);
+        let refused = read_part(&on_binds).unwrap_err().to_string();
+        assert!(
+            refused.contains("a binds part says what an unmounts part took down"),
+            "{refused}"
+        );
+        let refused = read_part(r#"{"part":"unmounts","start_ns":1,"end_ns":2}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("an unmounts part doesn't say what it took down"),
+            "{refused}"
+        );
+        let read_older = |part: &str| {
+            read_with(
+                &format!(
+                    r#"{header}
+{{"kind":"unit","unit":"a","outcome":{{"kind":"reused"}},"parts":[{part}]}}"#
+                ),
+                Unmounts::Unmeasured,
+            )
+        };
+        assert!(read_older(r#"{"part":"unmounts","start_ns":1,"end_ns":2}"#).is_ok());
+        let refused = read_older(&unmounts).unwrap_err().to_string();
+        assert!(
+            refused.contains("an unmounts part says what it took down, in a trace from before"),
+            "{refused}"
+        );
+        let refused = read_older(&on_binds).unwrap_err().to_string();
+        assert!(
+            refused.contains("a binds part says what an unmounts part took down"),
+            "{refused}"
+        );
+        let trace = Trace::start();
+        let unit = UnitName::new("a").unwrap();
+        trace.unit(&unit, Outcome::Reused);
+        let now = monotonic_ns();
+        trace.part(&unit, SetupPart::Unmounts, now, now);
+        let refused = trace.finish().unwrap_err().to_string();
+        assert!(
+            refused.contains("an unmounts part doesn't say what it took down"),
+            "{refused}"
+        );
+    }
+
     #[test]
     fn a_trace_that_breaks_a_rule_is_refused() {
-        let header = r#"{"kind":"header","schema_version":{"major":9,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
+        let header = header();
         let build = concat!(
             r#"{"kind":"build","source_bytes_sent":1,"output_bytes_sent":0,"#,
             r#""reused":null,"added":[],"memory":"used"}"#
@@ -1490,7 +2434,7 @@ mod tests {
     // or after its own start is refused, and one inside its unit's span is read.
     #[test]
     fn a_part_way_release_has_to_fall_inside_its_units_step() {
-        let header = r#"{"kind":"header","schema_version":{"major":9,"minor":0},"started_at_unix_ms":1,"started_at_monotonic_ns":1}"#;
+        let header = header();
         let span = |step: &str, unit: &str, start: u64, end: u64, released: &str| {
             format!(
                 concat!(
@@ -1633,10 +2577,180 @@ mod tests {
         ] {
             let error = read(&document).expect_err(version).to_string();
             assert!(
-                error.contains(&format!("{version} is not the supported version")),
+                error.contains(&format!("{version} is not one this contract reads")),
                 "{version}: {error}"
             );
         }
+    }
+
+    // a span says the runtime thread's counters at its start and end, which never fall; one from
+    // a 12.4 trace, which says nothing of them, reads with none, as does one whose writer read
+    // its start or end elsewhere and wrote null.
+    #[test]
+    fn a_span_s_runtime_thread_counters_are_optional_and_never_fall() {
+        let header = header();
+        let span = |counters: &str| {
+            read(&format!(
+                r#"{header}
+{{"kind":"span","step":"state","unit":null,"start_ns":1,"end_ns":2,"released":[{{"kind":"start"}}]{counters}}}"#
+            ))
+        };
+        let counters = |of: &Result<Vec<Line>, ContractError>| match &of.as_ref().unwrap()[1] {
+            Line::Span(span) => span.runtime_thread(),
+            line => panic!("{line:?} isn't the planted span"),
+        };
+        let read_counters = span(
+            r#","runtime_thread":{"start":{"on_cpu_ns":1,"run_delay_ns":2},"end":{"on_cpu_ns":3,"run_delay_ns":5}}"#,
+        );
+        let scheduling = counters(&read_counters).expect("the span's counters");
+        assert_eq!(
+            (
+                scheduling.start().run_delay_ns,
+                scheduling.end().run_delay_ns
+            ),
+            (2, 5)
+        );
+        assert_eq!(counters(&span(r#","runtime_thread":null"#)), None);
+        let older = header.replace(
+            &format!(r#""minor":{}"#, TraceVersion::MINOR),
+            r#""minor":4"#,
+        );
+        assert_ne!(older, header);
+        let old = read(&format!(
+            r#"{older}
+{{"kind":"span","step":"state","unit":null,"start_ns":1,"end_ns":2,"released":[{{"kind":"start"}}]}}"#
+        ));
+        assert_eq!(counters(&old), None);
+        let refused = span(
+            r#","runtime_thread":{"start":{"on_cpu_ns":1,"run_delay_ns":5},"end":{"on_cpu_ns":3,"run_delay_ns":2}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("which one thread's never do"), "{refused}");
+    }
+
+    // a queue says the runtime thread's counters at its ask and its grant; one from a 12.5 trace,
+    // which says nothing of them, reads with none, as does one whose writer asked or was granted
+    // elsewhere and wrote null.
+    #[test]
+    fn a_queue_s_runtime_thread_counters_are_optional() {
+        let header = header();
+        let queued = |counters: &str| {
+            format!(
+                r#"{{"kind":"span","step":"build","unit":null,"start_ns":5,"end_ns":6,"released":[{{"kind":"start"}},{{"kind":"queued","resource":"build-slot","asked_ns":1,"granted_ns":2{counters}}}]}}"#
+            )
+        };
+        let readings =
+            |header: &str, counters: &str| match &read(&format!("{header}\n{}", queued(counters)))
+                .unwrap()[1]
+            {
+                Line::Span(span) => match span.released()[1] {
+                    Release::Queued {
+                        asked_runtime_thread,
+                        granted_runtime_thread,
+                        ..
+                    } => (asked_runtime_thread, granted_runtime_thread),
+                    ref release => panic!("{release:?} isn't the planted queue"),
+                },
+                line => panic!("{line:?} isn't the planted span"),
+            };
+        assert_eq!(
+            readings(
+                &header,
+                r#","asked_runtime_thread":{"on_cpu_ns":1,"run_delay_ns":2},"granted_runtime_thread":null"#
+            ),
+            (
+                Some(Schedstat {
+                    on_cpu_ns: 1,
+                    run_delay_ns: 2
+                }),
+                None
+            )
+        );
+        let older = header.replace(
+            &format!(r#""minor":{}"#, TraceVersion::MINOR),
+            r#""minor":5"#,
+        );
+        assert_ne!(older, header);
+        assert_eq!(readings(&older, ""), (None, None));
+    }
+
+    // a step timed on the build's runtime thread carries that thread's counters, from a moment
+    // read on it to the next, whether it's recorded on a chain or on its own; one timed on the
+    // runtime's blocking pool, or between bare clock readings, carries none, as does a grant read
+    // on the pool beside an ask read on the runtime thread.
+    #[test]
+    fn a_step_timed_on_the_runtime_thread_carries_its_counters_and_no_other_does() {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.enable_all();
+        let runtime = watch_wakes(&mut builder).build().unwrap();
+        let trace = Arc::new(Trace::start());
+        runtime.block_on(async {
+            let _waking = trace.waking();
+            let mut chain = Chain::start();
+            trace
+                .time_step(&mut chain, Step::State, None, async {
+                    let spun = std::time::Instant::now();
+                    while spun.elapsed() < std::time::Duration::from_millis(2) {
+                        std::hint::spin_loop();
+                    }
+                })
+                .await;
+            let start = trace.now();
+            trace.step(&mut chain, Step::Results, None, start, trace.now());
+            let start = trace.now();
+            trace.record(Step::Planning, None, &[Release::Start], start, trace.now());
+            let asked = trace.now();
+            let pool = Arc::clone(&trace);
+            let granted = shikumi_parallel::blocking(move || pool.now()).await;
+            chain.queued(Resource::Core, asked, granted);
+            trace.step(
+                &mut chain,
+                Step::Results,
+                None,
+                monotonic_ns(),
+                monotonic_ns(),
+            );
+            let elsewhere = Arc::clone(&trace);
+            shikumi_parallel::blocking(move || {
+                elsewhere.time(Step::Connect, &[Release::Start], || ());
+            })
+            .await;
+        });
+        drop(runtime);
+        let spans = trace.finish().unwrap().spans;
+        let counted: Vec<(Step, bool)> = spans
+            .iter()
+            .map(|span| (span.step(), span.runtime_thread().is_some()))
+            .collect();
+        assert_eq!(
+            counted,
+            [
+                (Step::State, true),
+                (Step::Results, true),
+                (Step::Planning, true),
+                (Step::Results, false),
+                (Step::Connect, false)
+            ]
+        );
+        // the ask was made on the runtime thread, the grant on the blocking pool.
+        let readings = spans[3]
+            .released()
+            .iter()
+            .find_map(|release| match *release {
+                Release::Queued {
+                    asked_runtime_thread,
+                    granted_runtime_thread,
+                    ..
+                } => Some((
+                    asked_runtime_thread.is_some(),
+                    granted_runtime_thread.is_some(),
+                )),
+                _ => None,
+            });
+        assert_eq!(readings, Some((true, false)));
+        let spun = spans[0].runtime_thread().unwrap();
+        assert!(spun.end().on_cpu_ns > spun.start().on_cpu_ns);
     }
 
     #[test]

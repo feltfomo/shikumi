@@ -104,9 +104,10 @@ pub fn of_finished(finished: &Finished) -> Steps {
     }
 }
 
-/// every step of a read trace that started, or asked for a resource, later than its recorded
-/// reasons allow, by [`shikumi_trace::late`]'s bound. a build with any waited for something it
-/// didn't say, which fails its row whatever its wall time.
+/// every step of a read trace late by [`shikumi_trace::late`]'s rule: it started, or asked for a
+/// resource, more than the bound after its recorded reasons allow once its runtime thread's wait
+/// for a CPU across that stretch is taken off. a build with any waited for something it didn't
+/// say, which fails its row whatever its wall time.
 pub fn late(lines: &[Line]) -> Vec<Late> {
     shikumi_trace::late(&spans(lines))
 }

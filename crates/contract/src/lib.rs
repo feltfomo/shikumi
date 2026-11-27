@@ -114,35 +114,44 @@ macro_rules! contract_name {
 /// a contract's version, written `{"major": M, "minor": m}`, and the one way any contract writes
 /// one. a change that makes a validator refuse a document it accepted before is a major step; a
 /// field earlier documents may omit, and every reader treats as optional, is a minor step. a reader
-/// still takes exactly the version it was built for, refusing a newer minor rather than skip fields
-/// it can't name.
+/// takes exactly the version it was built for, refusing a newer minor rather than skip fields it
+/// can't name. `reads_minors_from = o` widens that to every minor of its major from `o` up to its
+/// own, for a reader that still takes what each of those minors wrote; it writes its own minor
+/// all the same.
 #[macro_export]
 macro_rules! contract_version {
+    ($(#[$doc:meta])* $name:ident, $major:expr, $minor:expr, reads_minors_from = $oldest:expr) => {
+        $crate::contract_version!(@type $(#[$doc])* $name, $major, $minor, $oldest);
+
+        const _: () = assert!(
+            $name::OLDEST_MINOR <= $name::MINOR,
+            "a contract reads no minor newer than the one it writes"
+        );
+
+        impl schemars::JsonSchema for $name {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                stringify!($name).into()
+            }
+
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({
+                    "type": "object",
+                    "properties": {
+                        "major": { "const": Self::MAJOR },
+                        "minor": {
+                            "type": "integer",
+                            "minimum": Self::OLDEST_MINOR,
+                            "maximum": Self::MINOR
+                        }
+                    },
+                    "required": ["major", "minor"],
+                    "additionalProperties": false
+                })
+            }
+        }
+    };
     ($(#[$doc:meta])* $name:ident, $major:expr, $minor:expr) => {
-        $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub struct $name;
-
-        impl $name {
-            pub const MAJOR: u32 = $major;
-            pub const MINOR: u32 = $minor;
-        }
-
-        impl serde::Serialize for $name {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                $crate::VersionNumbers {
-                    major: Self::MAJOR,
-                    minor: Self::MINOR,
-                }
-                .serialize(serializer)
-            }
-        }
-
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                $crate::read_version(deserializer, Self::MAJOR, Self::MINOR).map(|()| Self)
-            }
-        }
+        $crate::contract_version!(@type $(#[$doc])* $name, $major, $minor, $minor);
 
         impl schemars::JsonSchema for $name {
             fn schema_name() -> std::borrow::Cow<'static, str> {
@@ -162,17 +171,68 @@ macro_rules! contract_version {
             }
         }
     };
+    (@type $(#[$doc:meta])* $name:ident, $major:expr, $minor:expr, $oldest:expr) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct $name;
+
+        impl $name {
+            pub const MAJOR: u32 = $major;
+            pub const MINOR: u32 = $minor;
+            pub const OLDEST_MINOR: u32 = $oldest;
+        }
+
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                $crate::VersionNumbers {
+                    major: Self::MAJOR,
+                    minor: Self::MINOR,
+                }
+                .serialize(serializer)
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                $crate::read_version(deserializer, Self::MAJOR, Self::OLDEST_MINOR, Self::MINOR)
+                    .map(|()| Self)
+            }
+        }
+    };
 }
 
-/// a closed set of names, such as the finding codes: each variant's written name and what it
-/// means are given once, beside the variant, and the enum, its serde names, `ALL`, `as_str` and
-/// `meaning` all come from that one list, so a variant can't be left out of any of them.
+/// a closed set of names, such as the finding codes: each variant's written name, and what it
+/// means where the set has a reference page, are given once, beside the variant, and the enum, its
+/// serde names, `ALL`, `index`, `as_str` and `meaning` all come from that one list, so a variant
+/// can't be left out of any of them. a set without meanings documents each variant on it instead.
 #[macro_export]
 macro_rules! closed_set {
     (
         $(#[$doc:meta])*
         $name:ident {
             $($(#[$variant_doc:meta])* $variant:ident = $text:literal: $meaning:expr,)*
+        }
+    ) => {
+        $crate::closed_set! {
+            $(#[$doc])*
+            $name {
+                $($(#[$variant_doc])* $variant = $text,)*
+            }
+        }
+
+        impl $name {
+            /// what the name stands for, for the reference page.
+            pub fn meaning(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $meaning,)*
+                }
+            }
+        }
+    };
+    (
+        $(#[$doc:meta])*
+        $name:ident {
+            $($(#[$variant_doc:meta])* $variant:ident = $text:literal,)*
         }
     ) => {
         $(#[$doc])*
@@ -185,18 +245,18 @@ macro_rules! closed_set {
         }
 
         impl $name {
+            /// every name, in the list's order.
             pub const ALL: &'static [Self] = &[$(Self::$variant),*];
 
-            pub fn as_str(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $text,)*
-                }
+            /// the name's place in the list, which is also its place in `ALL`.
+            pub const fn index(self) -> usize {
+                self as usize
             }
 
-            /// what the name stands for, for the reference page.
-            pub fn meaning(self) -> &'static str {
+            /// the name as documents write it.
+            pub const fn as_str(self) -> &'static str {
                 match self {
-                    $(Self::$variant => $meaning,)*
+                    $(Self::$variant => $text,)*
                 }
             }
         }
@@ -218,17 +278,19 @@ pub struct VersionNumbers {
     pub minor: u32,
 }
 
-/// reads a version for `contract_version!`, taking only `major.minor`. a bare number is a version
-/// written before every contract took the object form, so it's refused with that form named
-/// rather than as a type mismatch.
+/// reads a version for `contract_version!`, taking `major` with a minor from `oldest_minor` to
+/// `minor`. a bare number is a version written before every contract took the object form, so it's
+/// refused with that form named rather than as a type mismatch.
 #[doc(hidden)]
 pub fn read_version<'de, D: Deserializer<'de>>(
     deserializer: D,
     major: u32,
+    oldest_minor: u32,
     minor: u32,
 ) -> Result<(), D::Error> {
     struct Expected {
         major: u32,
+        oldest_minor: u32,
         minor: u32,
     }
 
@@ -239,6 +301,20 @@ pub fn read_version<'de, D: Deserializer<'de>>(
                  {{\"major\": {}, \"minor\": {}}}",
                 self.major, self.minor
             ))
+        }
+
+        fn refuse<E: de::Error>(&self, major: u32, minor: u32) -> E {
+            if self.oldest_minor == self.minor {
+                E::custom(format!(
+                    "version {major}.{minor} is not the supported version {}.{}",
+                    self.major, self.minor
+                ))
+            } else {
+                E::custom(format!(
+                    "version {major}.{minor} is not one this contract reads: {0}.{1} to {0}.{2}",
+                    self.major, self.oldest_minor, self.minor
+                ))
+            }
         }
     }
 
@@ -268,18 +344,19 @@ pub fn read_version<'de, D: Deserializer<'de>>(
         fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
             let VersionNumbers { major, minor } =
                 VersionNumbers::deserialize(de::value::MapAccessDeserializer::new(map))?;
-            if (major, minor) == (self.major, self.minor) {
+            if major == self.major && (self.oldest_minor..=self.minor).contains(&minor) {
                 Ok(())
             } else {
-                Err(de::Error::custom(format!(
-                    "version {major}.{minor} is not the supported version {}.{}",
-                    self.major, self.minor
-                )))
+                Err(self.refuse(major, minor))
             }
         }
     }
 
-    deserializer.deserialize_any(Expected { major, minor })
+    deserializer.deserialize_any(Expected {
+        major,
+        oldest_minor,
+        minor,
+    })
 }
 
 /// a schema or document in its one written form: pretty JSON with keys in the types' order, then a
@@ -479,7 +556,10 @@ impl JsonSchema for Sha256 {
 /// `required`, but the contracts write a field that doesn't apply as an explicit `null`, and serde
 /// rejects its absence through `deserialize_with = "Option::deserialize"`; the schema has to agree.
 /// the exception is a property with a `default`: one added to a contract at a minor step, which
-/// documents written before it don't carry.
+/// documents written before it don't carry. so a contract's writer never leaves a field out:
+/// schemars drops the `default` of a field whose `skip_serializing_if` skips that default
+/// (schemars_derive 1.2.3 src/schema_exprs.rs:788-799), which this would then require of
+/// documents that omit it.
 pub fn require_all_properties(schema: &mut Schema) {
     let Some(object) = schema.as_object_mut() else {
         return;
@@ -521,8 +601,100 @@ contract_version!(
 );
 
 #[cfg(test)]
+contract_version!(
+    /// a version only the tests read that also reads two older minors.
+    Widened,
+    3,
+    4,
+    reads_minors_from = 2
+);
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    // every contract's tracked schema carries this shape, so a change here fails each of their
+    // drift tests at once.
+    #[test]
+    fn a_version_s_schema_states_its_one_major_and_minor() {
+        assert_eq!(
+            serde_json::to_value(schemars::schema_for!(Sample)).unwrap(),
+            serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "Sample",
+                "type": "object",
+                "properties": {
+                    "major": { "const": 2 },
+                    "minor": { "const": 1 }
+                },
+                "required": ["major", "minor"],
+                "additionalProperties": false
+            })
+        );
+    }
+
+    fn read_widened(json: &str) -> Result<Widened, String> {
+        serde_json::from_str::<Widened>(json).map_err(|e| e.to_string())
+    }
+
+    fn assert_refused(json: &str, refused: &str) {
+        let error = read_widened(json).expect_err(json);
+        let expected = format!("version {refused} is not one this contract reads: 3.2 to 3.4");
+        assert!(error.contains(&expected), "{json}: {error}");
+    }
+
+    #[test]
+    fn a_widened_version_reads_every_minor_it_declares() {
+        for minor in 2..=4 {
+            let json = format!(r#"{{"major": 3, "minor": {minor}}}"#);
+            assert_eq!(read_widened(&json), Ok(Widened), "{json}");
+        }
+    }
+
+    #[test]
+    fn a_widened_version_refuses_a_minor_below_its_oldest() {
+        assert_refused(r#"{"major": 3, "minor": 1}"#, "3.1");
+        assert_refused(r#"{"major": 3, "minor": 0}"#, "3.0");
+    }
+
+    #[test]
+    fn a_widened_version_refuses_a_minor_above_its_own() {
+        assert_refused(r#"{"major": 3, "minor": 5}"#, "3.5");
+    }
+
+    #[test]
+    fn a_widened_version_refuses_another_major() {
+        assert_refused(r#"{"major": 2, "minor": 4}"#, "2.4");
+        assert_refused(r#"{"major": 4, "minor": 2}"#, "4.2");
+    }
+
+    #[test]
+    fn a_widened_version_writes_its_own_minor() {
+        assert_eq!(
+            serde_json::to_string(&Widened).unwrap(),
+            r#"{"major":3,"minor":4}"#
+        );
+    }
+
+    // the schema is what other readers check a document against, so its `minor` has to say the
+    // same range the reader takes; a change here changes every widened contract's schema.
+    #[test]
+    fn a_widened_version_s_schema_states_the_minors_it_reads() {
+        assert_eq!(
+            serde_json::to_value(schemars::schema_for!(Widened)).unwrap(),
+            serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "Widened",
+                "type": "object",
+                "properties": {
+                    "major": { "const": 3 },
+                    "minor": { "type": "integer", "minimum": 2, "maximum": 4 }
+                },
+                "required": ["major", "minor"],
+                "additionalProperties": false
+            })
+        );
+    }
 
     // every contract reads its version through this one check, so its boundary is every
     // contract's: the exact version, a newer minor, an older major, and the bare number every

@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::record::{Cpu, Fixture, LateStep, Outcome, Record, Scenario, Stretch};
+use crate::record::{Cpu, Fixture, LateStep, Outcome, ReadRecord, Record, Scenario, Stretch};
 
 /// whether the bar judges `scenario`: the cold build, the edit loop after it and the edits built
 /// back to back.
@@ -30,9 +30,11 @@ pub struct Side {
     pub median_ns: u64,
     pub min_ns: u64,
     pub max_ns: u64,
-    /// the machine's CPU over the build, user and system, as a median: the one scope that sees
-    /// a daemon's work, so both candidates are counted in it.
-    pub cpu_median_ns: u64,
+    /// the job's CPU over the build, user and system, as a median: its own cgroup's and the
+    /// daemon's, so both candidates are charged for their work wherever it ran, and for the
+    /// daemon's other clients too, as [`crate::measure::charge_daemon`] says. none when a round's
+    /// record has no job's CPU.
+    pub cpu_median_ns: Option<u64>,
     pub rounds: usize,
 }
 
@@ -75,7 +77,9 @@ pub enum Failure {
     Unpaired,
     /// Shikumi's median is above the last campaign's for the same row.
     SlowerThanLast,
-    /// a build of Shikumi's waited for something its trace didn't say.
+    /// a build of Shikumi's waited for something its trace didn't say: a step late by the
+    /// trace's rule, [`shikumi_trace::is_late`], once its runtime thread's wait for a CPU is
+    /// taken off.
     Late,
     /// a record of Shikumi's says nothing of its waits or its critical path, which every record
     /// a current bench writes does: only the last campaign's records, read as the baseline, may.
@@ -125,11 +129,28 @@ pub struct Row {
     /// the critical path of Shikumi's median round, by what it was spent on: what's
     /// [`shikumi_trace::Critical::floor`] is its floor, and the rest its gap.
     pub path: Vec<Stretch>,
-    /// each late step of Shikumi's builds, with the round it was in.
+    /// the version the median round's record was read at, which says what its path's waits mean.
+    pub path_read: ReadRecord,
+    /// each step of Shikumi's builds past the late bound, late by the trace's rule or not, with
+    /// the round it was in.
     pub late: Vec<(u32, LateStep)>,
 }
 
 impl Row {
+    /// the row's steps late by the trace's rule, which fail it.
+    pub fn late_steps(&self) -> impl Iterator<Item = &(u32, LateStep)> {
+        self.late.iter().filter(|(_, step)| step.is_late())
+    }
+
+    /// the runtime thread's wait for a CPU across every step past the bound, which the rule took
+    /// off their lateness.
+    pub fn cpu_wait_ns(&self) -> u64 {
+        self.late
+            .iter()
+            .filter_map(|(_, step)| step.cpu_wait_ns)
+            .sum()
+    }
+
     /// the compiler's and the linker's own time along the median round's critical path.
     pub fn floor_ns(&self) -> u64 {
         self.path
@@ -188,10 +209,11 @@ pub struct Measured {
     job: u32,
     round: u32,
     wall_ns: u64,
-    cpu_ns: u64,
+    cpu_ns: Option<u64>,
     /// none from a record that says nothing of them, as Cargo's and the last campaign's don't.
     late: Option<Vec<LateStep>>,
     path: Option<Vec<Stretch>>,
+    read: ReadRecord,
 }
 
 impl Measured {
@@ -236,14 +258,14 @@ impl Measured {
             cpu_ns: counted(record.cpu()),
             late,
             path,
+            read: record.read_version(),
         })
     }
 }
 
-/// a record's CPU as the verdict counts it, the machine's, whichever scopes the record carries.
-fn counted(cpu: &Cpu) -> u64 {
-    let machine = cpu.machine();
-    machine.user_ns + machine.system_ns
+/// a record's CPU as the verdict counts it, the job's, whichever scope the record carries.
+fn counted(cpu: &Cpu) -> Option<u64> {
+    cpu.job().map(|job| job.user_ns + job.system_ns)
 }
 
 /// a round: its job and its number in the job.
@@ -325,7 +347,7 @@ pub fn rows(measured: &[Measured], last: &[Measured]) -> Vec<Row> {
         {
             failures.push(Failure::SlowerThanLast);
         }
-        if !late.is_empty() {
+        if late.iter().any(|(_, step)| step.is_late()) {
             failures.push(Failure::Late);
         }
         // a compile or link on the path that didn't say when its tool ran can't be held to the
@@ -370,6 +392,7 @@ pub fn rows(measured: &[Measured], last: &[Measured]) -> Vec<Row> {
             selection,
             scenario,
             path: median_round(&ours).path.clone().unwrap_or_default(),
+            path_read: median_round(&ours).read,
             shikumi,
             cargo,
             last: previous,
@@ -472,17 +495,19 @@ fn median_round<'a>(rounds: &[&'a Measured]) -> &'a Measured {
     sorted[(sorted.len() - 1) / 2]
 }
 
-/// a side's figures from its rounds' walls and machine CPUs, if it has any.
+/// a side's figures from its rounds' walls and job CPUs, if it has any.
 fn side(rounds: &[&Measured]) -> Option<Side> {
     let mut walls: Vec<u64> = rounds.iter().map(|one| one.wall_ns).collect();
-    let mut cpus: Vec<u64> = rounds.iter().map(|one| one.cpu_ns).collect();
+    let cpus: Option<Vec<u64>> = rounds.iter().map(|one| one.cpu_ns).collect();
     walls.sort_unstable();
-    cpus.sort_unstable();
     Some(Side {
         median_ns: median(&walls)?,
         min_ns: *walls.first()?,
         max_ns: *walls.last()?,
-        cpu_median_ns: median(&cpus)?,
+        cpu_median_ns: cpus.and_then(|mut cpus| {
+            cpus.sort_unstable();
+            median(&cpus)
+        }),
         rounds: walls.len(),
     })
 }
@@ -524,16 +549,19 @@ fn fixture_name(fixture: &Fixture) -> String {
 fn named(stretch: &Stretch) -> String {
     match stretch.on {
         shikumi_trace::Critical::Startup => "the command starting up".to_owned(),
-        shikumi_trace::Critical::Step { step } => step.name().to_owned(),
-        shikumi_trace::Critical::Tool { step } => format!("the tool of {}", step.name()),
+        shikumi_trace::Critical::Step { step } => step.as_str().to_owned(),
+        shikumi_trace::Critical::Tool { step } => format!("the tool of {}", step.as_str()),
         shikumi_trace::Critical::Untimed { step } => {
-            format!("{} whose tool's run wasn't said", step.name())
+            format!("{} whose tool's run wasn't said", step.as_str())
         }
         shikumi_trace::Critical::Held { resource, activity } => {
-            format!("waiting for {} behind {activity}", resource.name())
+            format!("waiting for {} behind {activity}", resource.as_str())
         }
         shikumi_trace::Critical::Queued { resource } => {
-            format!("waiting for {} with no holder recorded", resource.name())
+            format!("waiting for {} with no holder recorded", resource.as_str())
+        }
+        shikumi_trace::Critical::Unasked => {
+            "before asking for the next resource it waited on".to_owned()
         }
         shikumi_trace::Critical::Between => "the runtime between steps".to_owned(),
         shikumi_trace::Critical::Unrecorded => "waiting for what no trace says".to_owned(),
@@ -562,10 +590,13 @@ fn shown(verdict: &Verdict) -> String {
     }
 }
 
-/// the rows as a markdown table, then each failed row's failures and late steps, and each row's
-/// gap above its floor by what it was spent on, its findings named.
+/// the rows as a markdown table, then each row's steps past the late bound: how many are late by
+/// the trace's rule beside how many the bound alone counts, the runtime thread's wait for a CPU
+/// across them on its own line, and each step, marked where its wait for a CPU kept it from
+/// being late; then each row's gap above its floor by what it was spent on, its findings named.
 pub fn render(rows: &[Row]) -> String {
     let seconds = |ns: u64| format!("{:.3}", ns as f64 / 1e9);
+    let cpu_seconds = |ns: Option<u64>| ns.map_or_else(|| "not measured".to_owned(), seconds);
     let mut out = String::from(
         "| records | candidate | fixture | selection | scenario | shikumi median (min-max) s | \
          cpu s | floor s | around the tools s | cargo median (min-max) s | cpu s | last median s | \
@@ -583,7 +614,7 @@ pub fn render(rows: &[Row]) -> String {
             row.records, row.fixture, row.selection
         );
         let (last, last_cpu) = match &row.last {
-            Some(last) => (seconds(last.median_ns), seconds(last.cpu_median_ns)),
+            Some(last) => (seconds(last.median_ns), cpu_seconds(last.cpu_median_ns)),
             None => ("not measured".to_owned(), "not measured".to_owned()),
         };
         let verdict = shown(&row.verdict);
@@ -606,20 +637,38 @@ pub fn render(rows: &[Row]) -> String {
             seconds(row.shikumi.median_ns),
             seconds(row.shikumi.min_ns),
             seconds(row.shikumi.max_ns),
-            seconds(row.shikumi.cpu_median_ns),
+            cpu_seconds(row.shikumi.cpu_median_ns),
             seconds(row.floor_ns()),
             seconds(row.around_tools_ns()),
             seconds(row.cargo.median_ns),
             seconds(row.cargo.min_ns),
             seconds(row.cargo.max_ns),
-            seconds(row.cargo.cpu_median_ns),
+            cpu_seconds(row.cargo.cpu_median_ns),
             row.wins,
             row.pairs,
         ));
-        for (round, late) in &row.late {
+        if !row.late.is_empty() {
             failed.push_str(&format!(
-                "- {named_row}, round {round}: {} of {} {:?} {:.3} ms late\n",
-                late.step.name(),
+                "- {named_row}: {} late steps, of {} past the bound before each one's wait for a \
+                 CPU is taken off\n- {named_row}: {:.3} ms of those steps' lateness waiting for \
+                 a CPU\n",
+                row.late_steps().count(),
+                row.late.len(),
+                row.cpu_wait_ns() as f64 / 1e6,
+            ));
+        }
+        for (round, late) in &row.late {
+            let wait = match late.cpu_wait_ns {
+                Some(ns) => format!(", {:.3} ms of it waiting for a CPU", ns as f64 / 1e6),
+                None => ", its wait for a CPU not recorded".to_owned(),
+            };
+            let judged = match late.is_late() {
+                true => "",
+                false => "; not late once its wait for a CPU is taken off",
+            };
+            failed.push_str(&format!(
+                "- {named_row}, round {round}: {} of {} {:?} {:.3} ms late{wait}{judged}\n",
+                late.step.as_str(),
                 late.unit.as_ref().map_or("the build", |unit| unit.as_str()),
                 late.what,
                 late.by_ns as f64 / 1e6,
@@ -642,8 +691,12 @@ pub fn render(rows: &[Row]) -> String {
             })
             .collect();
         if !gap.is_empty() {
+            let read = match row.path_read {
+                ReadRecord::CURRENT => String::new(),
+                older => format!(" (a {older} record: {})", older.meaning()),
+            };
             gaps.push_str(&format!(
-                "- {named_row}: {} s above its {} s floor: {}\n",
+                "- {named_row}: {} s above its {} s floor: {}{read}\n",
                 seconds(row.shikumi.median_ns.saturating_sub(row.floor_ns())),
                 seconds(row.floor_ns()),
                 gap.join("; ")
@@ -651,7 +704,10 @@ pub fn render(rows: &[Row]) -> String {
         }
     }
     if !failed.is_empty() {
-        out.push_str("\nsteps that waited for what their trace didn't say:\n\n");
+        out.push_str(
+            "\nsteps past the late bound, late where what's left once their wait for a CPU is \
+             taken off passes it:\n\n",
+        );
         out.push_str(&failed);
     }
     if !gaps.is_empty() {
@@ -813,9 +869,10 @@ mod tests {
             job: 0,
             round,
             wall_ns,
-            cpu_ns: wall_ns,
+            cpu_ns: Some(wall_ns),
             late: (!cargo).then_some(late),
             path: (!cargo).then(Vec::new),
+            read: ReadRecord::CURRENT,
         }
     }
 
@@ -1060,6 +1117,32 @@ mod tests {
         assert_eq!(rows[0].paired.unwrap().median_ns, -10);
     }
 
+    // an older record's critical path charged its waits as its version did, so the gap read from
+    // one says which version it was and what that version charged a wait to; a current record's
+    // says nothing more.
+    #[test]
+    fn a_gap_read_from_an_older_record_names_its_version() {
+        let mut all = paired(&[100], &[200]);
+        let queued = stretch(
+            Critical::Queued {
+                resource: Resource::UnitWork,
+            },
+            5,
+        );
+        all[0].path = Some(vec![compile(60), queued]);
+        let current = render(&rows(&all, &[]));
+        assert!(!current.contains("record:"), "{current}");
+        all[0].read = ReadRecord::Fourteen;
+        let older = render(&rows(&all, &[]));
+        assert!(
+            older.contains(&format!(
+                "(a 14.0 record: {})",
+                ReadRecord::Fourteen.meaning()
+            )),
+            "the gap from a 14.0 record didn't name its version: {older}"
+        );
+    }
+
     // the floor is the compiler's and the linker's own time along the median round's critical
     // path. a planted step that isn't either, and isn't a full resource, is named a finding with
     // its time; a path of only the tools' runs and a queue for a slot names none.
@@ -1092,6 +1175,59 @@ mod tests {
             table.contains("planning 15.000 ms, a finding"),
             "the planted planning step wasn't named: {table}"
         );
+    }
+
+    // a record write queued for the write lock behind the build's write before it, which its
+    // trace names, is named on the gap's line by what that holder did, not as a wait with no
+    // holder.
+    #[test]
+    fn a_wait_behind_a_named_holder_is_named_by_it() {
+        use shikumi_trace::{Release, Span, SpanId, Tail};
+        let ms = 1_000_000;
+        let span = |at: u32| -> SpanId { serde_json::from_value(serde_json::json!(at)).unwrap() };
+        let lock = Resource::WriteLock;
+        let spans = [
+            Span::new(Step::Planning, None, 0, 10 * ms, vec![Release::Start]).unwrap(),
+            Span::new(
+                Step::State,
+                None,
+                10 * ms,
+                40 * ms,
+                vec![Release::After { span: span(0) }],
+            )
+            .unwrap(),
+            Span::new(
+                Step::State,
+                None,
+                40 * ms,
+                50 * ms,
+                vec![
+                    Release::After { span: span(0) },
+                    Release::Queued {
+                        resource: lock,
+                        asked_ns: 10 * ms,
+                        granted_ns: 40 * ms,
+                        asked_runtime_thread: None,
+                        granted_runtime_thread: None,
+                    },
+                    Release::HeldBy {
+                        resource: lock,
+                        span: span(1),
+                        start_ns: 10 * ms,
+                        end_ns: 40 * ms,
+                    },
+                ],
+            )
+            .unwrap(),
+        ];
+        let mut all = paired(&[100], &[200]);
+        all[0].path = Some(Stretch::path(&spans, &[], 0, 50 * ms, Tail::default()));
+        let table = render(&rows(&all, &[]));
+        assert!(
+            table.contains("waiting for write-lock behind file-work 30.000 ms"),
+            "the write lock's wait wasn't named by its holder: {table}"
+        );
+        assert!(!table.contains("no holder recorded"), "{table}");
     }
 
     // a compile span on the path is split into rustc's own run, the floor, and the builder's work
@@ -1147,8 +1283,10 @@ mod tests {
 
     // both sides' CPU is the machine's: Cargo's record carries its process tree beside the
     // machine, Shikumi's the machine alone, and the verdict counts the machine for both.
+    // both candidates are charged the job's CPU, their cgroup's and the daemon's, never their
+    // process tree's or the machine's, and a record without the job's is counted as none.
     #[test]
-    fn both_sides_cpu_is_the_machine_s() {
+    fn both_sides_cpu_is_the_job_s() {
         use crate::record::CpuTime;
         let time = |ns| CpuTime {
             user_ns: ns,
@@ -1156,11 +1294,22 @@ mod tests {
         };
         let cargo = Cpu::ProcessTree {
             process_tree: time(5),
+            job: Some(time(7)),
             machine: time(9),
         };
-        let shikumi = Cpu::Machine { machine: time(9) };
-        assert_eq!(counted(&cargo), 10);
+        let shikumi = Cpu::Job {
+            job: Some(time(7)),
+            machine: time(11),
+        };
+        assert_eq!(counted(&cargo), Some(8));
         assert_eq!(counted(&cargo), counted(&shikumi));
+        assert_eq!(
+            counted(&Cpu::Job {
+                job: None,
+                machine: time(9)
+            }),
+            None
+        );
     }
 
     // the rounds are pairs: the win count is over the rounds both candidates built.
@@ -1184,6 +1333,7 @@ mod tests {
             unit: None,
             what: shikumi_trace::Lateness::Started,
             by_ns: 40_000_000,
+            cpu_wait_ns: None,
         };
         let fast = |late: Vec<LateStep>| {
             vec![
@@ -1202,6 +1352,49 @@ mod tests {
             table.contains("connect of the build Started 40.000 ms late"),
             "{table}"
         );
+    }
+
+    // a row is failed by a step late once its wait for a CPU is taken off, and by no other: a
+    // step 20 ms past its reasons that waited 20 ms for a CPU passes, one that waited none fails,
+    // and one that waited 12 ms of 20 fails by its 8 ms park, not one of 15 with 3 ms parked. the
+    // row says its late steps beside those the bound alone counts, and its wait for a CPU.
+    #[test]
+    fn a_row_is_late_only_by_what_its_steps_parked() {
+        let step = |by_ms: u64, waited_ms: Option<u64>| LateStep {
+            step: Step::Connect,
+            unit: None,
+            what: shikumi_trace::Lateness::Started,
+            by_ns: by_ms * 1_000_000,
+            cpu_wait_ns: waited_ms.map(|ms| ms * 1_000_000),
+        };
+        let judged = |late: Vec<LateStep>| {
+            rows(
+                &[
+                    measured(false, 0, 1, late),
+                    measured(true, 0, 100, Vec::new()),
+                ],
+                &[],
+            )
+        };
+        let failing = Verdict::Failed(Failure::Late, Vec::new());
+        assert_eq!(judged(vec![step(20, Some(20))])[0].verdict, Verdict::Met);
+        assert_eq!(judged(vec![step(20, Some(0))])[0].verdict, failing);
+        assert_eq!(judged(vec![step(20, Some(12))])[0].verdict, failing);
+        assert_eq!(judged(vec![step(15, Some(12))])[0].verdict, Verdict::Met);
+        // a record written before steps said their wait is judged by each step's whole lateness.
+        assert_eq!(judged(vec![step(20, None)])[0].verdict, failing);
+        let rows = judged(vec![step(20, Some(20)), step(20, Some(12))]);
+        assert_eq!(rows[0].verdict, failing);
+        let table = render(&rows);
+        for line in [
+            ": 1 late steps, of 2 past the bound before each one's wait for a CPU is taken off\n",
+            ": 32.000 ms of those steps' lateness waiting for a CPU\n",
+            "connect of the build Started 20.000 ms late, 20.000 ms of it waiting for a CPU; not \
+             late once its wait for a CPU is taken off\n",
+            "connect of the build Started 20.000 ms late, 12.000 ms of it waiting for a CPU\n",
+        ] {
+            assert!(table.contains(line), "no {line:?} in {table}");
+        }
     }
 
     // a fixture names its row by what it's made from, so a campaign that salts it afresh still

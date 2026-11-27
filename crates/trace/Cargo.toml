@@ -15,6 +15,10 @@ serde.workspace = true
 serde_json.workspace = true
 shikumi-contract.workspace = true
 shikumi-parallel.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "time"] }
 
 [lints]
 workspace = true

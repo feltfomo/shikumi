@@ -42,8 +42,15 @@ sentence per change. No attribution trailers. Stage by name.
 
 ## Gates
 
-The gate is `nix flake check` from the repository root. It builds every check in the flake's `checks`
-output for the current system:
+The gate is `nix run .#gate` from the repository root. It runs `nix flake check -L --keep-going
+--log-format internal-json` with `--max-jobs` and `--cores` both set to the cores the machine gives
+the process, read by Rust's `available_parallelism`, which follows CPU affinity and cgroup limits,
+rather than whatever the host's Nix sets for every other build. It times each build from that log,
+and when Nix ends it prints its wall against the last green gate's, kept in `.runtime/gate/last-green`,
+and names every part that grew by more than 10% and more than a second. A caller that passes
+`--log-format` gets Nix's lines exactly as Nix wrote them. Arguments after `--` go to `nix flake check`, such as
+`nix run .#gate -- --log-format internal-json`. `tools/gate` says why each size is what it is. It
+builds every check in the flake's `checks` output for the current system:
 
 - `format`: `cargo fmt --check` over the workspace and `nixfmt --check` over every `.nix` file.
 - `nix-lint`: statix and deadnix over every `.nix` file.
@@ -69,13 +76,21 @@ output for the current system:
   substitution without it.
 - `lint-removal`: no tracked Rust file outside `crates/tree` names `remove_dir_all`, std's or
   Tokio's, so every tree is removed through shikumi-tree's descriptor walk.
+- `lint-spawns`: no product Rust code outside `crates/descriptors` makes a command with std's or
+  Tokio's `Command::new`, so every program a Shikumi process starts gets back the descriptor limit
+  the process was started with. The harnesses, the Rust builder and tests are passed over, each
+  for the reason `tools/repo-check` gives.
+- `lint-blocking`: no tracked Rust file outside `crates/parallel/src/` names Tokio's
+  `spawn_blocking` or `tokio::fs`, so every job the blocking pool runs is started through
+  shikumi-parallel, which records the call that started it for the trace's wake lines.
 - `lint-manifests`: every crate manifest carries `[lints] workspace = true`, since one without it
   drops the workspace's Clippy denials silently.
 - `conformance-cppnix-2-35`, `conformance-determinate-3-24`, `conformance-lix-2-95` and
-  `conformance-lix-2-96`: one NixOS VM test per Nix implementation, defined in `nix/conformance.nix`.
-  Inside each VM an untrusted user runs `shikumi-conformance` three times, through the CLI, the daemon
-  socket and `ssh-ng`, comparing every store path Shikumi computes, and what early cutoff and roots do
-  with them, with what that VM's daemon registers and reports. The runs also build the same actions
+  `conformance-lix-2-96`: one NixOS test per Nix implementation, defined in `nix/conformance.nix`,
+  with a VM for each transport, which run at once, each with a store of its own. In each VM an
+  untrusted user runs `shikumi-conformance` once, through the CLI, the daemon socket or `ssh-ng`,
+  comparing every store path Shikumi computes, and what early cutoff and roots do with them, with
+  what that VM's daemon registers and reports. The runs also build the same actions
   through both of the engine's executors and compare their outputs, and check confirmation, the
   sandbox's fallback, Ctrl-C, and that a build's trace names exactly the store paths it added, so
   deleting them leaves the store as it was. They also check that the daemon refuses a late add's
@@ -84,9 +99,9 @@ output for the current system:
   collection in the window between a build's return and its owner's hold, which takes nothing the
   build held, check that a collection after an owner killed before its hold takes nothing the
   build printed, and check that a build whose owner can't start does the owner's work before it
-  returns. Each run ends by collecting garbage in the VM's store.
+  returns. Each run ends by collecting garbage in its VM's store.
   These checks exist only on Linux, and they need KVM: without `/dev/kvm` and the `kvm` system
-  feature the builder refuses them. Each boots a VM and builds its Nix if the cache lacks it;
+  feature the builder refuses them. Each boots three VMs and builds its Nix if the cache lacks it;
   Determinate Nix is built from source.
 - `declarations`: the declaration layer's nix-unit tests, in `nix/declarations/tests/`: the factory,
   serialization and its source positions, the vocabulary, `compose` on the fixture repositories
@@ -137,11 +152,12 @@ output for the current system:
   `Cargo.lock` and check the Rust builder's derivation moves when libc's entry moves and stays when
   any other entry does.
 
-The checks see only what Git tracks, so a new file needs `git add --intent-to-add` before the gate sees
-it. For quick passes while working, run the same tools inside `nix develop`: `cargo nextest run`,
-`cargo clippy --all-targets`, and `git ls-files -z | cargo run -q -p repo-check -- links` (or `names`,
-`history`, `attributes`, `pipes`, `errexit`, `removal` or `manifests`).
-One conformance VM builds on its own with `nix build .#checks.x86_64-linux.conformance-lix-2-95`; its
+The checks, and the gate's entry, see only what Git tracks, so a new file needs
+`git add --intent-to-add` before the gate sees it. For quick passes while working, run the same tools
+inside `nix develop`: `cargo nextest run`, `cargo clippy --all-targets`, and
+`git ls-files -z | cargo run -q -p repo-check -- links` (or `names`, `history`, `attributes`, `pipes`,
+`errexit`, `removal`, `spawns`, `blocking` or `manifests`).
+One conformance check builds on its own with `nix build .#checks.x86_64-linux.conformance-lix-2-95`; its
 reports are `report-cli.txt`, `report-socket.txt` and `report-ssh.txt` in the result, each beside the
 run's stderr, and the build log prints them too. A run's stderr has a line as each of its steps
 starts and as each store operation starts and ends or is dropped, numbered so they pair up, and an

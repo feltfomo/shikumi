@@ -37,7 +37,7 @@ pub async fn compare(comparing: &Comparing) -> Result<String, String> {
     let rendered = comparing.workspace.render();
     for tree in [&cargo_tree, &shikumi_tree] {
         let (writing, rendered) = (tree.clone(), rendered.clone());
-        tokio::task::spawn_blocking(move || rendered.write_new(&writing))
+        shikumi_parallel::start_blocking(move || rendered.write_new(&writing))
             .await
             .expect("writing a workspace doesn't panic")
             .map_err(|e| format!("writing the workspace: {e}"))?;
@@ -47,7 +47,8 @@ pub async fn compare(comparing: &Comparing) -> Result<String, String> {
     for tree in [&cargo_tree, &shikumi_tree] {
         session.lock(tree).await?;
     }
-    let shikumi_root = tokio::fs::canonicalize(&shikumi_tree)
+    let canonical = shikumi_tree.clone();
+    let shikumi_root = shikumi_parallel::blocking(move || std::fs::canonicalize(canonical))
         .await
         .map_err(|e| e.to_string())?;
     let isolation = Isolation::new(dir, None).map_err(|e| e.to_string())?;
@@ -66,7 +67,7 @@ pub async fn compare(comparing: &Comparing) -> Result<String, String> {
                 cargo_tree.clone(),
                 isolation.clone(),
             );
-            tokio::task::spawn_blocking(move || {
+            shikumi_parallel::start_blocking(move || {
                 baseline::build(
                     &cargo,
                     &tree,
@@ -92,7 +93,8 @@ pub async fn compare(comparing: &Comparing) -> Result<String, String> {
         .await?;
         let patch = comparing.workspace.patch(comparing.edit, Edits::default());
         for tree in [&cargo_tree, &shikumi_tree] {
-            tokio::fs::write(tree.join(&patch.path), &patch.contents)
+            let (to, contents) = (tree.join(&patch.path), patch.contents.clone());
+            shikumi_parallel::blocking(move || std::fs::write(to, contents))
                 .await
                 .map_err(|e| format!("making the edit: {e}"))?;
         }
@@ -105,7 +107,7 @@ pub async fn compare(comparing: &Comparing) -> Result<String, String> {
                 isolation.clone(),
                 follow.clone(),
             );
-            tokio::task::spawn_blocking(move || {
+            shikumi_parallel::start_blocking(move || {
                 baseline::traced(
                     &cargo,
                     &tree,

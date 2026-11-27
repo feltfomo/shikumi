@@ -50,6 +50,50 @@
         ];
       };
 
+      # the gate's entry builds from its own crate and the log reader it shares with the benchmark
+      # harness, so an edit to any other crate leaves it built. Cargo loads every workspace member's
+      # manifest, and finds every target a manifest names, before it builds one package: the other
+      # members come as their manifests, and `targets` names the files the build stubs for them,
+      # as crane's `mkDummySrc` does.
+      gateEntry =
+        let
+          own = [
+            "tools/nixlog"
+            "tools/gate"
+          ];
+          others = lib.subtractLists own (lib.importTOML ./Cargo.toml).workspace.members;
+          manifestOf = member: lib.path.append ./. "${member}/Cargo.toml";
+          targets =
+            member:
+            let
+              manifest = lib.importTOML (manifestOf member);
+              named =
+                kind: dir: map (target: target.path or "${dir}/${target.name}.rs") (manifest.${kind} or [ ]);
+            in
+            map (path: "${member}/${path}") (
+              [ (manifest.lib.path or "src/lib.rs") ]
+              ++ lib.optional (lib.isString (manifest.package.build or null)) manifest.package.build
+              ++ named "bin" "src/bin"
+              ++ named "test" "tests"
+              ++ named "bench" "benches"
+              ++ named "example" "examples"
+            );
+        in
+        {
+          source = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.unions (
+              [
+                ./Cargo.toml
+                ./Cargo.lock
+              ]
+              ++ map (lib.path.append ./.) own
+              ++ map manifestOf others
+            );
+          };
+          stubs = lib.concatMap targets others;
+        };
+
       nixSource = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
@@ -120,9 +164,15 @@
                 ];
               }
               ''
+                set -euo pipefail
+                shopt -s inherit_errexit
                 mkdir $out
                 ${lib.concatStrings (lib.mapAttrsToList (name: tool: "ln -s ${tool} $out/${name}\n") tools)}
                 cp closure $out/closure
+                ${lib.optionalString (tools ? lld) ''
+                  bash ${./nix/link-rpath.sh} ${tools.rustc} ${tools.cc} ${tools.lld} ${tools.bintools} \
+                    $out/link-rpath
+                ''}
               '';
 
           testEnv = lib.optionalAttrs (lib.hasSuffix "-linux" system) {
@@ -188,6 +238,26 @@
                 inherit mainProgram;
               };
             };
+          # the gate's entry, built apart from the binaries above: `nix run .#gate` builds it at the
+          # host's own budget, before the gate states its own, so it's two small crates with no
+          # crate from outside the repository, and the binaries' compile happens inside the gate at
+          # the gate's budget.
+          gate = pkgs.rustPlatform.buildRustPackage {
+            pname = "gate";
+            version = "0.1.0";
+            src = gateEntry.source;
+            inherit cargoDeps;
+            postPatch = ''
+              mkdir -p ${lib.escapeShellArgs (lib.unique (map dirOf gateEntry.stubs))}
+              touch ${lib.escapeShellArgs gateEntry.stubs}
+            '';
+            cargoBuildFlags = [
+              "--package"
+              "gate"
+            ];
+            doCheck = false;
+            meta.mainProgram = "gate";
+          };
           repoCheck = named "repo-check";
           conformance = named "shikumi-conformance";
           bench = named "shikumi-bench";
@@ -241,17 +311,21 @@
 
           devShells.default = pkgs.mkShell {
             env = testEnv;
-            packages = with pkgs; [
-              cargo-nextest
-              deadnix
-              rustfmt
-              clippy
-              nixfmt
-              statix
-              cargo
-              rustc
-              git
-            ];
+            packages =
+              with pkgs;
+              [
+                cargo-nextest
+                deadnix
+                rustfmt
+                clippy
+                nixfmt
+                statix
+                cargo
+                rustc
+                git
+              ]
+              # perf reads Linux's performance events, which no other kernel has.
+              ++ lib.optionals (lib.hasSuffix "-linux" system) [ perf ];
           };
 
           # the conformance VMs need a Linux host with KVM; darwin evaluates the other checks alone.
@@ -355,6 +429,14 @@
                 name = "lint-removal";
                 subcommand = "removal";
               };
+              lint-spawns = repoCheckRun {
+                name = "lint-spawns";
+                subcommand = "spawns";
+              };
+              lint-blocking = repoCheckRun {
+                name = "lint-blocking";
+                subcommand = "blocking";
+              };
               lint-manifests = repoCheckRun {
                 name = "lint-manifests";
                 subcommand = "manifests";
@@ -377,6 +459,12 @@
                   '';
             };
 
+          apps.gate = {
+            type = "app";
+            program = lib.getExe gate;
+            meta.description = "Every check in `checks`, with build slots and cores sized from the machine";
+          };
+
           formatter = pkgs.nixfmt;
         };
 
@@ -387,6 +475,7 @@
       packages = outputOf "packages";
       devShells = outputOf "devShells";
       checks = outputOf "checks";
+      apps = outputOf "apps";
       formatter = outputOf "formatter";
     };
 }

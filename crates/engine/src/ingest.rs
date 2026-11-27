@@ -15,14 +15,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use shikumi_derivation::{References, StoreDir, StoreName, StorePath};
 use shikumi_outputs::{Generation, Generations, Rooted};
+use shikumi_parallel::blocking;
 use shikumi_state::lock;
 use shikumi_state::turns::Turns;
 use shikumi_state::{Database, Pending, Staged, StateError, Write};
-use shikumi_trace::{Chain, Resource, Step, Trace, monotonic_ns};
+use shikumi_trace::{Chain, Moment, Resource, Step, Trace, monotonic_ns};
 use shikumi_transport::{SourceNar, StoreTransport};
 
+use crate::EngineError;
 use crate::lane::Lane;
-use crate::{EngineError, blocking};
 
 /// beside a worktree's generations, the lock that serializes writing its named generation.
 const LOCK: &str = "ingest.lock";
@@ -105,17 +106,11 @@ enum Adder {
 }
 
 /// the most paths an adder locks and adds at once: each lock is an open file, so it's half the
-/// descriptors the process may open, read when the adder starts, which leaves the rest for its
-/// connections and files whatever a handover's size.
+/// descriptors the process can hold open without its table growing, read when the adder starts,
+/// which leaves the rest for its connections and files whatever a handover's size, and keeps a
+/// raised limit from growing the table behind the adder's threads.
 fn lockable() -> usize {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit writes a whole rlimit into the one it's given, which lives for the call.
-    let got = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
-    let soft = if got == 0 { limit.rlim_cur } else { 0 };
-    usize::try_from(soft / 2).unwrap_or(usize::MAX).max(1)
+    (shikumi_descriptors::room() / 2).max(1)
 }
 /// in a build's handing directory, the lock its build holds while it lives.
 const LIVE: &str = ".live";
@@ -214,11 +209,13 @@ pub(crate) struct Handing {
     keeps: std::sync::atomic::AtomicBool,
 }
 
-/// what a handing holds once begun: the worktree's ingest lock and its own directory's.
+/// what a handing holds once begun: the worktree's ingest lock and its own directory's, with
+/// when the begin that took them asked for the ingest lock and was granted it, if it had to wait.
 #[derive(Debug)]
 struct HandingLocks {
     _ingest: File,
     _live: File,
+    waited: Option<(u64, u64)>,
 }
 
 impl Handing {
@@ -259,17 +256,17 @@ impl Handing {
     }
 
     /// makes the build's directory on disk and takes its lock, once, before any output there is
-    /// recorded. [`Handing::begin`] comes first.
-    pub(crate) async fn begin_on_disk(&self) -> Result<(), EngineError> {
+    /// recorded, a wait for it recorded in `trace`. [`Handing::begin`] comes first.
+    pub(crate) async fn begin_on_disk(&self, trace: &Trace) -> Result<(), EngineError> {
         let Some(disk) = self.dir.disk.clone() else {
             return Ok(());
         };
         self.begun_on_disk
             .get_or_try_init(|| async {
-                let at = disk.clone();
+                let (at, on_wait) = (disk.clone(), trace.lock_waits().on_wait());
                 blocking(move || {
                     std::fs::create_dir_all(&at)?;
-                    lock::take(&at.join(LIVE), || {})
+                    lock::take(&at.join(LIVE), on_wait)
                 })
                 .await
                 .map_err(|source| EngineError::Io { path: disk, source })
@@ -313,18 +310,33 @@ impl Handing {
 
     /// takes the worktree's ingest lock, says the worktree has paths on their way and makes the
     /// build's directory, once, before any path is recorded, so a crash after a record finds it.
-    pub(crate) async fn begin(&self) -> Result<(), EngineError> {
-        self.begun
+    /// a wait for either lock is recorded in `trace`, and a wait for the ingest lock on `chain`
+    /// too, as [`ingest_lock`] puts it, since another build's owner holds that one.
+    pub(crate) async fn begin(
+        &self,
+        (trace, chain): (&Trace, &mut Chain),
+    ) -> Result<(), EngineError> {
+        let called = monotonic_ns();
+        let locks = self
+            .begun
             .get_or_try_init(|| async {
                 let (generations, dir) = (self.generations.clone(), self.dir.dir.clone());
+                let waits = trace.lock_waits().clone();
                 blocking(move || {
-                    let ingest = lock::take(&generations.dir().join(LOCK), || {})?;
+                    let mut asked = None;
+                    let on_wait = waits.on_wait();
+                    let ingest = lock::take(&generations.dir().join(LOCK), |at| {
+                        asked = Some(monotonic_ns());
+                        on_wait(at)
+                    })?;
+                    let waited = asked.map(|asked| (asked, monotonic_ns()));
                     generations.begin_pending()?;
                     std::fs::create_dir_all(&dir)?;
-                    let live = lock::take(&dir.join(LIVE), || {})?;
+                    let live = lock::take(&dir.join(LIVE), waits.on_wait())?;
                     Ok(HandingLocks {
                         _ingest: ingest,
                         _live: live,
+                        waited,
                     })
                 })
                 .await
@@ -333,8 +345,15 @@ impl Handing {
                     source,
                 })
             })
-            .await
-            .map(drop)
+            .await?;
+        // a caller that came while the first was still waiting for the lock waited for the same
+        // grant, from its own call; one that came after the grant waited for nothing.
+        if let Some((asked, granted)) = locks.waited
+            && called < granted
+        {
+            chain.queued(Resource::Ingest, called.max(asked), granted);
+        }
+        Ok(())
     }
 
     /// records `pending` for the worktree, in one transaction after what `first` writes. its
@@ -389,7 +408,14 @@ pub(crate) async fn write_generation<T: StoreTransport>(
             chain,
             Step::Rooting,
             None,
-            generations.write_known(store, dir, rooted, hold, valid),
+            generations.write_known(
+                store,
+                dir,
+                rooted,
+                hold,
+                valid,
+                trace.lock_waits().on_wait(),
+            ),
         )
         .await?;
     crate::added(trace, dir, &written.added);
@@ -480,16 +506,20 @@ pub(crate) async fn supersede(
     })
 }
 
-/// the worktree's ingest lock, taken on the blocking pool, its wait recorded on `chain`.
+/// the worktree's ingest lock, taken on the blocking pool, its wait recorded on `chain` and, with
+/// the lock's path, in `trace`.
 pub(crate) async fn ingest_lock(
     generations: &Generations,
-    chain: &mut Chain,
+    (trace, chain): (&Trace, &mut Chain),
 ) -> Result<File, EngineError> {
     let path = generations.dir().join(LOCK);
-    let at = path.clone();
+    let (at, on_wait) = (path.clone(), trace.lock_waits().on_wait());
     let (file, waited) = blocking(move || {
         let mut asked = None;
-        let file = lock::take(&at, || asked = Some(monotonic_ns()))?;
+        let file = lock::take(&at, |at| {
+            asked = Some(monotonic_ns());
+            on_wait(at)
+        })?;
         Ok::<_, io::Error>((file, asked.map(|asked| (asked, monotonic_ns()))))
     })
     .await
@@ -505,7 +535,7 @@ pub(crate) async fn ingest_lock(
 pub async fn wait(generations: &Generations) -> Result<(), EngineError> {
     let path = generations.dir().join(RUNNING);
     let at = path.clone();
-    blocking(move || lock::take(&at, || {}))
+    blocking(move || lock::take(&at, |_| {}))
         .await
         .map(drop)
         .map_err(|source| EngineError::Io { path, source })
@@ -679,11 +709,11 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
                 }
             };
             let name = publish.name().clone();
-            let start_ns = monotonic_ns();
+            let start = trace.now();
             let published = publish
                 .publish(&*self.store, &self.hold, &self.database, &self.dir)
                 .await;
-            run_span(trace, &mut chain, &name, start_ns, monotonic_ns());
+            run_span(trace, &mut chain, &name, start, trace.now());
             drop(piece);
             match published {
                 Ok(Some(published)) => {
@@ -711,7 +741,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
             if rows.is_empty() {
                 // what was named is written only once nothing is left, which no lock holder can
                 // change: a build records its rows under the lock.
-                let locked = ingest_lock(&self.generations, chain).await?;
+                let locked = ingest_lock(&self.generations, (trace, chain)).await?;
                 if rows_of(&self.database, &roots).await?.is_empty() {
                     break locked;
                 }
@@ -906,7 +936,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Adding<'_, T> {
             let chunk: Vec<Pending> = order.by_ref().take(lockable).collect();
             let mut paths: Vec<StorePath> = chunk.iter().map(|row| row.path.clone()).collect();
             paths.sort();
-            let _locks = self.lock(&paths, chain).await?;
+            let _locks = self.lock(&paths, (trace, chain)).await?;
             let left: HashSet<StorePath> = rows_of(self.database, self.roots)
                 .await?
                 .into_iter()
@@ -948,9 +978,14 @@ impl<T: StoreTransport + Send + Sync + 'static> Adding<'_, T> {
 
     /// the adding locks of `paths`, which are in path order, waiting while another adder holds
     /// any; a wait goes on `chain`, since what that adder was adding is in the store or
-    /// discarded once it's over.
-    async fn lock(&self, paths: &[StorePath], chain: &mut Chain) -> Result<Vec<File>, EngineError> {
+    /// discarded once it's over, and each lock's own in `trace`.
+    async fn lock(
+        &self,
+        paths: &[StorePath],
+        (trace, chain): (&Trace, &mut Chain),
+    ) -> Result<Vec<File>, EngineError> {
         let adding = self.roots.join(ADDING);
+        let waits = trace.lock_waits().clone();
         let names: Vec<String> = paths
             .iter()
             .map(|path| path.base_name().to_owned())
@@ -960,8 +995,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Adding<'_, T> {
             let locks = names
                 .iter()
                 .map(|name| {
-                    lock::take(&adding.join(name), || {
+                    lock::take(&adding.join(name), |at| {
                         asked.get_or_insert_with(monotonic_ns);
+                        waits.on_wait()(at)
                     })
                 })
                 .collect::<io::Result<Vec<File>>>()
@@ -1208,7 +1244,8 @@ fn owned_copy(row: &Pending) -> Option<PathBuf> {
 /// the pending paths they refer to, waiting on each while another adder has it, into `hold`,
 /// which the build keeps until it has held what it read. nothing else pending is waited for,
 /// apart from the generation an owner is writing once nothing is left to add, which the build's
-/// guards read. nothing pending costs one stat.
+/// guards read. nothing pending costs one stat; otherwise its reads of the pending rows and of the
+/// generation named are state steps of `chain`'s sequence.
 pub(crate) async fn settle<T: StoreTransport + Send + Sync + 'static>(
     store: &T,
     database: &Database,
@@ -1221,7 +1258,9 @@ pub(crate) async fn settle<T: StoreTransport + Send + Sync + 'static>(
         return Ok(LateAdds::default());
     }
     let roots = generations.dir().to_owned();
-    let rows = rows_of(database, &roots).await?;
+    let rows = trace
+        .time_step(chain, Step::State, None, rows_of(database, &roots))
+        .await?;
     let needed = closure(rows, wanted);
     let added = if needed.is_empty() {
         LateAdds::default()
@@ -1240,19 +1279,26 @@ pub(crate) async fn settle<T: StoreTransport + Send + Sync + 'static>(
         };
         adding.add(needed, trace, chain).await?
     };
-    let named = {
-        let generations = generations.clone();
-        blocking(move || generations.pending())
-            .await
-            .map_err(|source| EngineError::Io {
-                path: roots.clone(),
-                source,
-            })?
+    let owner_writes = async {
+        let named = {
+            let generations = generations.clone();
+            blocking(move || generations.pending())
+                .await
+                .map_err(|source| EngineError::Io {
+                    path: roots.clone(),
+                    source,
+                })?
+        };
+        Ok::<_, EngineError>(
+            named.is_some_and(|named| named.rooted.is_some())
+                && rows_of(database, &roots).await?.is_empty(),
+        )
     };
-    if named.is_some_and(|named| named.rooted.is_some())
-        && rows_of(database, &roots).await?.is_empty()
+    if trace
+        .time_step(chain, Step::State, None, owner_writes)
+        .await?
     {
-        ingest_lock(generations, chain).await?;
+        ingest_lock(generations, (trace, chain)).await?;
     }
     Ok(added)
 }
@@ -1310,12 +1356,18 @@ async fn source(row: &Pending, dir: &StoreDir) -> Result<SourceNar, EngineError>
             let at = at.clone();
             shikumi_transport::produced(move |mut out| shikumi_derivation::dump_into(&at, &mut out))
         }
-        Staged::Snapshot { nar, .. } => Box::new(tokio::fs::File::open(nar).await.map_err(
-            |source| EngineError::Io {
-                path: nar.clone(),
-                source,
-            },
-        )?) as shikumi_transport::NarReader,
+        Staged::Snapshot { nar, .. } => {
+            // opened here rather than as it's first read, so a missing file is named as this
+            // row's.
+            let opening = nar.clone();
+            let mut file = blocking(move || File::open(opening))
+                .await
+                .map_err(|source| EngineError::Io {
+                    path: nar.clone(),
+                    source,
+                })?;
+            shikumi_transport::produced(move |out| io::copy(&mut file, out).map(drop))
+        }
     };
     Ok(SourceNar {
         address,
@@ -1389,12 +1441,18 @@ fn remove_staged(staged: &[PathBuf]) -> Result<(), (PathBuf, io::Error)> {
     Ok(())
 }
 
-/// a span of a handed run's keep or publish in an owner's trace, from `start_ns` until its key's
-/// lock went at `end_ns`, under the run's output's name, released by `chain`. a name that isn't a
+/// a span of a handed run's keep or publish in an owner's trace, from `start` until its key's
+/// lock went at `end`, under the run's output's name, released by `chain`. a name that isn't a
 /// unit's name, which no backend gives a run, records none.
-fn run_span(trace: &Trace, chain: &mut Chain, name: &StoreName, start_ns: u64, end_ns: u64) {
+fn run_span(
+    trace: &Trace,
+    chain: &mut Chain,
+    name: &StoreName,
+    start: impl Into<Moment>,
+    end: impl Into<Moment>,
+) {
     if let Ok(unit) = shikumi_trace::UnitName::new(name.as_str()) {
-        trace.step(chain, Step::IncrementalState, Some(&unit), start_ns, end_ns);
+        trace.step(chain, Step::IncrementalState, Some(&unit), start, end);
     }
 }
 
@@ -1723,5 +1781,151 @@ mod tests {
         assert!(!handing.reserve(2), "a snapshot went past the bound");
         assert!(handing.reserve(1));
         assert!(!handing.reserve(1));
+    }
+
+    /// whether a taker is blocked on the lock at `path`, as the kernel's lock table lists one:
+    /// a planted holder lets go only once the taker it plants for is waiting, so the wait is
+    /// certain whatever the machine's load.
+    fn waited_on(path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let inode = format!(":{} ", std::fs::metadata(path).unwrap().ino());
+        std::fs::read_to_string("/proc/locks")
+            .unwrap()
+            .lines()
+            .any(|line| line.contains("->") && line.contains(&inode))
+    }
+
+    fn queued_for_ingest(chain: &Chain) -> Vec<(u64, u64)> {
+        chain
+            .released()
+            .iter()
+            .filter_map(|release| match *release {
+                shikumi_trace::Release::Queued {
+                    resource: Resource::Ingest,
+                    asked_ns,
+                    granted_ns,
+                    ..
+                } => Some((asked_ns, granted_ns)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // a hand-over that waits for the worktree's ingest lock, which another build's owner holds,
+    // names the wait on its chain as a queue for ingest, as does a second begin that came while
+    // the first waited; a begin after the grant waited for nothing and names nothing.
+    #[test]
+    fn a_begin_held_up_by_another_s_ingest_lock_is_queued_for_ingest() {
+        let directory = tempfile::tempdir().unwrap();
+        let generations =
+            Generations::new(directory.path().join("roots"), std::num::NonZeroUsize::MIN);
+        std::fs::create_dir_all(generations.dir()).unwrap();
+        let late = crate::Late {
+            pending: crate::WorkPlace::on_disk(directory.path().join("pending")),
+        };
+        let handing = Handing::new(&late, generations.clone());
+        let lock_path = generations.dir().join(LOCK);
+        let holder = lock::take(&lock_path, |_| {}).unwrap();
+        let trace = Trace::start();
+        let (mut first, mut second, mut after) = (Chain::start(), Chain::start(), Chain::start());
+        std::thread::scope(|scope| {
+            let beginning = scope.spawn(|| {
+                shikumi_testing::runtime().block_on(async {
+                    let (a, b) = tokio::join!(
+                        handing.begin((&trace, &mut first)),
+                        handing.begin((&trace, &mut second)),
+                    );
+                    a.unwrap();
+                    b.unwrap();
+                })
+            });
+            assert!(
+                shikumi_testing::within(std::time::Duration::from_secs(30), || waited_on(
+                    &lock_path
+                )),
+                "the begin never waited for the planted holder's lock"
+            );
+            drop(holder);
+            beginning.join().unwrap();
+        });
+        shikumi_testing::runtime()
+            .block_on(handing.begin((&trace, &mut after)))
+            .unwrap();
+        let (first, second) = (queued_for_ingest(&first), queued_for_ingest(&second));
+        assert_eq!(first.len(), 1, "the waiting begin named no ingest queue");
+        assert_eq!(
+            second.len(),
+            1,
+            "a begin beside the waiting one named no ingest queue"
+        );
+        assert_eq!(
+            first[0].1, second[0].1,
+            "two begins of one wait named different grants"
+        );
+        assert_eq!(
+            after.released(),
+            Chain::start().released(),
+            "a begin after the grant named a wait"
+        );
+        let waits = trace.finish().unwrap().lock_waits;
+        assert!(
+            waits
+                .iter()
+                .any(|wait| wait.path().as_str().ends_with(LOCK)),
+            "the ingest lock's wait left the trace's lock-wait lines"
+        );
+    }
+
+    // a build settling a worktree with paths on their way reads the pending rows and the named
+    // generation as state steps of its chain, so the reads aren't time between its spans.
+    #[test]
+    fn settling_reads_the_pending_rows_as_state_steps() {
+        let directory = tempfile::tempdir().unwrap();
+        let generations =
+            Generations::new(directory.path().join("roots"), std::num::NonZeroUsize::MIN);
+        std::fs::create_dir_all(generations.dir()).unwrap();
+        generations.begin_pending().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let store = shikumi_transport::MemoryStore::default();
+        let hold = <shikumi_transport::MemoryStore as StoreTransport>::Hold::default();
+        let trace = Trace::start();
+        let mut chain = Chain::start();
+        shikumi_testing::runtime()
+            .block_on(settle(
+                &store,
+                &database,
+                &store.dir().clone(),
+                &generations,
+                (&BTreeSet::new(), &hold),
+                (&trace, &mut chain),
+            ))
+            .unwrap();
+        let spans = trace.finish().unwrap().spans;
+        let states: Vec<usize> = spans
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| span.step() == Step::State)
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(
+            states.len(),
+            2,
+            "settling's reads weren't its chain's state steps: {spans:?}"
+        );
+        assert_eq!(
+            spans[states[1]]
+                .after()
+                .map(|span| span.index())
+                .collect::<Vec<_>>(),
+            [states[0]],
+            "the generation's read didn't follow the rows' read"
+        );
+        assert!(
+            matches!(
+                chain.released(),
+                [shikumi_trace::Release::After { span }] if span.index() == states[1]
+            ),
+            "the chain doesn't go on from settling's last read"
+        );
     }
 }

@@ -6,7 +6,8 @@ has the reasons behind these rules, and [`docs/ai/`](ai/working.md) adds the rul
 agents.
 
 The tree holds three things. The repository's own tooling: a dev shell, the gate, the benchmark
-harness in `bench/` and the gate's checks in `tools/repo-check/`. The first crates of the core in
+harness in `bench/`, the gate's checks in `tools/repo-check/`, and the reader of Nix's internal-json
+log in `tools/nixlog/` that the gate and the harness share. The first crates of the core in
 `crates/`: derivation synthesis, the store transport over the worker protocol and the CLI,
 re-addressing, root generations and the warm manifest for built outputs, the per-user state database
 with its provenance records, the push path, the data-parallel pool their CPU-bound batches share,
@@ -22,7 +23,8 @@ page](reference/capabilities.md) gives each part's status.
 ## The shell
 
 The flake's default dev shell has every tool the loop needs: Cargo and rustc, rustfmt, Clippy,
-cargo-nextest, nixfmt, statix and deadnix. Enter it from the repository root.
+cargo-nextest, nixfmt, statix and deadnix, and on Linux perf, for profiling a build. Enter it from
+the repository root.
 
 ```fish
 nix develop
@@ -32,6 +34,13 @@ This flake is the repository's own tooling. Shikumi the product doesn't evaluate
 nothing here is a pattern for how a consuming repository will use it.
 
 ## The gate
+
+The gate runs every flake check from the repository root, with build slots and cores sized from the
+machine rather than from the host's Nix settings.
+
+```fish
+nix run .#gate
+```
 
 [The root AGENTS.md's Gates section](../AGENTS.md#gates) owns the gate: its checks, what each runs,
 the quick forms to run while you work, and what a new file needs before the checks can see it. Run

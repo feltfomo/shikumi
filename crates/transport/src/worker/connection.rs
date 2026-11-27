@@ -327,7 +327,7 @@ impl Connection {
                 // no agent or X11 forwarding and no tty, and no prompt a program can't answer;
                 // the remote program is what Nix's own `ssh-ng` client runs. ssh's own messages
                 // go to this process's stderr, as Nix's do.
-                let mut child = Command::new("ssh")
+                let mut child = Command::from(shikumi_descriptors::command("ssh"))
                     .args([
                         destination.as_str(),
                         "-x",

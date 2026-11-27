@@ -6,12 +6,15 @@ pub mod bar;
 pub mod baseline;
 pub mod cargo_path;
 pub mod compare;
+pub mod cores;
 pub mod counts;
 pub mod fixture;
 pub mod identity;
+pub mod late;
 pub mod measure;
 pub mod nix;
 pub mod overhead;
+pub mod perf_data;
 pub mod placement;
 pub mod record;
 pub mod steps;
@@ -23,7 +26,7 @@ mod rng;
 
 /// the benchmark contracts' schemas, by the path each is tracked under from the repository's
 /// root.
-pub fn schemas() -> [(&'static str, schemars::Schema); 4] {
+pub fn schemas() -> [(&'static str, schemars::Schema); 5] {
     [
         ("bench/schema/record.schema.json", record::record_schema()),
         ("bench/schema/counts.schema.json", counts::counts_schema()),
@@ -35,6 +38,7 @@ pub fn schemas() -> [(&'static str, schemars::Schema); 4] {
             "bench/schema/overhead-units.schema.json",
             fixture::overhead::unit_graph_schema(),
         ),
+        ("bench/schema/cores.schema.json", cores::cores_schema()),
     ]
 }
 
@@ -48,6 +52,349 @@ pub fn published() -> impl Iterator<Item = (&'static str, schemars::Schema)> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
+    // the keywords the walk passes over, because they annotate a schema or bound a value rather
+    // than say which fields a document holds. a keyword it neither reads nor passes over fails
+    // the walk, so a schema can't pass for using one it doesn't read.
+    const VALUE_BOUNDS: &[&str] = &[
+        "$schema",
+        "$defs",
+        "title",
+        "description",
+        "default",
+        "format",
+        "pattern",
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "propertyNames",
+    ];
+
+    /// whether `value` has the shape `schema` gives it: its types, constants, fields required and
+    /// fields allowed. its value bounds are left to the drift and per-contract tests. it's written
+    /// here rather than taken from a validator crate because the ones that check draft 2020-12
+    /// bring dozens of crates for this one test, a second major of `syn` or `fancy-regex` among
+    /// them, while the shapes schemars generates need a dozen keywords.
+    fn shaped(value: &Value, schema: &Value, root: &Value) -> Result<(), String> {
+        let schema = match schema {
+            Value::Bool(true) => return Ok(()),
+            Value::Bool(false) => return Err("the schema allows nothing here".to_owned()),
+            Value::Object(schema) => schema,
+            other => panic!("{other} isn't a schema"),
+        };
+        for (keyword, rule) in schema {
+            match keyword.as_str() {
+                "$ref" => {
+                    let name = rule
+                        .as_str()
+                        .and_then(|reference| reference.strip_prefix("#/$defs/"))
+                        .unwrap_or_else(|| panic!("{rule} isn't a reference into $defs"));
+                    shaped(value, &root["$defs"][name], root)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                }
+                "oneOf" | "anyOf" => {
+                    let results: Vec<Result<(), String>> = rule
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|branch| shaped(value, branch, root))
+                        .collect();
+                    let met = results.iter().filter(|result| result.is_ok()).count();
+                    if met == 0 || (keyword == "oneOf" && met > 1) {
+                        let misses: Vec<String> =
+                            results.into_iter().filter_map(Result::err).collect();
+                        return Err(format!("{met} of {keyword} met: {misses:?}"));
+                    }
+                }
+                "allOf" => {
+                    for branch in rule.as_array().unwrap() {
+                        shaped(value, branch, root)?;
+                    }
+                }
+                "const" => {
+                    if value != rule {
+                        return Err(format!("{value} isn't {rule}"));
+                    }
+                }
+                "enum" => {
+                    if !rule.as_array().unwrap().contains(value) {
+                        return Err(format!("{value} isn't one of {rule}"));
+                    }
+                }
+                "type" => {
+                    let is = |name: &Value| match name.as_str().unwrap() {
+                        "null" => value.is_null(),
+                        "boolean" => value.is_boolean(),
+                        "integer" => value.is_i64() || value.is_u64(),
+                        "number" => value.is_number(),
+                        "string" => value.is_string(),
+                        "array" => value.is_array(),
+                        "object" => value.is_object(),
+                        other => panic!("{other} isn't a JSON type"),
+                    };
+                    let met = match rule {
+                        Value::Array(names) => names.iter().any(is),
+                        name => is(name),
+                    };
+                    if !met {
+                        return Err(format!("{value} isn't of type {rule}"));
+                    }
+                }
+                "properties" | "additionalProperties" => {
+                    let Some(object) = value.as_object() else {
+                        continue;
+                    };
+                    for (name, field) in object {
+                        let declared = schema
+                            .get("properties")
+                            .and_then(|properties| properties.get(name));
+                        let field_schema = match (keyword.as_str(), declared) {
+                            ("properties", Some(declared)) => declared,
+                            ("additionalProperties", None) => rule,
+                            _ => continue,
+                        };
+                        shaped(field, field_schema, root).map_err(|e| format!("{name}: {e}"))?;
+                    }
+                }
+                "required" => {
+                    if let Some(object) = value.as_object() {
+                        for name in rule.as_array().unwrap() {
+                            let name = name.as_str().unwrap();
+                            if !object.contains_key(name) {
+                                return Err(format!("{name} is required"));
+                            }
+                        }
+                    }
+                }
+                "items" => {
+                    for item in value.as_array().into_iter().flatten() {
+                        shaped(item, rule, root)?;
+                    }
+                }
+                keyword if VALUE_BOUNDS.contains(&keyword) => {}
+                other => panic!("the walk doesn't read the keyword {other}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// each path to a field of `value`, at any depth, as the keys and indices that reach it.
+    fn fields(value: &Value, at: &mut Vec<Value>, out: &mut Vec<Vec<Value>>) {
+        match value {
+            Value::Object(object) => {
+                for (name, field) in object {
+                    at.push(json!(name));
+                    out.push(at.clone());
+                    fields(field, at, out);
+                    at.pop();
+                }
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    at.push(json!(index));
+                    fields(item, at, out);
+                    at.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn without(value: &Value, path: &[Value]) -> Value {
+        let mut value = value.clone();
+        let (last, parents) = path.split_last().unwrap();
+        let parent = parents.iter().fold(&mut value, |at, step| match step {
+            Value::String(name) => &mut at[name.as_str()],
+            index => &mut at[index.as_u64().unwrap() as usize],
+        });
+        parent
+            .as_object_mut()
+            .unwrap()
+            .remove(last.as_str().unwrap());
+        value
+    }
+
+    /// what a contract writes, each document with every field serde may leave out left out, and
+    /// its reader.
+    struct Written {
+        path: &'static str,
+        documents: Vec<String>,
+        read: fn(&str) -> Result<(), String>,
+    }
+
+    fn written() -> Vec<Written> {
+        let record =
+            crate::record::Record::from_json_line(&crate::record::tests::valid().to_string())
+                .unwrap();
+        let row = crate::record::tests::valid();
+        let operations: serde_json::Map<String, Value> = shikumi_sandbox::count::Operation::ALL
+            .iter()
+            .map(|operation| (operation.as_str().to_owned(), json!(0)))
+            .collect();
+        let counted: crate::counts::Counted = serde_json::from_value(json!({
+            "schema_version": crate::counts::CountsVersion,
+            "commit": row["commit"],
+            "repetition": 0,
+            "fixture": row["fixture"],
+            "selection": "default",
+            "scenario": row["scenario"],
+            "candidate": row["candidate"],
+            "built": 1,
+            "operations": operations,
+            "programs": {}
+        }))
+        .unwrap();
+        let path: crate::cargo_path::CargoPath = serde_json::from_value(json!({
+            "schema_version": crate::cargo_path::CargoPathVersion,
+            "commit": row["commit"],
+            "repetition": 0,
+            "fixture": row["fixture"],
+            "selection": "default",
+            "scenario": row["scenario"],
+            "candidate": row["candidate"],
+            "round": 0,
+            "wall_time_ns": 1,
+            "resolution_ns": crate::cargo_path::RESOLUTION_NS,
+            "jobs": 1,
+            "critical_path": []
+        }))
+        .unwrap();
+        let cores: Vec<crate::cores::Line> = [
+            json!({
+                "kind": "sample", "at_ns": 1, "cpus": [{ "cpu": 0, "busy_ticks": 1 }],
+                "processes": [], "gone": [], "units": [], "units_gone": []
+            }),
+            json!({ "kind": "step", "at_ns": 1, "mark": { "edge": "start", "name": "s" } }),
+            json!({
+                "kind": "step", "at_ns": 2,
+                "mark": {
+                    "edge": "end", "name": "s",
+                    "cgroup": { "state": "uncounted", "reason": { "why": "no-job-cgroup" } }
+                }
+            }),
+            json!({
+                "kind": "end", "at_ns": 3, "exit": { "code": 0, "signal": null },
+                "recorder_cpu": { "user_ns": 0, "system_ns": 0 }
+            }),
+        ]
+        .into_iter()
+        .map(|line| serde_json::from_value(line).unwrap())
+        .collect();
+        let trace = [
+            shikumi_trace::Line::Header(shikumi_trace::Header {
+                schema_version: shikumi_trace::TraceVersion,
+                started_at_unix_ms: 1,
+                started_at_monotonic_ns: 1,
+            }),
+            shikumi_trace::Line::Unit(shikumi_trace::UnitLine {
+                unit: shikumi_contract::Text::new("u0").unwrap(),
+                outcome: shikumi_trace::Outcome::Reused,
+                tool: None,
+                parts: Vec::new(),
+                holds: Vec::new(),
+                ran_out: None,
+            }),
+        ];
+        fn each<T: serde::Serialize>(values: &[T]) -> Vec<String> {
+            values
+                .iter()
+                .map(|value| serde_json::to_string(value).unwrap())
+                .collect()
+        }
+        fn reads<T: serde::de::DeserializeOwned>(text: &str) -> Result<(), String> {
+            serde_json::from_str::<T>(text)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        }
+        vec![
+            Written {
+                path: "bench/schema/record.schema.json",
+                documents: vec![record.to_json_line()],
+                read: |text| {
+                    crate::record::Record::from_json_line(text)
+                        .map(drop)
+                        .map_err(|e| e.to_string())
+                },
+            },
+            Written {
+                path: "bench/schema/counts.schema.json",
+                documents: vec![counted.to_json_line()],
+                read: reads::<crate::counts::Counted>,
+            },
+            Written {
+                path: "bench/schema/cargo-path.schema.json",
+                documents: vec![path.to_json_line()],
+                read: reads::<crate::cargo_path::CargoPath>,
+            },
+            Written {
+                path: "bench/schema/cores.schema.json",
+                documents: each(&cores),
+                read: reads::<crate::cores::Line>,
+            },
+            Written {
+                path: shikumi_trace::SCHEMA_PATH,
+                documents: each(&trace),
+                read: reads::<shikumi_trace::Line>,
+            },
+        ]
+    }
+
+    // a contract's tracked schema requires exactly the fields its reader requires, and its
+    // writer leaves out only fields both let go: each document below, written with every field
+    // serde may leave out left out, meets the schema and reads, and each of its fields, at any
+    // depth, dropped in turn, is refused by the schema exactly when serde refuses it as missing.
+    // the overhead units are Cargo's unit graph, which Shikumi reads and never writes.
+    #[test]
+    fn each_contract_s_schema_requires_what_its_reader_requires() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let contracts = written();
+        let walked: std::collections::BTreeSet<&str> =
+            contracts.iter().map(|contract| contract.path).collect();
+        let published: std::collections::BTreeSet<&str> = super::published()
+            .map(|(path, _)| path)
+            .filter(|path| *path != "bench/schema/overhead-units.schema.json")
+            .collect();
+        assert_eq!(walked, published);
+        let mut disagreements = Vec::new();
+        for contract in contracts {
+            let schema: Value =
+                serde_json::from_str(&std::fs::read_to_string(root.join(contract.path)).unwrap())
+                    .unwrap();
+            for document in &contract.documents {
+                let value: Value = serde_json::from_str(document).unwrap();
+                if let Err(e) = shaped(&value, &schema, &schema) {
+                    disagreements.push(format!("{}: {document} is refused: {e}", contract.path));
+                }
+                (contract.read)(document).unwrap_or_else(|e| panic!("{document}: {e}"));
+                let mut paths = Vec::new();
+                fields(&value, &mut Vec::new(), &mut paths);
+                for path in paths {
+                    let dropped = without(&value, &path);
+                    let schema_takes = shaped(&dropped, &schema, &schema);
+                    let read = (contract.read)(&dropped.to_string());
+                    let serde_misses = read.as_ref().is_err_and(|e| e.contains("missing field"));
+                    match (schema_takes, read) {
+                        (Ok(()), Err(e)) if serde_misses => disagreements.push(format!(
+                            "{}: without {path:?} the schema accepts and serde refuses: {e}",
+                            contract.path
+                        )),
+                        (Err(e), Ok(())) => disagreements.push(format!(
+                            "{}: without {path:?} serde reads and the schema refuses: {e}",
+                            contract.path
+                        )),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(disagreements.is_empty(), "{}", disagreements.join("\n"));
+    }
+
     // the tracked benchmark schemas are generated from the types; this fails when one drifts, and
     // `shikumi-bench schema --write .` from the repository's root regenerates them.
     #[test]

@@ -50,6 +50,9 @@ pub struct Toolchain {
     /// LLVM's lld, wrapped for the store as `bin/ld.lld`, which every link uses where it's
     /// given: Linux.
     pub lld: Option<StorePath>,
+    /// the rpath lld's wrapper gives a link that names no library of its own, from the toolchain's
+    /// [`LINK_RPATH`] file, which the flake makes beside [`LLD_LINK`].
+    pub link_rpath: Option<shikumi_rust_builder::Rpath>,
     /// Shikumi's Rust builder, at `bin/shikumi-rust-builder`.
     pub builder: StorePath,
     /// curl, at `bin/curl`, and a CA bundle at `etc/ssl/certs/ca-bundle.crt`, for registry
@@ -103,6 +106,33 @@ pub const TOOLCHAIN_LINKS: [&str; 10] = [
 /// the name of the toolchain directory's link to lld, which the flake makes only on Linux.
 pub const LLD_LINK: &str = "lld";
 
+/// the toolchain directory's file beside [`LLD_LINK`]: its first line names the variable that
+/// turns lld's wrapper's rpath search off, and each line after it a directory of the rpath the
+/// wrapper gives a link that names no library of its own, in order. the flake reads both from a
+/// probe link of each shape Shikumi links, and refuses a toolchain whose shapes disagree.
+pub const LINK_RPATH: &str = "link-rpath";
+
+/// reads a toolchain's [`LINK_RPATH`] file; none for a toolchain an older tree built, which has
+/// none, and whose links keep the wrapper's own search, as every link did before the file. the
+/// bench reads every candidate's toolchain, an older tree's among them.
+fn link_rpath(path: &Path) -> Result<Option<shikumi_rust_builder::Rpath>, RustError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(RustError::io(path)(error)),
+    };
+    let mut lines = text.lines();
+    let switch = lines.next().unwrap_or("").to_owned();
+    let dirs: Vec<String> = lines.map(str::to_owned).collect();
+    if switch.is_empty() || dirs.is_empty() || dirs.iter().any(|dir| !dir.starts_with('/')) {
+        return Err(RustError::Toolchain(format!(
+            "{} doesn't name a variable and then the rpath's absolute directories, a line each",
+            path.display()
+        )));
+    }
+    Ok(Some(shikumi_rust_builder::Rpath { switch, dirs }))
+}
+
 impl Toolchain {
     /// the toolchain a directory of [`TOOLCHAIN_LINKS`] names, building for this machine's system.
     /// `cargo` is the store path whose `bin/cargo` resolves the workspace.
@@ -143,11 +173,16 @@ impl Toolchain {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(RustError::io(&link)(error)),
         };
+        let link_rpath = match lld {
+            Some(_) => link_rpath(&root.join(LINK_RPATH))?,
+            None => None,
+        };
         Ok(Self {
             rustc,
             cc,
             bintools,
             lld,
+            link_rpath,
             builder,
             curl,
             cacert,
@@ -205,6 +240,11 @@ pub enum RustError {
     Interrupted,
     /// what a build made couldn't be printed.
     Print(std::io::Error),
+    /// the build failed for want of open descriptors, at the limit it ran at.
+    RanOut {
+        error: Box<RustError>,
+        limit: shikumi_descriptors::RanOut,
+    },
 }
 
 impl fmt::Display for RustError {
@@ -224,6 +264,30 @@ impl fmt::Display for RustError {
             Self::Start(detail) => f.write_str(detail),
             Self::Interrupted => f.write_str("interrupted"),
             Self::Print(error) => write!(f, "printing the build's executables: {error}"),
+            Self::RanOut { error, limit } => write!(f, "{error}\n{limit}"),
+        }
+    }
+}
+
+impl RustError {
+    /// the errno of the build's own system call that failed, where the error is one. a tool or a
+    /// unit's program that failed isn't, whatever it printed.
+    pub fn os_error(&self) -> Option<i32> {
+        match self {
+            Self::Io { source, .. } | Self::Print(source) => source.raw_os_error(),
+            Self::Engine(error) => error.os_error(),
+            Self::Transport(error) => error.raw_os_error(),
+            Self::RanOut { error, .. } => error.os_error(),
+            Self::Tool { .. }
+            | Self::Lock(_)
+            | Self::Workspace(_)
+            | Self::Toolchain(_)
+            | Self::Action(_)
+            | Self::Store(_)
+            | Self::State(_)
+            | Self::Trace(_)
+            | Self::Start(_)
+            | Self::Interrupted => None,
         }
     }
 }
@@ -361,7 +425,7 @@ pub async fn plan(
         selection,
         choice,
     };
-    let made = make(dir, toolchain, &asking, &caller, |_| {}, trace).await?;
+    let made = make(dir, toolchain, &asking, &caller, trace).await?;
     Ok(made.plan)
 }
 
@@ -382,25 +446,15 @@ pub(crate) struct Made {
     pub(crate) span: SpanId,
 }
 
-/// [`plan`] for `caller`, telling `missed` the first span that says a build will ask the store:
-/// the plan cache's check that can't answer, or the source scan's look that finds a file changed.
-/// none of it needs the store, so a build makes its plan while it connects.
+/// [`plan`] for `caller`. none of it needs the store, so a build makes its plan while its store's
+/// connections open.
 pub(crate) async fn make(
     dir: &StoreDir,
     toolchain: &Toolchain,
     asking: &Asking<'_>,
     caller: &ask::Caller,
-    missed: impl FnOnce(SpanId),
     trace: &Trace,
 ) -> Result<Made, RustError> {
-    // told once, by whichever comes first: the plan cache that can't answer, or the scan that
-    // finds a changed file.
-    let missed = std::sync::Mutex::new(Some(missed));
-    let tell = |span: SpanId| {
-        if let Some(missed) = missed.lock().expect("no panic holds the signal").take() {
-            missed(span);
-        }
-    };
     let (asked, planned, planning) = ask::ask(
         dir,
         toolchain,
@@ -408,7 +462,6 @@ pub(crate) async fn make(
         asking.selection,
         caller,
         trace,
-        tell,
     )
     .await?;
     let wanted = source::Wants {
@@ -429,7 +482,6 @@ pub(crate) async fn make(
         source::Told {
             released: &[Release::After { span: planning }],
             trace,
-            changed: tell,
         },
     )
     .await?;
@@ -471,6 +523,7 @@ mod tests {
         let read: BTreeSet<String> = TOOLCHAIN_LINKS
             .iter()
             .chain(cfg!(target_os = "linux").then_some(&LLD_LINK))
+            .chain(cfg!(target_os = "linux").then_some(&LINK_RPATH))
             .map(|&name| name.to_owned())
             .collect();
         assert_eq!(linked, read);
@@ -483,5 +536,31 @@ mod tests {
         let error = Toolchain::from_links(root.path(), &StoreDir::default()).unwrap_err();
         let missing = root.path().join("rustc").display().to_string();
         assert!(error.to_string().starts_with(&missing), "{error}");
+    }
+
+    // the bench reads every candidate's toolchain, and an older tree's has lld but no link-rpath:
+    // it's read with none, so its links keep the wrapper's own search. a link-rpath that doesn't
+    // name a variable and then absolute directories is refused, never read as no rpath.
+    #[test]
+    fn a_toolchain_with_no_link_rpath_reads_with_none_and_a_malformed_one_is_refused() {
+        let real = std::env::var_os(TOOLCHAIN_VARIABLE)
+            .expect("SHIKUMI_RUST_TOOLCHAIN isn't set; run the tests in `nix develop`");
+        let real = Path::new(&real);
+        if !real.join(LLD_LINK).exists() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        for name in TOOLCHAIN_LINKS.iter().chain(&[LLD_LINK]) {
+            let target = std::fs::read_link(real.join(name)).unwrap();
+            std::os::unix::fs::symlink(target, root.path().join(name)).unwrap();
+        }
+        let older = Toolchain::from_links(root.path(), &StoreDir::default()).unwrap();
+        assert!(older.lld.is_some() && older.link_rpath.is_none());
+        std::fs::write(
+            root.path().join(LINK_RPATH),
+            "NIX_DONT_SET_RPATH_x\nrelative/lib\n",
+        )
+        .unwrap();
+        assert!(Toolchain::from_links(root.path(), &StoreDir::default()).is_err());
     }
 }

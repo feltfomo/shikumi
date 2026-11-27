@@ -614,7 +614,7 @@ mod tests {
             let (old, owner) = (worktree("old"), worktree("owner"));
             for sessions in [&old, &owner] {
                 let building = root.building().unwrap();
-                let placed = place(Some((&root, building)), &state, sessions).unwrap();
+                let placed = place(Some((&root, building)), &state, sessions, |_| {}).unwrap();
                 assert!(
                     matches!(placed.work, Work::InMemory { .. }),
                     "a worktree wasn't put in memory: the machine needs {} MiB available",

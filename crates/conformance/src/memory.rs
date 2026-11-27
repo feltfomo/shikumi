@@ -92,7 +92,11 @@ pub(crate) async fn child<T: StoreTransport + Send + Sync + 'static>(
     socket: &Path,
 ) -> Result<(), HarnessError> {
     let work = crate::engine::child_work()?;
-    tokio::fs::create_dir_all(&work).await.map_err(io(&work))?;
+    shikumi_parallel::blocking({
+        let work = work.clone();
+        move || std::fs::create_dir_all(&work).map_err(io(&work))
+    })
+    .await?;
     fall_back(context, toolchain, socket, &work).await?;
     rustc_fills(store, context, &work).await
 }
@@ -173,13 +177,7 @@ async fn fall_back(
                 resize(free)?;
             }
         }
-        let text = tokio::fs::read_to_string(&lib).await.map_err(io(&lib))?;
-        tokio::fs::write(
-            &lib,
-            format!("{text}\npub fn edited_{n}() -> u32 {{ {n} }}\n"),
-        )
-        .await
-        .map_err(io(&lib))?;
+        crate::rust::append(&lib, format!("\npub fn edited_{n}() -> u32 {{ {n} }}\n")).await?;
         let trace = work.join(format!("build-{n}.trace"));
         let mut built = shikumi_rust::build(shikumi_rust::Request {
             manifest: root.join("Cargo.toml"),

@@ -17,6 +17,11 @@ use shikumi_testing::runtime;
 use shikumi_trace::{Outcome, Trace};
 use shikumi_transport::{MemoryStore, Operation};
 
+#[path = "common/late.rs"]
+mod late;
+#[path = "common/waited.rs"]
+mod waited;
+
 const PROGRAM: &str = "0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-program";
 
 /// a chain of units, the first of which reads a source the plan adds.
@@ -297,8 +302,8 @@ fn a_no_op_through_the_store_asks_it_once() {
 }
 
 // what a build makes of its hold's answer, a pass over every unit, is a step of its own, so the
-// steps after the hold, such as rooting, name it as what released them, and nothing they waited
-// for goes unrecorded on the runtime's thread.
+// steps after the hold, such as rooting, wait on it, and nothing they waited for goes unrecorded
+// on the runtime's thread.
 #[test]
 fn what_follows_the_hold_waits_for_a_step_that_records_the_hold_s_answer() {
     let world = World::new();
@@ -325,25 +330,16 @@ fn what_follows_the_hold_waits_for_a_step_that_records_the_hold_s_answer() {
         at(shikumi_trace::Step::Hold),
         at(shikumi_trace::Step::Rooting),
     );
-    let released: Vec<usize> = spans[rooting]
-        .released()
-        .iter()
-        .filter_map(|release| match release {
-            shikumi_trace::Release::After { span } => Some(span.index()),
-            _ => None,
-        })
-        .collect();
     assert!(
-        !released.contains(&hold),
+        !spans[rooting].after().any(|span| span.index() == hold),
         "rooting names the hold itself as what released it, so the work between went unrecorded"
     );
-    let answer = released
-        .iter()
-        .map(|&span| &spans[span])
-        .find(|span| span.step() == shikumi_trace::Step::State)
-        .expect("rooting waits for no state step");
-    assert!(answer.start_ns() >= spans[hold].end_ns());
-    assert!(shikumi_trace::late(spans).is_empty());
+    let answered = waited::on(spans, rooting).into_iter().any(|span| {
+        spans[span].step() == shikumi_trace::Step::State
+            && spans[span].start_ns() >= spans[hold].end_ns()
+    });
+    assert!(answered, "rooting waits for no state step after the hold");
+    assert_eq!(late::far(spans), Vec::new());
 }
 
 // a source the store lacks is added by the engine before its unit runs, and only it is sent.

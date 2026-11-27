@@ -79,7 +79,7 @@ impl CliHold {
 
 impl Server {
     async fn start() -> Result<Self, TransportError> {
-        let mut child = Command::new("nix-store")
+        let mut child = Command::from(shikumi_descriptors::command("nix-store"))
             .args(["--serve", "--write"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

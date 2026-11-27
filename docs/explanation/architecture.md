@@ -5,7 +5,8 @@ which invariants hold. [The capability page](../reference/capabilities.md) says 
 
 Everything here is an accepted target unless it says it's current, and the sections marked **open**
 are mechanisms still being chosen, each with what decides it. Five parts are current: the
-repository's foundation (the gate, its checks in `tools/repo-check/`, and
+repository's foundation (the gate, its checks in `tools/repo-check/`, the reader of Nix's
+internal-json log in `tools/nixlog/` that the gate shares with the harness, and
 [the benchmark harness](#the-benchmark-harness)); the base the core builds on (the path computation
 of [derivation synthesis](#derivation-synthesis), both implementations of
 [the store transport](#store-transport), and the re-addressing and rooting that
@@ -277,9 +278,16 @@ graph LR
 ## The core
 
 One process per command. One Tokio runtime per process. CPU work such as hashing and scanning runs on
-the data-parallel pool or the blocking pool and never on the runtime's workers. Every task belongs to
-the command that started it and is cancelled with it; Ctrl-C stops outstanding builds through the
-transport before the process exits.
+the data-parallel pool or the blocking pool and never on the runtime's workers. `shikumi-parallel`,
+in `crates/parallel/`, owns both pools: every job either runs is started through it, which records
+the call that started the job for the trace's wake lines. It also builds a build's runtime, whose
+blocking pool starts one thread per core the process may use before the build begins, counted at
+run time with affinity and cgroup limits, and keeps every thread it starts for the runtime's life,
+so a job started during the build finds a thread waiting and the runtime's thread never stops to
+start one. That count is where the pool starts, not a cap: past it, a job starts a thread as it
+would in any Tokio runtime, and that thread stays too. Every task belongs to the command that
+started it and is cancelled with it; Ctrl-C stops outstanding builds through the transport before
+the process exits.
 
 **Current:** the engine, `shikumi-engine` in `crates/engine/`, owns a build's concurrency and
 cancellation. One set of build slots bounds how many units' processes run at once, whichever executor runs
@@ -473,12 +481,12 @@ that.
 - **Command.** `shikumi build` is `shikumi_rust::cli`: it limits the data-parallel pool before
   anything uses it, runs the process's one current-thread runtime, and plans, scans the sources
   and makes the plan from them while it opens the state database, since none of these needs the
-  store or the others. It connects to the local daemon beside them only when it already knows the
-  build will ask the store: when the daemon's files can't be read here, or when the plan cache
-  can't answer, which it learns before Cargo starts. Any other build connects once its source scan
-  sees a file whose stat changed, which its units may read, or once the engine's walk finds a unit
-  the action index doesn't know, while the walk goes on, or once a
-  [no-op guard](#caches-and-roots) fails, so a build that changed nothing connects to nothing. The engine then adds the sources the
+  store or the others. Any build may ask the store, so it starts opening its connections to the
+  local daemon at its start, beside them, in a task the build owns, timed as its connect step.
+  Whichever step asks the store first, the engine's walk on finding a unit the action index
+  doesn't know or a [no-op guard](#caches-and-roots) that fails, waits only for what's left of
+  that open. A build that never asks, as one that changed nothing doesn't, drops the open as it
+  ends, without waiting for it, and keeps none of its connections. The engine then adds the sources the
   store lacks that it has to hold, builds, and roots what it built in the
   workspace's next generation before the build's hold goes, unless the newest generation already
   roots exactly that; a build whose last adds hadn't landed when its units were done names its
@@ -622,7 +630,15 @@ that.
   source's place relative to the workspace's root, with `--remap-path-scope=all`. Every link on
   Linux uses lld, on every core: its output is the same bytes whatever its thread count, which a
   test links on one thread and on every core to hold. wild's output on several threads differs
-  from run to run, and wild on one thread links far slower than lld on every core.
+  from run to run, and wild on one thread links far slower than lld on every core. lld runs
+  through nixpkgs' bintools wrapper, which sets the dynamic linker and, by default, builds each
+  link's rpath by starting a `realpath` for every `-L` directory. A link that no build script names
+  a library, search directory or link argument for, its own or a library's it reaches, can only
+  take the toolchain's own rpath. The toolchain carries that rpath in its `link-rpath` file, read
+  when the flake builds it from a probe link of a binary and a proc-macro, which must agree. The
+  builder gives such a link that rpath itself and turns the wrapper's search off, so the link starts
+  no `realpath` and comes out the same bytes. A link a build script names something for keeps the
+  wrapper's search.
 - **Named libraries.** A compile gives rustc each library it reads, in `--extern` for its direct
   ones and `-L dependency=` for all of them, at a path named for the library's unit,
   `.shikumi-<unit>` in the store directory, never at the library's store path. rustc 1.99.0 hashes every dependency's path into
@@ -975,30 +991,53 @@ process holds one slot. Everything around the run, working out and seeding its w
 up its sandbox, waiting for its inputs, and addressing and queueing its output, runs outside any
 slot: a slot is a core for a compiler, and nothing that waits on a disk or the daemon may hold one.
 That work has its own bound, the engine's room for unit work, twice the slots and granted in the
-same order, so lifting it out of the slots can't queue without limit; a unit holds it from when it's
-ready until its output is queued, or until its output has to wait for the build's room for outputs,
-which it waits for without it. A unit waiting for that room does nothing, and holding a place there
-would keep a ready unit from its work while the daemon takes the build's outputs.
+same order, so lifting it out of the slots can't queue without limit. A unit holds a place in it
+only while it does that work: from when it's ready until its setup is done, and again from when its
+process exits until its output is queued, or until its output has to wait for the build's room for
+outputs, which it waits for without one. It gives the place back as it queues for its build slot,
+and holds none while it waits for the slot or while its process runs: a unit set up and waiting, or
+compiling, does none of the work the room bounds, and one that kept its place there would keep a
+ready unit from its setup until a slot came free. A unit waiting for the room for outputs does nothing either,
+and holding a place there would keep a ready unit from its work while the daemon takes the build's
+outputs. The units set up and waiting for a slot stay bounded, by admission.
 
-Every output that waits for that room is bounded instead, a run's, a node's and both of a fused
-pair's alike, by admission. A unit takes it before its place for unit work, in the same order, and
-keeps it until its output has room, a wait that's a span of the unit's own, `output-wait`, from its
-ask to the room's grant: it's on no chain, since the adder's batch carries the wait to whatever
-reads the output, so it changes no critical path, but it tells an admission held by a parked output
-apart from one held by a unit doing nothing. Admission is four times the slots, so the outputs
-started and not done are at most twice what unit work alone allowed. A fused pair's codegen unit
-takes two in one grant, its own and its metadata unit's, which goes to the metadata unit with the
-files it releases: pairs that each held one while they waited for a second could hold every
-admission.
+A unit whose process has exited takes its place again ahead of every unit of its build that hasn't
+started its setup: its output is what its dependents wait for, so the claim for queueing it goes
+first, and within each of the two the critical chain goes first, as it does for a slot.
 
-A place for unit work is also granted only while the build's outputs waiting for room are under
-the room's own size. That gate is part of the grant: a unit it holds back keeps its place in the
+Admission bounds the units starting and running, a run's, a node's and both units of a fused pair
+alike. A unit takes it before its place for unit work, in the same order, and gives it back as its
+process exits; a unit that runs no process of its own, a node or a fused pair's metadata unit,
+gives it back once its output is written, or named and addressed. A run that has to go again, as
+one that ran out of room in memory does on disk, takes it again before its place, in that order.
+Admission is four times the slots, so the units started and not past their process, those set up
+and waiting for a slot and those compiling among them, are at most twice what unit work's places
+alone are. A fused pair's codegen unit takes two in one grant, its own and its metadata unit's,
+which goes to the metadata unit with the files it releases: pairs that each held one while they
+waited for a second to start could hold every admission.
+
+An output that waits for the build's room holds no admission. Its wait is a span of its unit's
+own, `output-wait`, from its ask to the room's grant: it's on no chain, since the adder's batch
+carries the wait to whatever reads the output, so it changes no critical path, but it tells a unit
+whose output waits on the adder apart from one doing nothing. An output that kept its unit's
+admission over that wait would keep a ready unit from starting while nothing ran, and a build
+whose chain's last unit waited behind parked outputs that way would wait on nothing but the adder.
+
+A place for a unit's setup is also granted only while the build's outputs waiting for room are
+under the room's own size. That gate is part of the grant: a unit it holds back keeps its place in the
 queue, and when the outputs waiting shrink, the places go out again in the same order. Each gate
 keeps its waiters apart from the rest, so a release looks only at the most urgent waiter of each
 open gate and of the ungated ones, and a closed gate's waiters cost it nothing however many there
 are. An output counts as waiting before its unit's place goes back, since the place goes to the
-next unit the moment it's given back. So the outputs waiting are at most the room's size plus the
-outputs of the units holding places, and a unit waits for that before its place, never in it.
+next unit the moment it's given back. The gate holds back new work only: a unit whose process has
+exited takes its place to queue its output whatever waits, since its output is made already and
+holding it back would only keep it from the adder. So the gate is what bounds the outputs waiting,
+at the room's size, plus one output, plus six outputs per slot. The room's size is what they fill
+before the gate closes, and the one output is the one whose arrival took them past it, since the
+gate closes only once they've passed. The six per slot are an output for each unit already past its
+setup when it closed: admission's four per slot, the units admitted and not past their process, and
+unit work's two per slot, the units whose process has exited, which take their places ahead of any
+unit's setup.
 
 Admission and the room for unit work are the engine's, shared by every build it runs, while the
 room for outputs and its gate are each build's own. A unit its build's gate holds back keeps the
@@ -1017,9 +1056,12 @@ gate's, a wait behind more urgent units the same opening let in included.
 Every lookup has a second place to look. A unit whose action exposes more source than its program
 reads, as a compile is given its package's whole source, has a source-reads key from its backend:
 everything the action names but the source. Each run of it records what it read, in the backend's
-words, in the state database's source-reads index under that key, beside its output. A lookup the
-action index misses takes the newest record under the key whose reads the backend says still hold,
-and its output is held and reused like an index hit, though it stands for an action no sandbox ran,
+words, in the state database's source-reads index under that key, beside its output. A unit's key
+is made only once the action index misses it, never on the runtime's thread: a unit the walk didn't
+look up makes its derivation, its index lookup, its key and its source-reads lookup in one job on
+the data-parallel pool, so it hands back to the runtime's thread once. A lookup the action index
+misses takes the newest record under the key whose reads the backend says still hold, and its
+output is held and reused like an index hit, though it stands for an action no sandbox ran,
 so what the build runs on it is asserted, as [provenance](#provenance) says. The record stands for
 any action with the same key and the same reads, which is sound while the program's output depends
 only on what it read, so a backend records none for a run whose output depends on more: one that
@@ -1162,8 +1204,10 @@ action index keys on.
   slot's process is the init of a PID namespace of its own, so every process its runs start is
   ended with it, whatever it did to itself, and it dies with Shikumi's process. So a slot ends with
   its build however the build ends, the engine killed outright included, and its view's memory goes
-  with the last descriptor of it, once its processes have. A run that fails to set up ends its
-  slot at once. It needs Linux 5.12 or later. macOS has no per-unit sandbox, since no Seatbelt
+  with the last descriptor of it, once its processes have. A build's end ends its slots together,
+  in one job on the blocking pool: every slot's process is ended before any is waited for, and the
+  job frees their views as it goes. A slot a unit held as it failed or was dropped ends in a job of
+  its own. A run that fails to set up ends its slot at once. It needs Linux 5.12 or later. macOS has no per-unit sandbox, since no Seatbelt
   profile provides one, so there every unit runs as a derivation.
 - **Why slots.** Every per-path bind takes the kernel's global mount lock, so binding a run's whole
   closure for every run would serialize every slot's setup on its reach. A slot takes the lock only
@@ -1212,21 +1256,30 @@ action index keys on.
 
 **Current:** the action record is `shikumi-action` in `crates/action/`, the sandbox
 `shikumi-sandbox` in `crates/sandbox/`, the walk every tree removal and copy-out takes
-`shikumi-tree` in `crates/tree/`, and the scheduler, both executors, confirmation and the ingest
+`shikumi-tree` in `crates/tree/`, the process's descriptor limit and table
+`shikumi-descriptors` in `crates/descriptors/`, and the scheduler, both executors, confirmation and the ingest
 owner `shikumi-engine` in `crates/engine/`. An owned unit's dependents bind its output from where it was
 written, and an adder beside the schedule holds it, with what it will record of it, until every unit
 is done, as [no file work beside a compiler](#execution) says; no unit waits for the store or the
 database. Then the adder records what it holds in one transaction and holds and adds it in batches,
-every output recorded before it's held or added. An output that refers to a path an earlier batch is
+every output recorded before it's held or added. Sorting a batch into its adds walks every
+reference of every output, so it runs on the data-parallel pool beside the batch's record, and the
+runtime's thread only starts the adds. An output that refers to a path an earlier batch is
 still adding waits for that batch, since a daemon refuses a path whose references it doesn't hold,
 and its batch's other outputs go without it. A node is staged and added the same way, and recorded
 nowhere, since no action made it. An output is hashed and scanned for references as it streams
 from its run directory through a buffer, and streamed from there again to the store, so no output is
-ever whole in memory. A large output's read runs ahead of its hash. Every build can record a
-[trace](#contracts) of where its time went. An owned unit's line in it holds the parts its setup
-took, from the engine's own steps through the sandbox's either side of the process's start, and
-the parts its program's own work around its tool took, as the program stamped them, each inside
-the unit's setup and compile spans.
+ever whole in memory. A large output's read runs ahead of its hash.
+
+Every build can record a [trace](#contracts) of where its time went. An owned unit's line in it
+holds the parts its setup took, from the engine's own steps through the sandbox's either side of
+the process's start, and the parts its program's own work around its tool took, as the program
+stamped them, each inside the unit's setup and compile spans. Removing the run directories of
+outputs added to make room is a span of its own: the adder's, as it makes the room, or a unit's,
+when that unit was the last to bind them and lets them go. The engine's own end, taking the build
+apart before its tidy and rooting, is a span of the build's. So is a Rust build's own work after
+the engine returns, up to rooting what it printed: writing the project model, naming the caller's
+variables, installing the executables, and working out what it hands back.
 
 A build that roots in a worktree returns once the outputs it was asked for are compiled and
 usable, and leaves the bookkeeping after that to the worktree's ingest owner: it doesn't wait for
@@ -1278,7 +1331,9 @@ free reads against the next build's seeds. The build names its set, starts the o
 - **One generation writer at a time.** `ingest.lock` beside the generations serializes every
   write of the worktree's generations and of `pending`, the file that says paths are on their
   way. A build that hands over holds it from its first record until it has named its set: it
-  writes no generation, and names its whole set in `pending`, with its keep count. A build that
+  writes no generation, and names its whole set in `pending`, with its keep count. Its hand-over
+  starts once it holds the lock, so a wait for another holder, an earlier build's owner among
+  them, is a queue for the `ingest` resource that releases the hand-over's span. A build that
   hands nothing over takes it to write its generation, which an earlier build's named set is
   older than, so that set is forgotten. The owner takes it only once no record is left, writes
   the named set with the snapshots it published for the build, and clears `pending`.
@@ -1286,7 +1341,9 @@ free reads against the next build's seeds. The build names its set, starts the o
   terminal's Ctrl-C doesn't reach it, and returns without waiting for it. It hands the owner,
   across its exec, everything it holds for it: the worktree's running lock, as its stdin, each
   run's key's lock, and a duplicate of each of the build's hold's daemon connections, each at a
-  descriptor its arguments name. A daemon keeps a connection's temporary roots for as long as any
+  descriptor its arguments name. The runs' keeps are written to an in-memory file the owner also
+  inherits, since thousands of them, each naming two paths, outgrow the length a command line
+  may have. A daemon keeps a connection's temporary roots for as long as any
   process has the connection open, so what the build held stays held from before the build lets
   go until the owner has taken temporary roots of its own on every store path a pending path
   refers to, and a shared lock on every kept tree a pending source is read from; then it closes
@@ -1356,7 +1413,8 @@ free reads against the next build's seeds. The build names its set, starts the o
   path is never asserted from bytes nobody verified.
 - **Where no owner can run.** A build that can't start the owner, or can't hand it its hold, as
   over `ssh-ng`, does the owner's work itself before returning, its keeps among it: the same
-  promise, kept slower, not a second path. A build asked for a project model, which names output
+  promise, kept slower, not a second path. One whose owner couldn't start says why, since the
+  person sees a build that took longer. A build asked for a project model, which names output
   paths for an editor to read, waits for its adds the same way.
 - **After the owner is killed.** An owner killed before it keeps a run leaves the key's slot as a
   killed run's keep does: the next run of the key finds a session no keep recorded and sets it
@@ -1366,10 +1424,14 @@ free reads against the next build's seeds. The build names its set, starts the o
 - **Executables.** A build reports an executable whose output is pending at a stable path,
   `.shikumi/bin/<package>/` in the worktree: a hard link to the staged file, or a copy across
   filesystems, made beside it and renamed over what an earlier build left, never written in place,
-  so a program still running from there keeps the file it started from. Each build removes what
-  it didn't put there, so the directory holds the last build's pending executables, whose bytes
-  the link keeps once the owner has removed the staged copy. One that can't be put there is
-  reported at its store path with a warning; it fails nothing, and the handover goes ahead.
+  so a program still running from there keeps the file it started from. A build whose work is in the
+  memory root stages its outputs there, on another filesystem than the worktree, so it copies every
+  executable. The copies go side by side on the blocking pool, as many at once as the build's limit
+  on its cores allows, since each is the kernel's work and waits on nothing of the others'. Each
+  package's directory is made once, before its executables go in. Each build removes what it didn't
+  put there, so the directory holds the last build's pending executables, whose bytes the link keeps once the owner has removed the staged copy. One that can't
+  be put there is reported at its store path with a warning; it fails nothing, and the handover goes
+  ahead.
 - **Printed paths.** A path a build printed or linked for the person stays valid through any
   collection, whatever happens to its owner, until a later generation of the worktree roots it or
   a later build supersedes it. Before it returns, a build that hands over roots the store paths
@@ -1396,29 +1458,34 @@ free reads against the next build's seeds. The build names its set, starts the o
   hashes each session it publishes by reading it, so it stages no NAR file.
 
 Each build's run directories are in one directory of the build's own, and a dependent binds a staged
-output from its run directory, under a lease its run holds until it ends. A build that hands over
-moves that directory whole into its handing, where its pending rows name each output inside it,
-and the worktree's ingest owner removes it there once no row names it; one that hands nothing over
-renames it whole into the engine's work directory's set-aside, and its owner removes it there,
-after the build, off every unit's path. A back-to-back build pays for the removal only where its
-own runs overlap it. A build that fails or is dropped removes what's left of its directories once
-it's done.
+output from its run directory, under a lease its run holds until its process exits. A build that
+hands over moves that directory whole into its handing, where its pending rows name each output
+inside it, and the worktree's ingest owner removes it there once no row names it; one that hands
+nothing over renames it whole into the engine's work directory's set-aside, and its owner removes
+it there, after the build, off every unit's path. A back-to-back build pays for the removal only
+where its own runs overlap it. A build that fails or is dropped removes what's left of its
+directories once it's done.
 
 **The room.** What a build's held outputs take on disk has one bound, its room, 256 MiB by default,
 which an ordinary build never reaches: a gen03 cold build's outputs are about a third of it. A
 unit's output takes its share of the room before the adder holds it. Past half the room, its mark,
 the build makes room before any unit has to wait for it, rather than waiting on nothing, since under
 [the rule below](#execution) the store otherwise takes nothing while units run: the adder adds the
-oldest outputs it holds, just enough to bring what it holds back under the mark, or to fit an output
+oldest outputs it holds until what it holds is at half the mark or under, or enough to fit an output
 whose unit waits, records them first as always, and removes their run directories once no running
-unit leases them, a later reader binding them from the store. A unit whose output doesn't fit waits
-for room keeping its admission, and units ready meanwhile can't start under that admission, so
-making room from the mark leaves the other half for what arrives while those adds land. That's file
-work of Shikumi's own a build does beside a compiler, since a hang is worse than a slower compile.
-So a build's run directories hold its room, the outputs waiting for room, which
-[admission](#execution) bounds at four times the slots and at the room's size plus the outputs of
-the units holding places for unit work, nodes' and fused pairs' included, and the leased inputs of
-the units running.
+unit leases them, a later reader binding them from the store. A batch's records are one commit that
+waits for the disk, so draining to half the mark gives it several outputs, where bringing what's
+held just back under the mark would commit the one output that crossed it, each commit in turn. A
+unit whose output doesn't fit waits for room, and once the outputs waiting pass the room's size no
+unit ready meanwhile starts its setup, so making room from the mark leaves the other half for what
+arrives while those adds land. That's file work of Shikumi's own a build does beside a compiler,
+since a hang is worse than a slower compile. Once nothing is left to compile in a build that hands
+over, a wait for room guards nothing: the adder gives back the room every output it holds takes,
+and holds what waits, with what reaches it after, for the hand-over's one write rather than adding
+batches of its own beside it. So a build's run directories hold its room, the outputs waiting for
+room, which [the gate on new setups](#early-cutoff) bounds at the room's size, one output and six
+outputs per slot, and the outputs of the units set up or running, which admission bounds at four
+times the slots, nodes' and fused pairs' included, and the leased inputs of the units running.
 
 **No file work beside a compiler.** While any of a build's compilers runs, Shikumi does no file work
 of its own beyond what a unit's process needs to start, making its run directory, seeding its
@@ -1453,8 +1520,10 @@ a power loss, loses that build's unsaved work and nothing else: a record is writ
 output's add, so none is left without its output, and the next build runs the lost units again.
 
 Each path's references are asked of the store once, by whichever unit needs them
-first, and kept; a unit's closure is walked over them from its inputs when it starts, with units
-walking side by side.
+first, and kept, each path named by a dense id. An input path's closure is kept too, once a unit has
+made it, so a unit's closure is the union of its inputs' kept closures. The union is made without the
+table's lock, and when one input's closure covers the rest it's that closure itself, shared. A
+recorded path naming different references clears the kept closures, which are made again on next use.
 
 Each engine's builds' directories, slot views and jobservers are in a directory of its own in the
 work directory, named for that engine alone, since a pid is reused and repeats across PID namespaces. A
@@ -1472,15 +1541,55 @@ resources in turn, as a run takes its slot and then a token, asks for the second
 granted. Independent work runs at
 the same time, I/O on the runtime and CPU work on the data-parallel pool: a build reads its options,
 opens its state, adds the sources the store lacks and has to hold, seeds a unit's session, tidies
-the sessions and roots its outputs each beside whatever doesn't need it. Every step in the build's
+the sessions and roots its outputs each beside whatever doesn't need it, the rooting's work handed
+to the pool before the tidy's job starts. Every step in the build's
 trace records what released it, from that closed set, so a wait nobody wrote down shows as a step
-that started later than its reasons allow, which the benchmark harness fails a measured build for,
-and which an engine test in the gate plants, as work holding the runtime's thread while a step could
+that started later than its reasons allow by more than the bound, once the time its runtime
+thread spent waiting for a CPU across that stretch is taken off, since that wait is the
+machine's, not the build's. A stretch whose trace read no counters at both ends is judged whole.
+The benchmark harness fails a measured build for such a step, and an engine test in the gate plants, as work holding the runtime's thread while a step could
 start, and finds named. A wait inside a step, such as a hold waiting for a pooled connection, is
 that step's cost. Nothing a build is done reading is freed on the runtime's thread: what the walk
 made of each unit and the plan's graph go back to the build's caller, and however the caller lets go
 of them, the data-parallel pool frees them; `shikumi build`, which exits once it has reported,
-leaves them to the process's end.
+leaves them to the process's end. What's left of each run's warm directory once the build has
+handed its keep to the worktree's owner, which grows with the unit's session, the pool frees
+beside the adder's last batches, and the build gives back its leftovers once that's done, since a
+leftover still placed goes to them as it's dropped. Neither touches what the hand-over reads, so
+both run beside it, and both have ended before the build is taken apart, so every one is gone
+while the build lives. What a build's rooting names grows with its outputs and what the worktree
+held, so it's worked out on the data-parallel pool inside the rooting's own step, never on the
+runtime's thread.
+
+A build holds open more descriptors the larger its workspace: several thousand for the largest
+workspace Shikumi is designed for, past the soft limit of 1024 a login session or a service is
+usually given. So `shikumi build` raises its soft limit on open descriptors to its hard limit as it
+starts, and `shikumi ingest` does the same, since an owner holds open what a build handed it beside
+its own adds. Every program the build starts that doesn't set its own limit, the slot's processes'
+programs among them, gets back the soft limit the build was started with, so a tool sees what it
+would under Cargo. `shikumi ingest` sets its own, so the owner and the remover are started without
+it, and the build passes them the limit it was started with in their environment, so the programs
+the owner starts get back the session's limit rather than the build's raised one. `shikumi-descriptors` in `crates/descriptors/` makes every command the process starts and holds
+the list of programs that set their own limit, and the gate's spawn check refuses a command made
+anywhere else, so none can miss it. Giving a limit back takes a hook between fork and exec, so std
+forks the build to start such a program rather than spawning it; the build's own programs start
+while it plans, at its smallest. The owner needs a hook of its own, to start its session and keep
+the descriptors the build hands it, so it's forked at the build's end whatever its limit. [The
+descriptor table record](../records/descriptor-table.md) has what each start costs. A limit that
+can't be raised, under a hard limit of 1024 or a container that refuses it, leaves the build at the
+limit it started with, and a build that then runs out fails saying the limit, the hard limit and how
+to raise it.
+
+With the limit raised, `shikumi build` grows its process's descriptor table once, before anything
+starts a thread: the data-parallel pool starts its threads as soon as its size is set, so the
+growth comes first, then the pool, then the async runtime. Linux grows a table that threads share
+only after an RCU grace period, and every other thread opening a descriptor waits for that growth,
+so a table that grows under load stalls the runtime's thread for a grace period, and every task it
+drives with it. A table grown while the process is alone waits for none, and the kernel never
+shrinks it. Its size is one bound, not a model of the build: what a build holds open grows with its
+workspace's crates and its slots, and the bound is several times what the largest workspace Shikumi
+is designed for holds open, at a cost of about half a MiB of kernel memory. [The descriptor table
+record](../records/descriptor-table.md) has the counts. The soft limit caps it.
 
 The same releases give a build's critical path: from the step that ended last, back through
 whatever released each step last. The compiler's and the linker's own runs along it, inside each
@@ -1489,13 +1598,21 @@ to, since nothing Shikumi does around them makes them shorter; the rest of each 
 program's own work around its tool. The rest of the path is what Shikumi adds, each stretch a
 step, a full resource or a wait no trace says, and the benchmark harness names it.
 
+A step queued for its resources in the order it asked for them, as a unit asks for admission and,
+once admitted, for its place for unit work. Each of those waits runs from its own ask, or from the
+grant before it if that came later, to its grant, so a resource is charged only for the time the step
+waited on it. Time after what released the step and before it asked for anything is in no queue, and
+the path counts it as unasked.
+
 A wait on the path for a full resource counts as what the resource's holders were doing over it.
 Each unit's line records every resource it held, from grant to release: its build slot, room
 for unit work and admission as their permits are given back, a fused pair's metadata admission on
 its codegen unit's line until it's handed over, a jobserver token or a thread of
 the data-parallel pool for as long as it ran on one, and the build's quiet for as long as its task
 ran, since the quiet waits for every unit to be done. The build's own steps that still run then hold the quiet
-too. Each instant of the wait is shared evenly among the holders at that instant, and each share
+too. A queue's `held-by` is a hold as well: the step it names held the resource over the times it
+gives, doing that step's work, so a batch's wait for the state database's write lock counts as the
+writes of the batches before it. A hold several queues name counts once. Each instant of the wait is shared evenly among the holders at that instant, and each share
 goes to what its holder was doing: its tool running, its program around the tool, its sandbox's
 setup, Shikumi's file work, the daemon's work, Shikumi's work in memory, or nothing. A thread of
 the data-parallel pool records which it is, so a wait for one also counts the pool handing out
@@ -1892,9 +2009,11 @@ instead of failing silently:
     finish by the thousand, so their records share a few commits rather than each paying an fsync
     in turn behind the lock, and the lock is only ever contended between processes. The queue is
     bounded, and the committer ends with the database, after answering what's queued.
-  - Reads run on Tokio's blocking pool, never on the runtime's workers, and no more at once than
-    the connections the database keeps open for them, so a wide build's thousand lookups queue for
-    a connection rather than each opening one.
+  - Reads run off the runtime's workers: an async caller's on Tokio's blocking pool, and a unit's
+    own lookups in dataflow inside its decision's job on the data-parallel pool. No more run at
+    once than the connections the database keeps open for them, and a read past them waits for one
+    to come back, so a wide build's thousand lookups queue for a connection rather than each
+    opening one.
   - A migration runs under the write lock, and a database from a newer Shikumi is refused.
 
 ### Environment features
@@ -1946,29 +2065,57 @@ Its lifetime rules, each with a test that drives it:
 | Serialized declarations `shikumi.declarations` | JSON with a schema, `declarations.schema.json` version 1.0 | declaration layer | the checker |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 9.0 | core | benchmarks, profiling tools |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 12.6, which reads 12.0 | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 12.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
-| Operation counts | JSON lines with a schema, `counts.schema.json` version 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work |
-| Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 4.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 16.1, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
+| Operation counts | JSON lines with a schema, `counts.schema.json` version 1.1, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work |
+| Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 5.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement |
+| Cores record | JSON lines with a schema, `cores.schema.json` version 2.4 | benchmark harness | every breakdown of a gate's, a job's or a reading's CPU by step |
 
-A contract changes only through a reviewed design change, by a version bump its schema records. Eight
-contracts are current: the three benchmark contracts, with their schemas in `bench/schema/`; the build
+A contract changes only through a reviewed design change, by a version bump its schema records. Ten
+contracts are current: the five benchmark contracts, with their schemas in `bench/schema/`; the build
 trace, owned by `shikumi-trace` with its schema in `crates/trace/schema/`; the registry document, the
 serialized declarations and the toolchain context, with their schemas in `crates/registry/schema/`;
 and the lock, with its schemas in `crates/lock/schema/`. A trace is a header line, then a line per run
 of a step, timed on the monotonic clock from the trace's start, with what released it: the
 command's start, the step whose data it needed, a time part way through another unit's step, as a
 fused pair releases its metadata unit, or a resource it queued for and when it asked and got it.
+A queue behind one of the build's own steps also names that step and when it held the resource,
+`held-by`, as an adder's batch queued for the state database's write lock names the last batch's
+write that held it, so a reading says whose hold the queue waited on, and the critical path counts
+the wait as that step's work.
 The header holds when the trace started on the Unix clock and on the machine's monotonic clock,
-which puts the spans on the clock of whatever process timed the build. A step it names was written before it and ended by its start, which reading a trace checks. Then a
+which puts the spans on the clock of whatever process timed the build. A span timed on the
+build's runtime thread also gives that thread's time on a CPU and its run delay, the time it sat
+runnable waiting for a CPU, read from its schedstat beside the span's start and end, and a queue
+asked for or granted on that thread gives the same counters beside its ask and its grant; a span,
+ask or grant read on another thread or in another process gives none. A step it names was written before it and ended by its start, which reading a trace checks. Then a
 line per unit saying which executor ran it, and whether as one process with its pair, or that it
 was reused, and, where its program said, when the tool it runs started and exited: the Rust
 builder stamps rustc's start and exit on the clock the trace reads and prints them in a line the
 backend names, which the engine keeps out of what the program printed. The same line holds each
 part of the unit's setup and of its program's work around its tool, and each bounded resource the
-unit held, with when it was granted and given back. A build ends it
+unit held, with when it was granted and given back. Its unmounts part also says how many of its
+slot's last entries it took down and the CPU its slot's process spent on them, which beside the
+part's wall time tells work from waiting, on the kernel's mount lock among others. Then a lock
+wait line for each time the build found a lock file's lock held by another holder: the lock's
+path, when the taker found it held and when it held it, recorded by the hook the taker gives the
+lock's one taking function, from inside the blocking job that waited. A lock taken at once has
+none. Then a wake line
+for each time the build's runtime thread parked and came back, and for each input the adder took,
+which arm of its wait took it. The runtime's park and unpark hooks record the thread's, and whether
+it blocked: Linux counts the thread's voluntary switches, and one counted since the park means the
+thread waited, while none means the runtime's driver had an event ready at once; a kernel that keeps
+no such count leaves it unmeasured. Each unpark also says what woke the thread. The build's root
+future and each task the engine's scheduler spawns are wrapped so their wakers mark, as they fire, where the
+wake came from: another thread, the blocking pool, the data-parallel pool, or Tokio's driver on the
+runtime thread itself, which covers I/O, signals and timers without saying which, since Tokio's
+stable API doesn't. The first mark since the last unpark is the one written, and a mark from a job of
+either pool also names the file and line of the call that started the job. With none, the unpark
+hook names a task no wrapper watches that another thread woke, which waits in the runtime's global
+queue, or calls the wake unseen. So a reading puts each wait of the runtime thread on what ended
+it, with no profiler beside the build. A build ends it
 with a line saying the source and output bytes it sent and, when it keeps incremental sessions, how
 many work products those took from the sessions they were seeded with, since a session is kept
 after its unit's line, and every store path it added: the engine records each where it adds it or
@@ -2003,12 +2150,59 @@ Cargo's in each round the two built one after the other, so load that slows a ro
 halves together; one definition of the pairs, read by the verdict and its table. Every speed
 claim in Shikumi is measured through it.
 
+A late step is broken down by the same harness, from what a job kept: `bar late` takes every
+step past the trace's late bound, marks those its wait for a CPU keeps from being late, and cuts
+each one's stretch at every record's edge. Each piece goes to the
+one part its record gives it: the trace's park and unpark lines, and when the job kept a perf
+capture, the runtime thread's switch records and its own stacks. A park is named by the wake that
+ended it and, for a pool's job, the file and line that started the job, so parts group by both; a
+piece a lock wait line covers names that lock's path. A piece no record covers is the remainder,
+kept apart from every part, so a breakdown never sums by construction; a park a blocking-pool
+job's wake ended that names no site, under no lock wait and with no kernel chain, is a remainder
+of its own beside it, since the parts give it a kind and nothing else. A piece no record was there
+for is not observed, naming which. The runtime thread is the one a per-thread
+capture followed inside the build's trace, else the `shikumi` main thread the system-wide capture
+saw most there. With a wakeup capture, a stretch off its CPU is named by the wakeup that ended it,
+its waker's task and kernel path, and from the wakeup to the switch-in is the thread's runnable
+part. `bar late` also sets each critical-path wait for admission beside the build slots held over
+it, on the path `shikumi_trace::path` walks, the same one the critical path's breakdown reads.
+Each step's lateness is also split by the runtime thread's counters where it began, its release's
+end or the grant after it, and where it ended, its own start or its ask: on its CPU, waiting for a CPU, parked as the rest, and as remainder any growth past the
+lateness. A trace that records none, or a stretch without readings at both ends, says why.
+
+A system-wide capture of a measured job runs to tens of gigabytes, and `perf script` decodes all of
+it on one thread whatever it's asked for. So the bench reads perf.data itself. The traces are read
+first, since their late steps give the windows the capture is needed in. The data section is cut
+where perf ended a round of flushing its buffers, each cut checked by walking the records after it,
+and the pieces are walked side by side on the data-parallel pool. Only samples inside a window are
+decoded, and a thread's stretch is never drawn across the unread time between two windows.
+A capture on any clock but the monotonic one is refused, since the traces' times are monotonic and
+another clock's would place every sample wrong. A lost or compressed record isn't read past
+silently: the bench refuses compressed records, and places each ring-buffer loss after the last
+sample on its CPU. No stretch is drawn over a loss, so the time it covers is the remainder.
+
+A switch record names only the task leaving its CPU. So a thread's state at a moment is in the
+capture only as far as its next switch-out, whose CPU's sample before it says when the thread came
+on, and that switch-out can lie any distance past a window. The first walk indexes each round by
+the span of times its samples carry. Wherever a late step's start or end isn't covered by one of
+its thread's stretches, the read widens around that step, twice as far each time, walking only the
+rounds whose times reach the new stretch, until the step is covered or its build is read to its
+ends. The per-thread stack captures, which need perf's unwinding, go through `perf script` on the
+same pool alongside, and so do the per-thread cpu-clock captures. A switch-out's stack says only
+where a running stretch ended, so where cpu-clock samples of the thread are given, they name what
+the stretch ran.
+
 A paired run can measure a build from before a trace bump against one after it, with the one
 bench. So the bench reads traces in a closed set of versions, the trace crate's own and older ones
 whose lines its types still read, and every version a commit released stays in the set. Where a
 line meant something else in an older version, the bench
-reads it as that version meant it, and every record names the version it read. The trace crate's
-own reader still takes only its own version. The bench changes a candidate's own files only by
+reads it as that version meant it, and a field only an older version wrote, such as 10.0's slot
+choice in a run's unmounts part, is read in that version's shape, unknown fields refused, and
+dropped. Every record names the version it read. The trace crate's
+own reader still takes only its own version. The bench reads its own records the same way, in a
+closed set of record versions that share one shape, and each record it reads keeps the version it
+was written at. What differs between them is what a critical path's waits mean, so a verdict over
+an older record says which version it read and what that version charged a wait to. The bench changes a candidate's own files only by
 running that candidate. It reads a candidate's state database from a copy made by SQLite's online
 backup, the source opened read-only, since opening a database brings its schema up to the
 opener's version and an older candidate would then refuse its own state.
@@ -2050,7 +2244,8 @@ Shikumi is designed for repositories of 100k source files, a few thousand crates
   at 3000 projects and 6002 tracked `.nix` files and 281 ms at 10000 projects and 20002 files, on 16
   cores: it grows with the document, which a shell needs only part of.
 - **Closures:** a build keeps each path's references once, so its table is linear in the paths
-  and references its units read. A unit's closure is a walk of those, linear in the closure. The
+  and references its units read. A unit's closure is the union of its inputs' kept closures, each made once
+  and costing four bytes a path, summed over the distinct paths units read. The
   engine compares it in order with the closure its build slot's last run had, a comparison per
   path, and hands the slot only the difference, which the slot works out and mounts and unmounts
   alone, so the slot's work and the kernel's serialized mount work follow what changed between a

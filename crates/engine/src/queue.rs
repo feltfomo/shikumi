@@ -16,15 +16,18 @@ use shikumi_trace::{Chain, Resource, Trace, UnitName, monotonic_ns};
 use tokio::sync::oneshot;
 
 /// what decides who gets a free unit of the resource: the build that asked first, then within a
-/// build the unit with the most work still depending on it, then the unit's place in its plan, so
-/// equal claims are settled the same way every time. within one build that's the critical chain
-/// first. across builds it orders only the waiters: an earlier build's waiter its gate lets in is
-/// granted before a later build's, but units a build already holds, such as admissions its units
-/// keep while their gate is closed, aren't taken back for another.
+/// build a unit whose process has exited before one that hasn't, then the unit with the most work
+/// still depending on it, then the unit's place in its plan, so equal claims are settled the same
+/// way every time. within one build and stage that's the critical chain first. across builds it
+/// orders only the waiters: an earlier build's waiter its gate lets in is granted before a later
+/// build's, but units a build already holds, such as admissions its units keep while their gate is
+/// closed, aren't taken back for another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Priority {
     /// the order the asking build started in, among the engine's builds and confirmations.
     pub(crate) build: u64,
+    /// where the unit is in its run.
+    pub(crate) stage: Stage,
     /// the summed cost of the units on the costliest chain from the unit to its build's end,
     /// itself included, as the build's plan guesses each unit's cost.
     pub(crate) height: u32,
@@ -34,8 +37,141 @@ pub(crate) struct Priority {
 
 impl Priority {
     /// the key the heap orders by: the most urgent is the greatest.
-    fn key(&self) -> (Reverse<u64>, u32, Reverse<u32>) {
-        (Reverse(self.build), self.height, Reverse(self.unit))
+    fn key(&self) -> (Reverse<u64>, Stage, u32, Reverse<u32>) {
+        (
+            Reverse(self.build),
+            self.stage,
+            self.height,
+            Reverse(self.unit),
+        )
+    }
+}
+
+/// where a unit is in its run, by which its claims are ordered within its build before its height:
+/// one whose process has exited holds the output its dependents wait for, so its claim on the place
+/// to queue that output goes ahead of one for a unit that hasn't started its setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Stage {
+    /// before its process: its setup, and every claim a unit makes until its process exits.
+    Starting,
+    /// after its process exited: addressing and queueing its output.
+    Finishing,
+}
+
+/// a unit's place for unit work, as docs/explanation/architecture.md says under Early cutoff: held
+/// across the work before its process and after it, given back while it waits for a build slot
+/// and while its process runs, and taken again as the process exits, at [`Stage::Finishing`].
+#[derive(Debug)]
+pub(crate) struct Place<'t> {
+    claim: GatedClaim<'t>,
+    holder: Holder<'t>,
+    held: Option<Held<'t, Permit>>,
+}
+
+impl<'t> Place<'t> {
+    /// takes the place through `claim` for `holder`, as [`GatedClaim::take`] does.
+    pub(crate) async fn take(claim: GatedClaim<'t>, chain: &mut Chain, holder: Holder<'t>) -> Self {
+        let held = claim.take(Resource::UnitWork, chain, holder).await;
+        Self {
+            claim,
+            holder,
+            held: Some(held),
+        }
+    }
+
+    /// gives the place back, if it's held.
+    pub(crate) fn give_back(&mut self) {
+        drop(self.held.take());
+    }
+
+    /// takes the place again at `stage`, if it isn't held. at [`Stage::Starting`] it's gated as
+    /// its first take was; at [`Stage::Finishing`] it isn't, since the gate holds back new work
+    /// while the build's outputs wait for room, and a unit whose process has exited has its output
+    /// already: holding it back from queueing would only keep that output from the adder.
+    pub(crate) async fn take_again(&mut self, stage: Stage, chain: &mut Chain) {
+        if self.held.is_some() {
+            return;
+        }
+        let priority = Priority {
+            stage,
+            ..self.claim.priority
+        };
+        let held = match stage {
+            Stage::Starting => {
+                let claim = GatedClaim {
+                    priority,
+                    ..self.claim
+                };
+                claim.take(Resource::UnitWork, chain, self.holder).await
+            }
+            Stage::Finishing => {
+                let claim = Claim {
+                    queue: &self.claim.gate.queue,
+                    priority,
+                };
+                claim.take(Resource::UnitWork, chain, self.holder).await
+            }
+        };
+        self.held = Some(held);
+    }
+}
+
+/// a unit's admission, as docs/explanation/architecture.md says under Early cutoff: taken before
+/// its place for unit work, and given back as its process exits, or as its own work ends for a
+/// unit that runs none, so an output waiting for the build's room holds none of it.
+#[derive(Debug)]
+pub(crate) struct Admission<'t> {
+    claim: Claim<'t>,
+    holder: Holder<'t>,
+    held: Option<Held<'t, Permit>>,
+}
+
+impl<'t> Admission<'t> {
+    /// takes `units` through `claim` for `holder`, as [`Claim::take_units`] does: more than one
+    /// only for a fused pair, whose metadata unit's is shared off before its process starts.
+    pub(crate) async fn take(
+        claim: Claim<'t>,
+        units: NonZeroUsize,
+        chain: &mut Chain,
+        holder: Holder<'t>,
+    ) -> Self {
+        let held = claim
+            .take_units(units, Resource::Admission, chain, holder)
+            .await;
+        Self {
+            claim,
+            holder,
+            held: Some(held),
+        }
+    }
+
+    /// one of the held units, as [`Held::share`] gives it.
+    pub(crate) fn share(&mut self) -> Share {
+        self.held
+            .as_mut()
+            .expect("a pair's admission is shared while it's held, before its process")
+            .share()
+    }
+
+    /// gives the admission back, if it's held.
+    pub(crate) fn give_back(&mut self) {
+        drop(self.held.take());
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// takes one unit again, if none is held, for a run again after its process exited: a run
+    /// again runs alone, so it never needs a pair's two.
+    pub(crate) async fn take_again(&mut self, chain: &mut Chain) {
+        if self.held.is_none() {
+            self.held = Some(
+                self.claim
+                    .take(Resource::Admission, chain, self.holder)
+                    .await,
+            );
+        }
     }
 }
 
@@ -135,11 +271,13 @@ async fn take<'t>(
     chain: &mut Chain,
     holder: Holder<'t>,
 ) -> Held<'t, Permit> {
-    let asked = monotonic_ns();
+    // read through the trace, so an ask and a grant on the build's runtime thread carry its
+    // counters; the moment a unit was held back for is a bare reading, made by whoever freed it.
+    let asked = holder.trace.now();
     let Granted { permit, held_back } = queue
         .acquire(priority, units, gate.map(|(key, _)| key))
         .await;
-    let granted = monotonic_ns();
+    let granted = holder.trace.now();
     match held_back.zip(gate) {
         Some((held_back, (_, charged))) => {
             chain.queued(resource, asked, held_back);
@@ -147,7 +285,7 @@ async fn take<'t>(
         }
         None => chain.queued(resource, asked, granted),
     }
-    holder.held(permit, resource, granted)
+    holder.held(permit, resource, granted.ns())
 }
 
 /// a bound on one queue's grants beside its free units, as docs/explanation/architecture.md says
@@ -262,7 +400,8 @@ struct GateState {
     /// gate's waiters as it is. with no join since the last kept pass, one is kept only when it
     /// reached past it, so the log never grows with releases that reach none or no further. how
     /// short it stays rests on a claim about the engine, which the queue doesn't check: every
-    /// unit-work claim is gated, by its build's own gate, and another build's waiters rank wholly
+    /// unit-work claim a unit makes for its setup is gated, by its build's own gate, the claims a
+    /// build makes ungated rank above its gated ones, and another build's waiters rank wholly
     /// above or below a build's.
     held: Vec<HeldBack>,
     /// whether a waiter joined since the last pass that held its waiters back.
@@ -779,6 +918,7 @@ mod tests {
     fn priority(build: u64, height: u32, unit: u32) -> Priority {
         Priority {
             build,
+            stage: Stage::Starting,
             height,
             unit,
         }

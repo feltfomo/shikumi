@@ -100,12 +100,12 @@ pub fn run(args: &LockArgs, out: &mut impl Write) -> Result<(), CliError> {
 /// leaves the source in the store, so the first evaluation after it fetches nothing.
 fn prefetch(url: &Url) -> Result<NarHash, CliError> {
     let printed = output(
-        Command::new("nix-prefetch-url")
+        shikumi_descriptors::command("nix-prefetch-url")
             .args(["--unpack", "--type", "sha256"])
             .arg(url.as_str()),
     )?;
     let sri = output(
-        Command::new("nix-hash")
+        shikumi_descriptors::command("nix-hash")
             .args(["--type", "sha256", "--to-sri"])
             .arg(printed.trim()),
     )?;

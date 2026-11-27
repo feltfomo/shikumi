@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 use self::connection::{Connection, Hello, Pool, Pooled, Writer};
 use self::wire::{BuildResult, Encoder, op};
-use crate::jobs::{Graph, join_all};
+use crate::jobs::join_all;
 use crate::nar::{Lazy, Verified};
 use crate::{
     BuildTarget, GcRoot, NarReader, PathInfo, SourceNar, StoreTransport, Told, TransportError,
@@ -677,7 +677,7 @@ fn reference_order(items: &[Added<'_>]) -> Result<Vec<usize>, TransportError> {
                 .collect()
         })
         .collect();
-    Graph::new(&waits_for).order()
+    Ok(shikumi_parallel::batch::Graph::new(&waits_for).order()?)
 }
 
 /// one path an `AddMultipleToStore` stream carries. a source's NAR comes from its reader; a

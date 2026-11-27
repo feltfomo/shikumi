@@ -24,7 +24,7 @@ use shikumi_trace::{Release, Trace, monotonic_ns, unix_ms};
 use shikumi_transport::{CliStore, Endpoint, SourceNar, StoreTransport, Trust, WorkerStore};
 
 use crate::fixture::overhead::{self, Shape, UnitGraph};
-use crate::measure::machine_cpu;
+use crate::measure::CpuReading;
 use crate::record::{
     Candidate, Cpu, Fixture, Machine, Mechanism, NixEnvironment, NixImplementation, Outcome,
     Record, RecordParts, RunIdentity, Scenario, Transport,
@@ -122,16 +122,117 @@ fn nix_store_delete(dir: &StoreDir, paths: &[StorePath]) -> Result<(), String> {
 }
 
 /// removes a job's tree, whose roots keep what its builds added live, and what its builds put in
-/// the user's memory root, then deletes everything they added, once the job's records are
+/// the user's memory root, and deletes everything they added, once the job's records are
 /// written. the memory goes here because the job's last owners have run, so no owner is due to
 /// sweep it, and a job that left it would leave it on the machine.
+///
+/// the tree is moved aside first, which unroots what it roots as removing it would: a root a
+/// build registers is a link at a path in the tree, and the daemon takes one whose link is gone
+/// from that path for stale, as it does a removed one. so the walk that removes the tree, which
+/// takes seconds for a round's targets, runs beside the delete rather than before it.
 pub(crate) async fn clean(tree: &Path, added: Vec<String>) -> Result<(), String> {
-    let removed = tree.to_owned();
-    tokio::task::spawn_blocking(move || shikumi_tree::remove_tree(&removed))
-        .await
-        .expect("removing a tree doesn't panic")
-        .map_err(|e| format!("removing {}: {e}", tree.display()))?;
-    free(tree, added).await
+    clean_by(tree, shikumi_tree::remove_tree, free(tree, added)).await
+}
+
+/// a part of a clean, marked as a job step of its own: the tree's removal runs beside the
+/// freeing, so a reading tells which of the two the clean waited on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanPart {
+    MoveAside,
+    Remove,
+    SweepMemory,
+    Delete,
+}
+
+impl CleanPart {
+    fn mark(self) -> crate::cores::Marked {
+        let name = match self {
+            Self::MoveAside => "clean: move aside",
+            Self::Remove => "clean: remove tree",
+            Self::SweepMemory => "clean: sweep memory",
+            Self::Delete => "clean: store delete",
+        };
+        crate::cores::Marked::start(Text::new(name).expect("a clean part's name isn't blank"))
+    }
+}
+
+/// [`clean`] with the tree's removal and the freeing given, so a test can plant either. `freeing`
+/// is a future, so it starts only once the tree has moved aside.
+async fn clean_by(
+    tree: &Path,
+    remove: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
+    freeing: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let moved = {
+        let tree = tree.to_owned();
+        let _moving = CleanPart::MoveAside.mark();
+        shikumi_parallel::blocking(move || move_aside(&tree)).await
+    };
+    let removing = match moved {
+        Ok(Some(aside)) => Some((
+            shikumi_parallel::start_blocking({
+                let aside = aside.clone();
+                move || {
+                    let _removing = CleanPart::Remove.mark();
+                    remove(&aside)
+                }
+            }),
+            aside,
+        )),
+        Ok(None) => None,
+        Err(error) => return Err(format!("moving {} aside: {error}", tree.display())),
+    };
+    let freed = freeing.await;
+    let removed = match removing {
+        Some((removing, aside)) => removing
+            .await
+            .expect("removing a tree doesn't panic")
+            .map_err(|e| format!("removing {}: {e}", aside.display())),
+        None => Ok(()),
+    };
+    match (freed, removed) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(freeing), Err(removing)) => Err(format!("{freeing}; and {removing}")),
+    }
+}
+
+/// how many names [`move_aside`] tries after the one it wanted was taken.
+const ASIDE_TRIES: u32 = 1000;
+
+/// moves `tree` to where [`clean`] removes it, and returns where; none if there's no tree. the
+/// place is beside it, so the move stays on its filesystem and costs one rename, and it's a
+/// directory this call made empty, which the rename replaces: a name an interrupted clean left
+/// holding its own tree is passed over, never written into.
+fn move_aside(tree: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut tries = 0;
+    let aside = loop {
+        let mut name = tree.as_os_str().to_owned();
+        name.push(format!(".removing-{}-{tries}", std::process::id()));
+        let aside = PathBuf::from(name);
+        match std::fs::create_dir(&aside) {
+            Ok(()) => break aside,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < ASIDE_TRIES => {
+                tries += 1;
+            }
+            // no directory to make it in is no tree.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    };
+    match std::fs::rename(tree, &aside) {
+        Ok(()) => Ok(Some(aside)),
+        Err(e) => {
+            let _ = std::fs::remove_dir(&aside);
+            match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(None),
+                kind => Err(std::io::Error::new(
+                    kind,
+                    format!("to {}: {e}", aside.display()),
+                )),
+            }
+        }
+    }
 }
 
 /// keeps `tree`, a job that failed on what a build did, as `<tree>-kept`, and returns where. its
@@ -140,7 +241,7 @@ pub(crate) async fn clean(tree: &Path, added: Vec<String>) -> Result<(), String>
 /// in the memory root, which goes once the tree is no longer where its builds worked.
 async fn keep(tree: &Path, worktrees: &[PathBuf], states: &[PathBuf]) -> Result<PathBuf, String> {
     let (tree, worktrees, states) = (tree.to_owned(), worktrees.to_vec(), states.to_vec());
-    tokio::task::spawn_blocking(move || {
+    shikumi_parallel::blocking(move || {
         for worktree in &worktrees {
             let generations = Generations::for_worktree(worktree, NonZeroUsize::MIN);
             generations
@@ -165,15 +266,14 @@ async fn keep(tree: &Path, worktrees: &[PathBuf], states: &[PathBuf]) -> Result<
         Ok(kept)
     })
     .await
-    .expect("keeping a tree doesn't panic")
 }
 
-/// what [`clean`] does once `tree` is gone from where its builds worked: what they put in the
+/// what [`clean`] does once `tree` has left where its builds worked: what they put in the
 /// memory root goes, and so does what they added to the store.
 async fn free(tree: &Path, added: Vec<String>) -> Result<(), String> {
-    let left = tokio::task::spawn_blocking(shikumi_engine::sweep_memory)
-        .await
-        .expect("sweeping the memory root doesn't panic");
+    let sweeping = CleanPart::SweepMemory.mark();
+    let left = shikumi_parallel::blocking(shikumi_engine::sweep_memory).await;
+    drop(sweeping);
     if !left.is_empty() {
         return Err(format!(
             "removing what {} left in the memory root: {}",
@@ -181,7 +281,130 @@ async fn free(tree: &Path, added: Vec<String>) -> Result<(), String> {
             left.join("; ")
         ));
     }
-    delete_added(added).await
+    let _deleting = CleanPart::Delete.mark();
+    delete_added_by(added, delete_command(), DeletePart::mark).await
+}
+
+/// a part of a clean's store delete, marked as a job step inside it, so a reading tells the walk
+/// over what the job added from the daemon's work, and both from the wait for the blocking pool
+/// before them, which is the delete's wall outside its parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeletePart {
+    /// every path the job added looked for in the store, one `stat` each, so only those still
+    /// there are named.
+    Check,
+    /// the delete's process started.
+    Start,
+    /// the paths written to its standard input and the input closed.
+    Name,
+    /// its exit waited for: the one daemon call it makes, split into the four parts below by the
+    /// lines the daemon logs as it goes, which the command passes on to its stderr.
+    Daemon,
+    /// the names handed to the daemon and the collector's lock taken, which waits for any
+    /// collection already running.
+    Lock,
+    /// the roots found, the root directories and every process's open files and maps, up to the
+    /// first deletion.
+    Roots,
+    /// what's named walked and deleted, one log line a path. a delete whose every named path is
+    /// live logs none, and its walk falls in the roots.
+    Paths,
+    /// `.links` swept: every entry in it looked at, however few the job added, so its cost
+    /// follows the store's size.
+    Links,
+}
+
+impl DeletePart {
+    /// the daemon's parts in the order it goes through them.
+    const DAEMON: [Self; 4] = [Self::Lock, Self::Roots, Self::Paths, Self::Links];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Check => "clean: store delete: check",
+            Self::Start => "clean: store delete: start",
+            Self::Name => "clean: store delete: name",
+            Self::Daemon => "clean: store delete: daemon",
+            Self::Lock => "clean: store delete: lock",
+            Self::Roots => "clean: store delete: roots",
+            Self::Paths => "clean: store delete: paths",
+            Self::Links => "clean: store delete: links",
+        }
+    }
+
+    /// what a line of the delete's stderr says the daemon has moved on to, if anything: the
+    /// lines Lix 2.95.4's `LocalStore::collectGarbage` logs at its default level, in
+    /// `lix/libstore/gc.cc`, as it finishes taking the lock, starts deleting and starts the
+    /// sweep, and its closing note once the sweep is over.
+    fn moved_on(line: &str) -> Option<Progress> {
+        [
+            ("finding garbage collector roots", Progress::To(Self::Roots)),
+            (PER_PATH, Progress::To(Self::Paths)),
+            ("deleting unused links", Progress::To(Self::Links)),
+            ("note: currently hard linking saves", Progress::Done),
+        ]
+        .into_iter()
+        .find_map(|(starts, progress)| line.starts_with(starts).then_some(progress))
+    }
+
+    fn mark(self) -> crate::cores::Marked {
+        crate::cores::Marked::start(
+            Text::new(self.name()).expect("a delete part's name isn't blank"),
+        )
+    }
+}
+
+/// how the daemon's line for each path it deletes begins.
+const PER_PATH: &str = "deleting '";
+
+/// where the daemon's work has got to, by its log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    To(DeletePart),
+    /// past its last part: what's left is the command's summary and its exit.
+    Done,
+}
+
+impl Progress {
+    fn rank(self) -> usize {
+        match self {
+            Self::To(part) => DeletePart::DAEMON
+                .iter()
+                .position(|daemon| *daemon == part)
+                .expect("progress is only ever to one of the daemon's parts"),
+            Self::Done => DeletePart::DAEMON.len(),
+        }
+    }
+}
+
+/// reads the delete's stderr to its end, marking each of the daemon's parts as its lines say it
+/// starts, and returns what it said apart from its per-path lines, for an error to quote. a
+/// part's mark ends as the next starts, and only a line that moves the daemon on starts one, so
+/// a log the daemon doesn't write as [`DeletePart::moved_on`] reads it leaves its time in the part
+/// before.
+fn follow<M>(stderr: impl std::io::BufRead, mark: fn(DeletePart) -> M) -> String {
+    let mut at = Progress::To(DeletePart::Lock);
+    let mut open = Some(mark(DeletePart::Lock));
+    let mut said = String::new();
+    for line in stderr.split(b'\n') {
+        // a read that fails ends the log, and the pipe closes as it returns, so the command
+        // can't block writing to it, and its exit still says how the delete went.
+        let Ok(line) = line else { break };
+        let line = String::from_utf8_lossy(&line);
+        let moved = DeletePart::moved_on(&line).filter(|to| to.rank() > at.rank());
+        if let Some(to) = moved {
+            drop(open.take());
+            at = to;
+            if let Progress::To(part) = to {
+                open = Some(mark(part));
+            }
+        }
+        if !line.starts_with(PER_PATH) {
+            said.push_str(&line);
+            said.push('\n');
+        }
+    }
+    drop(open);
+    said
 }
 
 /// what a job has started so far, which it notes as it goes so that however it ends,
@@ -257,7 +480,8 @@ async fn left_by(ran: Ran) -> (Vec<String>, Vec<String>) {
     let mut problems = Vec::new();
     for worktree in &worktrees {
         let generations = Generations::for_worktree(worktree, NonZeroUsize::MIN);
-        match tokio::fs::try_exists(generations.dir()).await {
+        let dir = generations.dir().to_owned();
+        match shikumi_parallel::blocking(move || dir.try_exists()).await {
             Ok(false) => continue,
             Ok(true) => {}
             Err(problem) => {
@@ -276,7 +500,8 @@ async fn left_by(ran: Ran) -> (Vec<String>, Vec<String>) {
         }
     }
     for trace in &traces {
-        match tokio::fs::try_exists(trace).await {
+        let path = trace.clone();
+        match shikumi_parallel::blocking(move || path.try_exists()).await {
             Ok(false) => continue,
             Ok(true) => {}
             Err(problem) => {
@@ -300,52 +525,88 @@ async fn left_by(ran: Ran) -> (Vec<String>, Vec<String>) {
 /// per job, never one per path. a path something still roots, such as a kept result, stays, and
 /// one already gone isn't named.
 pub async fn delete_added(added: Vec<String>) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+    delete_added_by(added, delete_command(), |_| ()).await
+}
+
+/// [`delete_added`] by `command`, each part of it under the mark `mark` starts, so a test can plant
+/// the command and read the marks.
+async fn delete_added_by<M: 'static>(
+    added: Vec<String>,
+    command: Command,
+    mark: fn(DeletePart) -> M,
+) -> Result<(), String> {
+    shikumi_parallel::blocking(move || {
+        let checking = mark(DeletePart::Check);
         let there: Vec<String> = added
             .into_iter()
             .filter(|name| Path::new(name).exists())
             .collect();
+        drop(checking);
         match there.is_empty() {
             true => Ok(()),
-            false => delete_named(&there),
+            false => delete_with(command, &there, mark),
         }
     })
     .await
-    .expect("deleting store paths doesn't panic")
 }
 
 /// one `nix store delete --skip-live` naming `names`, absolute store paths, on its standard input.
 /// a named path that's still live is skipped, not an error, so a failure is the call's own.
 fn delete_named(names: &[String]) -> Result<(), String> {
+    delete_with(delete_command(), names, |_| ())
+}
+
+/// the command [`delete_named`] runs, which reads what to delete from its standard input.
+fn delete_command() -> Command {
+    let mut command = Command::new("nix");
+    command.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "store",
+        "delete",
+        "--skip-live",
+        "--stdin",
+    ]);
+    command
+}
+
+/// runs `command` as [`delete_named`] runs its delete, each part under the mark `mark` starts.
+fn delete_with<M>(
+    mut command: Command,
+    names: &[String],
+    mark: fn(DeletePart) -> M,
+) -> Result<(), String> {
     use std::io::Write as _;
-    let mut child = Command::new("nix")
-        .args([
-            "--extra-experimental-features",
-            "nix-command",
-            "store",
-            "delete",
-            "--skip-live",
-            "--stdin",
-        ])
+    let starting = mark(DeletePart::Start);
+    let mut child = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("running nix store delete: {e}"))?;
+    drop(starting);
+    let naming = mark(DeletePart::Name);
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let names: String = names.iter().map(|name| format!("{name}\n")).collect();
     let written = stdin.write_all(names.as_bytes());
     drop(stdin);
-    let output = child
-        .wait_with_output()
+    drop(naming);
+    let waiting = mark(DeletePart::Daemon);
+    let stderr = child.stderr.take().expect("stderr is piped");
+    // stdout goes nowhere, so reading stderr to its end can't leave the command blocked on a
+    // full pipe.
+    let said = follow(std::io::BufReader::new(stderr), mark);
+    let status = child
+        .wait()
         .map_err(|e| format!("waiting for nix store delete: {e}"))?;
+    drop(waiting);
     written.map_err(|e| format!("naming the candidates to nix store delete: {e}"))?;
-    if output.status.success() {
+    if status.success() {
         Ok(())
     } else {
         Err(format!(
             "nix store delete --skip-live failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim_end()
+            said.trim_end()
         ))
     }
 }
@@ -510,7 +771,7 @@ pub async fn collect(
         let store_valid_paths = valid_paths(&counter).await?;
         counter.close().await.map_err(|e| e.to_string())?;
         let started_at_unix_ms = unix_ms();
-        let machine = machine_cpu().map_err(|e| e.to_string())?;
+        let cpu = CpuReading::now().map_err(|e| e.to_string())?;
         let start_ns = monotonic_ns();
         let trace = Trace::starting_at(start_ns);
         trace
@@ -524,7 +785,9 @@ pub async fn collect(
             )
             .0?;
         let wall_time_ns = monotonic_ns() - start_ns;
-        let machine = machine_cpu().map_err(|e| e.to_string())?.since(machine);
+        let cpu = CpuReading::now()
+            .and_then(|now| now.since(cpu))
+            .map_err(|e| e.to_string())?;
         let steps = steps::of(trace).map_err(|e| e.to_string())?;
 
         let store = connect(session).await?;
@@ -605,7 +868,10 @@ pub async fn collect(
             iteration,
             slots: None,
             wall_time_ns,
-            cpu: Cpu::Machine { machine },
+            cpu: Cpu::Job {
+                job: cpu.job,
+                machine: cpu.machine,
+            },
             buckets: steps.buckets,
             covered_ns: steps.covered_ns,
             outcome: Outcome::Collection {
@@ -839,6 +1105,9 @@ fn candidate(collection: &Collection) -> Result<Candidate, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use shikumi_transport::MemoryStore;
 
     use super::*;
@@ -981,7 +1250,15 @@ mod tests {
         std::fs::create_dir_all(state.root()).unwrap();
         let worktree = job.join("ws");
         let sessions = worktree.join(".shikumi/roots/sessions");
-        drop(place(Some((&root, root.building().unwrap())), &state, &sessions).unwrap());
+        drop(
+            place(
+                Some((&root, root.building().unwrap())),
+                &state,
+                &sessions,
+                |_| {},
+            )
+            .unwrap(),
+        );
         let trace = job.join("trace-0-cold.jsonl");
         // the path isn't in the store, so no daemon is asked to delete it.
         let gone = "/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-never-added";
@@ -1088,9 +1365,303 @@ mod tests {
         }
     }
 
-    // a job's clean leaves nothing of its tree in the user's memory root: the worktree and state
-    // directory its builds placed there serve nothing once the tree is gone, and no later owner
-    // is due to sweep them.
+    /// a round's tree under a fresh directory, with a file in it, for a planted clean.
+    fn planted_tree() -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let tree = directory.path().join("round-0");
+        std::fs::create_dir_all(tree.join("ws/target")).unwrap();
+        std::fs::write(tree.join("ws/target/lib.rlib"), "x").unwrap();
+        (directory, tree)
+    }
+
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    // the tree's removal runs beside the store's free, so however long the walk takes, the
+    // delete doesn't wait for it: a planted removal that ends only once the free has started
+    // still ends.
+    #[test]
+    fn a_slow_removal_doesn_t_hold_up_the_store_free() {
+        let (_directory, tree) = planted_tree();
+        let (started, freeing_started) = std::sync::mpsc::channel::<()>();
+        let remove = move |aside: &Path| {
+            freeing_started
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|_| std::io::Error::other("the free never started while the tree went"))?;
+            shikumi_tree::remove_tree(aside)
+        };
+        let freeing = {
+            let tree = tree.clone();
+            async move {
+                assert!(
+                    !tree.exists(),
+                    "the free started with the tree still where its builds worked"
+                );
+                // a serial clean's planted removal has given up and dropped its end by now, and
+                // its error is the failure the test reports.
+                let _ = started.send(());
+                Ok(())
+            }
+        };
+        assert_eq!(block_on(clean_by(&tree, remove, freeing)), Ok(()));
+    }
+
+    // a clean an earlier run left unfinished leaves its aside directory where the next clean of
+    // the same tree would put its own; that clean still moves its tree aside and removes it, and
+    // leaves the stale one as it found it.
+    #[test]
+    fn a_stale_aside_from_an_interrupted_clean_doesn_t_stop_the_next() {
+        let (directory, tree) = planted_tree();
+        let mut stale = tree.as_os_str().to_owned();
+        stale.push(format!(".removing-{}-0", std::process::id()));
+        let stale = PathBuf::from(stale);
+        std::fs::create_dir_all(stale.join("ws")).unwrap();
+        std::fs::write(stale.join("ws/left"), "x").unwrap();
+        let cleaned = block_on(clean_by(&tree, shikumi_tree::remove_tree, async { Ok(()) }));
+        assert_eq!(cleaned, Ok(()));
+        let beside: Vec<PathBuf> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(beside, vec![stale.clone()], "the clean left its tree");
+        assert!(
+            stale.join("ws/left").exists(),
+            "the clean took the stale aside"
+        );
+    }
+
+    /// one log of marks for each test that reads them, since tests share the process.
+    static DELETE_MARKS: [std::sync::Mutex<Vec<String>>; 3] =
+        [const { std::sync::Mutex::new(Vec::new()) }; 3];
+
+    /// a delete part's mark that logs its start and its end in log `LOG`, as
+    /// [`DeletePart::mark`] writes them on stderr, from whichever thread the delete runs on.
+    struct Noted<const LOG: usize>(DeletePart);
+
+    impl<const LOG: usize> Noted<LOG> {
+        fn start(part: DeletePart) -> Self {
+            DELETE_MARKS[LOG]
+                .lock()
+                .unwrap()
+                .push(format!("start {}", part.name()));
+            Self(part)
+        }
+
+        fn taken() -> Vec<String> {
+            std::mem::take(&mut *DELETE_MARKS[LOG].lock().unwrap())
+        }
+    }
+
+    impl<const LOG: usize> Drop for Noted<LOG> {
+        fn drop(&mut self) {
+            DELETE_MARKS[LOG]
+                .lock()
+                .unwrap()
+                .push(format!("end {}", self.0.name()));
+        }
+    }
+
+    /// a planted delete that reads its names to their end and then logs `log` on stderr, as the
+    /// daemon's lines reach `nix store delete`'s, and exits with `status`, with shell builtins
+    /// alone.
+    fn planted_delete(log: &[&str], status: u8) -> Command {
+        let mut planted = Command::new("/bin/sh");
+        planted
+            .arg("-c")
+            .arg(r#"while IFS= read -r _; do :; done; printf '%s\n' "$@" >&2; exit "$0""#)
+            .arg(status.to_string())
+            .args(log);
+        planted
+    }
+
+    /// what Lix logs for a delete of two dead paths, in order, with a contended lock.
+    const DAEMON_LOG: [&str; 7] = [
+        "waiting for the big garbage collector lock...",
+        "finding garbage collector roots...",
+        "deleting '/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-a'",
+        "deleting '/nix/store/1mdqa9w1p6cmli6976v4wi0sw9r4p5pr-b'",
+        "deleting unused links...",
+        "note: currently hard linking saves 0.00 MiB",
+        "2 store paths deleted, 0.00 MiB freed",
+    ];
+
+    // the daemon's wall is split by what it logs: its lock until it says it's finding roots, the
+    // roots until its first deletion, the paths until it starts on `.links`, and the sweep until
+    // its closing note, the four in turn inside the wait for it. only the first of its per-path
+    // lines moves it on, and the time after the note is the wait's own.
+    #[test]
+    fn a_store_delete_marks_the_daemon_s_parts_as_its_log_reaches_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let there = directory.path().join("there");
+        std::fs::write(&there, "x").unwrap();
+        let added = vec![there.to_string_lossy().into_owned()];
+        block_on(delete_added_by(
+            added,
+            planted_delete(&DAEMON_LOG, 0),
+            Noted::<1>::start,
+        ))
+        .unwrap();
+        let marks = Noted::<1>::taken();
+        let daemon: Vec<&str> = marks
+            .iter()
+            .map(String::as_str)
+            .skip_while(|mark| *mark != "start clean: store delete: daemon")
+            .collect();
+        assert_eq!(
+            daemon,
+            [
+                "start clean: store delete: daemon",
+                "start clean: store delete: lock",
+                "end clean: store delete: lock",
+                "start clean: store delete: roots",
+                "end clean: store delete: roots",
+                "start clean: store delete: paths",
+                "end clean: store delete: paths",
+                "start clean: store delete: links",
+                "end clean: store delete: links",
+                "end clean: store delete: daemon",
+            ],
+            "the daemon's wait wasn't split by its log: {marks:#?}"
+        );
+    }
+
+    // a delete that fails says what the command logged, every line but the one per path it
+    // deleted, which in a round's delete would bury the error under thousands.
+    #[test]
+    fn a_failed_store_delete_quotes_its_log_without_its_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let there = directory.path().join("there");
+        std::fs::write(&there, "x").unwrap();
+        let mut log = DAEMON_LOG.to_vec();
+        log.push("error: the planted delete failed");
+        let failed = block_on(delete_added_by(
+            vec![there.to_string_lossy().into_owned()],
+            planted_delete(&log, 1),
+            Noted::<2>::start,
+        ));
+        let expected: Vec<&str> = log
+            .iter()
+            .copied()
+            .filter(|line| !line.starts_with("deleting '"))
+            .collect();
+        assert_eq!(
+            failed,
+            Err(format!(
+                "nix store delete --skip-live failed: {}",
+                expected.join("\n")
+            ))
+        );
+    }
+
+    // a clean's store delete marks each of its parts in turn, each ending before the next starts,
+    // so a reading splits its wall between the walk over what the job added, the command's start,
+    // the names it's handed and the daemon's work; and the walk names only what's still there. a
+    // daemon that logs nothing leaves its whole wait in its lock.
+    #[test]
+    fn a_store_delete_marks_its_walk_its_start_its_names_and_the_daemon_in_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let (there, gone, named) = (
+            directory.path().join("there"),
+            directory.path().join("gone"),
+            directory.path().join("named"),
+        );
+        std::fs::write(&there, "x").unwrap();
+        // a planted delete that writes the names it reads to `named`, with shell builtins alone.
+        let mut planted = Command::new("/bin/sh");
+        planted
+            .arg("-c")
+            .arg(r#"while IFS= read -r line; do printf '%s\n' "$line"; done > "$0""#)
+            .arg(&named);
+        let added = [&there, &gone].map(|path| path.to_string_lossy().into_owned());
+        block_on(delete_added_by(added.to_vec(), planted, Noted::<0>::start)).unwrap();
+        assert_eq!(
+            Noted::<0>::taken(),
+            [
+                "start clean: store delete: check",
+                "end clean: store delete: check",
+                "start clean: store delete: start",
+                "end clean: store delete: start",
+                "start clean: store delete: name",
+                "end clean: store delete: name",
+                "start clean: store delete: daemon",
+                "start clean: store delete: lock",
+                "end clean: store delete: lock",
+                "end clean: store delete: daemon",
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&named).unwrap(),
+            format!("{}\n", there.display()),
+            "the delete was handed other names than the added paths still there"
+        );
+    }
+
+    // the next round's cold build starts once the clean returns, so it returns only once the
+    // store is freed and the tree is gone, whichever ends last, and a failed free still waits
+    // for the removal and says what failed.
+    #[test]
+    fn a_clean_returns_once_the_store_is_freed_and_the_tree_is_gone() {
+        for fails in [false, true] {
+            let (directory, tree) = planted_tree();
+            let removed = Arc::new(AtomicBool::new(false));
+            let freed = Arc::new(AtomicBool::new(false));
+            let remove = {
+                let removed = removed.clone();
+                move |aside: &Path| {
+                    std::thread::sleep(Duration::from_millis(300));
+                    shikumi_tree::remove_tree(aside)?;
+                    removed.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            };
+            let freeing = {
+                let freed = freed.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    freed.store(true, Ordering::SeqCst);
+                    match fails {
+                        true => Err("the planted free failed".to_owned()),
+                        false => Ok(()),
+                    }
+                }
+            };
+            // what the clean left is read inside the runtime, since dropping a runtime waits for
+            // its blocking jobs and would finish a removal the clean let run on.
+            let (cleaned, was_freed, was_removed, beside) = block_on(async {
+                let cleaned = clean_by(&tree, remove, freeing).await;
+                let beside: Vec<PathBuf> = std::fs::read_dir(directory.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect();
+                (
+                    cleaned,
+                    freed.load(Ordering::SeqCst),
+                    removed.load(Ordering::SeqCst),
+                    beside,
+                )
+            });
+            let expected = match fails {
+                true => Err("the planted free failed".to_owned()),
+                false => Ok(()),
+            };
+            assert_eq!(cleaned, expected);
+            assert!(was_freed, "the clean returned before the free ended");
+            assert!(
+                was_removed,
+                "the clean returned before the tree's removal ended"
+            );
+            assert_eq!(beside, Vec::<PathBuf>::new(), "the clean left its tree");
+        }
+    }
+
+    // a job's clean leaves nothing of its tree, where it was, beside it or in the user's memory
+    // root: the worktree and state directory its builds placed there serve nothing once the tree
+    // has moved aside to go, and no later owner is due to sweep them.
     #[test]
     fn a_cleaned_job_leaves_nothing_in_the_memory_root() {
         shikumi_testing::passes_with_memory(
@@ -1109,7 +1680,13 @@ mod tests {
         let state = shikumi_state::StateDir::in_state_home(&job.join("state"));
         std::fs::create_dir_all(state.root()).unwrap();
         let sessions = job.join("ws/.shikumi/roots/sessions");
-        let placed = place(Some((&root, root.building().unwrap())), &state, &sessions).unwrap();
+        let placed = place(
+            Some((&root, root.building().unwrap())),
+            &state,
+            &sessions,
+            |_| {},
+        )
+        .unwrap();
         assert!(
             matches!(placed.work, Work::InMemory { .. }),
             "the job's worktree wasn't put in memory"
@@ -1122,6 +1699,11 @@ mod tests {
             .unwrap()
             .block_on(clean(&job, Vec::new()))
             .unwrap();
+        let beside: Vec<PathBuf> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(beside, Vec::<PathBuf>::new(), "a cleaned job left its tree");
         let left: Vec<String> = std::fs::read_dir(root.dir())
             .unwrap()
             .map(|entry| entry.unwrap())

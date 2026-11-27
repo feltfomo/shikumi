@@ -1,14 +1,11 @@
 //! Cargo's critical path in one of a bar's builds, read from the report `cargo build --timings`
-//! writes: what Shikumi's path is held beside, in the same terms where the report can say them. a
-//! bar takes it from an untimed build of its own, in a copy of the round's workspace that follows
-//! the timed Cargo build's, since `--timings` samples the machine through the build and renders
-//! its report at the end, which would change the build the bar times. a line per build lives beside
-//! the timing records, never in them.
+//! writes: what Shikumi's path is held beside, in the same terms where the report can say them.
+//! where a bar takes it from is on docs/reference/capabilities.md, under Benchmark fixtures. a
+//! line per build lives beside the timing records, never in them.
 //!
-//! the report's times are seconds to two decimals, so every stretch of the path is to 10 ms. it
-//! names, for each unit, when rustc ran and which units its end, or its metadata, let start; it
-//! doesn't name when Cargo found a unit ready, nor what Cargo did between units, nor what ran
-//! before its clock started or after its last unit.
+//! the report names, for each unit, when rustc ran and which units its end, or its metadata, let
+//! start; it doesn't name when Cargo found a unit ready, nor what Cargo did between units, nor
+//! what ran before its clock started or after its last unit.
 
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
@@ -17,9 +14,10 @@ use shikumi_trace::{Activity, Critical, Resource, Step};
 
 use crate::record::{Candidate, Commit, Fixture, RunIdentity, Scenario, Selection, Stretch};
 
-contract_version!(CargoPathVersion, 4, 0);
+contract_version!(CargoPathVersion, 5, 0);
 
-/// the report's resolution: it writes seconds to two decimals.
+/// the report's resolution: it writes seconds to two decimals, so every stretch of the path is to
+/// 10 ms.
 pub const RESOLUTION_NS: u64 = 10_000_000;
 
 /// Cargo's critical path in one untimed `--timings` build of a bar's round.

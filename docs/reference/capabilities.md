@@ -526,7 +526,9 @@ shikumi.lock/toolchain/nixpkgs.jsonl
 - **Traces.** Every build can record where its time went: evaluation, `.drv` writing, store round
   trips, holds, sandbox setup, compiling and linking, per unit, and which executor ran each unit or
   that it was reused, and what let each step start: the steps whose data it needed, or the
-  resource it queued for, and each resource a unit held and when. Its build line names every store path the build added: the sources and
+  resource it queued for, and each resource a unit held and when. It also records each time the
+  build's runtime thread parked and came back, whether it blocked and what woke it, and each
+  input the build's adder took. Its build line names every store path the build added: the sources and
   derivations it sent, the outputs it added or had built, its snapshots and its roots'
   generation, so whoever ran it can delete them once nothing needs them. A build that fails still
   writes its trace, ending in a failed line that names what it added before it stopped, and a
@@ -537,8 +539,9 @@ shikumi.lock/toolchain/nixpkgs.jsonl
 - **Action index.** Each unit's derivation names the content-addressed output it gave, whichever
   executor ran it, so a build reuses an output without running anything once a hold says the store
   still has it. A no-op build whose plan came from its cache, whose outputs are the worktree's
-  newest generation, rooted and on disk, asks the local daemon nothing and opens no connection to
-  it; any other build asks the store one query before it runs a unit. A row whose output the store
+  newest generation, rooted and on disk, asks the local daemon nothing: the connections every build
+  starts opening at its start are dropped as it ends, without its waiting for them. Any other build
+  asks the store one query before it runs a unit. A row whose output the store
   has lost goes at the warm manifest's next refresh. The index is local; the cache side is a
   target.
 - **GC roots.** Each worktree's live outputs stay rooted through one manifest per build, kept as a
@@ -588,6 +591,8 @@ shikumi.lock/toolchain/nixpkgs.jsonl
 | One jobserver for the owned sandbox's programs and their threads    | Current         |
 | Seeding a Rust unit's incremental state in the owned sandbox        | Current, Linux  |
 | Every step's wait named in the build's trace, and a late one found  | Current         |
+| The descriptor table grown before the build's threads start, so no growth waits a grace period | Current, Linux; verified on NixOS only |
+| Room for a large workspace's open descriptors, its programs given back their own limit | Current, Linux; verified on NixOS only |
 | Working in the user's memory root, within its bound, on disk when it's short or full | Current, Linux; verified on NixOS only |
 | An owner's keeps at once, its publishes and adds off its compilers  | Current         |
 | Every unit as a derivation on macOS                                 | Current, unverified on macOS |
@@ -611,13 +616,13 @@ Two executors run the same actions, and a language backend never knows which one
 - **Nothing written beside a compiler.** While a build's compilers run, Shikumi writes nothing of
   its own beyond starting each unit and handing its output back: its store adds, state records, kept
   sessions and removals wait until its units are done, apart from the adds that make room once its
-  held outputs pass half the build's room. A worktree's ingest owner keeps the sessions an earlier
-  build handed it as soon as it starts, beside whatever compiles, so the next build seeds each from
-  its key's slot. Then it publishes them, adds what the build handed over, and sweeps what builds
-  left, in bounded pieces, each only while none of the worktree's compilers runs, the next build's
-  included. A build that starts meanwhile waits for one piece, and never more than the engine's
-  `PATIENCE`: past that, a call the filesystem stalls finishes beside the build's start, and the
-  owner does nothing more until the build is done.
+  held outputs pass half the build's room, which take its held outputs down to a quarter of it. A
+  worktree's ingest owner keeps the sessions an earlier build handed it as soon as it starts, beside
+  whatever compiles, so the next build seeds each from its key's slot. Then it publishes them, adds
+  what the build handed over, and sweeps what builds left, in bounded pieces, each only while none
+  of the worktree's compilers runs, the next build's included. A build that starts meanwhile waits
+  for one piece, and never more than the engine's `PATIENCE`: past that, a call the filesystem
+  stalls finishes beside the build's start, and the owner does nothing more until the build is done.
 - **The memory root.** On Linux a build works in `/dev/shm/shikumi-<uid>`, a directory of the
   user's own on the memory filesystem: its run directories, the copies it hands its owner, and the
   worktree's incremental sessions, which keep their path in the worktree as a link. A worktree
@@ -637,12 +642,20 @@ Two executors run the same actions, and a language backend never knows which one
   it all fits is in [the architecture](../explanation/architecture.md#the-memory-root).
 - **No wait without a reason.** A build's steps start as soon as the data they need exists, and
   wait otherwise only for a resource that's full: every core busy, every pooled connection in use,
-  the state database's write lock, a build slot, the room for unit work around a process,
-  admission, which bounds the units started and the outputs waiting for room, the build's room
+  the state database's write lock, a build slot, the room for unit work around a process, which a
+  unit holds for its setup and for queueing its output and not while it waits for a slot or runs,
+  admission, which bounds the units started and still running, the build's room
   for the outputs it holds, a session's lock, the build's quiet, which work held
   until the last compiler ends queues for, one step or chunk of the worktree's owner's work, or
   one short step of the memory root's upkeep. Each step in a build's trace names what released it,
-  and `shikumi-bench waits` names every step that started later than that allows.
+  and `shikumi-bench waits` names every step that started later than that allows once its
+  runtime thread's wait for a CPU is taken off.
+- **Open descriptors.** A build raises its soft limit on open descriptors to its hard limit as it
+  starts, so a workspace of thousands of crates doesn't run out at the usual soft limit of 1024,
+  and every program it starts that doesn't set its own limit gets back the soft limit the build was
+  given; `shikumi ingest` sets its own. Under a hard limit of
+  1024, or where raising it is refused, the build runs at the limit it was given; one that runs out
+  there fails saying its limit, its hard limit and how to raise it.
 - **The owned sandbox.** Shikumi runs the unit's program itself and adds its output to the store by
   content. A unit sees only its declared inputs and their closure, read-only, and the program sees
   what a daemon's Linux sandbox would show the unit's derivation: the same arguments, environment,
@@ -1019,9 +1032,11 @@ doesn't trust. The gate checks that against four implementations, each in its ow
 | Lix             | 2.95.4  | the pinned nixpkgs                          | 1.35            |
 | Lix             | 2.96.0  | the pinned nixpkgs                          | 1.35            |
 
-In each VM, a user the daemon doesn't trust runs `shikumi-conformance` three times: through the Nix
-CLI, through the worker protocol on the daemon's socket, and through `ssh-ng` to the same machine as
-the same user. Each run computes paths with the derivation crate, sends them through its transport
+Each implementation's test boots a VM for each transport, and in each a user the daemon doesn't trust
+runs `shikumi-conformance` once: through the Nix CLI, through the worker protocol on the daemon's
+socket, or through `ssh-ng` to its own machine as the same user. The three run at once, since each
+has a store of its own: a run reads its whole store and collects it, which would cut across another
+run's work in a store they shared. Each run computes paths with the derivation crate, sends them through its transport
 and records its value beside the daemon's for every check:
 
 - **`.drv` paths and the file's exact bytes**, for derivations with no inputs, input sources, input
@@ -1084,11 +1099,13 @@ Shikumi makes the link and registers an indirect root instead, the same on every
 The harness exits non-zero when any value differs. `--perturb <case>` alters one case's computed
 values, and `--remove readdressing` or `--remove root` leaves that step out, to show the checks fail.
 A run that can't write its report, as on a full disk, exits 2 naming the stream and why, after its
-own error. The three runs in a VM share one work directory, where each run marks itself unfinished
-until it ends: a run that finds an earlier run's mark fails its `earlier-run` check, naming that
-run's transport, so a failure that run left behind reads as such.
+own error. Each run marks its work directory unfinished until it ends: a run that finds an earlier
+run's mark fails its `earlier-run` check, naming that run's transport, so a failure an earlier run
+left behind in the same work directory reads as such.
 
-Each VM has 4 GiB of memory and a 1536 MiB disk, which holds the most a run keeps on it at once,
+The socket's VM has 4 GiB of memory, since the memory root's case runs only there and needs 2 GiB
+available, and the CLI's and `ssh-ng`'s have 2 GiB. Each VM prints its guest's memory peak beside its
+report. Each has a 1536 MiB disk, which holds the most a run keeps on it at once,
 its late cases' and Rust cases' work directories together, with room to spare. The VMs keep no core
 dumps: the CLI's wrong-address case has `nix copy` add a path that all four abort on, by design, and
 that process's core would fill the disk. The crash is still logged.
@@ -1130,17 +1147,26 @@ Every candidate's and every backend's speed claims are measured with the same fi
   never reads, whose rebuilt output is byte-identical. It runs with incremental compilation on and
   off, and builds
   the target selection it's given with the Cargo command `shikumi build` plans that selection from.
-- **The result record.** One JSON line per measured build, in a published schema at version 12.0, so
+- **The result record.** One JSON line per measured build, in a published schema at version 16.1, so
   comparing a candidate with the baseline is a join on the record's fields. Each record names the
   commit that measured it, which run of its campaign it came from and, for a candidate with build
   slots, how many; one without them is refused. A Rust build names its target selection, and rows
-  compare only within one. It carries its wall and CPU time, the whole machine's CPU over the same
-  window when its own counts only its process tree, so the load it ran under shows, the most
+  compare only within one. It carries its wall time and the job's CPU time, the job's own cgroup's and the daemon's
+  together, so a build is charged for its work wherever it ran, with Cargo's process tree beside
+  it and the whole machine's CPU over the same window, so the load it ran under shows. The
+  daemon's cgroup is charged whole, so the figure is the build's alone only while nothing else
+  uses the daemon; `cores record` gives each daemon connection a row of its own. A counter that
+  went backwards over the window is refused. The job's figure is null where the cgroups can't be
+  read, and the bar refuses to measure without it; the daemon's cgroup is given with
+  `--daemon-cgroup`. It also
+  carries the most
   memory the bench's cgroup held at once over the build, from its `memory.peak`, a bucket per
   kind of step the build paid for, and the outcome its scenario claims: units built and skipped
   against the fixture's model, bytes sent, what its outputs are held to, every step of its
   trace that started later than its recorded reasons allow, and which version that trace was:
-  the bench reads its own trace version and the older ones whose lines it still reads. An
+  the bench reads its own trace version and the older ones whose lines it still reads. It reads
+  its own older record versions too, and a verdict over one says which version it read and what
+  that version charged a critical path's waits to. An
   executor's outputs
   equal a reference built from an empty start, unless a seeded run made one of them, in the build
   or in an earlier one it kept it from, which the record says rather than compare, since a seeded
@@ -1171,7 +1197,8 @@ Every candidate's and every backend's speed claims are measured with the same fi
   under the same load. Either way a round is a committed Git repository for each candidate, which
   it builds in place, each edit stacked on the last as the baseline stacks them, with a state of
   its own for each Shikumi build, and for each Shikumi build one more for the reference builds its
-  rows are held to. Builds with the same toolchain give the same outputs for the same source, so
+  rows are held to. Its reference builds run once its timed builds are done, side by side, each
+  building a copy of the state its row built, taken before an edit changed it. Builds with the same toolchain give the same outputs for the same source, so
   each Shikumi build's copy and its reference copy end every crate root with a static of their
   own, which no program reads and which changes each output and nothing else of the work; Cargo's
   copy has none. A round whose Shikumi builds recorded an output at the same store path is
@@ -1184,7 +1211,7 @@ Every candidate's and every backend's speed claims are measured with the same fi
   hub, a build follows, another item goes in at once, and the timed build follows with no pause,
   so its wall holds whatever it waits for of the first build's late adds. A Shikumi row records
   how long its worktree's owner was waited for after the build, outside its timer. Every row carries the
-  machine's CPU over its window, and a round's records are written only once the round is measured
+  job's and the machine's CPU over its window, and a round's records are written only once the round is measured
   whole. Once they are, the round's trees go, so does what its builds put in the user's memory
   root, and everything they added to the store is deleted in one `nix store delete --skip-live`
   call, outside every timer, so a bar ends with the store and the memory root as they began; a
@@ -1199,17 +1226,21 @@ Every candidate's and every backend's speed claims are measured with the same fi
   table gives Shikumi's wall minus Cargo's for every round, with the median and range of those
   differences. A row meets when that median is below zero and ties when it's zero. It fails when
   it's above zero, when Shikumi's median is above the last campaign's, or when a Shikumi build
-  waited for something its trace didn't say, and the table names the steps. None of those has a
+  waited for something its trace didn't say: a step past its reasons by more than 5 ms once its
+  runtime thread's wait for a CPU is taken off, judged whole where no wait was recorded. The table
+  names the steps, and gives per row the CPU wait on a line of its own and how many steps the
+  bound alone counts. None of those has a
   margin: a spread of differences is answered with more rounds. Each row also sets the floor
   beside both wall times: rustc's and the linker's own runs along its median round's critical
   path, which each Shikumi record carries from its trace, and beside it the builder's share of
   the compile and link steps on that path. The rest of the path is broken down by what it was
-  spent on, a wait for a full resource by what its holders were doing over it, and any of it that
+  spent on, a wait for a full resource by what its holders were doing over it, its holders being
+  units and the steps a queue names as holding it, and any of it that
   isn't the compiler, the linker or a full resource is named as a finding. Cargo's records carry
   no critical path, since Cargo writes no per-unit timing unless it's asked to, which changes the
   command the bar times. With `--cargo-paths`, each timed round builds Cargo's side again, untimed
   and with `--timings`, in a copy of its own that follows the timed one's, and appends Cargo's
-  critical path for each build in a published schema at version 4.0: rustc's runs, waits for a job
+  critical path for each build in a published schema at version 5.0: rustc's runs, waits for a job
   slot while every job ran a rustc, and what Cargo's report doesn't name, to its 10 ms resolution,
   beside the timed walls and never in them. A row whose path crosses a compile that didn't say when its compiler ran isn't
   measured. Each Shikumi build a run timed has rows of its own, named by its package's and
@@ -1217,6 +1248,47 @@ Every candidate's and every backend's speed claims are measured with the same fi
   other Shikumi build's; the two are set against each other only in a table of their own, their
   difference in each round both built, each on its own salted copy of the one workload, which
   judges neither.
+- **Late steps broken down.** `shikumi-bench bar late` reads a job's `--records` and the traces it
+  kept, and splits every step past the late bound of every Shikumi build, marked where its wait
+  for a CPU keeps it from being late, by
+  what the build's runtime thread was doing over it. Each part comes from a record that covers it:
+  running, named by what the thread's cpu-clock samples in the stretch ran, when per-thread
+  captures of them are given with `--cpu`, each sample naming the time nearer it than its
+  neighbours and each part counting its samples, and a stretch with none saying so; without them,
+  by the innermost frame of Shikumi's own crates on the thread's stack at the switch-out that
+  ended it, or, on a stack with none, by how many user frames it was unwound to and the outermost
+  of them; off its CPU, by that switch-out's kernel chain and, where the thread's own capture has its
+  stack, the two innermost user frames it blocked in and the Shikumi frame that called them, with,
+  for a futex wait, the other threads of its process seen in the allocator meanwhile when a
+  per-process capture of it is given with `--threads`; parked, in epoll's wait or between a park and an
+  unpark line of the trace, named by the wake that ended it and, for a pool's job, the file and line
+  that started it, by the path of each lock a lock wait line of the trace says was waited for over
+  it; and not observed, naming the record that wasn't there. What no record covers is the
+  remainder, on its own line and never in a part. A park a blocking-pool job's wake ended that no
+  wake site, lock wait or kernel chain names is a remainder of its own, on a line of its own.
+  The switch records are a system-wide capture of context switches with kernel chains,
+  `--switches`, and the stacks are per-thread captures, `--stacks`, both on the monotonic clock.
+  The system-wide capture is read by the bench itself on every core, within the late steps'
+  windows and further around any step whose runtime thread's switches don't reach its start or end,
+  up to the ends of the step's build. Its kernel frames are named from this boot's
+  `/proc/kallsyms`, so a capture from another boot is refused. The stacks are read through
+  `perf script` from `--perf`, and how many bytes of the user stack each capture copies is
+  printed, since no stack is unwound past that copy. A capture that can't be read is not observed,
+  naming why. With `--wakes`, a system-wide capture of `sched:sched_waking` with kernel chains, a
+  stretch off its CPU is named by the wakeup that ended it, its waker's task and kernel path, and
+  from the wakeup to the switch-in is a part of its own, runnable and waiting for its CPU; a build
+  the capture covers whose stretch has no wakeup of it says so. Recording it needs read access to
+  the kernel's tracing directory, `/sys/kernel/tracing`. It prints one table, by row and candidate
+  and then by kind of step, then every step past the bound with its parts and its split by the
+  runtime thread's scheduler counters into on its CPU, waiting for a CPU and parked, with a
+  remainder line, or why it isn't split, then, per build, each wait for
+  admission on its critical path with the time a build slot sat free over it and the longest such
+  stretch, and on stderr how long its reads took.
+- **A capture's records counted.** `shikumi-bench perf-stats <file>...` counts each perf.data
+  file's records by type on every core and writes, beside each as `<file>.stats.txt`, the totals
+  `perf report --stats` prints, which perf counts on one thread. A file it can't count gets its
+  error there instead, and one of compressed records is refused, since the events inside them
+  aren't counted.
 - **Operation counts.** After its timed rounds a bar runs `--counted-rounds` more, one by default,
   whose builds of every candidate run under a seccomp listener that counts the syncs, creates,
   unlinks, renames, mkdirs, rmdirs, mounts, unmounts and connects their process trees make, the
@@ -1258,12 +1330,76 @@ Every candidate's and every backend's speed claims are measured with the same fi
   whose store isn't declared disposable. The flake's `measure-gc-*` packages are NixOS VMs, one per
   implementation and store layout (the image with an overlay, the same with auto-optimise-store,
   and a plain ext4 store), that declare theirs; they're never part of the gate.
+- **A run's CPU by step.** `shikumi-bench cores record --out <file> -- <command>` runs a command,
+  such as the gate's `nix run .#gate -- --log-format internal-json`, a measured job or a reading,
+  and every 100 ms samples each CPU's run time from `/proc/schedstat` beside its tick-sampled busy
+  from `/proc/stat`, every process's CPU time and cgroup, the exact `usage_usec` of the cgroup v2
+  the command runs in, of every step cgroup under it, and of every Nix daemon connection's unit
+  under `system-nix\x2ddaemon.slice`, with the build starts and stops Nix reports and the step marks
+  any process writes on the command's stderr. Every other line of the command's stderr goes in the
+  record as it came, with when it came, so Nix's internal-json activities, such as a copy into the
+  store, keep their times. A job runs in a cgroup of its own, as the run queue's scopes and
+  `systemd-run --user --scope` give it. Nix's messages and build log lines still reach the
+  terminal. A host without the run time, the command's cgroup or the daemon's slice is named
+  in the record and on stderr. Each sample also carries `/proc/vmstat`'s compaction counters. The
+  record is JSON lines in a published schema at version 2.4, which reads records at 2.0 to 2.3
+  too, and the recorder prints its own CPU over the run.
+  `cores mark <start|end> <name>` writes a step mark for a script. The bar marks its setup, open
+  and close, each round and each step of a round: its write, preparation, edits, flushes, builds,
+  check, reference builds, records and clean, with a reference copy inside the edit that needs
+  one, and the clean's move aside, tree removal, memory sweep and store delete, whose check, start,
+  names and wait for the daemon are marked in turn, the wait split by the daemon's own log into its
+  lock, its roots, the paths it deletes and its sweep of `.links`. Each flush's start mark carries the `Dirty` and `Writeback` bytes
+  `/proc/meminfo` gave just before its sync. Inside each build it marks the parts in
+  turn, each ending as the next starts: the lead edit and lead build, the timed edit, the timed
+  build, the owner wait, the trace and outputs read, Cargo's check, the record, Cargo's timings and
+  what's kept.
+- **Counted steps.** `cores step <name> -- <command>` runs a command as a job step in a cgroup of
+  its own, made under the job's cgroup, which the recorder names to its command in
+  `SHIKUMI_CORES_JOB_CGROUP`. The step's process moves itself in, so everything the command starts
+  is counted there however short-lived. At the end it moves itself and anything left running back
+  to the job's cgroup, reads the emptied cgroup's CPU, writes that read in its end mark, and only
+  then removes the cgroup. The bar counts each timed build this way, Cargo's and each Shikumi
+  build's, named by round, scenario and candidate. A step that can't have a cgroup of its own runs
+  uncounted, and its mark names why: no job cgroup, a job cgroup that's the root, a process
+  already outside the job's cgroup itself (inside another step's, say), a read-only cgroup
+  filesystem, permission denied, a refused move, or a cgroup that couldn't be emptied or read at
+  the end. Outside `cores record` a step just runs its command, saying so on one line. Either way
+  it exits as the command did.
+- **Reading a run's CPU.** `cores read <file>` first prints the time rule's split: the job's wall
+  as timed builds, owner waits, lead builds and everything else. An owner wait, the wait after a
+  timed Shikumi build for its ingest owner, is Shikumi's own work that a user waits for, so it
+  counts with the timed builds. `cores check <file>` prints the split and fails when everything
+  else is more than the timed builds and owner waits together. Then `cores read` sets exact totals beside sampled rows, each total
+  ending in a remainder of its own. The job's cgroup holds the command's process tree, counting
+  only its processes listed inside the cgroup and outside every step's, the recorder, the
+  cgroup's other processes, a row per counted step holding its cgroup's final read exactly, and
+  the cgroup's CPU none of those accounts for. A step whose final read never came keeps its last
+  sampled read, and the reading says so; each uncounted step is named with its reason. Beside it, the daemon connections a process of
+  the command's tree opened, matched by the client pid in each unit's name, hold the builds, build
+  processes no build claims, and a signed remainder; a connection that closed between two reads
+  keeps its last read, and the reading says how many did and over how much wall. Then come the
+  daemon's other connections, the command's processes moved out of its cgroup, other processes on
+  the machine, and the machine's remainder, which add up to the machine's run time exactly, in
+  nanoseconds. The tick-sampled busy is a line beside it, outside the sum, since it misses time
+  tasks moving between CPUs spend running, and it's the machine's figure only for a record without
+  run time, which says so. It gives each row's wall, CPU time and cores busy, then cores busy over
+  time per step in `--bucket-ms` buckets, then the marked steps, nested and outside the sum, each
+  with its wall, the command's CPU and the machine's inside it. A build claims the build user
+  whose span of live processes starts near the build's start and ends within two samples of its
+  stop, so builds that start together are told apart by when each ends. A build with two such
+  spans or none, or a span two builds could claim, is a tie, and the tie's CPU stays on its own
+  line. The reading ends with each marked step's growth in the compaction counters and kcompactd's
+  CPU over it, leaving out steps with none. Then come the flushes, each with its wall beside the
+  dirty and writeback MiB it started with, summed by the step around them and over every flush,
+  with unread readings counted and named.
 - **Self-checking records.** A record doesn't parse unless its buckets cover every step its
   mechanism pays in its scenario, inside its timer, and its outcome matches the fixture's model.
   `validate` also regenerates each fixture from its seed and parameters and refuses a digest that
   doesn't match.
 
-The record's schema and the overhead fixture's unit graph schema are tracked in `bench/schema/`.
+The record's schema, the cores record's and the overhead fixture's unit graph schema are tracked
+in `bench/schema/`.
 [Contributing](../contributing.md#the-benchmark-harness) has the commands.
 
 ## Out of scope

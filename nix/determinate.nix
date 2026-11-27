@@ -22,8 +22,10 @@ let
   };
 
   components =
+    # a path joined to nixpkgs' own path, which is already in the store: interpolating it into a
+    # string would copy the whole 338M tree into the store again on every evaluation.
     pkgs.nixDependencies.callPackage
-      "${pkgs.path}/pkgs/tools/package-management/nix/modular/packages.nix"
+      (pkgs.path + "/pkgs/tools/package-management/nix/modular/packages.nix")
       {
         inherit version src;
         teams = [ ];

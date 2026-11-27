@@ -289,6 +289,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "gate"
+version = "0.1.0"
+dependencies = [
+ "nixlog",
+ "tempfile",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -393,6 +401,10 @@ dependencies = [
  "wasi",
  "windows-sys",
 ]
+
+[[package]]
+name = "nixlog"
+version = "0.1.0"
 
 [[package]]
 name = "once_cell"
@@ -682,7 +694,9 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "libc",
+ "nixlog",
  "rusqlite",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
@@ -692,6 +706,7 @@ dependencies = [
  "shikumi-derivation",
  "shikumi-engine",
  "shikumi-outputs",
+ "shikumi-parallel",
  "shikumi-rust",
  "shikumi-sandbox",
  "shikumi-state",
@@ -716,6 +731,7 @@ dependencies = [
  "shikumi-derivation",
  "shikumi-engine",
  "shikumi-outputs",
+ "shikumi-parallel",
  "shikumi-push",
  "shikumi-rust",
  "shikumi-rust-builder",
@@ -749,13 +765,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "shikumi-descriptors"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "shikumi-testing",
+]
+
+[[package]]
 name = "shikumi-engine"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustix",
  "serde_json",
  "shikumi-action",
  "shikumi-derivation",
+ "shikumi-descriptors",
  "shikumi-outputs",
  "shikumi-parallel",
  "shikumi-sandbox",
@@ -779,6 +805,7 @@ dependencies = [
  "serde_json",
  "shikumi-contract",
  "shikumi-derivation",
+ "shikumi-descriptors",
  "tempfile",
 ]
 
@@ -803,6 +830,7 @@ name = "shikumi-parallel"
 version = "0.1.0"
 dependencies = [
  "rayon",
+ "shikumi-testing",
  "tokio",
 ]
 
@@ -832,6 +860,7 @@ dependencies = [
  "sha2",
  "shikumi-contract",
  "shikumi-derivation",
+ "shikumi-descriptors",
  "shikumi-lock",
  "shikumi-stat",
  "shikumi-testing",
@@ -846,12 +875,14 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "libc",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
  "shikumi-action",
  "shikumi-contract",
  "shikumi-derivation",
+ "shikumi-descriptors",
  "shikumi-engine",
  "shikumi-outputs",
  "shikumi-parallel",
@@ -887,6 +918,8 @@ dependencies = [
  "schemars",
  "serde",
  "shikumi-contract",
+ "shikumi-descriptors",
+ "shikumi-parallel",
  "shikumi-testing",
  "shikumi-tree",
  "tempfile",
@@ -918,6 +951,7 @@ dependencies = [
  "rustix",
  "shikumi-contract",
  "shikumi-derivation",
+ "shikumi-parallel",
  "shikumi-testing",
  "shikumi-tree",
  "tempfile",
@@ -944,6 +978,7 @@ dependencies = [
  "serde_json",
  "shikumi-contract",
  "shikumi-parallel",
+ "tokio",
 ]
 
 [[package]]
@@ -957,6 +992,7 @@ dependencies = [
  "sha2",
  "shikumi-contract",
  "shikumi-derivation",
+ "shikumi-descriptors",
  "shikumi-parallel",
  "shikumi-testing",
  "shikumi-tree",

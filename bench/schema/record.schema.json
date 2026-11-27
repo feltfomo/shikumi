@@ -12,7 +12,7 @@
       }
     },
     "built": {
-      "description": "the shikumi package, toolchain and builder the measured checkout builds, and its tree's\ndiff, which the bench refused any other binary or toolchain against. the package builds\nwith the flake's release profile. absent from a record of a run that measured no\ncheckout's shikumi, and from every record written before it was recorded, which is why\nit's additive.",
+      "description": "the shikumi package, toolchain and builder the measured checkout builds, and its tree's\ndiff, which the bench refused any other binary or toolchain against. the package builds\nwith the flake's release profile. null for a run that measured no checkout's shikumi, and\nabsent from every record written before it was recorded, which is why it's additive.",
       "anyOf": [
         {
           "$ref": "#/$defs/Built"
@@ -20,7 +20,8 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "default": null
     },
     "candidate": {
       "$ref": "#/$defs/Candidate"
@@ -87,7 +88,7 @@
       "minimum": 0
     },
     "placement": {
-      "description": "where a diagnostic run placed Shikumi's own directories, by the directory each was given;\nabsent for the layout Shikumi makes, which every campaign measures, and from every record\nwritten before it was recorded, which is why it's additive. the verdict shows a row of a\nplaced run only as a diagnostic.",
+      "description": "where a diagnostic run placed Shikumi's own directories, by the directory each was given;\nnull for the layout Shikumi makes, which every campaign measures, and absent from every\nrecord written before it was recorded, which is why it's additive. the verdict shows a row\nof a placed run only as a diagnostic.",
       "anyOf": [
         {
           "$ref": "#/$defs/Placement"
@@ -95,7 +96,8 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "default": null
     },
     "repetition": {
       "description": "which run of its campaign the record came from, from 0. a campaign that runs a command\nagain numbers each run, so records of one campaign can be grouped by run and compared as\na spread rather than one figure.",
@@ -171,7 +173,6 @@
   "additionalProperties": false,
   "required": [
     "buckets",
-    "built",
     "candidate",
     "commit",
     "covered_ns",
@@ -184,7 +185,6 @@
     "nix",
     "outcome",
     "peak_memory_bytes",
-    "placement",
     "repetition",
     "scenario",
     "schema_version",
@@ -373,12 +373,23 @@
       "pattern": "^[0-9a-f]{40}$"
     },
     "Cpu": {
-      "description": "whose CPU time a record counts over the build, with the whole machine's over the same window\nin every record, so the load the build ran under shows.",
+      "description": "the CPU time a record counts over the build: the job's, which is its own cgroup's and the\ndaemon's together, so a build is charged for its work wherever it ran and for nothing else the\nmachine ran meanwhile. the whole machine's over the same window is in every record beside it,\nso the load the build ran under shows.",
       "oneOf": [
         {
-          "description": "the measured process and every child it waited for, beside the machine's.",
+          "description": "Cargo's: also its process and every child it waited for.",
           "type": "object",
           "properties": {
+            "job": {
+              "description": "null where the job's cgroups can't be read, as inside a build sandbox.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CpuTime"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "machine": {
               "$ref": "#/$defs/CpuTime"
             },
@@ -398,15 +409,26 @@
           ]
         },
         {
-          "description": "every CPU of the machine, which is the only scope that sees a daemon's work; it includes\nwhatever else ran meanwhile.",
+          "description": "an executor's, or the store's own operations'.",
           "type": "object",
           "properties": {
+            "job": {
+              "description": "null where the job's cgroups can't be read, as inside a build sandbox.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CpuTime"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "machine": {
               "$ref": "#/$defs/CpuTime"
             },
             "scope": {
               "type": "string",
-              "const": "machine"
+              "const": "job"
             }
           },
           "additionalProperties": false,
@@ -547,6 +569,20 @@
           "required": [
             "kind",
             "resource"
+          ]
+        },
+        {
+          "description": "after what released a step, or one of its waits for a resource was granted, before it asked\nfor the next resource it waited on: no queue holds that time, so it isn't any resource's.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unasked"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
           ]
         },
         {
@@ -876,13 +912,23 @@
       ]
     },
     "LateStep": {
-      "description": "a step of a build's trace that started later than its recorded reasons allow, by how much.",
+      "description": "a step of a build's trace that started, or asked, more than the late bound after its\nrecorded reasons allow, by how much, and how much of that its runtime thread spent waiting for\na CPU. [`LateStep::is_late`] judges it by the trace's late rule.",
       "type": "object",
       "properties": {
         "by_ns": {
           "description": "how long after its reasons allowed it started, or asked, in nanoseconds.",
           "type": "integer",
           "format": "uint64",
+          "minimum": 0
+        },
+        "cpu_wait_ns": {
+          "description": "the runtime thread's time runnable and waiting for a CPU across that stretch, in\nnanoseconds; null where its trace read no counters at both its ends, and absent from a\nrecord written before steps said, whose steps are judged whole.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
           "minimum": 0
         },
         "step": {
@@ -1114,7 +1160,7 @@
               "const": "build"
             },
             "late": {
-              "description": "every step of the build's trace that started, or asked for a resource, later than its\nrecorded reasons allow: a wait the build didn't say why it took, which fails the\nbuild's row whatever its wall time. null for a build that keeps no trace, as Cargo's,\nand absent from a record taken before traces were checked, which a later campaign\nstill reads as its baseline.",
+              "description": "every step of the build's trace that started, or asked for a resource, more than the\nlate bound after its recorded reasons allow, as [`shikumi_trace::past_bound`] finds\nthem. one still late once its runtime thread's wait for a CPU is taken off, by\n[`LateStep::is_late`], waited for something the build didn't say, which fails the\nbuild's row whatever its wall time. null for a build that keeps no trace, as Cargo's,\nand absent from a record taken before traces were checked, which a later campaign\nstill reads as its baseline.",
               "type": [
                 "array",
                 "null"
@@ -1326,17 +1372,26 @@
         "6.0",
         "7.0",
         "8.0",
-        "9.0"
+        "9.0",
+        "10.0",
+        "11.0",
+        "12.0",
+        "12.1",
+        "12.2",
+        "12.3",
+        "12.4",
+        "12.5",
+        "12.6"
       ]
     },
     "RecordVersion": {
       "type": "object",
       "properties": {
         "major": {
-          "const": 12
+          "const": 16
         },
         "minor": {
-          "const": 0
+          "const": 1
         }
       },
       "additionalProperties": false,
@@ -1807,6 +1862,31 @@
           "description": "setting a build's run directories aside once its units are done, off every unit's path,\nfor the worktree's ingest owner to remove.",
           "type": "string",
           "const": "set-aside"
+        },
+        {
+          "description": "the build's own work on what it made, with nothing to wait for.",
+          "type": "string",
+          "const": "results"
+        },
+        {
+          "description": "removing the run directories of outputs the build added to make room, once no running unit\nbinds them.",
+          "type": "string",
+          "const": "eviction"
+        },
+        {
+          "description": "writing the project model an editor reads, where the build was asked for one.",
+          "type": "string",
+          "const": "project-model"
+        },
+        {
+          "description": "naming the caller's variables a build's programs read and weren't given.",
+          "type": "string",
+          "const": "caller-variables"
+        },
+        {
+          "description": "placing the build's executables where the person runs them.",
+          "type": "string",
+          "const": "install"
         },
         {
           "description": "fetching paths from a binary cache into the store.",

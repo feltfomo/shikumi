@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use shikumi_derivation::StoreDir;
-use shikumi_trace::{Release, SpanId, Step, Trace, monotonic_ns};
+use shikumi_trace::{Release, SpanId, Step, Trace};
 
 use crate::{Host, RustError, Selection, Toolchain, lock, metadata, unit_graph};
 
@@ -42,7 +42,7 @@ impl Caller {
     /// a command that runs `program` where the caller is, with the caller's environment and
     /// nothing on its standard input.
     pub(crate) fn command(&self, program: &Path) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(program);
+        let mut command = tokio::process::Command::from(shikumi_descriptors::command(program));
         command
             .env_clear()
             .envs(self.environment.iter().map(|(name, value)| (name, value)))
@@ -210,8 +210,7 @@ fn entry_path(manifest: &Path, selection: Selection) -> PathBuf {
 
 /// the plan of `manifest` for `selection`: from the cache when its key holds, otherwise asked of
 /// Cargo and rustc and kept when it can be keyed. checking the cache is one planning span in
-/// `trace`, released by the command's start, and asking Cargo another, released by the check;
-/// `missed` is told the check's span as soon as the cache can't answer, before Cargo starts. the
+/// `trace`, released by the command's start, and asking Cargo another, released by the check. the
 /// span that ended planning comes back with the plan.
 pub(crate) async fn ask(
     dir: &StoreDir,
@@ -220,9 +219,8 @@ pub(crate) async fn ask(
     selection: Selection,
     caller: &Caller,
     trace: &Trace,
-    missed: impl FnOnce(SpanId),
 ) -> Result<(Asked, Planned, SpanId), RustError> {
-    let checking = monotonic_ns();
+    let checking = trace.now();
     let absolute = shikumi_rust_builder::normalize(&caller.cwd.join(manifest));
     let path = entry_path(&absolute, selection);
     let looked = {
@@ -244,32 +242,29 @@ pub(crate) async fn ask(
         None,
         &[Release::Start],
         checking,
-        monotonic_ns(),
+        trace.now(),
     );
     let (missed_as, question) = match looked {
         Ok(Ok(asked)) => return Ok((asked, Planned::Cached, checked)),
         Ok(Err(miss)) => miss,
         Err(unkeyed) => {
-            missed(checked);
-            let asking = monotonic_ns();
-            tokio::task::spawn_blocking(move || {
+            let asking = trace.now();
+            shikumi_parallel::blocking(move || {
                 let _ = std::fs::remove_file(&path);
             })
-            .await
-            .expect("removing a file doesn't panic");
+            .await;
             let (_, asked) = fresh(dir, toolchain, manifest, selection, caller).await?;
             let asked_span = trace.record(
                 Step::Planning,
                 None,
                 &[Release::After { span: checked }],
                 asking,
-                monotonic_ns(),
+                trace.now(),
             );
             return Ok((asked, Planned::Unkeyed(unkeyed), asked_span));
         }
     };
-    missed(checked);
-    let asking = monotonic_ns();
+    let asking = trace.now();
     // the read set is seen before the processes start, so what's kept is what they read, and
     // seen again once they're done, so a read that changed while they ran isn't kept.
     let before = {
@@ -295,7 +290,7 @@ pub(crate) async fn ask(
         None,
         &[Release::After { span: checked }],
         asking,
-        monotonic_ns(),
+        trace.now(),
     );
     Ok((
         asked,
@@ -410,9 +405,12 @@ async fn fresh(
     )?;
     let root = metadata::root(&printed_metadata)?;
     let lock_path = root.join("Cargo.lock");
-    let lock = tokio::fs::read_to_string(&lock_path)
-        .await
-        .map_err(RustError::io(&lock_path))?;
+    let lock = shikumi_parallel::blocking({
+        let lock_path = lock_path.clone();
+        move || std::fs::read_to_string(lock_path)
+    })
+    .await
+    .map_err(RustError::io(&lock_path))?;
     let raw = |printed: Vec<u8>, what: &str| {
         String::from_utf8(printed)
             .ok()
@@ -598,7 +596,6 @@ mod tests {
                     selection,
                     caller,
                     &Trace::start(),
-                    |_| {},
                 ))
                 .unwrap();
             (asked, planned)

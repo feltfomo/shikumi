@@ -33,14 +33,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use shikumi_derivation::{References, Sha256, StoreName, StorePath};
+use shikumi_parallel::blocking;
 use shikumi_state::{Database, Shareable, Snapshot};
-use shikumi_trace::{Chain, Step, Trace, UnitName, monotonic_ns};
+use shikumi_trace::{Chain, Moment, Step, Trace, UnitName};
 use shikumi_transport::{SourceNar, StoreTransport};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
 
 use crate::plan::{Plan, Warm};
-use crate::{Core, EngineError, blocking};
+use crate::{Core, EngineError};
 
 /// in a slot or a run's own directory, the session itself.
 pub(crate) const SESSION: &str = "session";
@@ -1085,15 +1086,16 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     /// its slot is in memory, where its session can't move by a rename, seeds from a copy, so the
     /// worktree's session stays. it never fails: when warm state can't be had at all, the unit
     /// runs without a warm directory and the build is told why. seeding is a step of `chain`'s
-    /// sequence.
+    /// sequence from `start`, the moment the caller took as the unit's work began, so what the caller does to ready the seed, such as asking the plan for `warm`, is
+    /// inside the step rather than between spans.
     pub(crate) async fn seed<P: Plan>(
         &self,
         context: &Context<'_, P, T::Hold>,
         warm: Warm,
         (keeps, placement): (bool, crate::owned::Placement),
         chain: &mut Chain,
+        mut start: Moment,
     ) -> Option<WarmDir> {
-        let start = monotonic_ns();
         let keeps = keeps && placement == crate::owned::Placement::Work;
         let (sessions, own) = (
             context.store.sessions.clone(),
@@ -1140,7 +1142,6 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 self.clear(&dir, context).await;
             }
         }
-        let mut start = start;
         if dir.seed == Seed::Empty {
             let (restored, settled) = self.restore(&dir, context, chain).await;
             // a pending snapshot's add is steps of its own on the chain, which release what
@@ -1162,12 +1163,13 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             }
         }
         context.counts.seeded(dir.seed);
+        let end = context.trace.now();
         context.trace.step(
             chain,
             Step::IncrementalState,
             Some(context.unit),
             start,
-            monotonic_ns(),
+            end,
         );
         Some(dir)
     }
@@ -1213,7 +1215,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         dir: &WarmDir,
         context: &Context<'_, P, T::Hold>,
         chain: &mut Chain,
-    ) -> (bool, Option<u64>) {
+    ) -> (bool, Option<Moment>) {
         let key = dir.warm.key;
         let (snapshot, settled) = match self.snapshot(key, context, chain).await {
             Ok((Some(snapshot), settled)) => (snapshot, settled),
@@ -1221,7 +1223,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             Err(error) => {
                 context.warn(format!("looking up its snapshot: {error}"));
                 // a settle that failed part way may have recorded steps, which ended by now.
-                return (false, Some(monotonic_ns()));
+                return (false, Some(context.trace.now()));
             }
         };
         (self.restore_held(dir, context, snapshot).await, settled)
@@ -1280,7 +1282,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         key: Sha256,
         context: &Context<'_, P, T::Hold>,
         chain: &mut Chain,
-    ) -> Result<(Option<Snapshot>, Option<u64>), EngineError> {
+    ) -> Result<(Option<Snapshot>, Option<Moment>), EngineError> {
         let recorded = self
             .database
             .read_blocking(move |read| read.snapshot(&key))
@@ -1301,7 +1303,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             (context.trace, chain),
         )
         .await?;
-        let settled = monotonic_ns();
+        let settled = context.trace.now();
         for discard in added.discarded {
             context.warn(discard.to_string());
         }
@@ -1395,7 +1397,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         name: &StoreName,
         chain: &mut Chain,
     ) -> Option<StorePath> {
-        let start = monotonic_ns();
+        let start = context.trace.now();
         let reads_file = dir.session().join(&dir.warm.reads);
         let read = blocking(move || read_if_there(&reads_file));
         let reads = match read.await {
@@ -1421,7 +1423,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                         None
                     }
                 };
-                let end = monotonic_ns();
+                let end = context.trace.now();
                 let unit = Some(context.unit);
                 context
                     .trace
@@ -1431,12 +1433,13 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             None => (None, start),
         };
         self.keep(context, dir).await;
+        let kept = context.trace.now();
         context.trace.step(
             chain,
             Step::IncrementalState,
             Some(context.unit),
             keeping,
-            monotonic_ns(),
+            kept,
         );
         published
     }
@@ -1530,12 +1533,20 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             snapshotting,
             async |path: &StorePath| {
                 let Some(handing) = context.handing.filter(|handing| handing.reserve(size)) else {
-                    let reader = tokio::fs::File::open(&file)
+                    // opened here rather than as it's first read, so a missing file is named as
+                    // the publish's.
+                    let opening = file.clone();
+                    let mut nar = blocking(move || File::open(opening))
                         .await
                         .map_err(io_error(&file))?;
-                    return Ok(Missing::Add(Box::new(reader)));
+                    return Ok(Missing::Add(shikumi_transport::produced(move |out| {
+                        io::copy(&mut nar, out).map(drop)
+                    })));
                 };
-                handing.begin().await?;
+                // the publish is inside its run's open incremental-state span, which a queue
+                // granted after the span's start can't release, so a wait for the ingest lock
+                // here is named by the trace's lock-wait lines alone.
+                handing.begin((context.trace, &mut Chain::start())).await?;
                 let at = handing.dir().join(format!("{}.nar", path.base_name()));
                 let pending = shikumi_state::Pending {
                     path: path.clone(),
@@ -2097,6 +2108,104 @@ mod tests {
     use shikumi_testing::runtime;
 
     use super::*;
+
+    /// a plan of one unit that's never asked for an action.
+    struct Seeding {
+        units: Vec<crate::Unit>,
+    }
+
+    impl Plan for Seeding {
+        fn units(&self) -> &[crate::Unit] {
+            &self.units
+        }
+
+        fn action(
+            &self,
+            _unit: usize,
+            _inputs: &[StorePath],
+        ) -> Result<shikumi_action::Action, String> {
+            Err("seeding asks for no action".to_owned())
+        }
+    }
+
+    // a unit's seeding is timed from the start its caller stamped as the unit's work began, so
+    // what the caller did before asking, planted here as a pause, is inside the step and not
+    // between spans.
+    #[test]
+    fn seeding_starts_at_the_start_its_caller_stamped() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(shikumi_transport::MemoryStore::default());
+        let config = crate::Config {
+            dir: store.dir().clone(),
+            work_dir: crate::WorkPlace::on_disk(directory.path().join("work")),
+            slots: std::num::NonZeroUsize::MIN,
+            choice: crate::Choice::Derivations,
+            queued: crate::QUEUED,
+            sessions: None,
+        };
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let plan = Seeding {
+            units: vec![crate::Unit {
+                name: "seeded".to_owned(),
+                inputs: Vec::new(),
+            }],
+        };
+        let warm_store = WarmStore::new(None, directory.path().join("own"));
+        let unit = UnitName::new("seeded").unwrap();
+        let trace = Trace::start();
+        let (warnings, leftovers, counts) =
+            (Mutex::new(Vec::new()), Leftovers::new(), Counts::default());
+        let hold = shikumi_transport::MemoryHold::default();
+        let stamped = runtime().block_on(async {
+            let (engine, _) = crate::Engine::new(store, database, config).await.unwrap();
+            let context = Context {
+                store: &warm_store,
+                plan: &plan,
+                hold: &hold,
+                unit: &unit,
+                trace: &trace,
+                warnings: &warnings,
+                leftovers: &leftovers,
+                counts: &counts,
+                handing: None,
+                pending: None,
+                database: &engine.core.database,
+            };
+            let warm = Warm {
+                key: Sha256::from_bytes([0x5d; 32]),
+                in_output: PathBuf::from("session"),
+                reads: PathBuf::from("reads"),
+                env: std::collections::BTreeMap::new(),
+            };
+            let stamped = trace.now();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut chain = Chain::start();
+            let seeded = engine
+                .core
+                .seed(
+                    &context,
+                    warm,
+                    (true, crate::owned::Placement::Work),
+                    &mut chain,
+                    stamped,
+                )
+                .await;
+            assert!(seeded.is_some(), "seeding failed: {warnings:?}");
+            stamped.ns()
+        });
+        let finished = trace.finish().unwrap();
+        let starts: Vec<u64> = finished
+            .spans
+            .iter()
+            .filter(|span| span.step() == Step::IncrementalState)
+            .map(|span| span.start_ns())
+            .collect();
+        assert_eq!(
+            starts,
+            [stamped - finished.header.started_at_monotonic_ns],
+            "seeding didn't start where its caller stamped the unit's work"
+        );
+    }
 
     /// [`super::record`], timed by a clock beside `kept`, as a build's keep is by its own.
     fn record(kept: &Path) -> io::Result<()> {

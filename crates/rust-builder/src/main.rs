@@ -222,6 +222,11 @@ fn compile(
         }
         command.arg(format!("-Cincremental={dir}"));
     }
+    // whether a build script names a library, a search directory or a link argument for this
+    // link: its own, or a library's whose run it searches, whose `rustc-link-lib` reaches the
+    // link through that library's rlib. only a link no script names anything for has exactly the
+    // toolchain's own rpath, which `Rpath` gives.
+    let mut scripts_name = false;
     if let Some(run) = compile.build_script.as_deref().map(Path::new) {
         let directives = recorded(run)?;
         command.envs(compile_env(run, &directives));
@@ -236,13 +241,16 @@ fn compile(
                 // given above, with OUT_DIR, by `compile_env`.
                 Directive::Env(..) => {}
                 Directive::LinkLib(value) => {
+                    scripts_name = true;
                     command.arg("-l").arg(value);
                 }
                 Directive::LinkSearch(value) => {
+                    scripts_name = true;
                     command.arg("-L").arg(value);
                 }
                 Directive::LinkArg(target, value) => {
                     if applies(compile, &target) {
+                        scripts_name = true;
                         command.arg(format!("-Clink-arg={value}"));
                     }
                 }
@@ -255,10 +263,18 @@ fn compile(
     }
     for run in &reached.searched {
         for directive in recorded(Path::new(run))? {
-            if let Directive::LinkSearch(value) = directive {
-                command.arg("-L").arg(value);
+            match directive {
+                Directive::LinkSearch(value) => {
+                    scripts_name = true;
+                    command.arg("-L").arg(value);
+                }
+                Directive::LinkLib(_) => scripts_name = true,
+                _ => {}
             }
         }
+    }
+    if let Some(rpath) = compile.rpath.as_ref().filter(|_| !scripts_name) {
+        rpath.give(&mut command);
     }
     command
         .arg("--out-dir")
@@ -913,6 +929,7 @@ while :; do :; done
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect(),
+            rpath: None,
         }
     }
 

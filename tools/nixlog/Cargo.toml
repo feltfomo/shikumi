@@ -1,0 +1,12 @@
+[package]
+name = "nixlog"
+version = "0.1.0"
+description = "Nix's internal-json log, read without dependencies for the gate and the benchmark harness"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

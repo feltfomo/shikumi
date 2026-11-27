@@ -103,12 +103,10 @@ pub struct IngestArgs {
     )]
     pub set_aside_only: bool,
     #[arg(
-        long = "keep",
-        num_args = shikumi_engine::HandedKeep::ARGS,
-        value_parser = clap::value_parser!(OsString),
-        help = "A run's keep the build that started the owner handed it, its key's lock at the descriptor it names first"
+        long,
+        help = "A descriptor holding the runs' keeps the build that started the owner handed it, each key's lock at the descriptor its keep names first"
     )]
-    pub keeps: Vec<OsString>,
+    pub keeps: Option<std::os::fd::RawFd>,
     #[arg(
         long = "hold-socket",
         help = "A descriptor that holds a connection to the daemon, whose temporary roots the owner keeps until it holds its own"
@@ -181,15 +179,7 @@ impl IngestArgs {
             ),
             ("wait", wait.then_some(Given::Flag)),
             ("set_aside_only", set_aside_only.then_some(Given::Flag)),
-            (
-                "keeps",
-                each(
-                    keeps
-                        .chunks(shikumi_engine::HandedKeep::ARGS)
-                        .map(<[OsString]>::to_vec)
-                        .collect(),
-                ),
-            ),
+            ("keeps", keeps.map(|fd| Given::Value(fd.to_string().into()))),
             (
                 "hold_sockets",
                 each(
@@ -216,6 +206,9 @@ pub fn ingest(
 ) -> Result<(), RustError> {
     use shikumi_outputs::Generations;
     use shikumi_trace::{BuildLine, Chain, Trace};
+    // the owner holds open what a build handed it, beside its own adds, so it makes the same room
+    // as a build, before its runtime starts a thread.
+    Room::make().say(err).map_err(RustError::Print)?;
     let (keeps, hold_sockets) = inherited(&args)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -308,12 +301,23 @@ pub fn ingest(
 fn inherited(
     args: &IngestArgs,
 ) -> Result<(Vec<shikumi_engine::HandedKeep>, Vec<std::os::fd::OwnedFd>), RustError> {
+    let handed = |what: String| RustError::Engine(shikumi_engine::EngineError::Handed(what));
     let mut keeps = Vec::new();
-    for values in args.keeps.chunks(shikumi_engine::HandedKeep::ARGS) {
-        // SAFETY: the build that started this owner left each keep's lock open at the descriptor
-        // its arguments name, for this process alone, and nothing here opened or uses it.
-        let keep = unsafe { shikumi_engine::HandedKeep::from_args(values) };
-        keeps.push(keep.map_err(RustError::Engine)?);
+    if let Some(fd) = args.keeps {
+        // SAFETY: the build left the keeps' file open at this descriptor for this process alone,
+        // and nothing here opened or uses it.
+        let adopted = unsafe { shikumi_engine::adopt(fd) };
+        let file =
+            adopted.map_err(|error| handed(format!("the keeps at descriptor {fd}: {error}")))?;
+        let values = read_keeps(std::fs::File::from(file))
+            .map_err(|error| handed(format!("the keeps at descriptor {fd}: {error}")))?;
+        for values in values.chunks(shikumi_engine::HandedKeep::ARGS) {
+            // SAFETY: the build that started this owner left each keep's lock open at the
+            // descriptor its values name, for this process alone, and nothing here opened or
+            // uses it.
+            let keep = unsafe { shikumi_engine::HandedKeep::from_args(values) };
+            keeps.push(keep.map_err(RustError::Engine)?);
+        }
     }
     let mut sockets = Vec::new();
     for &fd in &args.hold_sockets {
@@ -327,6 +331,46 @@ fn inherited(
         })?);
     }
     Ok((keeps, sockets))
+}
+
+/// the runs' keeps a build hands the owner it starts, in an in-memory file rather than on the
+/// owner's command line, whose length `ARG_MAX` bounds, 2 MiB under an 8 MiB stack limit: a keep's
+/// values hold two paths, and a build of thousands of crates hands thousands of keeps. each
+/// value is ended by a NUL, which no path or other value holds, in the order
+/// [`shikumi_engine::HandedKeep::args`] gives them, keep after keep. the file is closed on exec,
+/// as the build's other descriptors are, until the owner's start clears that on it.
+pub(crate) fn keeps_file(values: &[OsString]) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::unix::ffi::OsStrExt;
+    let fd = rustix::fs::memfd_create("shikumi-keeps", rustix::fs::MemfdFlags::CLOEXEC)?;
+    let mut file = io::BufWriter::new(std::fs::File::from(fd));
+    for value in values {
+        file.write_all(value.as_bytes())?;
+        file.write_all(&[0])?;
+    }
+    let mut file = file.into_inner().map_err(io::IntoInnerError::into_error)?;
+    // the owner reads from where the file's offset is, which its copy of the descriptor shares.
+    io::Seek::rewind(&mut file)?;
+    Ok(file.into())
+}
+
+/// the values [`keeps_file`] wrote, read from where `file`'s offset is to its end.
+pub(crate) fn read_keeps(mut file: std::fs::File) -> io::Result<Vec<OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut file, &mut bytes)?;
+    let Some(values) = bytes.strip_suffix(&[0]) else {
+        return match bytes.is_empty() {
+            true => Ok(Vec::new()),
+            false => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "its last value isn't ended by a NUL",
+            )),
+        };
+    };
+    Ok(values
+        .split(|&byte| byte == 0)
+        .map(|value| OsString::from_vec(value.to_vec()))
+        .collect())
 }
 
 /// keeps the user's memory root for the worktree at `worktree`, as its owner's last work, while it
@@ -427,14 +471,75 @@ impl Invocation {
     }
 }
 
+/// the room a build or an owner made for its open descriptors before anything else.
+struct Room {
+    raised: shikumi_descriptors::Raised,
+    grown: std::io::Result<shikumi_descriptors::Grown>,
+}
+
+impl Room {
+    /// raises the soft limit on open descriptors, then grows the table against the raised limit,
+    /// while the process has its one thread.
+    fn make() -> Self {
+        let raised = shikumi_descriptors::raise_limit();
+        let grown = shikumi_descriptors::grow_table();
+        Self { raised, grown }
+    }
+
+    /// says on `err` what couldn't be done. a limit that couldn't be raised leaves the process
+    /// where it started, which is enough for most workspaces, and a table that couldn't grow
+    /// grows as it fills, slower, so both are warnings.
+    fn say(&self, err: &mut impl Write) -> io::Result<()> {
+        if let Some(error) = &self.raised.refused {
+            writeln!(
+                err,
+                "the soft limit on open descriptors couldn't be raised from {}, so the build may \
+                 run out of them: {error}",
+                shikumi_descriptors::shown(self.raised.started.soft)
+            )?;
+        }
+        if let Err(error) = &self.grown {
+            writeln!(
+                err,
+                "the descriptor table couldn't grow ahead of the build, so it grows as it fills: \
+                 {error}"
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// what a failed build says: Ctrl-C's stop as an interruption, and one whose own system call ran
+/// out of descriptors with the limit it ran at, which a program that ran out doesn't count as.
+fn failed(error: RustError) -> RustError {
+    match error {
+        RustError::Engine(shikumi_engine::EngineError::Interrupted) => RustError::Interrupted,
+        error if error.os_error().is_some_and(shikumi_descriptors::ran_out) => RustError::RanOut {
+            error: Box::new(error),
+            limit: shikumi_descriptors::RanOut(shikumi_descriptors::Limit::now()),
+        },
+        error => error,
+    }
+}
+
+/// what a build does before anything else, in the order it has to: the room for its descriptors,
+/// while the process has its one thread; only then does the data-parallel pool start, as limiting
+/// it starts its threads at once, and then the async runtime.
+fn begin(cores: NonZeroUsize) -> Result<Room, RustError> {
+    let room = Room::make();
+    shikumi_parallel::limit(cores)
+        .map_err(|error| RustError::Start(format!("the thread pool: {error}")))?;
+    Ok(room)
+}
+
 /// builds the workspace, printing each binary and test executable to `out` as
 /// `bin|test <package> <target> <path> <package directory>`, tab-separated, and what happened to
 /// `err`.
 pub fn run(args: BuildArgs, out: &mut impl Write, err: &mut impl Write) -> Result<(), RustError> {
     let machine = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-    // the pool is built once, at its first use, so this goes before anything parallel.
-    shikumi_parallel::limit(args.cores.unwrap_or(machine))
-        .map_err(|error| RustError::Start(format!("the thread pool: {error}")))?;
+    begin(args.cores.unwrap_or(machine))?
+        .say(err)
+        .map_err(RustError::Print)?;
     let toolchain = Toolchain::from_links(&args.toolchain, &StoreDir::default())?;
     let request = Request {
         manifest: args.manifest_path,
@@ -458,11 +563,7 @@ pub fn run(args: BuildArgs, out: &mut impl Write, err: &mut impl Write) -> Resul
         owner: std::env::current_exe().ok(),
         interrupt: None,
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| RustError::Start(format!("the async runtime: {error}")))?;
-    let report = runtime
+    let report = runtime()?
         .block_on(shikumi_engine::interruptible(|interrupt| {
             crate::build(Request {
                 interrupt: Some(interrupt),
@@ -470,15 +571,30 @@ pub fn run(args: BuildArgs, out: &mut impl Write, err: &mut impl Write) -> Resul
             })
         }))
         .map_err(|_| RustError::Interrupted)?
-        .map_err(|error| match error {
-            RustError::Engine(shikumi_engine::EngineError::Interrupted) => RustError::Interrupted,
-            error => error,
-        })?;
+        .map_err(failed)?;
     let said = say(&report, out, err).map_err(RustError::Print);
     // the command ends once this returns, and the system takes back what the build spent whole:
     // freeing it first would cost about as long as making it did.
     std::mem::forget(report.spent);
     said
+}
+
+/// the runtime a build runs on: one thread, whose parks and unparks, and what woke each, go into
+/// the trace of the build it's running, through the hooks [`shikumi_trace::watch_wakes`] sets, and
+/// a blocking pool whose threads [`shikumi_parallel::runtime`] starts before the build does.
+pub fn runtime() -> Result<tokio::runtime::Runtime, RustError> {
+    runtime_then(|| {})
+}
+
+/// [`runtime`], running `after_park` each time its thread's park has been recorded, so a test can
+/// act once the thread parks rather than guess when it has.
+pub fn runtime_then(
+    after_park: impl Fn() + Send + Sync + 'static,
+) -> Result<tokio::runtime::Runtime, RustError> {
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    builder.enable_all();
+    shikumi_parallel::runtime(shikumi_trace::watch_wakes_then(&mut builder, after_park))
+        .map_err(|error| RustError::Start(format!("the async runtime: {error}")))
 }
 
 fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Result<()> {
@@ -578,6 +694,106 @@ mod tests {
 
     use super::*;
 
+    /// set in the process [`a_build_grows_its_descriptor_table_before_its_pool_starts`] checks
+    /// the start order in.
+    const BEGINNING: &str = "SHIKUMI_RUST_BEGINNING";
+
+    // a build grows its descriptor table before anything starts a thread, the data-parallel pool
+    // among them, since limiting the pool starts its threads and a table they share waits a grace
+    // period to grow. it runs in a process of its own, whose pool nothing has started.
+    #[test]
+    fn a_build_grows_its_descriptor_table_before_its_pool_starts() {
+        shikumi_testing::passes_alone("cli::tests::begin_alone", BEGINNING);
+    }
+
+    #[test]
+    #[ignore = "run by a_build_grows_its_descriptor_table_before_its_pool_starts alone"]
+    fn begin_alone() {
+        if std::env::var_os(BEGINNING).is_none() {
+            return;
+        }
+        let tasks = || std::fs::read_dir("/proc/self/task").unwrap().count();
+        let before = tasks();
+        let grown = begin(NonZeroUsize::new(4).unwrap()).unwrap().grown.unwrap();
+        let after = tasks();
+        assert!(
+            after > before,
+            "the pool started no threads, so nothing here tests the order"
+        );
+        assert_eq!(
+            grown.threads.map(NonZeroUsize::get),
+            Some(before),
+            "the table grew with {:?} threads where the process had {before} before its pool, \
+             which then started {} more",
+            grown.threads,
+            after - before
+        );
+    }
+
+    // a build whose own system call ran out of descriptors says the limit it ran at; one whose
+    // program ran out, and said so in its log, is the program's failure, and says nothing of the
+    // build's limit.
+    #[test]
+    fn only_the_build_running_out_of_descriptors_is_blamed_on_its_limit() {
+        let out = std::io::Error::from_raw_os_error(libc::EMFILE);
+        let program = failed(RustError::Engine(shikumi_engine::EngineError::Unit {
+            unit: "a".to_owned(),
+            detail: format!("its program ended with exit status: 1:\nerror: {out}"),
+        }));
+        assert!(
+            !matches!(program, RustError::RanOut { .. }),
+            "a program's own EMFILE was blamed on the build: {program}"
+        );
+        let own = failed(RustError::Engine(shikumi_engine::EngineError::Io {
+            path: PathBuf::from("/nix/store"),
+            source: out,
+        }));
+        assert!(matches!(own, RustError::RanOut { .. }), "{own}");
+        let released = failed(RustError::Engine(shikumi_engine::EngineError::Unreleased {
+            unit: "a".to_owned(),
+            why: shikumi_engine::Unreleased {
+                what: "copying a out of b".to_owned(),
+                errno: Some(libc::EMFILE),
+            },
+        }));
+        assert!(matches!(released, RustError::RanOut { .. }), "{released}");
+    }
+
+    // a transport's own system call that ran out of descriptors is the build's running out, named
+    // with its limit, through the engine or not; a command the transport ran that said so in its
+    // stderr is that command's failure.
+    #[test]
+    fn a_transport_running_out_of_descriptors_is_blamed_on_the_build_s_limit() {
+        let out = || std::io::Error::from_raw_os_error(libc::EMFILE);
+        let connection = failed(RustError::Transport(
+            shikumi_transport::TransportError::Connection {
+                endpoint: "/nix/var/nix/daemon-socket/socket".to_owned(),
+                source: out(),
+            },
+        ));
+        assert!(
+            matches!(connection, RustError::RanOut { .. }),
+            "{connection}"
+        );
+        let engine = failed(RustError::Engine(shikumi_engine::EngineError::Transport(
+            shikumi_transport::TransportError::Nar {
+                path: "/nix/store/a".to_owned(),
+                source: out(),
+            },
+        )));
+        assert!(matches!(engine, RustError::RanOut { .. }), "{engine}");
+        let command =
+            <std::process::ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(1 << 8);
+        let said = failed(RustError::Transport(
+            shikumi_transport::TransportError::Failed {
+                command: "nix-store --serve".to_owned(),
+                status: command,
+                stderr: format!("error: {}", out()),
+            },
+        ));
+        assert!(!matches!(said, RustError::RanOut { .. }), "{said}");
+    }
+
     // the benchmark harness runs `shikumi build` through this command line, so every selection
     // and executor has to come back from the parser as it was written.
     #[test]
@@ -619,6 +835,30 @@ mod tests {
         }
     }
 
+    // the keeps a build hands its owner come back from their file as they were written, a path
+    // that isn't UTF-8 and an empty value among them, and a file cut short of its last NUL is
+    // refused rather than read as fewer values.
+    #[test]
+    fn an_owner_reads_back_the_keeps_its_build_wrote() {
+        let values: Vec<OsString> = (0..2 * shikumi_engine::HandedKeep::ARGS)
+            .map(|at| match at {
+                1 => std::os::unix::ffi::OsStringExt::from_vec(b"/slot/\xff".to_vec()),
+                2 => OsString::new(),
+                at => OsString::from(format!("value {at}")),
+            })
+            .collect();
+        let read = read_keeps(std::fs::File::from(keeps_file(&values).unwrap())).unwrap();
+        assert_eq!(read, values);
+        assert_eq!(
+            read_keeps(std::fs::File::from(keeps_file(&[]).unwrap())).unwrap(),
+            Vec::<OsString>::new()
+        );
+        let mut cut = tempfile::tempfile().unwrap();
+        cut.write_all(b"one\0two").unwrap();
+        io::Seek::rewind(&mut cut).unwrap();
+        assert!(read_keeps(cut).is_err(), "a file cut short was read whole");
+    }
+
     // a build starts its worktree's owner, and the benchmark harness waits for one, through this
     // command line, so each comes back from the parser as it was written.
     // an owner's command line parses back to the arguments it was written from, whichever
@@ -626,27 +866,17 @@ mod tests {
     // without a way to give it fails here.
     #[test]
     fn an_owner_s_invocation_parses_back_as_it_was_written() {
-        // two keeps' arguments, one of them a path that isn't UTF-8.
-        let keeps: Vec<OsString> = (0..2 * shikumi_engine::HandedKeep::ARGS)
-            .map(|at| {
-                if at == 1 {
-                    std::os::unix::ffi::OsStringExt::from_vec(b"/slot/\xff".to_vec())
-                } else {
-                    OsString::from(format!("value {at}"))
-                }
-            })
-            .collect();
         for (trace, wait, set_aside_only, keeps, hold_sockets) in [
             (
                 Some(PathBuf::from("/t.ingest")),
                 false,
                 false,
-                Vec::new(),
+                None,
                 Vec::new(),
             ),
-            (None, true, false, Vec::new(), Vec::new()),
-            (None, false, true, Vec::new(), Vec::new()),
-            (None, false, false, keeps, vec![5, 6]),
+            (None, true, false, None, Vec::new()),
+            (None, false, true, None, Vec::new()),
+            (None, false, false, Some(7), vec![5, 6]),
         ] {
             let written = IngestArgs {
                 worktree: PathBuf::from("/w"),

@@ -427,7 +427,11 @@ impl Generations {
         name: &str,
     ) -> io::Result<PrintedRoot> {
         let at = self.dir.join(PRINTED);
-        tokio::fs::create_dir_all(&at).await?;
+        shikumi_parallel::blocking({
+            let at = at.clone();
+            move || std::fs::create_dir_all(at)
+        })
+        .await?;
         Ok(PrintedRoot {
             tree: Some(Tree::of(dir, printed).await),
             link: at.join(name),
@@ -518,24 +522,9 @@ impl Generations {
             outputs: live,
             snapshots: BTreeSet::new(),
         };
-        self.write_known(store, dir, rooted, hold, &BTreeSet::new())
+        self.write_known(store, dir, rooted, hold, &BTreeSet::new(), |_| {})
             .await
             .map(|written| written.generation)
-    }
-
-    /// [`Generations::write`] of what a build roots, for a caller that already held some of
-    /// [`Generations::rooting`]'s paths in `hold` and found `valid` of them valid, so what it
-    /// found isn't asked again.
-    pub async fn write_known<T: StoreTransport>(
-        &self,
-        store: &T,
-        dir: &StoreDir,
-        rooted: Rooted,
-        hold: &T::Hold,
-        valid: &BTreeSet<StorePath>,
-    ) -> Result<Written, TransportError> {
-        self.write_observed(store, dir, rooted, hold, valid, || {})
-            .await
     }
 
     /// the snapshots the newest generation roots, read without the lock, as
@@ -573,16 +562,18 @@ impl Generations {
             .collect()
     }
 
-    /// [`Generations::write`], calling `on_wait` if another writer holds the directory's lock
-    /// when this one asks for it.
-    pub(crate) async fn write_observed<T: StoreTransport>(
+    /// [`Generations::write`] of what a build roots, for a caller that already held some of
+    /// [`Generations::rooting`]'s paths in `hold` and found `valid` of them valid, so what it
+    /// found isn't asked again. `on_wait` is called if another writer holds the directory's lock
+    /// when this one asks for it, as [`shikumi_state::lock::take`] calls it.
+    pub async fn write_known<T: StoreTransport, H: shikumi_state::lock::Held>(
         &self,
         store: &T,
         dir: &StoreDir,
         rooted: Rooted,
         hold: &T::Hold,
         valid: &BTreeSet<StorePath>,
-        on_wait: impl FnOnce() + Send + 'static,
+        on_wait: impl FnOnce(&Path) -> H + Send + 'static,
     ) -> Result<Written, TransportError> {
         // a build that roots what the newest generation roots adds nothing, which only the
         // directory, read under its lock, can say. so a changed build adds its tree with the lock
@@ -618,9 +609,7 @@ impl Generations {
         let root = add_tree(store, dir, Tree::of(dir, tops).await, hold, &mut added).await?;
         let listed = self.dir.join(format!("{SNAPSHOTS}{number}"));
         let text = list(&rooted.snapshots);
-        tokio::task::spawn_blocking(move || replace(&listed, text.as_bytes()))
-            .await
-            .expect("writing a list doesn't panic")?;
+        shikumi_parallel::blocking(move || replace(&listed, text.as_bytes())).await?;
         make_links(vec![(link.clone(), dir.display(top.path()))]).await?;
         // the new root replaces the old one before any older generation's link goes, so the
         // directory roots a whole set of generations at every moment.
@@ -641,14 +630,13 @@ impl Generations {
             })
             .collect();
         let lock = held.lock;
-        tokio::task::spawn_blocking(move || {
+        shikumi_parallel::blocking(move || {
             dropped.iter().try_for_each(|link| remove(link))?;
             // released only once the older links are gone, so the next writer counts from here.
             drop(lock);
             Ok::<_, TransportError>(())
         })
-        .await
-        .expect("removing links doesn't panic")?;
+        .await?;
         Ok(Written {
             generation: Generation { number, link },
             added,
@@ -695,9 +683,7 @@ impl Generations {
         let registered = match store.local_roots() {
             Some(local) => {
                 let link = link.clone();
-                tokio::task::spawn_blocking(move || local.registered(&link))
-                    .await
-                    .expect("reading a link doesn't panic")
+                shikumi_parallel::blocking(move || local.registered(&link)).await
             }
             None => true,
         };
@@ -737,14 +723,14 @@ impl Generations {
     /// takes the directory's lock on the blocking pool, waiting for a writer that holds it, and
     /// reads the generations under it. the lock is the file's, so it's released when that file
     /// closes, a writer that dies included.
-    pub(crate) async fn lock(
+    pub(crate) async fn lock<H: shikumi_state::lock::Held>(
         &self,
         dir: &StoreDir,
-        on_wait: impl FnOnce() + Send + 'static,
+        on_wait: impl FnOnce(&Path) -> H + Send + 'static,
     ) -> Result<Held, TransportError> {
         let generations = self.clone();
         let dir = dir.clone();
-        tokio::task::spawn_blocking(move || {
+        shikumi_parallel::blocking(move || {
             let root = &generations.dir;
             std::fs::create_dir_all(root).map_err(TransportError::io(root))?;
             let path = root.join(LOCK);
@@ -774,7 +760,6 @@ impl Generations {
             })
         })
         .await
-        .expect("taking a lock doesn't panic")
     }
 
     /// what the directory holds.
@@ -1208,7 +1193,7 @@ mod tests {
             let second = async {
                 paused.entered.notified().await;
                 let signal = waited.clone();
-                let writing = generations.write_observed(
+                let writing = generations.write_known(
                     &store,
                     &dir,
                     Rooted {
@@ -1217,7 +1202,7 @@ mod tests {
                     },
                     &second_hold,
                     &none,
-                    move || signal.notify_one(),
+                    move |_: &Path| signal.notify_one(),
                 );
                 tokio::pin!(writing);
                 // the second writer either waits on the lock, or, without one, finishes while

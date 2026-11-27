@@ -30,14 +30,6 @@ pub(crate) fn code(contents: &[u8], mut visit: impl FnMut(usize)) {
     }
 }
 
-/// the identifier starting at `from`, when `from` is where one starts rather than inside one.
-pub(crate) fn ident_at(contents: &[u8], from: usize) -> Option<&[u8]> {
-    let first = *contents.get(from)?;
-    let starts = (first.is_ascii_alphabetic() || first == b'_')
-        && !ident_byte(from.checked_sub(1).map(|before| contents[before]));
-    starts.then(|| ident(contents, from).0)
-}
-
 pub(crate) fn ident_byte(byte: Option<u8>) -> bool {
     byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
@@ -175,14 +167,6 @@ mod tests {
             code_of(source),
             "a \nc  g\n     \nfn o<p>(rb: &p str, br: u8) {}\n"
         );
-    }
-
-    #[test]
-    fn an_identifier_starts_only_at_its_first_byte() {
-        let source = b"x.remove_dir_all(y)";
-        assert_eq!(ident_at(source, 2), Some(&b"remove_dir_all"[..]));
-        assert_eq!(ident_at(source, 3), None);
-        assert_eq!(ident_at(source, 1), None);
     }
 
     #[test]
