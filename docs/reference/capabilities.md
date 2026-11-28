@@ -866,8 +866,10 @@ tasks](#steps-verbs-and-tasks).
 - **macOS.** A compile there doesn't say what it read, so any change to its package's source
   builds it again.
 - **Sources kept on disk.** In the owned sandbox, a unit reads a source an edit changed from its
-  tree, and the build adds the source to the store at its start, before any unit runs, so a
-  program that reads its package at run time finds it there; a build of derivations, and any build
+  tree, made in its NAR's order, unless its package runs a build script or a compile of it loads a
+  proc macro: that code may list the source, so its units read it at its store path, and an edit
+  to it is sent to the store. Either way the build adds the source to the store at its start,
+  before any unit runs, so a program that reads its package at run time finds it there; a build of derivations, and any build
   off Linux, adds it first too. Builds of different selections keep each other's kept sources.
   Confirming an output whose sources the store has lost fails, naming them.
 - **Generic supplier.** Verified for the toolchain the flake pins only. A toolchain set through

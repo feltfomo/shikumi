@@ -576,7 +576,10 @@ that.
 - **Source trees.** A build that may run in the owned sandbox keeps each source read from disk as a
   tree under `.shikumi/sources/trees/`, in a directory of its package's own: a directory named for
   its store path and laid out as its NAR, whose files are hard links into `.shikumi/sources/files/`,
-  one per digest, beside a list of the files it links. A file goes there once, copied from the
+  one per digest, beside a list of the files it links. A tree is made in its NAR's order, depth
+  first and each directory's entries by name, as Nix unpacks a store path, so where the workspace
+  lists a directory in the order its entries were made, as btrfs does, a tree lists as its store
+  path does. A file goes there once, copied from the
   checkout and held to the digest its source was keyed by as it's copied, so one that changed since,
   or that's turned into anything but a file, is refused. A file takes its digest's name only once
   it's whole, and a tree its store path's once it's made, so a build that dies, or a tree that fails
@@ -588,7 +591,15 @@ that.
   A tree is never written again, and its files are read-only; its directories
   stay writable by their owner, as a checkout's are, so `rm -r` or `git worktree remove` removes the
   trees with their worktree. An edit's tree costs a link per file and the bytes of the files it
-  changed. The owned sandbox shows a unit the tree in its source's place, and still adds each
+  changed. The owned sandbox shows a unit the tree in its source's place, apart from a source a
+  program of its package's own may list. A build script's run, and a compile that loads a proc
+  macro, run the package's code over its source, so a source either reads keeps no tree and every
+  unit of the package is shown its store path, since the source is in the store for those units
+  anyway, and a store path lists as a derivation's does on every filesystem: a tree and
+  its store path are two directories, and how each lists turns on its filesystem as well as the
+  order its entries were made in. rustc itself lists no source directory, since it opens only the
+  files a module tree and an `include!` name, so every other source keeps its tree and an edit to
+  it sends the store nothing. The owned sandbox still adds each
   source its hold found missing at the build's start, in one request before any unit runs: an
   output can name it, as a test that reads its package at run time does, and a program run right
   after the build reads it in the store. What that sends follows the edit, not what the build

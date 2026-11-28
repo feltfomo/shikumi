@@ -41,7 +41,7 @@ use shikumi_engine::Tree;
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_stat::Temporary;
 
-use super::{Entry, Laid};
+use super::{Entry, Laid, Placed};
 use crate::RustError;
 
 /// where under the sources cache the trees are, in a directory per package.
@@ -259,7 +259,8 @@ impl Cache {
                 })
                 .collect::<Result<_, _>>()?;
             let mut linked: BTreeSet<String> = BTreeSet::new();
-            for (file, stored) in placed.laid.files.iter().zip(stored) {
+            for index in nar_order(&placed.laid.files) {
+                let (file, stored) = (&placed.laid.files[index], stored[index].clone());
                 let at = temp.join(&file.path);
                 let mut missing: Vec<&Path> = Vec::new();
                 for dir in at.ancestors().skip(1).take_while(|dir| *dir != temp) {
@@ -358,6 +359,18 @@ impl Cache {
         let _ = fs::remove_file(&temp);
         copied.map(|()| name)
     }
+}
+
+/// the indices of `files` in the order a NAR holds them: depth first, each directory's entries
+/// by name. a tree is made in this order, as Nix unpacks a store path, so a filesystem that lists
+/// a directory in the order its entries were made, as btrfs does, lists the tree as it lists the
+/// store path, and a build script that lists its source reads the same under both executors. a
+/// laid source is sorted by its paths' bytes, where `src/unicode.h` comes before
+/// `src/unicode/arabic.h`, since `.` sorts before `/`; a NAR has the directory `unicode` first.
+fn nar_order(files: &[Placed]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    order.sort_by(|&a, &b| Path::new(&files[a].path).cmp(Path::new(&files[b].path)));
+    order
 }
 
 /// what removing a package directory's trees left in the files to check.
@@ -501,6 +514,41 @@ mod tests {
 
     fn laid(root: &Path, files: &[(&str, &[u8], bool)]) -> (Laid, SourceAddress) {
         laid_as(root, "p", files)
+    }
+
+    // a tree is made in the order a NAR holds its entries, as tree-sitter v0.27.2's lib/src was
+    // unpacked: the directory `unicode` and what's in it before the file `unicode.h`, though the
+    // laid source's bytes order puts `unicode.h` first. a build script listing the tree on a
+    // filesystem that lists in creation order then reads what it reads from the store path.
+    #[test]
+    fn a_tree_is_made_in_its_nar_s_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (laid, _) = laid(
+            dir.path(),
+            &[
+                ("src/ts_assert.h", b"a", false),
+                ("src/unicode.h", b"b", false),
+                ("src/unicode/arabic.h", b"c", false),
+                ("src/unicode/umachine.h", b"d", false),
+                ("src/wasm-stdlib/x.h", b"e", false),
+                ("src/wasm_store.c", b"f", false),
+            ],
+        );
+        let made: Vec<&str> = nar_order(&laid.files)
+            .into_iter()
+            .map(|index| laid.files[index].path.as_str())
+            .collect();
+        assert_eq!(
+            made,
+            [
+                "src/ts_assert.h",
+                "src/unicode/arabic.h",
+                "src/unicode/umachine.h",
+                "src/unicode.h",
+                "src/wasm-stdlib/x.h",
+                "src/wasm_store.c",
+            ]
+        );
     }
 
     fn inode(path: &Path) -> u64 {

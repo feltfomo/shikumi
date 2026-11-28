@@ -1,10 +1,13 @@
 //! the Rust backend's units under both executors: a small generated workspace, planned as `shikumi
 //! build --tests` plans one, built as one derivation per unit and in the owned sandbox, has to give
 //! the same bytes for every unit from an empty start, canonical rlibs, lld's links and incremental
-//! sessions included, and each test harness, linked against those rlibs, has to run. a compile
-//! two levels above a library reaches it only through its direct libraries' nodes: what the owned
-//! sandbox shows the program and what the builder reads from the nodes' files agree, and a build
-//! whose nodes withhold their libraries is refused, naming the crate it couldn't find. a second
+//! sessions included, and each test harness, linked against those rlibs, has to run. one crate's
+//! build script, and a proc macro the crate loads, write a listing of the crate's directory into
+//! their outputs, so the bytes agree only where both executors show a program that lists it the
+//! same directory order. a compile two levels above a library reaches it only through its direct
+//! libraries' nodes: what the owned sandbox shows the program and what the builder reads from the
+//! nodes' files agree, and a build whose nodes withhold their libraries is refused, naming the
+//! crate it couldn't find. a second
 //! owned build after an edit seeds each crate from the session the first one kept, and its test
 //! harnesses have to run too; one crate's integration test reads a file of its package at run time
 //! through `CARGO_MANIFEST_DIR`, which the seeding has to survive, and the edit adds a module. a
@@ -93,6 +96,35 @@ pub(crate) async fn workspace(
     shikumi_parallel::blocking(move || std::fs::write(&script, BUILD_SCRIPT).map_err(io(&script)))
         .await?;
     append(&scripted.join("src/lib.rs"), format!("\n{FROM_SCRIPT}")).await?;
+    // the same crate loads a proc macro, and both its build script and the macro list the
+    // package's directory into their outputs, in the order the directory gives. `listed.txt`
+    // beside `listed/` is a pair a NAR orders the other way from the files' paths as bytes, so
+    // every unit has to give the same bytes under both executors only if both show the program a
+    // directory that lists as the store path does.
+    let (listed, lister) = (scripted.clone(), root.join("macros/lister"));
+    shikumi_parallel::blocking(move || {
+        for (path, contents) in [
+            (
+                listed.join("listed.txt"),
+                "beside a directory of its own name\n",
+            ),
+            (listed.join("listed/inside.txt"), "inside it\n"),
+            (lister.join("Cargo.toml"), LISTER_MANIFEST),
+            (lister.join("src/lib.rs"), LISTER),
+        ] {
+            let parent = path.parent().expect("a file is in a directory");
+            std::fs::create_dir_all(parent).map_err(io(parent))?;
+            std::fs::write(&path, contents).map_err(io(&path))?;
+        }
+        Ok::<_, HarnessError>(())
+    })
+    .await?;
+    append(
+        &scripted.join("Cargo.toml"),
+        "\n[dependencies.lister]\npath = \"../../macros/lister\"\n".to_owned(),
+    )
+    .await?;
+    append(&scripted.join("src/lib.rs"), format!("\n{LISTED}")).await?;
     let runtime = scripted.join("tests/runtime.rs");
     shikumi_parallel::blocking(move || {
         let parent = runtime.parent().expect("a file is in a directory");
@@ -295,10 +327,15 @@ async fn withheld<T: StoreTransport + Send + Sync + 'static>(
     report: &mut Report,
 ) -> Result<(), HarnessError> {
     let engine = rust_engine(store, &work.join("withheld"), Choice::Derivations, None).await?;
+    // a library's crate is named by its metadata unit, a proc macro's by its one compile.
     let crates: Vec<String> = plan
         .units()
         .iter()
-        .filter_map(|unit| unit.name.strip_suffix("-metadata"))
+        .filter_map(|unit| {
+            unit.name
+                .strip_suffix("-metadata")
+                .or_else(|| unit.name.strip_suffix("-proc-macro"))
+        })
         .filter_map(|name| {
             name.rsplit_once('-')
                 .map(|(name, _)| name.replace('-', "_"))
@@ -731,11 +768,19 @@ fn ran<H>(
     }
 }
 
-/// a build script that writes code into `OUT_DIR` and gives rustc a variable, and says it reads
-/// only itself.
+/// a build script that writes code into `OUT_DIR`, with its package's directory listed in the
+/// order the directory gives, and gives rustc a variable, and says it reads only itself.
 const BUILD_SCRIPT: &str = r#"fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
-    std::fs::write(format!("{out}/generated.rs"), "pub const GENERATED: u32 = 7;\n").unwrap();
+    let names: Vec<String> = std::fs::read_dir(std::env::var("CARGO_MANIFEST_DIR").unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    std::fs::write(
+        format!("{out}/generated.rs"),
+        format!("pub const GENERATED: u32 = 7;\npub const LISTED_BY_SCRIPT: &str = {:?};\n", names.join(" ")),
+    )
+    .unwrap();
     println!("cargo::rustc-env=SHIKUMI_CONFORMANCE_VALUE=from the build script");
     println!("cargo::rerun-if-changed=build.rs");
 }
@@ -745,6 +790,26 @@ const BUILD_SCRIPT: &str = r#"fn main() {
 const FROM_SCRIPT: &str = r#"include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 pub const FROM_SCRIPT: &str = env!("SHIKUMI_CONFORMANCE_VALUE");
 "#;
+
+/// a proc macro outside the workspace's members, so the cases that pick a crate by name don't
+/// see it, which its user's crate loads.
+const LISTER_MANIFEST: &str = "[package]\nname = \"lister\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+publish = false\n\n[lib]\nproc-macro = true\n";
+
+/// the macro: a constant naming the entries of the directory of the crate it's expanded in, in
+/// the order the directory gives.
+const LISTER: &str = r#"#[proc_macro]
+pub fn listing(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let names: Vec<String> = std::fs::read_dir(std::env::var("CARGO_MANIFEST_DIR").unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    format!("pub const LISTED_BY_MACRO: &str = {:?};", names.join(" ")).parse().unwrap()
+}
+"#;
+
+/// what the crate takes from the macro.
+const LISTED: &str = "lister::listing!();\n";
 
 /// an integration test that reads a file of its package at run time through the directory
 /// `env!` builds in, as a test reading its fixtures does: its compile reads `CARGO_MANIFEST_DIR`,

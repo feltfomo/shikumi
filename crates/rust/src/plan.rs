@@ -800,6 +800,58 @@ impl Making<'_> {
     }
 }
 
+/// the sources read from disk that a unit runs a program of the package's own over: a build
+/// script's run, and a compile that loads a proc macro, either of which may list the source's
+/// directories. a compile that loads none reads only the files its module tree and attributes
+/// name: rustc 1.99.0 probes a module's two candidate files (rustc_expand/src/module.rs:249-252)
+/// and `include!` and its kin load the one file named (rustc_builtin_macros/src/source_util.rs
+/// :264-277), and lists no source directory.
+fn listing(units: &[Unit], recipes: &[Recipe], packages: &[Pkg]) -> HashSet<StorePath> {
+    let loads_proc_macro = |unit: usize| {
+        units[unit].inputs.iter().any(|&input| {
+            matches!(&recipes[input].what, What::Compile(compiled) if compiled.kind == Kind::ProcMacro)
+        })
+    };
+    recipes
+        .iter()
+        .enumerate()
+        .filter(|(unit, recipe)| match &recipe.what {
+            What::RunBuildScript { .. } => true,
+            What::Compile(_) => loads_proc_macro(*unit),
+            What::Unpack { .. } | What::Node => false,
+        })
+        .filter_map(|(_, recipe)| match &packages[recipe.pkg].source {
+            PkgSource::Store { path, .. } => Some(path.clone()),
+            PkgSource::Unit(_) => None,
+        })
+        .collect()
+}
+
+/// `inputs` with the tree taken off each source in `listing`, so the owned sandbox shows it at its
+/// store path, which the build adds first where the store lacks it, and a program listing it
+/// reads what a derivation does on every filesystem. a tree and its store path are two
+/// directories, so how each lists turns on the filesystem it's on; every other source keeps its
+/// tree, so an edit to it still sends the store nothing.
+fn shown_from_store(inputs: Vec<Input>, listing: &HashSet<StorePath>) -> Vec<Input> {
+    inputs
+        .into_iter()
+        .map(|input| match input {
+            Input::Added {
+                address,
+                nar_size,
+                nar,
+                tree: Some(_),
+            } if listing.contains(address.path()) => Input::Added {
+                address,
+                nar_size,
+                nar,
+                tree: None,
+            },
+            input => input,
+        })
+        .collect()
+}
+
 impl RustPlan {
     /// the plan of what Cargo and rustc answered, `asked`, with each package's source.
     pub(crate) fn new(
@@ -946,6 +998,7 @@ impl RustPlan {
                 PkgSource::Unit(_) => None,
             })
             .collect();
+        let inputs = shown_from_store(inputs, &listing(&units, &recipes, &packages));
         Ok(Self {
             units,
             pairs,
