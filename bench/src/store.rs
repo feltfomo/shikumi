@@ -136,14 +136,15 @@ async fn clean(tree: &Path, added: Vec<String>, added_to: AddedTo<'_>) -> Result
 
 /// where the store paths a job's builds added go once its tree has gone: deleted then, or into
 /// a bar's [`Gathered`], which deletes every round's at once as the bar ends. every deleting call
-/// pays the daemon's sweep of the store's links whatever it deletes, so a bar pays it once.
+/// pays the daemon's sweep of the store's links whatever it deletes, so a bar pays it once, and
+/// once more for each flush its disk stop needs.
 enum AddedTo<'a> {
     Delete,
     Gathered(&'a mut Gathered),
 }
 
 /// what a bar's rounds added to the store, each round's handed over as it ends, kept until
-/// [`Gathered::delete`] deletes them all in one call.
+/// [`Gathered::delete`] deletes them all in one call, or [`Gathered::flush`] those so far.
 #[derive(Debug, Default)]
 pub(crate) struct Gathered {
     added: Vec<String>,
@@ -159,6 +160,16 @@ impl Gathered {
     pub(crate) async fn delete(self) -> Result<(), String> {
         let _deleting = CleanPart::Delete.mark();
         delete_added_by(self.added, delete_command(), DeletePart::mark).await
+    }
+
+    /// deletes everything gathered so far, in one call, and says how many paths that was, so the
+    /// rounds after it gather afresh.
+    pub(crate) async fn flush(&mut self) -> Result<usize, String> {
+        let added = std::mem::take(&mut self.added);
+        let paths = added.len();
+        let _deleting = CleanPart::Delete.mark();
+        delete_added_by(added, delete_command(), DeletePart::mark).await?;
+        Ok(paths)
     }
 }
 

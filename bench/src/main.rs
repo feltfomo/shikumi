@@ -747,8 +747,9 @@ struct BarArgs {
     rows: Vec<Scenario>,
     #[arg(
         help = concat!(
-            "Stop before a round once the filesystem a path is on has this many bytes in use, as ",
-            "<path>=<bytes>, deleting what the rounds added"
+            "Hold a round back from this many bytes in use on the filesystem a path is on, as ",
+            "<path>=<bytes>: delete what the rounds before it added first if it would reach them, ",
+            "and stop if it still would"
         ),
         long = "stop-at-used",
         value_parser = stopping
@@ -815,9 +816,8 @@ impl SecondArgs {
     }
 }
 
-/// a `--place` value, `<directory>=<place>`, with the directory as a record names it.
 /// a disk stop, `<path>=<bytes>`: the filesystem `path` is on, and the bytes in use there no
-/// round starts at.
+/// round may reach.
 fn stopping(text: &str) -> Result<shikumi_bench::bar::DiskStop, String> {
     let (at, used) = text
         .split_once('=')
@@ -832,6 +832,7 @@ fn stopping(text: &str) -> Result<shikumi_bench::bar::DiskStop, String> {
     })
 }
 
+/// a `--place` value, `<directory>=<place>`, with the directory as a record names it.
 fn placed(text: &str) -> Result<(shikumi_bench::placement::Placeable, PathBuf), String> {
     let (what, at) = text
         .split_once('=')

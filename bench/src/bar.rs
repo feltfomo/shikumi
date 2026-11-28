@@ -94,12 +94,13 @@ pub struct Bar {
     pub cargo_paths: bool,
     /// the rows each round times, in [`ROWS`]' order, as [`rows_chosen`] gives them.
     pub rows: Vec<Scenario>,
-    /// where the bar stops before a round, deleting what its rounds added, if the disk has filled.
+    /// the disk no round may fill to, if there is one.
     pub disk_stop: Option<DiskStop>,
 }
 
-/// the disk the bar stops on: no round starts once the filesystem `at` is on has `used` bytes
-/// or more in use, as `df` counts them, from what `read` says of it, [`blocks_at`] for a bar.
+/// the disk the bar stops on: no round starts that would take the filesystem `at` is on to
+/// `used` bytes in use, as `df` counts them, from what `read` says of it, [`blocks_at`] for a
+/// bar.
 #[derive(Debug, Clone)]
 pub struct DiskStop {
     pub at: PathBuf,
@@ -140,23 +141,57 @@ pub fn blocks_at(path: &Path) -> Result<Blocks, String> {
     })
 }
 
-impl DiskStop {
-    /// refuses round `round` if the disk is at the stop, read now.
-    fn before(&self, round: u32) -> Result<(), String> {
-        let blocks = (self.read)(&self.at)?;
-        self.refuses(round, blocks.in_use())
-    }
+/// what a flush before a round freed: the store paths the rounds before it had gathered, and
+/// the disk's bytes in use either side of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flush {
+    pub paths: usize,
+    pub bytes: u64,
+    pub used_before: u64,
+    pub used_after: u64,
+}
 
-    /// refuses round `round` where `used` bytes are in use, at or past the stop.
-    fn refuses(&self, round: u32, used: u64) -> Result<(), String> {
-        match used >= self.used {
-            false => Ok(()),
-            true => Err(format!(
-                "round {round} doesn't start: {} has {used} bytes in use, at or past the stop at {}",
+impl DiskStop {
+    /// whether round `round`, expected to add `expected` bytes, may start, the disk read now.
+    /// where it would reach the stop, `flush` deletes what the rounds before it gathered, giving
+    /// how many paths and bytes that was, and the disk is read again: the round is refused only if
+    /// it would still reach the stop. a flush pays the daemon's sweep of the store's links, so the
+    /// bar flushes only when the disk needs it, and ends with its one delete otherwise.
+    async fn before<F>(
+        &self,
+        round: u32,
+        expected: u64,
+        flush: impl FnOnce() -> F,
+    ) -> Result<Option<Flush>, String>
+    where
+        F: Future<Output = Result<(usize, u64), String>>,
+    {
+        let used_before = (self.read)(&self.at)?.in_use();
+        if !self.reached(used_before, expected) {
+            return Ok(None);
+        }
+        let (paths, bytes) = flush().await?;
+        let used_after = (self.read)(&self.at)?.in_use();
+        if self.reached(used_after, expected) {
+            return Err(format!(
+                "round {round} doesn't start: {} has {used_after} bytes in use after deleting the {paths} \
+                 store paths the rounds before it added, and the round is expected to add {expected}, \
+                 reaching the stop at {}",
                 self.at.display(),
                 self.used
-            )),
+            ));
         }
+        Ok(Some(Flush {
+            paths,
+            bytes,
+            used_before,
+            used_after,
+        }))
+    }
+
+    /// whether `used` bytes in use and `expected` more reach the stop.
+    fn reached(&self, used: u64, expected: u64) -> bool {
+        used.saturating_add(expected) >= self.used
     }
 }
 
@@ -691,12 +726,33 @@ pub async fn measure(
         eprintln!("bar: not under `cores record`, so no build is counted in a cgroup of its own");
     }
     drop(opening);
-    // every round's store paths are deleted together once the rounds end, however they end.
+    // every round's store paths are deleted together once the rounds end, however they end,
+    // unless the disk stop needs them gone sooner.
     let mut gathered = crate::store::Gathered::default();
+    // what the next round is expected to add to the store: the most any round before it did.
+    let mut expected = 0;
     let rounds = async {
         for round in 0..bar.rounds + bar.counted_rounds {
             if let Some(stop) = &bar.disk_stop {
-                stop.before(round)?;
+                let gathered = &mut gathered;
+                let flushing = move || async move {
+                    let paths = gathered.added().to_vec();
+                    let bytes = shikumi_parallel::blocking(move || store_bytes(&paths)).await;
+                    Ok((gathered.flush().await?, bytes))
+                };
+                if let Some(flush) = stop.before(round, expected, flushing).await? {
+                    eprintln!(
+                        "bar: before round {round}, {} had {} bytes in use with {expected} more \
+                         expected, reaching the stop at {}: deleted the {} store paths the rounds \
+                         before it added, {} bytes, leaving {} in use",
+                        stop.at.display(),
+                        flush.used_before,
+                        stop.used,
+                        flush.paths,
+                        flush.bytes,
+                        flush.used_after
+                    );
+                }
             }
             let counted = round >= bar.rounds;
             let dir = bar.work_dir.join(format!("round-{round}"));
@@ -765,6 +821,7 @@ pub async fn measure(
             drop(clean);
             let added = gathered.added()[before..].to_vec();
             let bytes = shikumi_parallel::blocking(move || store_bytes(&added)).await;
+            expected = expected.max(bytes);
             eprintln!(
                 "bar: round {round} added {} store paths, {bytes} bytes, deleted as the bar ends",
                 gathered.added().len() - before
@@ -2651,6 +2708,8 @@ async fn cargo_check(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
     /// the rows a round times in the copies the round writes for every row, the bar's eight,
@@ -2725,20 +2784,84 @@ mod tests {
         })
     }
 
-    // the stop counts in use as df does: a disk under it by df's count starts its round, though
-    // its size less what's available is past it, and one past it by df's count doesn't, naming
-    // the round and the stop.
-    #[test]
-    fn a_round_doesn_t_start_once_the_disk_reaches_the_stop_as_df_counts_it() {
-        let stop = |read| DiskStop {
+    fn stop_at(read: fn(&Path) -> Result<Blocks, String>) -> DiskStop {
+        DiskStop {
             at: PathBuf::from("/home"),
             used: 690_000_000_000,
             read,
+        }
+    }
+
+    // a round's store paths, as a stand-in round added them.
+    const ROUND_PATHS: usize = 9413;
+    const ROUND_BYTES: u64 = 2_503_106_560;
+
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    // the stop counts in use as df does: a disk under it by df's count, with a round's growth
+    // still under it, starts its round without a flush, though its size less what's available
+    // is past it.
+    #[test]
+    fn a_round_under_the_stop_as_df_counts_it_starts_without_a_flush() {
+        let flush = || async { panic!("a disk under the stop was flushed") };
+        assert_eq!(
+            block_on(stop_at(home).before(0, ROUND_BYTES, flush)),
+            Ok(None)
+        );
+    }
+
+    // a round that would reach the stop, here past it, has the rounds before it deleted first,
+    // and starts once that leaves the disk under the stop with the round's growth.
+    #[test]
+    fn a_round_that_would_reach_the_stop_starts_once_a_flush_takes_the_disk_under_it() {
+        static FLUSHED: AtomicBool = AtomicBool::new(false);
+        fn read(path: &Path) -> Result<Blocks, String> {
+            match FLUSHED.load(Ordering::SeqCst) {
+                true => home(path),
+                false => past(path),
+            }
+        }
+        let flush = || async {
+            FLUSHED.store(true, Ordering::SeqCst);
+            Ok((ROUND_PATHS, ROUND_BYTES))
         };
-        assert_eq!(stop(home).before(0), Ok(()));
-        let refused = stop(past).before(4).unwrap_err();
+        let flushed = block_on(stop_at(read).before(7, ROUND_BYTES, flush));
+        let in_use =
+            |read: fn(&Path) -> Result<Blocks, String>| read(Path::new("/home")).unwrap().in_use();
+        assert_eq!(
+            flushed,
+            Ok(Some(Flush {
+                paths: ROUND_PATHS,
+                bytes: ROUND_BYTES,
+                used_before: in_use(past),
+                used_after: in_use(home),
+            }))
+        );
+    }
+
+    // a round still past the stop once the rounds before it are deleted is refused, naming the
+    // round, what the flush deleted and the stop.
+    #[test]
+    fn a_round_still_past_the_stop_after_a_flush_is_refused() {
+        static FLUSHED: AtomicBool = AtomicBool::new(false);
+        let flush = || async {
+            FLUSHED.store(true, Ordering::SeqCst);
+            Ok((ROUND_PATHS, ROUND_BYTES))
+        };
+        let refused = block_on(stop_at(past).before(4, ROUND_BYTES, flush)).unwrap_err();
         assert!(
-            refused.contains("round 4") && refused.contains("690000000000"),
+            FLUSHED.load(Ordering::SeqCst),
+            "no flush before refusing: {refused}"
+        );
+        assert!(
+            refused.contains("round 4")
+                && refused.contains(&format!("the {ROUND_PATHS} store paths"))
+                && refused.contains("690000000000"),
             "{refused}"
         );
     }

@@ -1268,8 +1268,11 @@ Every candidate's and every backend's speed claims are measured with the same fi
   `nix store delete --skip-live` call as the bar ends, however it ends, outside every timer, so a
   bar ends with the store and the memory root as they began; a path something else roots stays.
   Each round says on stderr how many store paths it added and the bytes they take. `bar
-  --stop-at-used <path>=<bytes>` starts no round once the filesystem the path is on has that many
-  bytes in use, and the bar deletes what its rounds added and fails naming the stop. `bar --row
+  --stop-at-used <path>=<bytes>` holds a round back from that many bytes in use on the filesystem
+  the path is on, counted as `df` counts them: before a round that would reach the stop, with as
+  many bytes added as the most any round before it added, the bar deletes what the rounds before
+  it gathered, in one call, says what that freed, and goes on; a round that would still reach the
+  stop isn't started, and the bar deletes what its rounds added and fails naming the stop. `bar --row
   <scenario>`, a diagnostic, times only the rows given, with the cold row they measure against: it
   takes rows in a copy of their own other than the short-memory row, which is sized from a row of
   the round's own copy. The cold runs and the overhead measurements do the same for
