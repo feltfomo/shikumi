@@ -647,8 +647,8 @@ Two executors run the same actions, and a language backend never knows which one
   user's own on the memory filesystem: its run directories, the cache's front tier, and the
   worktree's incremental sessions, which keep their path in the worktree as a link. A worktree
   goes there when it first builds if 2 GiB are free on the memory filesystem and available on the
-  machine, the reserve, and leaves as a build starts under the reserve with no other build of the
-  user running, its sessions lost as a restart loses them. The user's worktrees' sessions there stay
+  machine, the reserve. A build that starts under the reserve keeps the worktree's sessions there
+  and puts its run directories and the outputs it hands over on disk. The user's worktrees' sessions there stay
   within a bound, a quarter of the memory filesystem and an eighth of the machine's memory,
   whichever is less: past it the least recently built go to disk, and a worktree comes back once it
   fits. That moving, measuring and sweeping is the worktree's owner's last work. It runs only while

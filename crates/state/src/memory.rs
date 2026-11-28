@@ -112,7 +112,7 @@ pub struct Dirs {
 pub enum Work {
     /// on disk, since there's no memory root.
     NoRoot(Dirs),
-    /// on disk beside the worktree's sessions there, for the reason given.
+    /// on disk, for the reason given, wherever the worktree's sessions are.
     OnDisk(Dirs, Left),
     /// in memory beside the worktree's sessions there, with the same pair on disk, where the
     /// build's runs go on once the memory filesystem is full.
@@ -187,7 +187,9 @@ impl Locks<'_> {
     /// build takes before it's placed. it blocks.
     pub fn building(&self) -> io::Result<Building> {
         self.dir()?;
-        self.building_turns().share().map(Building)
+        self.building_turns()
+            .share()
+            .map(|shared| Building { _shared: shared })
     }
 
     /// the user's upkeep lock, if no other upkeep holds it now: an owner that finds it held
@@ -201,7 +203,9 @@ impl Locks<'_> {
 /// the user's build lock, held shared, which every build of the user holds from its placement to
 /// its return.
 #[derive(Debug)]
-pub struct Building(Shared);
+pub struct Building {
+    _shared: Shared,
+}
 
 /// where a worktree's sessions are, as its record says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,10 +216,10 @@ pub enum Kind {
     Disk(Left),
 }
 
-/// why a worktree's sessions are on disk while there's a memory root.
+/// why a worktree's sessions, or a build's work, are on disk while there's a memory root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Left {
-    /// the reserve didn't hold when they were placed.
+    /// the reserve didn't hold when the sessions were placed, or as the build started.
     Short,
     /// they were taken out to keep the user's worktrees within the bound.
     Bound,
@@ -552,10 +556,10 @@ impl Root {
 
 /// places a build of the worktree whose sessions directory is `sessions`, under the state
 /// directory `state`, and holds the user's build lock for it. a worktree's sessions go in memory
-/// when it first builds if the reserve holds; a worktree in memory is taken out as a build starts
-/// under the reserve, if no other build of the user is running, its sessions lost as a restart
-/// loses them; and anything already on disk stays there until the upkeep moves it. a build that
-/// can't use memory works on disk, and says why.
+/// when it first builds if the reserve holds; a worktree in memory keeps them there, and one
+/// whose build starts under the reserve works on disk beside them; and anything already on disk
+/// stays there until the upkeep moves it. a build that can't use memory works on disk, and says
+/// why.
 /// `building` is the user's build lock, which the build took first, since its wait for the
 /// upkeep is the build's to time, and holds until it returns, memory root or not. a wait for the
 /// root's own lock calls `on_wait` as [`crate::lock::take`] calls it, once for each.
@@ -563,7 +567,7 @@ pub fn place<H: Held>(
     (root, building): (Option<&Root>, Building),
     state: &StateDir,
     sessions: &Path,
-    on_wait: impl FnOnce(&Path) -> H + Clone,
+    on_wait: impl FnOnce(&Path) -> H,
 ) -> io::Result<Placed> {
     let room = root.and_then(Root::room);
     place_in((root, building), room, state, sessions, on_wait)
@@ -575,7 +579,7 @@ fn place_in<H: Held>(
     room: Option<Room>,
     state: &StateDir,
     sessions: &Path,
-    on_wait: impl FnOnce(&Path) -> H + Clone,
+    on_wait: impl FnOnce(&Path) -> H,
 ) -> io::Result<Placed> {
     let on_disk = Dirs {
         engine: state.engine(),
@@ -589,21 +593,12 @@ fn place_in<H: Held>(
         });
     };
     let roomy = room.is_some_and(|room| room.holds_reserve());
-    let in_memory = std::fs::read_link(sessions).is_ok_and(|target| target.starts_with(&root.dir));
-    let mut left = false;
-    if in_memory && !roomy {
-        // the user's other builds may use memory now; only a build that runs alone can take its
-        // worktree out, and one that can't goes on in memory, where a full filesystem sends its
-        // units to disk.
-        let on_wait = on_wait.clone();
-        left = building
-            .0
-            .alone(|| leave(root, sessions, on_wait))?
-            .unwrap_or(false);
-    }
     let _lock = root.lock(on_wait)?;
-    let work = match record_build(root, sessions, roomy && !left)? {
+    let work = match record_build(root, sessions, roomy)? {
         Kind::Disk(why) => Work::OnDisk(on_disk, why),
+        // the sessions stay, within the bound the upkeep keeps them to, and the runs go to disk
+        // from the first, so what the build makes doesn't take the reserve the compilers need.
+        Kind::Memory if !roomy => Work::OnDisk(on_disk, Left::Short),
         Kind::Memory => {
             let memory = in_root(root, state);
             for dir in [&memory.engine, &memory.handed] {
@@ -652,30 +647,6 @@ fn home_on_disk(sessions: &Path) -> io::Result<()> {
         std::fs::remove_file(sessions)?;
     }
     std::fs::create_dir_all(sessions)
-}
-
-/// takes the worktree whose sessions are at `sessions` out of memory: the path becomes an empty
-/// directory on disk, and its directory in memory is taken out of use for a sweep. the caller
-/// holds the user's build lock whole, so no build uses them meanwhile.
-fn leave<H: Held>(
-    root: &Root,
-    sessions: &Path,
-    on_wait: impl FnOnce(&Path) -> H,
-) -> io::Result<bool> {
-    let _lock = root.lock(on_wait)?;
-    let Ok(target) = std::fs::read_link(sessions) else {
-        return Ok(false);
-    };
-    std::fs::remove_file(sessions)?;
-    std::fs::create_dir(sessions)?;
-    root.going(&target)?;
-    let at = root.record_of(sessions);
-    if let Some(Recorded::Sessions(mut record)) = read_record(&at)? {
-        record.kind = Kind::Disk(Left::Short);
-        record.size = 0;
-        write_record(&at, &Recorded::Sessions(record))?;
-    }
-    Ok(true)
 }
 
 /// records that a build of the worktree whose sessions are at `sessions` starts now, homing its
@@ -1179,40 +1150,38 @@ mod tests {
         assert_eq!(record(&root, &sessions).kind, Kind::Disk(Left::Short));
     }
 
-    // a build that starts under the reserve, with no other build of the user running, takes its
-    // worktree's sessions out of memory first: an empty directory on disk from then on, and the
-    // memory directory taken out of use for the sweep.
+    // a build that starts under the reserve keeps its worktree's sessions in memory, what they
+    // held still there for its units to seed from, alone or beside another build of the user, and
+    // works on disk: its run directories, and so its outputs, go there from its first run.
     #[test]
-    fn a_build_under_the_reserve_alone_takes_its_worktree_out_of_memory() {
-        let directory = tempfile::tempdir().unwrap();
-        let (root, state, sessions) = setup(directory.path());
-        drop(place_at(&root, Some(roomy()), &state, &sessions).unwrap());
-        std::fs::write(sessions.join("kept"), "x").unwrap();
-        let placed = place_at(&root, Some(short()), &state, &sessions).unwrap();
-        assert_eq!(placed.work, Work::OnDisk(on_disk(&state), Left::Short));
-        let meta = std::fs::symlink_metadata(&sessions).unwrap();
-        assert!(meta.is_dir() && !meta.file_type().is_symlink());
-        assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
-        assert!(!root.home_of(&sessions).exists());
-        drop(placed);
-        let going = root.orphans(&upkeeping(&root)).unwrap();
-        assert_eq!(going.len(), 1, "{going:?}");
-        assert!(going[0].join("kept").exists());
-    }
-
-    // while another build of the user runs, a build under the reserve can't take its worktree out
-    // of memory, since that build may use it: it goes on in memory.
-    #[test]
-    fn a_build_under_the_reserve_beside_another_stays_in_memory() {
-        let directory = tempfile::tempdir().unwrap();
-        let (root, state, sessions) = setup(directory.path());
-        let other = directory.path().join("other/.shikumi/roots/sessions");
-        let running = place_at(&root, Some(roomy()), &state, &other).unwrap();
-        drop(place_at(&root, Some(roomy()), &state, &sessions).unwrap());
-        let placed = place_at(&root, Some(short()), &state, &sessions).unwrap();
-        assert!(matches!(placed.work, Work::InMemory { .. }));
-        assert!(std::fs::read_link(&sessions).is_ok());
-        drop(running);
+    fn a_build_under_the_reserve_keeps_its_sessions_in_memory_and_works_on_disk() {
+        for beside_another in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let (root, state, sessions) = setup(directory.path());
+            let other = directory.path().join("other/.shikumi/roots/sessions");
+            let running =
+                beside_another.then(|| place_at(&root, Some(roomy()), &state, &other).unwrap());
+            drop(place_at(&root, Some(roomy()), &state, &sessions).unwrap());
+            std::fs::write(sessions.join("kept"), "x").unwrap();
+            let placed = place_at(&root, Some(short()), &state, &sessions).unwrap();
+            assert_eq!(
+                placed.work,
+                Work::OnDisk(on_disk(&state), Left::Short),
+                "beside another build: {beside_another}"
+            );
+            assert_eq!(
+                std::fs::read_link(&sessions).unwrap(),
+                root.home_of(&sessions),
+                "the sessions left memory, beside another build: {beside_another}"
+            );
+            assert_eq!(std::fs::read(sessions.join("kept")).unwrap(), b"x");
+            assert_eq!(record(&root, &sessions).kind, Kind::Memory);
+            drop((placed, running));
+            assert_eq!(
+                root.orphans(&upkeeping(&root)).unwrap(),
+                Vec::<PathBuf>::new()
+            );
+        }
     }
 
     // a restart empties the root and leaves the link: the next build makes the directory again,

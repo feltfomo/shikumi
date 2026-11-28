@@ -36,11 +36,15 @@ pub struct Turns {
 /// a sharer's hold until it's dropped: the lock shared, or, for one whose patience ran out, the
 /// queue shared in its place.
 #[derive(Debug)]
-pub struct Shared(Held);
+pub struct Shared {
+    _held: Held,
+}
 
 #[derive(Debug)]
 enum Held {
-    Lock(File),
+    Lock {
+        _held: File,
+    },
     /// the queue, held shared for the lock it stands in for.
     Queue {
         _held: File,
@@ -86,7 +90,9 @@ impl Turns {
         let lock = open(&self.lock)?;
         lock.lock_shared()?;
         drop(queue);
-        Ok(Shared(Held::Lock(lock)))
+        Ok(Shared {
+            _held: Held::Lock { _held: lock },
+        })
     }
 
     /// the lock shared, as [`Turns::share`] has it, if it comes within `patience`; past that, the
@@ -101,10 +107,14 @@ impl Turns {
             match lock.try_lock_shared() {
                 Ok(()) => {
                     drop(queue);
-                    return Ok(Shared(Held::Lock(lock)));
+                    return Ok(Shared {
+                        _held: Held::Lock { _held: lock },
+                    });
                 }
                 Err(std::fs::TryLockError::WouldBlock) if Instant::now() >= until => {
-                    return Ok(Shared(Held::Queue { _held: queue }));
+                    return Ok(Shared {
+                        _held: Held::Queue { _held: queue },
+                    });
                 }
                 Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(LOOK),
                 Err(std::fs::TryLockError::Error(error)) => return Err(error),
@@ -189,25 +199,6 @@ impl Look {
     }
 }
 
-impl Shared {
-    /// runs `alone` with the lock held whole, if no other sharer holds it or waits for it now,
-    /// and holds it shared again either way: turning a shared lock whole can let it go first
-    /// when it fails. a sharer that went on without the lock is never alone, since a worker's
-    /// chunk may still be running.
-    pub fn alone<R>(&self, alone: impl FnOnce() -> io::Result<R>) -> io::Result<Option<R>> {
-        let Held::Lock(lock) = &self.0 else {
-            return Ok(None);
-        };
-        let done = match lock.try_lock() {
-            Ok(()) => alone().map(Some),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => Err(error),
-        };
-        lock.lock_shared()?;
-        done
-    }
-}
-
 impl Whole {
     /// whether a sharer waits for the lock now, which a worker that can stop between steps asks
     /// before each, letting it go at the next.
@@ -220,6 +211,14 @@ impl Whole {
             Err(std::fs::TryLockError::WouldBlock) => Ok(true),
             Err(std::fs::TryLockError::Error(error)) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+impl Shared {
+    /// whether the sharer went on past its patience, holding the queue in the lock's place.
+    fn went_on(&self) -> bool {
+        matches!(self._held, Held::Queue { .. })
     }
 }
 
@@ -358,8 +357,8 @@ mod tests {
     }
 
     // a sharer whose patience runs out while a worker holds the lock goes on holding the queue,
-    // is never alone, and keeps the worker from taking the lock again until it lets go; with the
-    // lock free it simply shares it.
+    // and keeps the worker from taking the lock again until it lets go; with the lock free it
+    // simply shares it.
     #[test]
     fn a_sharer_past_its_patience_goes_on_and_holds_the_worker_off() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -369,8 +368,7 @@ mod tests {
         let went_on = turns
             .share_within(std::time::Duration::from_millis(10))
             .unwrap();
-        assert!(matches!(went_on.0, Held::Queue { .. }));
-        assert_eq!(went_on.alone(|| Ok(1)).unwrap(), None);
+        assert!(went_on.went_on());
         drop(worker);
         let released = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -391,7 +389,7 @@ mod tests {
         let shared = turns
             .share_within(std::time::Duration::from_millis(10))
             .unwrap();
-        assert!(matches!(shared.0, Held::Lock(_)));
+        assert!(!shared.went_on());
     }
 
     // a look finds the lock idle only with no sharer in it or queued for it, a sharer that went
@@ -417,29 +415,6 @@ mod tests {
         drop(went_on);
         assert!(look.idle().unwrap());
         let shared = turns.share_within(std::time::Duration::ZERO).unwrap();
-        assert!(
-            matches!(shared.0, Held::Lock(_)),
-            "a look kept the lock after it looked"
-        );
-    }
-
-    // a sharer alone may take the lock whole for a moment and still holds it shared after; beside
-    // another sharer it can't, and still holds it shared.
-    #[test]
-    fn a_sharer_is_alone_only_without_another() {
-        let directory = tempfile::tempdir().unwrap();
-        let turns = Turns::at(&directory.path().join("lock"));
-        let one = turns.share().unwrap();
-        assert_eq!(one.alone(|| Ok(1)).unwrap(), Some(1));
-        let two = turns.share().unwrap();
-        assert_eq!(one.alone(|| Ok(1)).unwrap(), None);
-        drop(two);
-        let worker = Turns::at(&directory.path().join("lock"));
-        let lock = open(&worker.lock).unwrap();
-        assert!(
-            lock.try_lock().is_err(),
-            "the sharer lost its lock after a failed try"
-        );
-        drop(one);
+        assert!(!shared.went_on(), "a look kept the lock after it looked");
     }
 }

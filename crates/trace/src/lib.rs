@@ -648,11 +648,11 @@ shikumi_contract::closed_set! {
 }
 
 shikumi_contract::closed_set! {
-    /// where a build's run directories, pending copies and sessions were, and why.
+    /// where a build's run directories and the copies it handed the cache were, and why.
     Memory {
         Used = "used": "in the user's memory root, the whole build",
         Filled = "filled": "in the user's memory root until it filled, then on disk",
-        Short = "short": "on disk: the memory filesystem or the machine was under its reserve when the worktree's sessions were placed",
+        Short = "short": "on disk: the memory filesystem or the machine was under its reserve as the build started, wherever the worktree's sessions are",
         Bound = "bound": "on disk: the worktree's sessions were taken out of memory to keep the user's worktrees within their bound",
         NoFilesystem = "no-filesystem": "on disk: there's no memory filesystem of the user's own",
     }

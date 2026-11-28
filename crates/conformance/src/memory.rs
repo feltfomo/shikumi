@@ -1,10 +1,9 @@
 //! the memory root against a real daemon and a real rustc, in a child of this harness that runs
 //! in a user and mount namespace of its own, where a memory filesystem the run sizes is mounted
-//! over `/dev/shm`. a workspace built through the Rust backend works in memory, leaves it when a
-//! build starts under the reserve, still builds and passes its tests, and comes back once its
-//! owner finds room. and a rustc whose output doesn't fit in the memory filesystem fails there in
-//! its own words, which the engine reads as a full filesystem and runs again on disk. it talks to
-//! the daemon's socket itself, so it runs on the socket.
+//! over `/dev/shm`: a workspace built through the Rust backend as its memory filesystem runs short
+//! and recovers, and a rustc whose output doesn't fit in the memory filesystem, which fails there
+//! in its own words and runs again on disk. it talks to the daemon's socket itself, so it runs on
+//! the socket.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -14,7 +13,7 @@ use shikumi_engine::{Choice, Config, Engine, WorkPlace};
 use shikumi_outputs::Generations;
 use shikumi_state::Database;
 use shikumi_testing::MEMORY;
-use shikumi_trace::{Line, Trace};
+use shikumi_trace::{Line, Memory, Trace};
 use shikumi_transport::StoreTransport;
 
 use crate::HarnessError;
@@ -131,9 +130,10 @@ fn memory_of(trace: &Path) -> Result<String, HarnessError> {
         .unwrap_or_else(|| "no build line".to_owned()))
 }
 
-/// the low-memory fall-back and the move back, on a workspace the Rust backend builds with this
-/// harness as its owner: four builds, each after an edit, with the filesystem made small before
-/// the second and given its room back before the third.
+/// the low-memory fall-back, on a workspace the Rust backend builds with this harness as its
+/// owner: three builds, each after an edit, with the filesystem made small before the second,
+/// which keeps the worktree's sessions in memory and works on disk, and given its room back before
+/// the third, which works in memory again.
 async fn fall_back(
     context: &Context<'_>,
     toolchain: &shikumi_rust::Toolchain,
@@ -158,18 +158,12 @@ async fn fall_back(
         .join(crate::rust::first_crate(&root)?)
         .join("src")
         .join("lib.rs");
-    let steps: [(&str, Option<u64>, &str, bool); 4] = [
-        ("the first build", None, "used", true),
-        ("a build under the reserve", Some(SHORT), "short", false),
-        (
-            "a build once there's room again",
-            Some(ROOMY),
-            "short",
-            false,
-        ),
-        ("the build after its owner found room", None, "used", true),
+    let steps: [(&str, Option<u64>, Memory); 3] = [
+        ("the first build", None, Memory::Used),
+        ("a build under the reserve", Some(SHORT), Memory::Short),
+        ("a build once there's room again", Some(ROOMY), Memory::Used),
     ];
-    for (n, (step, free, memory, linked)) in steps.into_iter().enumerate() {
+    for (n, (step, free, memory)) in steps.into_iter().enumerate() {
         if let Some(free) = free {
             if free == ROOMY {
                 shikumi_testing::resize_memory(ROOMY).map_err(io(Path::new(MEMORY)))?;
@@ -197,15 +191,16 @@ async fn fall_back(
         Said::checked(
             CASE,
             &format!("where {step} worked"),
-            memory,
+            memory.as_str(),
             memory_of(&trace)?,
         );
         let is_link =
             std::fs::symlink_metadata(&sessions).is_ok_and(|meta| meta.file_type().is_symlink());
+        // every step keeps the worktree's sessions in memory, the one under the reserve included.
         Said::checked(
             CASE,
             &format!("{step}: the worktree's sessions in memory"),
-            linked.to_string(),
+            true.to_string(),
             is_link.to_string(),
         );
         let executables = std::mem::take(&mut built.executables);

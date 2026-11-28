@@ -1572,10 +1572,10 @@ chunk at a time with the lock held whole, or, for work that may not run beside a
 step at a time with a look at the lock before each. The build then reads what's free. The reserve
 is 2 GiB, free on the memory filesystem and in the machine's `MemAvailable` both. A worktree's
 first build puts its sessions in memory if the reserve holds, and on disk otherwise. A worktree in
-memory whose build starts under the reserve is taken out first, if no other build of the user is
-running: its sessions path becomes an empty directory on disk, and what it held is lost as a
-restart loses it. Beside other builds it stays, since they may be using it,
-and a full filesystem sends its units to disk. Each build writes when it started into its
+memory whose build starts under the reserve keeps its sessions there, within the bound below, and
+the build works on disk from its first run: its run directories, and so the outputs it hands the
+cache, go to the state directory's directories on disk, and each run reaches its session in memory
+through its bind. Each build writes when it started into its
 worktree's record in the root. The build's trace says where its work was in its build line's
 `memory`: `used`, `filled`, `short`, `bound` or `no-filesystem`, as the trace's schema defines them.
 

@@ -512,7 +512,7 @@
       ]
     },
     "Memory": {
-      "description": "where a build's run directories, pending copies and sessions were, and why.",
+      "description": "where a build's run directories and the copies it handed the cache were, and why.",
       "type": "string",
       "enum": [
         "used",
