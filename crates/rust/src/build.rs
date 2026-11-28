@@ -328,9 +328,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
             .map_err(RustError::Engine)?;
         Ok::<_, RustError>((placed, engine, fallback, built))
     };
-    let (registered, built) = tokio::join!(register, building);
-    let (placed, engine, fallback, mut built) = built?;
-    registered?;
+    let (placed, engine, fallback, mut built) = beside_registration(register, building).await?;
     let returned = trace.now();
     let mut generation = built.rooted_by.written().cloned();
     // the worktree's owner keeps the runs' sessions, writes a generation the build named for it,
@@ -1305,6 +1303,19 @@ impl Drop for Opening {
     }
 }
 
+/// runs `building`, the build's setup and its engine's build, beside `register`, the worktree's
+/// registration, which the engine's roots wait for on their own: planning never waits for the
+/// registration's commit.
+async fn beside_registration<T>(
+    register: impl Future<Output = Result<(), RustError>>,
+    building: impl Future<Output = Result<T, RustError>>,
+) -> Result<T, RustError> {
+    let (registered, built) = tokio::join!(register, building);
+    let built = built?;
+    registered?;
+    Ok(built)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -2163,5 +2174,50 @@ mod tests {
             );
             assert_eq!(std::fs::read(at).unwrap(), std::fs::read(from).unwrap());
         }
+    }
+
+    // a build's planning starts while its worktree's registration is held open, as by a committer
+    // that hasn't run it yet, and the build still ends with the registration's outcome.
+    #[test]
+    fn planning_starts_while_the_worktree_s_registration_is_held_open() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let planned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let register = async move {
+            let _ = held.await;
+            Ok(())
+        };
+        let building = {
+            let planned = std::sync::Arc::clone(&planned);
+            async move {
+                planned.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        };
+        // the registration is let go after a second, or as soon as planning has started.
+        let watching = {
+            let planned = std::sync::Arc::clone(&planned);
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+                while !planned.load(std::sync::atomic::Ordering::SeqCst)
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let before = planned.load(std::sync::atomic::Ordering::SeqCst);
+                let _ = release.send(());
+                before
+            }
+        };
+        let (built, planned_while_held) = runtime
+            .block_on(async { tokio::join!(beside_registration(register, building), watching) });
+        assert!(
+            planned_while_held,
+            "planning waited for the worktree's registration to land"
+        );
+        assert!(built.is_ok());
     }
 }
