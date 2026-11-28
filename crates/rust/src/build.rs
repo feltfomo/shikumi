@@ -296,26 +296,41 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         .map_err(RustError::Engine)?;
         Ok::<_, RustError>((placed, engine))
     };
-    // the build holds `placed`, and with it the user's build lock, until it returns.
-    let (placed, (engine, fallback)) = trace
-        .time_step(&mut made, Step::SandboxSetup, None, placing)
-        .await?;
+    let (registering, registered) = shikumi_engine::Registered::pending();
     let rooting = Rooting {
         generations: Generations::for_worktree(plan.root(), request.keep),
         cached: planned == Planned::Cached,
         owner: request.owner.is_some(),
         interrupt: request.interrupt.clone(),
+        registered,
     };
-    // the worktree's kept generations are what eviction leaves alone.
-    let registering = rooting.generations.dir().to_owned();
-    database
-        .write_blocking(move |write| write.register_worktree(&registering))
-        .await
-        .map_err(RustError::State)?;
-    let mut built = engine
-        .build_rooted(plan.clone(), trace, made, &rooting)
-        .await
-        .map_err(RustError::Engine)?;
+    // the worktree's kept generations are what eviction leaves alone, so the registration lands
+    // before the engine roots anything, which it waits for, and runs beside everything before.
+    let register = {
+        let generations = rooting.generations.dir().to_owned();
+        let database = database.clone();
+        async move {
+            let registered = database
+                .write_blocking(move |write| write.register_worktree(&generations))
+                .await;
+            registering.landed(registered.as_ref().map(drop).map_err(ToString::to_string));
+            registered.map_err(RustError::State)
+        }
+    };
+    let building = async {
+        // the build holds `placed`, and with it the user's build lock, until it returns.
+        let (placed, (engine, fallback)) = trace
+            .time_step(&mut made, Step::SandboxSetup, None, placing)
+            .await?;
+        let built = engine
+            .build_rooted(plan.clone(), trace, made, &rooting)
+            .await
+            .map_err(RustError::Engine)?;
+        Ok::<_, RustError>((placed, engine, fallback, built))
+    };
+    let (registered, built) = tokio::join!(register, building);
+    let (placed, engine, fallback, mut built) = built?;
+    registered?;
     let returned = trace.now();
     let mut generation = built.rooted_by.written().cloned();
     // the worktree's owner keeps the runs' sessions, writes a generation the build named for it,

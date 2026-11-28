@@ -441,6 +441,7 @@ impl Measured {
             peak_memory_bytes,
             conditions,
             short_memory: None,
+            beside_owner: None,
         })
         .map_err(|e| invalid(e.to_string()))
     }

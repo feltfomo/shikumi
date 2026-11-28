@@ -119,6 +119,7 @@ impl Committer {
                 #[cfg(test)]
                 let probe = probe.clone();
                 move || {
+                    let _site = shikumi_parallel::thread_site();
                     commit(
                         connection,
                         &path,

@@ -496,6 +496,7 @@ fn a_seeded_build_counts_the_work_products_it_kept_from_its_seed() {
             NonZeroUsize::new(2).unwrap(),
         );
         let rooting = Rooting {
+            registered: shikumi_engine::Registered::done(),
             generations: generations.clone(),
             cached: false,
             owner: true,
@@ -1409,6 +1410,7 @@ fn a_handed_keep_its_owner_never_made_costs_a_seed_never_an_unchecked_session() 
             let sessions = world.sessions("a");
             let engine = world.engine(Some(sessions.clone())).await;
             let rooting = Rooting {
+                registered: shikumi_engine::Registered::done(),
                 generations: Generations::for_worktree(
                     &world.directory.path().join("a"),
                     NonZeroUsize::new(2).unwrap(),
@@ -1513,6 +1515,7 @@ fn a_no_op_after_a_build_that_published_roots_what_that_build_rooted() {
             NonZeroUsize::new(2).unwrap(),
         );
         let rooting = |cached| Rooting {
+            registered: shikumi_engine::Registered::done(),
             generations: generations.clone(),
             cached,
             owner: false,
@@ -1588,6 +1591,7 @@ fn a_publish_the_lane_doesnt_start_leaves_its_session_kept_and_its_snapshot_out(
                 NonZeroUsize::new(2).unwrap(),
             );
             let rooting = |owner: Option<PathBuf>| Rooting {
+                registered: shikumi_engine::Registered::done(),
                 generations: generations.clone(),
                 cached: false,
                 owner: owner.is_some(),
@@ -1667,6 +1671,7 @@ fn a_handing_build_s_owner_publishes_its_sessions_and_another_worktree_seeds_fro
             NonZeroUsize::new(2).unwrap(),
         );
         let rooting = |owner: Option<PathBuf>| Rooting {
+            registered: shikumi_engine::Registered::done(),
             generations: generations.clone(),
             cached: false,
             owner: owner.is_some(),

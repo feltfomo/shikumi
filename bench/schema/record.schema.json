@@ -4,6 +4,14 @@
   "description": "one measured build whose buckets, outcome and fixture agree with each other. it holds the\nrecord as written, checked, so writing it out never regenerates or re-checks anything.",
   "type": "object",
   "properties": {
+    "beside_owner": {
+      "description": "whether an owner of the worktree was at work as the timed build started, as the\nworktree's running lock said: read for a Shikumi build of a row whose untimed builds came\nfirst, and null for every other record. absent from a record before 17.1.",
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "default": null
+    },
     "buckets": {
       "description": "where the wall time went, one bucket per kind of step, in step order. every step the\ncandidate's mechanism pays in the scenario has a bucket.",
       "type": "array",
@@ -1490,7 +1498,8 @@
         "12.5",
         "12.6",
         "13.0",
-        "13.1"
+        "13.1",
+        "13.2"
       ]
     },
     "RecordVersion": {
@@ -1507,6 +1516,15 @@
       "required": [
         "major",
         "minor"
+      ]
+    },
+    "Recorded": {
+      "description": "where a memory root's record says a worktree's sessions are.",
+      "type": "string",
+      "enum": [
+        "memory",
+        "short",
+        "bound"
       ]
     },
     "RecordedStep": {
@@ -1830,6 +1848,59 @@
         "all-targets"
       ]
     },
+    "SessionsAfter": {
+      "description": "a worktree's sessions as a command in a short-memory row's namespace reads them: where the\nuser's memory root there says they are, and what they hold.",
+      "type": "object",
+      "properties": {
+        "blocks_per_file_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "blocks_per_path_bytes": {
+          "description": "the blocks the sessions' files take, in bytes, counted at every path, as a hard-linked\nfile is counted once for each of its names, and at every file once.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "link": {
+          "description": "where the worktree's sessions link points; null where its sessions directory isn't a link.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recorded": {
+          "description": "where the memory root's record of the worktree says the sessions are; null where the root\nkeeps none of it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recorded"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recorded_bytes": {
+          "description": "the bytes the worktree's owner last measured its sessions at, as that record has it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "blocks_per_path_bytes",
+        "blocks_per_file_bytes"
+      ]
+    },
     "Setting_SandboxMode": {
       "description": "a setting's value for a run, or the fact that the implementation has no such setting.",
       "oneOf": [
@@ -1959,24 +2030,33 @@
       "description": "the private memory filesystem a short-memory row's Shikumi build ran on, sized from the\nround's cold sessions so its reserve held as the lead build started and didn't as the timed\none did.",
       "type": "object",
       "properties": {
+        "after": {
+          "$ref": "#/$defs/SessionsAfter"
+        },
+        "at_return": {
+          "description": "the worktree's sessions as the namespace saw them as the timed build returned, before its\nowner's upkeep could move them, and once its owner was done.",
+          "$ref": "#/$defs/SessionsAfter"
+        },
+        "edited_sessions_bytes": {
+          "description": "the edited sessions it was sized from: the round's control's, as its owner measured them.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "filler_bytes": {
+          "description": "the file the bench filled the filesystem with before the timed build, in bytes, so the\nreserve fails as something else holding memory makes it fail.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "free_at_start_bytes": {
           "description": "what it had free as the timed build started, under the reserve.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
         },
-        "sessions_bytes": {
-          "description": "the round's cold build's sessions it was sized from, in bytes.",
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "sessions_in_memory_after": {
-          "description": "whether the worktree's sessions were in the filesystem once the timed build and its\nowner were done, as the worktree's link to them said.",
-          "type": "boolean"
-        },
         "size_bytes": {
-          "description": "the filesystem's size, in bytes.",
+          "description": "the filesystem's size, in bytes, which a quarter of holds the edited sessions.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -1985,9 +2065,11 @@
       "additionalProperties": false,
       "required": [
         "size_bytes",
-        "sessions_bytes",
+        "edited_sessions_bytes",
+        "filler_bytes",
         "free_at_start_bytes",
-        "sessions_in_memory_after"
+        "at_return",
+        "after"
       ]
     },
     "Stall": {

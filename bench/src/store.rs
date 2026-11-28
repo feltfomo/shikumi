@@ -122,16 +122,44 @@ fn nix_store_delete(dir: &StoreDir, paths: &[StorePath]) -> Result<(), String> {
 }
 
 /// removes a job's tree, whose roots keep what its builds added live, and what its builds put in
-/// the user's memory root, and deletes everything they added, once the job's records are
-/// written. the memory goes here because the job's last owners have run, so no owner is due to
+/// the user's memory root, and frees everything they added where `added_to` says, once the job's
+/// records are written. the memory goes here because the job's last owners have run, so no owner is due to
 /// sweep it, and a job that left it would leave it on the machine.
 ///
 /// the tree is moved aside first, which unroots what it roots as removing it would: a root a
 /// build registers is a link at a path in the tree, and the daemon takes one whose link is gone
 /// from that path for stale, as it does a removed one. so the walk that removes the tree, which
 /// takes seconds for a round's targets, runs beside the delete rather than before it.
-pub(crate) async fn clean(tree: &Path, added: Vec<String>) -> Result<(), String> {
-    clean_by(tree, shikumi_tree::remove_tree, free(tree, added)).await
+async fn clean(tree: &Path, added: Vec<String>, added_to: AddedTo<'_>) -> Result<(), String> {
+    clean_by(tree, shikumi_tree::remove_tree, free(tree, added, added_to)).await
+}
+
+/// where the store paths a job's builds added go once its tree has gone: deleted then, or into
+/// a bar's [`Gathered`], which deletes every round's at once as the bar ends. every deleting call
+/// pays the daemon's sweep of the store's links whatever it deletes, so a bar pays it once.
+enum AddedTo<'a> {
+    Delete,
+    Gathered(&'a mut Gathered),
+}
+
+/// what a bar's rounds added to the store, each round's handed over as it ends, kept until
+/// [`Gathered::delete`] deletes them all in one call.
+#[derive(Debug, Default)]
+pub(crate) struct Gathered {
+    added: Vec<String>,
+}
+
+impl Gathered {
+    /// every path gathered so far.
+    pub(crate) fn added(&self) -> &[String] {
+        &self.added
+    }
+
+    /// deletes everything gathered, in one call, as a clean's store delete is marked.
+    pub(crate) async fn delete(self) -> Result<(), String> {
+        let _deleting = CleanPart::Delete.mark();
+        delete_added_by(self.added, delete_command(), DeletePart::mark).await
+    }
 }
 
 /// a part of a clean, marked as a job step of its own: the tree's removal runs beside the
@@ -269,8 +297,8 @@ async fn keep(tree: &Path, worktrees: &[PathBuf], states: &[PathBuf]) -> Result<
 }
 
 /// what [`clean`] does once `tree` has left where its builds worked: what they put in the
-/// memory root goes, and so does what they added to the store.
-async fn free(tree: &Path, added: Vec<String>) -> Result<(), String> {
+/// memory root goes, and what they added to the store goes where `added_to` says.
+async fn free(tree: &Path, added: Vec<String>, added_to: AddedTo<'_>) -> Result<(), String> {
     let sweeping = CleanPart::SweepMemory.mark();
     let left = shikumi_parallel::blocking(|| {
         shikumi_engine::sweep_memory(shikumi_state::memory::Root::find())
@@ -284,8 +312,16 @@ async fn free(tree: &Path, added: Vec<String>) -> Result<(), String> {
             left.join("; ")
         ));
     }
-    let _deleting = CleanPart::Delete.mark();
-    delete_added_by(added, delete_command(), DeletePart::mark).await
+    match added_to {
+        AddedTo::Delete => {
+            let _deleting = CleanPart::Delete.mark();
+            delete_added_by(added, delete_command(), DeletePart::mark).await
+        }
+        AddedTo::Gathered(gathered) => {
+            gathered.added.extend(added);
+            Ok(())
+        }
+    }
 }
 
 /// a part of a clean's store delete, marked as a job step inside it, so a reading tells the walk
@@ -430,11 +466,31 @@ pub(crate) struct Ran {
 pub(crate) async fn end_job<T>(
     tree: &Path,
     outcome: Result<T, String>,
+    ran: Ran,
+) -> Result<T, String> {
+    end(tree, outcome, ran, AddedTo::Delete).await
+}
+
+/// ends a bar's round as [`end_job`] ends a job, with what its builds added handed to
+/// `gathered` rather than deleted.
+pub(crate) async fn end_round<T>(
+    tree: &Path,
+    outcome: Result<T, String>,
+    ran: Ran,
+    gathered: &mut Gathered,
+) -> Result<T, String> {
+    end(tree, outcome, ran, AddedTo::Gathered(gathered)).await
+}
+
+async fn end<T>(
+    tree: &Path,
+    outcome: Result<T, String>,
     mut ran: Ran,
+    added_to: AddedTo<'_>,
 ) -> Result<T, String> {
     let error = match outcome {
         Ok(value) => {
-            clean(tree, ran.added).await?;
+            clean(tree, ran.added, added_to).await?;
             return Ok(value);
         }
         Err(error) => error,
@@ -447,14 +503,14 @@ pub(crate) async fn end_job<T>(
         Some(states) => match keep(tree, &worktrees, &states).await {
             Ok(at) => {
                 error = format!("{error}; its round is kept at {}", at.display());
-                free(tree, added).await
+                free(tree, added, added_to).await
             }
             Err(problem) => {
                 problems.push(problem);
-                clean(tree, added).await
+                clean(tree, added, added_to).await
             }
         },
-        None => clean(tree, added).await,
+        None => clean(tree, added, added_to).await,
     };
     if let Err(problem) = cleaned {
         problems.push(problem);
@@ -888,6 +944,7 @@ pub async fn collect(
             peak_memory_bytes: None,
             conditions: None,
             short_memory: None,
+            beside_owner: None,
         })
         .map_err(|e| e.to_string())?;
         write(&record)?;
@@ -1670,6 +1727,45 @@ mod tests {
         }
     }
 
+    // a bar's rounds each hand what they added to the bar's one delete rather than deleting it:
+    // after two rounds end, both rounds' paths are gathered and still there, and no delete ran.
+    #[test]
+    fn a_round_hands_what_it_added_to_the_bar_s_one_delete() {
+        shikumi_testing::passes_with_memory(
+            "store::tests::a_round_hands_what_it_added_to_the_bar_s_one_delete_inside",
+            4 << 30,
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a namespace of its own by a_round_hands_what_it_added_to_the_bar_s_one_delete"]
+    fn a_round_hands_what_it_added_to_the_bar_s_one_delete_inside() {
+        shikumi_testing::in_memory_of_its_own();
+        let directory = tempfile::tempdir().unwrap();
+        let mut gathered = Gathered::default();
+        let mut planted = Vec::new();
+        for round in 0..2 {
+            let tree = directory.path().join(format!("round-{round}"));
+            std::fs::create_dir_all(&tree).unwrap();
+            // a path a real delete would act on: it's the round's own, outside the store, so a
+            // delete of it fails, as a round deleting its own would here.
+            let added = directory.path().join(format!("added-{round}"));
+            std::fs::write(&added, "kept").unwrap();
+            planted.push(added.to_string_lossy().into_owned());
+            let ran = Ran {
+                added: vec![planted[round].clone()],
+                ..Ran::default()
+            };
+            block_on(end_round(&tree, Ok(()), ran, &mut gathered)).unwrap();
+            assert!(!tree.exists(), "round {round}'s tree is still there");
+        }
+        assert_eq!(gathered.added(), planted.as_slice());
+        assert!(
+            planted.iter().all(|path| Path::new(path).exists()),
+            "a round deleted what it added"
+        );
+    }
+
     // a job's clean leaves nothing of its tree, where it was, beside it or in the user's memory
     // root: the worktree and state directory its builds placed there serve nothing once the tree
     // has moved aside to go, and no later owner is due to sweep them.
@@ -1709,7 +1805,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(clean(&job, Vec::new()))
+            .block_on(clean(&job, Vec::new(), AddedTo::Delete))
             .unwrap();
         let beside: Vec<PathBuf> = std::fs::read_dir(directory.path())
             .unwrap()

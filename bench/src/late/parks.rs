@@ -261,6 +261,46 @@ mod tests {
         );
     }
 
+    // a park a thread's wake ended is named by the site the thread named itself at; one from a
+    // thread that named none is a remainder of its own, as a blocking job's unsited wake is.
+    #[test]
+    fn a_thread_s_park_is_named_by_its_site_or_is_a_remainder() {
+        let lines = [
+            wake(0, WakeSource::Park),
+            woken_from(
+                10,
+                WokenBy::Thread,
+                Some(("crates/engine/src/cache.rs", 511)),
+            ),
+            wake(10, WakeSource::Park),
+            woken_from(30, WokenBy::Thread, None),
+        ];
+        let observed = Observed {
+            parks: Parks::of(&lines, 100 * MS),
+            thread: None,
+            without: Unobserved::NoRecord,
+            locks: Vec::new(),
+            counts: false,
+        };
+        let broken = &break_down(&[late(0, 30)], &observed)[0];
+        let parts: Vec<(String, u64)> = broken
+            .parts
+            .iter()
+            .map(|(part, ns)| (part.to_string(), *ns))
+            .collect();
+        assert_eq!(
+            parts,
+            [(
+                "parked, woke by thread from crates/engine/src/cache.rs:511, no gatherer arm \
+                 within 1 ms"
+                    .to_owned(),
+                10 * MS
+            )]
+        );
+        assert_eq!(broken.unnamed_ns, 20 * MS);
+        assert_eq!(broken.remainder_ns, 0);
+    }
+
     // a park a blocking-pool job's wake ended is named by the site its job started at, or by a
     // lock wait over it; one neither names, in epoll's wait or with no switch records, is a
     // remainder of its own, kept out of every part and out of the remainder no record covers. a
@@ -333,16 +373,16 @@ mod tests {
         );
         assert!(
             rendered.contains(
-                "| cold c | 1 | 60.000 | remainder: parked until a blocking-pool job's wake no \
-                 site, lock wait or kernel chain names | 20.000 | 33.3% | - |\n"
+                "| cold c | 1 | 60.000 | remainder: parked until a wake from a blocking-pool job or a \
+                 thread no site, lock wait or kernel chain names | 20.000 | 33.3% | - |\n"
             ),
             "{rendered}"
         );
         assert!(
             rendered.contains(
-                "; remainder 0.000 ms; remainder parked until a blocking-pool job's wake no site, \
-                 lock wait or kernel chain names 20.000 ms; scheduler: not split: its trace's \
-                 version records no scheduler counters\n"
+                "; remainder 0.000 ms; remainder parked until a wake from a blocking-pool job or a \
+                 thread no site, lock wait or kernel chain names 20.000 ms; scheduler: not split: \
+                 its trace's version records no scheduler counters\n"
             ),
             "{rendered}"
         );

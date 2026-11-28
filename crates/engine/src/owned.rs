@@ -1634,6 +1634,7 @@ where
         let (filled, to_pass) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
         let (give_back, passed) = std::sync::mpsc::channel();
         let passing = thread.spawn_scoped(scope, move || {
+            let _site = shikumi_parallel::thread_site();
             let (mut hashing, mut scanner) = taken.recv().map_err(|_| stopped())?;
             for mut chunk in to_pass {
                 pass(&mut hashing, &mut scanner, &chunk)?;

@@ -136,6 +136,7 @@ impl World {
                 .bytes,
         );
         let rooting = Rooting {
+            registered: shikumi_engine::Registered::done(),
             generations: Generations::for_worktree(
                 &directory.path().join("worktree"),
                 NonZeroUsize::new(2).unwrap(),
@@ -238,6 +239,7 @@ fn a_guarded_no_op_opens_nothing_and_a_build_opens_the_store_once() {
     let first = world.build(
         Sourced::new(&world.store, 3, "one"),
         &Rooting {
+            registered: shikumi_engine::Registered::done(),
             cached: false,
             ..world.rooting.clone()
         },
@@ -280,6 +282,7 @@ fn a_no_op_through_the_store_asks_it_once() {
     drop(world.build(Sourced::new(&world.store, 3, "one"), &world.rooting));
     let before = asked(&world.store);
     let unguarded = Rooting {
+        registered: shikumi_engine::Registered::done(),
         cached: false,
         ..world.rooting.clone()
     };
@@ -309,6 +312,7 @@ fn what_follows_the_hold_waits_for_a_step_that_records_the_hold_s_answer() {
     let world = World::new();
     drop(world.build(Sourced::new(&world.store, 3, "one"), &world.rooting));
     let unguarded = Rooting {
+        registered: shikumi_engine::Registered::done(),
         cached: false,
         ..world.rooting.clone()
     };
@@ -372,4 +376,76 @@ fn cache_beside(base: &std::path::Path) -> shikumi_engine::Cache {
         dir: shikumi_state::CacheDir::new(base.join("cache")),
         handed: shikumi_engine::WorkPlace::on_disk(base.join("handed")),
     }
+}
+
+// the worktree's registration lands while the build runs, and the build's roots wait for it: a
+// unit runs before it lands, and the generation's write starts only once it has.
+#[test]
+fn a_build_s_roots_wait_for_its_worktree_s_registration_and_its_units_don_t() {
+    let world = World::new();
+    let (registering, registered) = shikumi_engine::Registered::pending();
+    let rooting = Rooting {
+        registered,
+        ..world.rooting.clone()
+    };
+    let landing = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let at = shikumi_trace::monotonic_ns();
+        registering.landed(Ok(()));
+        at
+    });
+    let trace = Arc::new(Trace::start());
+    drop(
+        world
+            .traced(Sourced::new(&world.store, 3, "one"), &rooting, &trace)
+            .unwrap(),
+    );
+    let landed = landing.join().unwrap();
+    let finished = Arc::into_inner(trace).unwrap().finish().unwrap();
+    let start = finished.header.started_at_monotonic_ns;
+    let at = |span: &shikumi_trace::Span| start + span.start_ns();
+    assert!(
+        finished
+            .spans
+            .iter()
+            .any(|span| span.unit().is_some() && at(span) < landed),
+        "no unit ran before the registration landed"
+    );
+    let writing = finished
+        .spans
+        .iter()
+        .find(|span| span.step() == shikumi_trace::Step::RootingFiles)
+        .expect("the build wrote its generation");
+    assert!(
+        at(writing) >= landed,
+        "the generation's write started before the registration landed"
+    );
+}
+
+// a registration that fails fails the build before it roots anything.
+#[test]
+fn a_registration_that_fails_fails_the_build_with_nothing_rooted() {
+    let world = World::new();
+    let (registering, registered) = shikumi_engine::Registered::pending();
+    registering.landed(Err("planted".to_owned()));
+    let rooting = Rooting {
+        registered,
+        ..world.rooting.clone()
+    };
+    let trace = Arc::new(Trace::start());
+    let failed = world
+        .traced(Sourced::new(&world.store, 3, "one"), &rooting, &trace)
+        .expect_err("a build whose registration failed rooted its outputs");
+    assert!(
+        matches!(failed, shikumi_engine::EngineError::Registration(ref why) if why == "planted"),
+        "{failed}"
+    );
+    let finished = Arc::into_inner(trace).unwrap().finish().unwrap();
+    assert!(
+        !finished
+            .spans
+            .iter()
+            .any(|span| span.step() == shikumi_trace::Step::RootingFiles),
+        "the build wrote a generation"
+    );
 }

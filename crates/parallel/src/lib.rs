@@ -110,10 +110,28 @@ pub fn site() -> Option<&'static Location<'static>> {
     SITE.try_with(Cell::get).ok().flatten()
 }
 
+/// names a thread Shikumi starts outside its pools by the call that makes this, the thread's first
+/// statement, for as long as the guard lives: a wake the thread fires then carries the site, as a
+/// pool job's does.
+#[track_caller]
+pub fn thread_site() -> ThreadSite {
+    ThreadSite {
+        _named: Named::to(Location::caller()),
+    }
+}
+
+/// a thread's site, held by [`thread_site`]'s caller for the thread's life.
+#[must_use = "a thread's site holds only while its guard lives"]
+#[derive(Debug)]
+pub struct ThreadSite {
+    _named: Named,
+}
+
 /// while it lives, its site is the thread's. dropped, the thread's site is the one before it, so
 /// a pool thread waiting inside Rayon's `join`, which runs other jobs on the same stack, gets its
 /// own back, and a blocking thread keeps none for the next job, which may be one Tokio started
 /// itself, such as one of `tokio::fs`'s, and sets none.
+#[derive(Debug)]
 struct Named {
     outer: Option<&'static Location<'static>>,
 }

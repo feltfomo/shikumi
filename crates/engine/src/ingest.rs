@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use shikumi_derivation::{StoreDir, StoreName, StorePath};
@@ -210,7 +210,7 @@ pub(crate) async fn ingest_lock(
 /// waits until every owner of the worktree whose generations are `generations` has finished and
 /// written down what it did.
 pub async fn wait(generations: &Generations) -> Result<(), EngineError> {
-    let path = generations.dir().join(RUNNING);
+    let path = running_lock(generations);
     let at = path.clone();
     blocking(move || lock::take(&at, |_| {}))
         .await
@@ -283,10 +283,16 @@ impl Ingested {
     }
 }
 
+/// the running lock of the worktree whose generations are `generations`, which each of its owners
+/// holds a share of while it's at work.
+pub fn running_lock(generations: &Generations) -> PathBuf {
+    generations.dir().join(RUNNING)
+}
+
 /// takes a share of the running lock of the worktree whose generations are `generations`, for a
 /// remover started on its own.
 pub async fn running(generations: &Generations) -> Result<Running, EngineError> {
-    let path = generations.dir().join(RUNNING);
+    let path = running_lock(generations);
     let at = path.clone();
     blocking(move || lock::share(&at))
         .await

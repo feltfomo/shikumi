@@ -48,7 +48,9 @@ use shikumi_transport::{StoreTransport, TransportError};
 
 pub use aside::{has_set_aside, remove_set_aside};
 pub use cache::{Evicted, Evicting, Leasing, name as name_in_cache, plan_eviction};
-pub use ingest::{Ingested, KeptRuns, Owner, Running, adopt, running, wait as wait_for_owner};
+pub use ingest::{
+    Ingested, KeptRuns, Owner, Running, adopt, running, running_lock, wait as wait_for_owner,
+};
 pub use owned::NO_SPACE;
 pub use plan::{Input, Node, Pair, Plan, ToolRun, Tree, Unit, Warm};
 pub use shikumi_state::Confirmation;
@@ -155,6 +157,8 @@ pub enum EngineError {
         unit: String,
         why: Unreleased,
     },
+    /// the worktree's registration, which the build's roots wait for, didn't land.
+    Registration(String),
     /// a build that failed, with what went wrong with its warm state on the way.
     Warned {
         error: Box<EngineError>,
@@ -192,6 +196,10 @@ impl fmt::Display for EngineError {
                 )
             }
             Self::Handed(what) => write!(f, "what the build handed its owner: {what}"),
+            Self::Registration(why) => write!(
+                f,
+                "registering the worktree, which its roots wait for, so none was written: {why}"
+            ),
             Self::Interrupted => f.write_str(
                 "interrupted: its compilers were stopped, and what it had finished is saved",
             ),
@@ -270,6 +278,7 @@ impl EngineError {
             | Self::Unit { .. }
             | Self::Unadded { .. }
             | Self::Handed(_)
+            | Self::Registration(_)
             | Self::Interrupted => None,
         }
     }
@@ -309,6 +318,58 @@ pub struct Rooting {
     /// its runs' keeps, and a generation whose store part changed. without it, it does that work
     /// itself before it returns.
     pub owner: bool,
+    /// the worktree's registration, which the engine waits for before it writes the build's
+    /// roots.
+    pub registered: Registered,
+}
+
+/// a worktree's registration in the state database, which eviction reads to leave the
+/// worktree's generations alone. it only has to have landed once the build has roots for
+/// eviction to leave alone, so a build starts it beside its own setup, and the engine waits for
+/// it just before it writes them.
+#[derive(Debug, Clone)]
+pub struct Registered {
+    landed: tokio::sync::watch::Receiver<Option<Result<(), String>>>,
+}
+
+/// the end of a [`Registered`] that says it landed.
+#[derive(Debug)]
+pub struct Registering {
+    landing: tokio::sync::watch::Sender<Option<Result<(), String>>>,
+}
+
+impl Registered {
+    /// one with nothing to wait for.
+    pub fn done() -> Self {
+        Self {
+            landed: tokio::sync::watch::channel(Some(Ok(()))).1,
+        }
+    }
+
+    /// one that lands as its [`Registering`] says.
+    pub fn pending() -> (Registering, Self) {
+        let (landing, landed) = tokio::sync::watch::channel(None);
+        (Registering { landing }, Self { landed })
+    }
+
+    /// waits for the registration to land, and fails as it did.
+    pub(crate) async fn landed(&self) -> Result<(), EngineError> {
+        let mut landed = self.landed.clone();
+        let outcome = match landed.wait_for(Option::is_some).await {
+            Ok(outcome) => outcome
+                .clone()
+                .expect("the wait ends only on a registration's outcome"),
+            Err(_) => Err("it ended without saying it landed".to_owned()),
+        };
+        outcome.map_err(EngineError::Registration)
+    }
+}
+
+impl Registering {
+    /// says the registration landed, or why it didn't.
+    pub fn landed(self, outcome: Result<(), String>) {
+        let _ = self.landing.send(Some(outcome));
+    }
 }
 
 /// a directory a build works in and, for one in memory, the same on disk, where the build's work

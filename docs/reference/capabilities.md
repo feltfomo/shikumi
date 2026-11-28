@@ -1202,9 +1202,15 @@ Every candidate's and every backend's speed claims are measured with the same fi
   output differs from an empty start's by design; Cargo's have no reference. A row whose units
   compile incrementally says what they started from: how many were seeded, how many of its outputs
   a seeded run made, the work products their sessions hold and how many of those rustc reused.
-  A short-memory row's Shikumi record names its memory filesystem: its size, the sessions it was
-  sized from and what it had free as the build started, which has to be under the reserve, and
-  whether the worktree's sessions were still in it once the build and its owner were done.
+  A short-memory row's Shikumi record names its memory filesystem: its size, a quarter of which
+  holds the edited sessions it was sized from, the round's public-signature edit's as that build's
+  owner measured them; the filler the bench planted before the timed build, so the reserve fails
+  as something else holding memory makes it fail; and what it had free as the build started,
+  which has to be under the reserve. Beside them are the worktree's sessions as a command in the
+  row's namespace read them as the build returned and once its owner was done: the link to them,
+  the memory root's record of them, and their blocks counted at each path and at each file once.
+  A Shikumi row that untimed builds came before says whether an owner of its worktree was at work
+  as it started, as the worktree's running lock said.
   Every candidate's model of an edit is the same: a crate rebuilds when a file rustc read for it
   changed or a crate it depends on rebuilt, never for a file rustc didn't read. A build that finds
   every unit by its reads, a no-op or one after an edit to a file no unit read, pays only its
@@ -1257,10 +1263,16 @@ Every candidate's and every backend's speed claims are measured with the same fi
   public-signature edit. A Shikumi row records
   how long its worktree's owner was waited for after the build, outside its timer. Every row carries the
   job's and the machine's CPU over its window, and a round's records are written only once the round is measured
-  whole. Once they are, the round's trees go, so does what its builds put in the user's memory
-  root, and everything they added to the store is deleted in one `nix store delete --skip-live`
-  call, outside every timer, so a bar ends with the store and the memory root as they began; a
-  path something else roots stays. The cold runs and the overhead measurements do the same for
+  whole. Once they are, the round's trees go, and so does what its builds put in the user's memory
+  root; what they added to the store is gathered and, with every other round's, deleted in one
+  `nix store delete --skip-live` call as the bar ends, however it ends, outside every timer, so a
+  bar ends with the store and the memory root as they began; a path something else roots stays.
+  Each round says on stderr how many store paths it added and the bytes they take. `bar
+  --stop-at-used <path>=<bytes>` starts no round once the filesystem the path is on has that many
+  bytes in use, and the bar deletes what its rounds added and fails naming the stop. `bar --row
+  <scenario>`, a diagnostic, times only the rows given, with the cold row they measure against: it
+  takes rows in a copy of their own other than the short-memory row, which is sized from a row of
+  the round's own copy. The cold runs and the overhead measurements do the same for
   each iteration.
 - **The bar's verdict.** `shikumi-bench verdict` reads the bar's records and gives a row for the
   cold build and each edit: the medians and ranges of wall time for both candidates, both sides'
@@ -1317,8 +1329,10 @@ Every candidate's and every backend's speed claims are measured with the same fi
   unpark line of the trace, named by the wake that ended it and, for a pool's job, the file and line
   that started it, by the path of each lock a lock wait line of the trace says was waited for over
   it; and not observed, naming the record that wasn't there. What no record covers is the
-  remainder, on its own line and never in a part. A park a blocking-pool job's wake ended that no
-  wake site, lock wait or kernel chain names is a remainder of its own, on a line of its own.
+  remainder, on its own line and never in a part. A thread Shikumi starts names itself by where it
+  did, and a park its wake ended is named by that site. A park a wake from a blocking-pool job or
+  a thread ended that no wake site, lock wait or kernel chain names is a remainder of its own, on a
+  line of its own.
   The switch records are a system-wide capture of context switches with kernel chains,
   `--switches`, and the stacks are per-thread captures, `--stacks`, both on the monotonic clock.
   The system-wide capture is read by the bench itself on every core, within the late steps'
@@ -1344,11 +1358,12 @@ Every candidate's and every backend's speed claims are measured with the same fi
   runs programs. A short-memory row's build also worked on disk as it started short of the
   reserve, which its build line's `short` says of its run directories and the copies it handed
   alike, with every unit it ran a tool for seeded from its session, and its record says its
-  sessions were in memory after it. It prints each check's builds held, broken and
-  not observed, names every broken one, and fails when one is. Beside the checks it prints, for
-  each build an untimed build led to, whether it started inside a lead's owner's window, from that
-  owner's trace's start to its last span's end, or that it wasn't observed beside one; and each
-  build's owners' landing: the snapshot bytes and output bytes their line says they copied, and
+  sessions were in memory, by their link and by the memory root's record, as it returned and once
+  its owner was done. An edit-beside-owner-copy row's build started while an owner of its worktree
+  was at work, as its record says. It prints each check's builds held, broken and not observed,
+  names every broken one, and fails when one is. Beside the checks it prints, for each build
+  untimed builds came before, whether an owner was at work as it started; and each build's owners'
+  landing: the snapshot bytes and output bytes their line says they copied, and
   the snapshot publishes from their spans, over their window from the first's start to the last's
   end and summed.
 - **Tool time by how units ran.** `shikumi-bench bar units` reads a job's `--records` and the

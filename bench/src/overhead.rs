@@ -660,6 +660,7 @@ pub async fn measure(
                 peak_memory_bytes: None,
                 conditions: None,
                 short_memory: None,
+                beside_owner: None,
             })
             .map_err(|e| e.to_string())?;
             job.added.extend(added(&finished));

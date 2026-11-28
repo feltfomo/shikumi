@@ -235,6 +235,7 @@ impl World {
     /// where a rooted build in the world roots, which may leave an owner its runs' keeps.
     fn handing(&self) -> Rooting {
         Rooting {
+            registered: shikumi_engine::Registered::done(),
             generations: shikumi_outputs::Generations::for_worktree(
                 &self.directory.path().join("worktree"),
                 NonZeroUsize::new(2).unwrap(),

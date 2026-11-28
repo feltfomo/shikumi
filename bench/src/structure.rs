@@ -1,7 +1,7 @@
-//! the structural reading of a job's Shikumi builds, from their kept traces, their leads' and
-//! their owners': each of [`Check`]'s checks, and beside them where each timed build started
-//! against its leads' owners and each build's owners' landing of its sessions' snapshots, timed
-//! from the owners' own spans. each check reads only what a trace carries, and one a build's
+//! the structural reading of a job's Shikumi builds, from their records and their kept traces,
+//! their leads' and their owners': each of [`Check`]'s checks, and beside them whether an owner
+//! was at work as each led build started and each build's owners' landing of its sessions'
+//! snapshots, timed from the owners' own spans. each check reads only what a trace carries, and one a build's
 //! traces give nothing to judge by is said as not observed for it, never passed.
 
 use std::collections::BTreeSet;
@@ -10,7 +10,7 @@ use std::path::Path;
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_trace::Line;
 
-use crate::record::Record;
+use crate::record::{Record, Scenario};
 
 shikumi_contract::closed_set! {
     /// one structural check of a build. that a short-memory row's outputs landed on disk is what
@@ -23,7 +23,8 @@ shikumi_contract::closed_set! {
         NoCachedHeld = "no-cached-held": "no store path the build's own hold named is an output any build of the job handed Shikumi's cache",
         NoCachedRooted = "no-cached-rooted": "no store path a generation write of the build or its owner rooted is an output any build of the job handed Shikumi's cache",
         LinkedWhereRunnable = "linked-where-runnable": "no executable was placed by copy where the memory root's filesystem runs programs",
-        SeededUnderReserve = "seeded-under-reserve": "a short-memory row's build worked on disk as it started under the reserve, every unit it ran a tool for seeded from its session, and its sessions were in memory after it",
+        BesideOwnerCopy = "beside-owner-copy": "an edit-beside-owner-copy row's build started while an owner of its worktree was at work, as its record says",
+        SeededUnderReserve = "seeded-under-reserve": "a short-memory row's build worked on disk as it started under the reserve, every unit it ran a tool for seeded from its session, and its sessions were in memory as it returned and once its owner was done, as the memory root recorded them",
     }
 }
 
@@ -46,40 +47,9 @@ pub struct Build {
     pub verdicts: [Verdict; Check::ALL.len()],
     /// what the build's owners landed of its sessions' snapshots, where its traces say.
     pub snapshots: Option<Snapshots>,
-    /// whether it started while the owner of a build that led to it was at work.
-    pub beside: Beside,
-}
-
-/// whether a timed build started while the owner of one of the untimed builds that led to it
-/// was at work, which is what a row that times a build beside an owner's copy is there to time:
-/// each trace's start and its spans' ends are on the machine's monotonic clock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Beside {
-    /// no build led to it, or none kept a trace.
-    NoLeads,
-    /// it started inside the window of the owner of the lead at this index, from that trace's
-    /// start to its last span's end.
-    Inside(usize),
-    /// every lead's owner had ended its spans as it started, or kept no trace to say.
-    NotObserved,
-}
-
-/// a trace's window on the monotonic clock, from its start to its last span's end; none for a
-/// trace without a header first.
-fn window(lines: &[Line]) -> Option<(u64, u64)> {
-    let Some(Line::Header(header)) = lines.first() else {
-        return None;
-    };
-    let start = header.started_at_monotonic_ns;
-    let last = lines
-        .iter()
-        .filter_map(|line| match line {
-            Line::Span(span) => Some(span.end_ns()),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
-    Some((start, start + last))
+    /// whether an owner of its worktree was at work as it started, for a build untimed builds
+    /// came before, as its record says.
+    pub beside_owner: Option<bool>,
 }
 
 /// an owner's landing of a build's sessions' snapshots in the cache's disk tier, from its trace:
@@ -162,27 +132,6 @@ struct Read {
     snapshots: Option<Snapshots>,
     /// what the untimed builds that led to the build, kept as its leads, handed the cache.
     leads_handed: Vec<String>,
-    /// when the build's trace started, on the monotonic clock.
-    started_ns: Option<u64>,
-    /// how many leads kept a trace, and each kept owner trace's window with its lead's index.
-    leads: usize,
-    lead_owners: Vec<(usize, (u64, u64))>,
-}
-
-impl Read {
-    /// where the build's start fell against its leads' owners' windows.
-    fn beside(&self) -> Beside {
-        if self.leads == 0 {
-            return Beside::NoLeads;
-        }
-        let Some(started) = self.started_ns else {
-            return Beside::NotObserved;
-        };
-        self.lead_owners
-            .iter()
-            .find(|(_, (start, end))| (*start..=*end).contains(&started))
-            .map_or(Beside::NotObserved, |(lead, _)| Beside::Inside(*lead))
-    }
 }
 
 impl Read {
@@ -234,11 +183,13 @@ fn cached_among(paths: &[String], cached: &BTreeSet<String>, what: &str) -> Verd
 
 /// each check of one build's traces, `cached` being every output the job's builds handed the
 /// cache, and `short`, for a short-memory row's build, whether its record says its sessions were
-/// in memory after it.
+/// in memory, by their link and by the memory root's record of them, as it returned and once its
+/// owner was done.
 fn verdicts(
     read: &Read,
     cached: &BTreeSet<String>,
     short: Option<bool>,
+    (beside_copy, beside_owner): (bool, Option<bool>),
 ) -> [Verdict; Check::ALL.len()] {
     std::array::from_fn(|at| match Check::ALL[at] {
         Check::NoOutputBytes => match read.output_bytes_sent {
@@ -264,6 +215,12 @@ fn verdicts(
                 )),
             },
         },
+        Check::BesideOwnerCopy => match (beside_copy, beside_owner) {
+            (false, _) => Verdict::NotObserved("not an edit-beside-owner-copy row"),
+            (true, None) => Verdict::NotObserved("the record says nothing of an owner at work"),
+            (true, Some(true)) => Verdict::Held,
+            (true, Some(false)) => Verdict::Broken("no owner was at work as it started".to_owned()),
+        },
         Check::SeededUnderReserve => match (short, read.memory, read.seeded.as_slice()) {
             (None, _, _) => Verdict::NotObserved("not a short-memory row"),
             (Some(_), None, _) => {
@@ -275,7 +232,10 @@ fn verdicts(
             (Some(in_memory), Some(shikumi_trace::Memory::Short), seeded) => {
                 match seeded.iter().filter(|seeded| !**seeded).count() {
                     0 if in_memory => Verdict::Held,
-                    0 => Verdict::Broken("its sessions were out of memory after it".to_owned()),
+                    0 => Verdict::Broken(
+                        "its sessions were out of memory as it returned or after its owner"
+                            .to_owned(),
+                    ),
                     unseeded => Verdict::Broken(format!(
                         "{unseeded} of {} units ran unseeded",
                         seeded.len()
@@ -309,13 +269,21 @@ pub fn read_job(records: &[Record], traces: &Path) -> Result<Vec<Build>, String>
         .map(|(record, candidate, read)| {
             let short = record
                 .memory_of_its_own()
-                .map(|memory| memory.sessions_in_memory_after);
+                .map(|memory| memory.at_return.in_memory() && memory.after.in_memory());
             Build {
                 row: record.scenario().name(),
                 candidate,
                 round: record.iteration(),
-                verdicts: verdicts(&read, &cached, short),
-                beside: read.beside(),
+                verdicts: verdicts(
+                    &read,
+                    &cached,
+                    short,
+                    (
+                        record.scenario() == Scenario::EditBesideOwnerCopy,
+                        record.beside_owner(),
+                    ),
+                ),
+                beside_owner: record.beside_owner(),
                 snapshots: read.snapshots,
             }
         })
@@ -334,7 +302,6 @@ fn read_build(path: &Path, lines: &[Line]) -> Result<Read, String> {
     };
     let mut read = Read::default();
     read.of(lines, false);
-    read.started_ns = window(lines).map(|(start, _)| start);
     for which in [
         shikumi_rust::OwnerTrace::Started,
         shikumi_rust::OwnerTrace::Waited,
@@ -358,23 +325,11 @@ fn read_build(path: &Path, lines: &[Line]) -> Result<Read, String> {
         if !lead.exists() {
             break;
         }
-        read.leads = index + 1;
         for line in read_at(&lead)? {
             if let Line::Build(build) = line
                 && let Some(handed) = build.handed
             {
                 read.leads_handed.extend(handed.paths().iter().cloned());
-            }
-        }
-        for which in [
-            shikumi_rust::OwnerTrace::Started,
-            shikumi_rust::OwnerTrace::Waited,
-        ] {
-            let owner = which.of(&lead);
-            if owner.exists()
-                && let Some(window) = window(&read_at(&owner)?)
-            {
-                read.lead_owners.push((index, window));
             }
         }
     }
@@ -426,14 +381,14 @@ pub fn render(builds: &[Build]) -> String {
             ));
         }
     }
-    out.push_str("each build a lead led to, against its leads' owners at work as it started:\n");
+    out.push_str(
+        "each build untimed builds came before, and whether an owner was at work as it started:\n",
+    );
     for build in builds {
-        let said = match build.beside {
-            Beside::NoLeads => continue,
-            Beside::Inside(lead) => format!("inside lead {lead}'s owner's window"),
-            Beside::NotObserved => {
-                "not observed: every lead's owner was done, or kept no trace".to_owned()
-            }
+        let said = match build.beside_owner {
+            None => continue,
+            Some(true) => "an owner at work",
+            Some(false) => "no owner at work",
         };
         out.push_str(&format!(
             "  {} {} round {}: {said}\n",
@@ -529,6 +484,7 @@ mod tests {
             ),
             &cached,
             None,
+            (false, None),
         );
         let at = |check: Check| &planted[check.index()];
         assert_eq!(
@@ -560,9 +516,10 @@ mod tests {
             ),
             Some(installed(0, Some(true))),
         );
-        let clean = verdicts(&clean, &cached, None);
+        let clean = verdicts(&clean, &cached, None, (false, None));
         for check in Check::ALL {
-            let short = matches!(check, Check::SeededUnderReserve);
+            // each row-only check has nothing to judge outside its row.
+            let short = matches!(check, Check::SeededUnderReserve | Check::BesideOwnerCopy);
             assert_eq!(
                 matches!(clean[check.index()], Verdict::Held),
                 !short,
@@ -581,16 +538,17 @@ mod tests {
         let none: Paths<'_> = (&[], &[], &[]);
         let noexec = read(0, none, Some(installed(3, Some(false))));
         assert_eq!(
-            verdicts(&noexec, &cached, None)[Check::LinkedWhereRunnable.index()],
+            verdicts(&noexec, &cached, None, (false, None))[Check::LinkedWhereRunnable.index()],
             Verdict::Held
         );
         for unjudged in [read(0, none, None), read(0, none, Some(installed(3, None)))] {
             assert!(matches!(
-                verdicts(&unjudged, &cached, None)[Check::LinkedWhereRunnable.index()],
+                verdicts(&unjudged, &cached, None, (false, None))
+                    [Check::LinkedWhereRunnable.index()],
                 Verdict::NotObserved(_)
             ));
         }
-        let lineless = verdicts(&Read::default(), &cached, None);
+        let lineless = verdicts(&Read::default(), &cached, None, (false, None));
         for check in [Check::NoOutputBytes, Check::NoCachedHeld] {
             assert!(matches!(lineless[check.index()], Verdict::NotObserved(_)));
         }
@@ -610,13 +568,17 @@ mod tests {
             ..Read::default()
         };
         let at = |read: &Read, in_memory: bool| {
-            verdicts(read, &cached, Some(in_memory))[Check::SeededUnderReserve.index()].clone()
+            verdicts(read, &cached, Some(in_memory), (false, None))
+                [Check::SeededUnderReserve.index()]
+            .clone()
         };
         let held = short(shikumi_trace::Memory::Short, &[true, true]);
         assert_eq!(at(&held, true), Verdict::Held);
         assert_eq!(
             at(&held, false),
-            Verdict::Broken("its sessions were out of memory after it".to_owned())
+            Verdict::Broken(
+                "its sessions were out of memory as it returned or after its owner".to_owned()
+            )
         );
         let unseeded = short(shikumi_trace::Memory::Short, &[true, false]);
         assert_eq!(
@@ -629,7 +591,7 @@ mod tests {
             Verdict::Broken("the build worked as used".to_owned())
         );
         assert!(matches!(
-            verdicts(&held, &cached, None)[Check::SeededUnderReserve.index()],
+            verdicts(&held, &cached, None, (false, None))[Check::SeededUnderReserve.index()],
             Verdict::NotObserved(_)
         ));
     }
@@ -667,7 +629,8 @@ mod tests {
         let checked = |lines: &[Line]| {
             let mut read = Read::default();
             read.of(lines, false);
-            verdicts(&read, &cached, Some(true))[Check::SeededUnderReserve.index()].clone()
+            verdicts(&read, &cached, Some(true), (false, None))[Check::SeededUnderReserve.index()]
+                .clone()
         };
         let short = build(shikumi_trace::Memory::Short);
         assert_eq!(
@@ -754,7 +717,7 @@ mod tests {
         assert_eq!(read.output_bytes_sent, Some(0));
         let cached = BTreeSet::from(["/nix/store/a-cached".to_owned()]);
         assert!(matches!(
-            verdicts(&read, &cached, None)[Check::NoCachedRooted.index()],
+            verdicts(&read, &cached, None, (false, None))[Check::NoCachedRooted.index()],
             Verdict::Broken(_)
         ));
     }
@@ -800,7 +763,7 @@ mod tests {
         let timed = [Line::Build(build(None, &[handed]))];
         let read = read_build(&path, &timed).unwrap();
         let cached = cached_of(std::iter::once(&read));
-        let checked = verdicts(&read, &cached, None);
+        let checked = verdicts(&read, &cached, None, (false, None));
         for check in [
             Check::NoCachedAdded,
             Check::NoCachedHeld,
@@ -813,56 +776,21 @@ mod tests {
         }
     }
 
-    // a timed build that started while its lead's owner still had spans to end is said to be
-    // inside that owner's window, one that started after every lead's owner was done isn't
-    // observed beside one, and a build no lead led to says nothing.
+    // an edit-beside-owner-copy row's build holds only when its record says an owner was at work
+    // as it started; one that started with none breaks it by name, and any other row's build isn't
+    // judged.
     #[test]
-    fn a_timed_build_s_start_is_placed_against_its_leads_owners() {
-        let trace = |start: u64, end: u64| {
-            let trace = shikumi_trace::Trace::starting_at(start);
-            let unit = shikumi_trace::UnitName::new("a").unwrap();
-            trace.unit(&unit, shikumi_trace::Outcome::Reused);
-            let mut chain = shikumi_trace::Chain::start();
-            trace.step(
-                &mut chain,
-                shikumi_trace::Step::Build,
-                Some(&unit),
-                start,
-                end,
-            );
-            trace.build(shikumi_trace::BuildLine {
-                source_bytes_sent: 0,
-                output_bytes_sent: 0,
-                reused: None,
-                added: Vec::new(),
-                held: Vec::new(),
-                rooted: Vec::new(),
-                handed: None,
-                copied: None,
-                installed: None,
-                memory: None,
-            });
-            let mut text = Vec::new();
-            trace.finish().unwrap().write(&mut text).unwrap();
-            String::from_utf8(text).unwrap()
+    fn a_beside_owner_build_holds_only_with_an_owner_at_work() {
+        let cached = BTreeSet::new();
+        let read = Read::default();
+        let at = |beside: (bool, Option<bool>)| {
+            verdicts(&read, &cached, None, beside)[Check::BesideOwnerCopy.index()].clone()
         };
-        let read_text = |text: &str| crate::traces::read(text).unwrap().1;
-        let dir = tempfile::tempdir().unwrap();
-        let kept_at = dir.path().join("round-0-row-candidate");
-        let path = std::path::PathBuf::from(format!("{}.jsonl", kept_at.display()));
-        let lead = crate::bar::lead_kept_as(kept_at.to_str().unwrap(), 0);
-        std::fs::write(&lead, trace(1_000, 2_000)).unwrap();
-        std::fs::write(
-            shikumi_rust::OwnerTrace::Started.of(&lead),
-            trace(1_500, 5_000),
-        )
-        .unwrap();
-        let inside = read_build(&path, &read_text(&trace(3_000, 4_000))).unwrap();
-        assert_eq!(inside.beside(), Beside::Inside(0));
-        let after = read_build(&path, &read_text(&trace(6_000, 7_000))).unwrap();
-        assert_eq!(after.beside(), Beside::NotObserved);
-        let alone = dir.path().join("round-0-other-candidate.jsonl");
-        let unled = read_build(&alone, &read_text(&trace(3_000, 4_000))).unwrap();
-        assert_eq!(unled.beside(), Beside::NoLeads);
+        assert_eq!(at((true, Some(true))), Verdict::Held);
+        assert_eq!(
+            at((true, Some(false))),
+            Verdict::Broken("no owner was at work as it started".to_owned())
+        );
+        assert!(matches!(at((false, Some(false))), Verdict::NotObserved(_)));
     }
 }

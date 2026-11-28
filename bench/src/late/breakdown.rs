@@ -181,14 +181,17 @@ impl Observed {
 
     /// what covers a parked stretch at `ns`: a part named by what the unpark line that ended its
     /// park says, else `fallback`, and the locks waited for over it; or [`At::Unnamed`] for a park
-    /// a blocking-pool job's wake ended with neither a site nor a lock wait to name it. a parked
+    /// a wake from a blocking-pool job or a thread ended with neither a site nor a lock wait to
+    /// name it. a parked
     /// stretch is one the runtime thread spent in epoll's wait or no switch records cover, so no
     /// kernel chain names it either.
     fn parked(&self, ns: u64, fallback: &str) -> At {
         let park = self.parks.as_ref().and_then(|parks| parks.closed_at(ns));
         let locks = self.locks_at(ns);
         if locks.is_empty()
-            && park.is_some_and(|park| park.by == Some(WokenBy::Blocking) && !park.sited)
+            && park.is_some_and(|park| {
+                matches!(park.by, Some(WokenBy::Blocking | WokenBy::Thread)) && !park.sited
+            })
         {
             return At::Unnamed;
         }
@@ -214,16 +217,15 @@ pub struct Broken {
     /// sampled in the allocator, by what they did there, with their samples.
     pub contenders: BTreeMap<String, u64>,
     pub remainder_ns: u64,
-    /// time parked until a blocking-pool job's wake that nothing names, kept apart from every
-    /// part and from the remainder: a part would give it the wake's kind alone.
+    /// time parked until a wake from a blocking-pool job or a thread that nothing names, kept apart
+    /// from every part and from the remainder: a part would give it the wake's kind alone.
     pub unnamed_ns: u64,
     /// the lateness split by the runtime thread's scheduler counters, beside the parts.
     pub cpu: Cpu,
 }
 
 /// how [`Broken::unnamed_ns`] is named wherever a breakdown prints it.
-pub(super) const UNNAMED: &str =
-    "parked until a blocking-pool job's wake no site, lock wait or kernel chain names";
+pub(super) const UNNAMED: &str = "parked until a wake from a blocking-pool job or a thread no site, lock wait or kernel chain names";
 
 /// what a record gives an instant.
 #[derive(Debug, Clone, PartialEq, Eq)]

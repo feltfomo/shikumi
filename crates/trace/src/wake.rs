@@ -300,7 +300,7 @@ impl Wake for Watch {
             .unwrap_or(Here::Elsewhere);
         if let Some(by) = here.woken_by() {
             self.woken
-                .mark(by, shikumi_parallel::site().filter(|_| by.runs_jobs()));
+                .mark(by, shikumi_parallel::site().filter(|_| by.sited()));
         }
         self.inner.wake_by_ref();
     }
@@ -470,6 +470,28 @@ mod tests {
             std::io::Write::write_all(&mut writing, b"x").unwrap();
         });
         (tokio::net::UnixStream::from_std(reading).unwrap(), writer)
+    }
+
+    // a thread that names itself is named by where it did, and one that doesn't by nothing.
+    #[test]
+    fn a_wake_from_a_named_thread_is_named_thread_from_its_site() {
+        let named = Arc::new(std::sync::OnceLock::new());
+        let woken = woken_by({
+            let named = Arc::clone(&named);
+            |parks| async move {
+                let seen = parks.count();
+                let (sent, sending) = tokio::sync::oneshot::channel();
+                let sender = std::thread::spawn(move || {
+                    named.set(next_line(line!())).unwrap();
+                    let _site = shikumi_parallel::thread_site();
+                    parks.wait_past(seen);
+                    sent.send(()).unwrap();
+                });
+                sending.await.unwrap();
+                sender.join().unwrap();
+            }
+        });
+        names_site(&woken, WokenBy::Thread, named.get().unwrap().clone());
     }
 
     #[test]

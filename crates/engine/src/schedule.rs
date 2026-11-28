@@ -1371,6 +1371,9 @@ where
         let (done, snapshots, live, found) = trace
             .time_step(&mut rooted, Step::Results, None, naming)
             .await;
+        // the build's roots are what the worktree's registration guards, so nothing is rooted
+        // before it lands.
+        rooting.registered.landed().await?;
         // a build whose handing began holds the worktree's ingest lock already, through another
         // open file, which a second take of the lock would wait on forever.
         let locked = match &handing {

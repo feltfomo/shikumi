@@ -13,7 +13,7 @@ clap.workspace = true
 libc.workspace = true
 nixlog.workspace = true
 rusqlite = { workspace = true, features = ["backup"] }
-rustix = { workspace = true, features = ["thread"] }
+rustix = { workspace = true, features = ["fs", "thread"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

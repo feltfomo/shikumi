@@ -92,6 +92,93 @@ pub struct Bar {
     /// whether each timed round builds Cargo's side again, untimed, with `--timings`, in a copy of
     /// its own, for Cargo's critical path, a [`CargoPath`] line per build.
     pub cargo_paths: bool,
+    /// the rows each round times, in [`ROWS`]' order, as [`rows_chosen`] gives them.
+    pub rows: Vec<Scenario>,
+    /// where the bar stops before a round, deleting what its rounds added, if the disk has filled.
+    pub disk_stop: Option<DiskStop>,
+}
+
+/// the disk the bar stops on: no round starts once the filesystem `at` is on has `used` bytes
+/// or more in use, its size less what an unprivileged writer may still use.
+#[derive(Debug, Clone)]
+pub struct DiskStop {
+    pub at: PathBuf,
+    pub used: u64,
+}
+
+impl DiskStop {
+    /// refuses round `round` if the disk is at the stop, read now.
+    fn before(&self, round: u32) -> Result<(), String> {
+        let space = shikumi_state::memory::space_at(&self.at)
+            .ok_or_else(|| format!("reading the space on {}", self.at.display()))?;
+        self.refuses(round, space.size.saturating_sub(space.free))
+    }
+
+    /// refuses round `round` where `used` bytes are in use, at or past the stop.
+    fn refuses(&self, round: u32, used: u64) -> Result<(), String> {
+        match used >= self.used {
+            false => Ok(()),
+            true => Err(format!(
+                "round {round} doesn't start: {} has {used} bytes in use, at or past the stop at {}",
+                self.at.display(),
+                self.used
+            )),
+        }
+    }
+}
+
+/// the bytes the store paths `paths` take on disk, each file's blocks counted once; a path
+/// that's gone counts nothing.
+fn store_bytes(paths: &[String]) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut seen = std::collections::HashSet::new();
+    let mut bytes = 0;
+    let mut pending: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    while let Some(path) = pending.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if seen.insert((meta.dev(), meta.ino())) {
+            bytes += meta.blocks().saturating_mul(512);
+        }
+        if meta.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&path)
+        {
+            pending.extend(entries.filter_map(|entry| entry.ok().map(|entry| entry.path())));
+        }
+    }
+    bytes
+}
+
+/// the rows a round times, from those a diagnostic `chosen`, in [`ROWS`]' order: every row where
+/// none is chosen. a row in the round's own copy starts from what the rows before it left there,
+/// so of those only the cold row may be chosen, and it always runs, since the rows in a copy of
+/// their own measure against it, a short-memory row sizing its filesystem from its sessions.
+pub fn rows_chosen(chosen: &[Scenario]) -> Result<Vec<Scenario>, String> {
+    if chosen.is_empty() {
+        return Ok(ROWS.to_vec());
+    }
+    if let Some(shared) = chosen
+        .iter()
+        .find(|row| **row != Scenario::Cold && !OWN_COPY.contains(row))
+    {
+        return Err(format!(
+            "{} builds on the rows before it in the round's copy, so it runs only with every row",
+            shared.name()
+        ));
+    }
+    // a short-memory row is sized from its control, a row of the round's own copy.
+    if let Some(short) = chosen.iter().find(|row| row.short_memory().is_some()) {
+        return Err(format!(
+            "{} is sized from its control's edited sessions, so it runs only with every row",
+            short.name()
+        ));
+    }
+    Ok(ROWS
+        .iter()
+        .copied()
+        .filter(|row| *row == Scenario::Cold || chosen.contains(row))
+        .collect())
 }
 
 /// what each round builds.
@@ -571,73 +658,99 @@ pub async fn measure(
         eprintln!("bar: not under `cores record`, so no build is counted in a cgroup of its own");
     }
     drop(opening);
-    for round in 0..bar.rounds + bar.counted_rounds {
-        let counted = round >= bar.rounds;
-        let dir = bar.work_dir.join(format!("round-{round}"));
-        let trees = Trees::new(&dir, shikumi.len(), bar.cargo_paths && !counted, 0);
-        let _round = mark(round, counted, None);
-        let part = |part: RoundPart| mark(round, counted, Some(part.name()));
-        // a round's trees are its own once they're written, since writing refuses a directory
-        // that isn't empty: from there it's cleaned however it ends.
-        let written = {
-            let _write = part(RoundPart::Write);
-            write_round(bar, &sessions, &trees, &mut measuring, round).await?
-        };
-        let mut ran = crate::store::Ran::default();
-        let measured = async {
-            // a round's records go out together once it's measured whole, so a round that stops
-            // partway leaves none, rather than a cold row with no edits after it.
-            let run = Run {
-                bar,
-                shikumi: &shikumi,
-                sessions: &sessions,
-                isolation: &isolation,
-                cargo: &cargo,
-                job: job.as_ref(),
+    // every round's store paths are deleted together once the rounds end, however they end.
+    let mut gathered = crate::store::Gathered::default();
+    let rounds = async {
+        for round in 0..bar.rounds + bar.counted_rounds {
+            if let Some(stop) = &bar.disk_stop {
+                stop.before(round)?;
+            }
+            let counted = round >= bar.rounds;
+            let dir = bar.work_dir.join(format!("round-{round}"));
+            let trees = Trees::new(&dir, shikumi.len(), bar.cargo_paths && !counted, 0);
+            let _round = mark(round, counted, None);
+            let part = |part: RoundPart| mark(round, counted, Some(part.name()));
+            // a round's trees are its own once they're written, since writing refuses a directory
+            // that isn't empty: from there it's cleaned however it ends.
+            let written = {
+                let _write = part(RoundPart::Write);
+                write_round(bar, &sessions, &trees, &mut measuring, round).await?
             };
-            let (rows, counts, paths) =
-                measure_round(&run, &written, round, &trees, counted, &mut ran).await?;
-            let checking = part(RoundPart::Check);
-            // a round counts only if no Shikumi build found another's outputs in the store.
-            backend::distinct_outputs(&trees.state).await?;
-            // a placed run's rounds count only if what was placed landed where it was placed.
-            bar.placement.check(
-                round,
-                &trees.shikumi[0].join(&written.workspace),
-                &trees.state[0],
-            )?;
-            drop(checking);
-            let referencing = part(RoundPart::References);
-            let records = finish_rows(&shikumi, rows, &mut ran, &trees).await?;
-            drop(referencing);
-            let _records = part(RoundPart::Records);
-            // a counted round's builds were slowed by their counting, so only their counts are
-            // kept.
-            if !counted {
-                for record in &records {
-                    write(record)?;
+            let mut ran = crate::store::Ran::default();
+            let measured = async {
+                // a round's records go out together once it's measured whole, so a round that stops
+                // partway leaves none, rather than a cold row with no edits after it.
+                let run = Run {
+                    bar,
+                    shikumi: &shikumi,
+                    sessions: &sessions,
+                    isolation: &isolation,
+                    cargo: &cargo,
+                    job: job.as_ref(),
+                };
+                let (rows, counts, paths) =
+                    measure_round(&run, &written, round, &trees, counted, &mut ran).await?;
+                let checking = part(RoundPart::Check);
+                // a round counts only if no Shikumi build found another's outputs in the store.
+                backend::distinct_outputs(&trees.state).await?;
+                // a placed run's rounds count only if what was placed landed where it was placed.
+                bar.placement.check(
+                    round,
+                    &trees.shikumi[0].join(&written.workspace),
+                    &trees.state[0],
+                )?;
+                drop(checking);
+                let referencing = part(RoundPart::References);
+                let records = finish_rows(&shikumi, rows, &mut ran, &trees).await?;
+                drop(referencing);
+                let _records = part(RoundPart::Records);
+                // a counted round's builds were slowed by their counting, so only their counts are
+                // kept.
+                if !counted {
+                    for record in &records {
+                        write(record)?;
+                    }
                 }
+                for counts in &counts {
+                    count(counts)?;
+                }
+                for cargo_path in &paths {
+                    path(cargo_path)?;
+                }
+                Ok::<_, String>(())
             }
-            for counts in &counts {
-                count(counts)?;
-            }
-            for cargo_path in &paths {
-                path(cargo_path)?;
-            }
-            Ok::<_, String>(())
+            .await;
+            // everything the round's builds added goes before the next round adds its own, however
+            // the round went: a bar ends with the store as it began, or fails having left it so.
+            let clean = part(RoundPart::Clean);
+            let before = gathered.added().len();
+            let ended = crate::store::end_round(&dir, measured, ran, &mut gathered).await;
+            let placement = bar.placement.clone();
+            let placed = shikumi_parallel::blocking(move || placement.clean(round))
+                .await
+                .map_err(|e| format!("removing round {round}'s placed directories: {e}"));
+            drop(clean);
+            let added = gathered.added()[before..].to_vec();
+            let bytes = shikumi_parallel::blocking(move || store_bytes(&added)).await;
+            eprintln!(
+                "bar: round {round} added {} store paths, {bytes} bytes, deleted as the bar ends",
+                gathered.added().len() - before
+            );
+            ended?;
+            placed?;
         }
-        .await;
-        // everything the round's builds added goes before the next round adds its own, however
-        // the round went: a bar ends with the store as it began, or fails having left it so.
-        let clean = part(RoundPart::Clean);
-        let ended = crate::store::end_job(&dir, measured, ran).await;
-        let placement = bar.placement.clone();
-        let placed = shikumi_parallel::blocking(move || placement.clean(round))
-            .await
-            .map_err(|e| format!("removing round {round}'s placed directories: {e}"));
-        drop(clean);
-        ended?;
-        placed?;
+        Ok::<_, String>(())
+    }
+    .await;
+    let deleted = gathered.delete().await;
+    match (rounds, deleted) {
+        (Ok(()), deleted) => deleted?,
+        (Err(error), Ok(())) => return Err(error),
+        (Err(error), Err(deleting)) => {
+            return Err(format!(
+                "{error}; and deleting what its rounds added: {deleting}"
+            ));
+        }
     }
     let _closing = BarPart::Close.mark();
     for session in sessions {
@@ -1038,8 +1151,8 @@ async fn measure_round(
     // each row in a copy of its own's copies, once written.
     let mut own_rows: Vec<(Scenario, OwnRow)> = Vec::new();
     // what each Shikumi build's sessions took in memory after the round's cold build.
-    let mut cold_sessions: Vec<Option<u64>> = vec![None; shikumi.len()];
-    for step in round_steps(number, shikumi.len(), &ROWS) {
+    let mut edited_sessions: Vec<Option<u64>> = vec![None; shikumi.len()];
+    for step in round_steps(number, shikumi.len(), &bar.rows) {
         let candidate = |side: Side| match side {
             Side::Cargo => "cargo".to_owned(),
             Side::Shikumi(at) => shikumi[at]
@@ -1114,7 +1227,7 @@ async fn measure_round(
             };
             if let Some((_, own)) = own_rows.iter().find(|(row, _)| *row == scenario) {
                 let taken = own
-                    .step(&timing, scenario, side, &cold_sessions, &mut parts, ran)
+                    .step(&timing, scenario, side, &edited_sessions, &mut parts, ran)
                     .await?;
                 take_row(
                     &mut rows,
@@ -1229,10 +1342,14 @@ async fn measure_round(
                     };
                     let (pending, counted_by, expected) =
                         time_shikumi(&timing, scenario, target, &mut parts, ran).await?;
-                    // the short-memory row's filesystem is sized from what the cold build's
-                    // sessions took, as the owner measured them after it.
-                    if scenario == Scenario::Cold {
-                        cold_sessions[at] = sessions_bytes(&shikumi_roots[at]).await;
+                    // a short-memory row's filesystem is sized from what its control's edited
+                    // sessions took, as the control's owner measured them, the measure the bound
+                    // itself compares.
+                    if OWN_COPY
+                        .iter()
+                        .any(|row| row.short_memory().is_some() && row.control() == Some(scenario))
+                    {
+                        edited_sessions[at] = sessions_bytes(&shikumi_roots[at]).await;
                     }
                     let [_, trace] =
                         backend::row_traces(&trees.dir.join(format!("trace-{at}-{name}.jsonl")));
@@ -1552,14 +1669,14 @@ impl OwnRow {
     }
 
     /// times `side`'s build of the row: its untimed builds first, then its timed one, marking
-    /// each part in `parts`, and noting in `ran` what it starts and adds. `cold_sessions` is what
-    /// the round's cold build's sessions took, for each Shikumi build.
+    /// each part in `parts`, and noting in `ran` what it starts and adds. `edited_sessions` is
+    /// what a short-memory row's control's sessions took after its edit, for each Shikumi build.
     async fn step(
         &self,
         timing: &Timing<'_>,
         scenario: Scenario,
         side: Side,
-        cold_sessions: &[Option<u64>],
+        edited_sessions: &[Option<u64>],
         parts: &mut Parts,
         ran: &mut crate::store::Ran,
     ) -> Result<Taken, String> {
@@ -1651,20 +1768,24 @@ impl OwnRow {
                             .await?
                     }
                     Side::Shikumi(at) => {
-                        let sessions = cold_sessions[at].ok_or_else(|| {
+                        let edited = edited_sessions[at].ok_or_else(|| {
                             format!(
-                                "{} is sized from the round's cold build's sessions, and none \
-                                 were measured",
+                                "{} is sized from its control's edited sessions, and the round \
+                                 measured none",
                                 scenario.name()
                             )
                         })?;
-                        let namespace = crate::memory_fs::Private::start(
-                            crate::memory_fs::size_for(sessions)?,
-                        )?;
+                        let namespace =
+                            crate::memory_fs::Private::start(crate::memory_fs::size_for(edited)?)?;
                         self.cold(run, scenario, (side, &root), (true, Some(&namespace)))
                             .await?;
                         leads.push(self.lead_trace(at, 0));
-                        short = Some(sessions);
+                        let room = namespace
+                            .room()
+                            .ok_or("the row's memory filesystem can't be read")?;
+                        let filler = crate::memory_fs::filler_for(room);
+                        namespace.fill(filler)?;
+                        short = Some((edited, filler));
                         private = Some(namespace);
                     }
                 }
@@ -1680,9 +1801,9 @@ impl OwnRow {
             Side::Shikumi(at) => at,
         };
         let short = match (&private, short) {
-            (Some(namespace), Some(sessions)) => Some(backend::Short {
+            (Some(namespace), Some(sized)) => Some(backend::Short {
                 namespace,
-                memory: self.under_reserve(scenario, namespace, sessions, &root, ran)?,
+                memory: self.under_reserve(scenario, namespace, sized, &root, ran)?,
             }),
             _ => None,
         };
@@ -1756,13 +1877,14 @@ impl OwnRow {
     }
 
     /// what the row's memory filesystem `namespace` has as its timed build starts, refused
-    /// unless it's under the reserve with the copy's sessions, `sessions` bytes as the round's
-    /// cold build took, in it: the row is there to time that start and nothing else.
+    /// unless it's under the reserve with the copy's sessions and the filler of `filler` bytes in
+    /// it, and its bound holds the `edited` bytes the control's sessions took: the row is there to
+    /// time that start and nothing else.
     fn under_reserve(
         &self,
         scenario: Scenario,
         namespace: &crate::memory_fs::Private,
-        sessions: u64,
+        (edited, filler): (u64, u64),
         root: &Path,
         ran: &mut crate::store::Ran,
     ) -> Result<ShortStart, String> {
@@ -1779,6 +1901,14 @@ impl OwnRow {
                 room.size
             ));
         }
+        if room.bound() < edited {
+            return refused(format!(
+                "{}'s bound of {} bytes doesn't hold the {edited} bytes its control's edited \
+                 sessions took",
+                scenario.name(),
+                room.bound()
+            ));
+        }
         let link = std::fs::read_link(shikumi_rust::sessions_dir(root));
         if !link.is_ok_and(|target| target.starts_with(shikumi_state::memory::MOUNT)) {
             return refused(format!(
@@ -1788,7 +1918,8 @@ impl OwnRow {
         }
         Ok(ShortStart {
             size_bytes: room.size,
-            sessions_bytes: sessions,
+            edited_sessions_bytes: edited,
+            filler_bytes: filler,
             free_at_start_bytes: room.free,
         })
     }
@@ -2540,6 +2671,45 @@ mod tests {
             .collect()
     }
 
+    // a disk that grows to the stop stops the next round, naming the stop, and one under it
+    // doesn't.
+    #[test]
+    fn a_round_doesn_t_start_once_the_disk_reaches_the_stop() {
+        let stop = DiskStop {
+            at: PathBuf::from("/home"),
+            used: 690_000_000_000,
+        };
+        assert_eq!(stop.refuses(3, 689_999_999_999), Ok(()));
+        let refused = stop.refuses(4, 690_000_000_001).unwrap_err();
+        assert!(
+            refused.contains("round 4") && refused.contains("690000000000"),
+            "{refused}"
+        );
+    }
+
+    // a diagnostic's chosen rows run in the round's order with the cold row they measure against,
+    // no choice runs every row, and a row in the round's own copy past the cold one is refused by
+    // name, since it builds on the rows before it.
+    #[test]
+    fn a_chosen_row_runs_with_the_cold_row_and_a_shared_copy_s_row_is_refused() {
+        assert_eq!(rows_chosen(&[]).unwrap(), ROWS.to_vec());
+        assert_eq!(
+            rows_chosen(&[Scenario::NoOpAfterCold, Scenario::EditAfterCold]).unwrap(),
+            [
+                Scenario::Cold,
+                Scenario::EditAfterCold,
+                Scenario::NoOpAfterCold
+            ]
+        );
+        assert!(rows_chosen(&[Scenario::PublicSignatureShortMemory]).is_err());
+        assert_eq!(rows_chosen(&[Scenario::Cold]).unwrap(), [Scenario::Cold]);
+        let refused = rows_chosen(&[Scenario::OneFunctionEdit]).unwrap_err();
+        assert!(
+            refused.contains(&Scenario::OneFunctionEdit.name()),
+            "{refused}"
+        );
+    }
+
     // a row is in `OWN_COPY` exactly when its kind builds a copy of its own, and in
     // `BACK_TO_BACK` exactly when its kind is a back-to-back row's, so a list can't drift from
     // what the record says of a scenario.
@@ -3170,6 +3340,7 @@ mod tests {
             peak_memory_bytes: None,
             conditions: None,
             short_memory: None,
+            beside_owner: None,
         }
     }
 

@@ -331,6 +331,19 @@ pub(crate) async fn row(
 ) -> Result<Row, RowError> {
     parts.next(Part::Timed);
     let namespace = job.short.map(|short| short.namespace);
+    // read as near the timed build's start as the bench can, and without taking the lock, so no
+    // owner waits on it.
+    let beside_owner = match job.scenario.led() {
+        true => Some(
+            shikumi_parallel::blocking({
+                let root = job.root.to_owned();
+                move || owner_at_work(&root)
+            })
+            .await
+            .map_err(|e| format!("reading whether the worktree's owner is at work: {e}"))?,
+        ),
+        false => None,
+    };
     let timed = run(
         shikumi,
         job.root,
@@ -341,6 +354,11 @@ pub(crate) async fn row(
         namespace,
     )
     .await?;
+    // taken before the owner's upkeep can move the sessions, so what they share still stands.
+    let at_return = match job.short {
+        Some(short) => Some(short_reading(short, job.root).await?),
+        None => None,
+    };
     parts.next(Part::OwnerWait);
     let timed = owner_waited(
         shikumi,
@@ -361,13 +379,22 @@ pub(crate) async fn row(
             .and_then(|said| said.checked_sub(timed.start_ns)),
     };
     // counted before any reference build, which may keep sessions of its own.
-    let (work_products, in_memory) = shikumi_parallel::start_blocking({
+    let work_products = shikumi_parallel::start_blocking({
         let (root, view) = (job.root.to_owned(), namespace.map(|n| n.view()));
         move || sessions_after(&root, view)
     })
     .await
     .expect("counting files doesn't panic")
     .map_err(|e| format!("counting the build's work products: {e}"))?;
+    // a short-memory row's sessions are read where its builds and their owners found them.
+    let short_memory = match (job.short, at_return) {
+        (Some(short), Some(at_return)) => Some(
+            short
+                .memory
+                .after(at_return, short_reading(short, job.root).await?),
+        ),
+        _ => None,
+    };
     let path = job.trace.to_owned();
     let text = shikumi_parallel::blocking(move || std::fs::read_to_string(path))
         .await
@@ -462,7 +489,8 @@ pub(crate) async fn row(
         store_valid_paths: None,
         peak_memory_bytes: timed.peak_memory_bytes,
         conditions: timed.conditions,
-        short_memory: job.short.map(|short| short.memory.after(in_memory)),
+        short_memory,
+        beside_owner,
     };
     Ok(Row {
         record: Pending::new(parts, digest, job.executor)?,
@@ -660,20 +688,58 @@ fn families(
         .collect())
 }
 
-/// the work products the sessions of the worktree at `root` hold after its build, and whether
-/// they were in the memory filesystem of `namespace`, the build's own where it had one: the
-/// worktree's link to them names a path in that filesystem, which the bench sees only through
-/// the namespace.
-fn sessions_after(
-    root: &Path,
-    namespace: Option<crate::memory_fs::View>,
-) -> std::io::Result<(u32, bool)> {
-    let sessions = shikumi_rust::sessions_dir(root);
-    let (at, in_memory) = match namespace {
-        Some(namespace) => namespace.outside(&sessions)?,
-        None => (sessions, false),
+/// whether an owner of the worktree at `root` is at work now: one holds a share of the
+/// worktree's running lock, as /proc/locks lists it.
+fn owner_at_work(root: &Path) -> std::io::Result<bool> {
+    let generations = shikumi_outputs::Generations::for_worktree(root, std::num::NonZeroUsize::MIN);
+    let lock = shikumi_engine::running_lock(&generations);
+    let meta = match std::fs::metadata(&lock) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
     };
-    Ok((work_products(&at)?, in_memory))
+    Ok(lock_held(&std::fs::read_to_string("/proc/locks")?, &meta))
+}
+
+/// whether `locks`, /proc/locks' text, lists a lock on the file `meta` is of. it names the file
+/// by its device's major and minor in hex and its inode, `MM:mm:inode`, as Linux 7.3.3's lists
+/// `3: FLOCK  ADVISORY  READ 733490 00:25:269 0 EOF`.
+fn lock_held(locks: &str, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let file = format!(
+        "{:02x}:{:02x}:{}",
+        rustix::fs::major(meta.dev()),
+        rustix::fs::minor(meta.dev()),
+        meta.ino()
+    );
+    locks
+        .lines()
+        .any(|line| line.split_whitespace().any(|field| field == file))
+}
+
+/// the worktree at `root`'s sessions as a command in the short-memory row's namespace reads them.
+async fn short_reading(
+    short: Short<'_>,
+    root: &Path,
+) -> Result<crate::record::SessionsAfter, String> {
+    let bench =
+        std::env::current_exe().map_err(|e| format!("finding the bench's own program: {e}"))?;
+    let sessions = shikumi_rust::sessions_dir(root);
+    let mut command = short.namespace.sessions_command(&bench, &sessions)?;
+    let output = shikumi_parallel::blocking(move || command.output()).await;
+    crate::memory_fs::read_sessions(output)
+}
+
+/// the work products the sessions of the worktree at `root` hold after its build, read through
+/// `namespace`, the build's own memory filesystem's where it had one: the worktree's link to them
+/// names a path in that filesystem, which the bench sees only through the namespace.
+fn sessions_after(root: &Path, namespace: Option<crate::memory_fs::View>) -> std::io::Result<u32> {
+    let sessions = shikumi_rust::sessions_dir(root);
+    let at = match namespace {
+        Some(namespace) => namespace.outside(&sessions)?.0,
+        None => sessions,
+    };
+    work_products(&at)
 }
 
 /// the object files in the newest finished session of each crate a build kept under `sessions`,
@@ -1546,9 +1612,31 @@ mod tests {
         assert!(made.status.success(), "{made:?}");
         assert_eq!(
             sessions_after(root.path(), Some(private.view())).unwrap(),
-            (1, true)
+            1
         );
-        assert_eq!(sessions_after(root.path(), None).unwrap(), (0, false));
+        assert_eq!(sessions_after(root.path(), None).unwrap(), 0);
+    }
+
+    // a lock on the file is found by its device and inode, as /proc/locks names it, and a lock on
+    // another file isn't.
+    #[test]
+    fn a_lock_is_found_by_its_file() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("running.lock");
+        std::fs::write(&file, "").unwrap();
+        let meta = std::fs::metadata(&file).unwrap();
+        let named = format!(
+            "{:02x}:{:02x}:{}",
+            rustix::fs::major(meta.dev()),
+            rustix::fs::minor(meta.dev()),
+            meta.ino()
+        );
+        let held = format!("1: FLOCK  ADVISORY  READ 4242 {named} 0 EOF\n");
+        assert!(lock_held(&held, &meta));
+        let other = format!("1: FLOCK  ADVISORY  READ 4242 {named}0 0 EOF\n");
+        assert!(!lock_held(&other, &meta));
+        assert!(!lock_held("", &meta));
     }
 
     // a work directory given relative reaches Shikumi as an absolute state home, which it keeps

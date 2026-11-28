@@ -99,6 +99,7 @@ pub struct RecordParts {
     pub peak_memory_bytes: Option<u64>,
     pub conditions: Option<Conditions>,
     pub short_memory: Option<ShortMemory>,
+    pub beside_owner: Option<bool>,
 }
 
 /// the record as written. it owns the published schema and its field descriptions; [`Record`]
@@ -190,6 +191,11 @@ struct RawRecord {
     /// record, and absent from a record before 17.1.
     #[serde(default)]
     short_memory: Option<ShortMemory>,
+    /// whether an owner of the worktree was at work as the timed build started, as the
+    /// worktree's running lock said: read for a Shikumi build of a row whose untimed builds came
+    /// first, and null for every other record. absent from a record before 17.1.
+    #[serde(default)]
+    beside_owner: Option<bool>,
 }
 
 /// the machine around one build, read by [`crate::measure::ConditionsReading`]. the load the
@@ -237,18 +243,73 @@ impl Stall {
 /// the private memory filesystem a short-memory row's Shikumi build ran on, sized from the
 /// round's cold sessions so its reserve held as the lead build started and didn't as the timed
 /// one did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShortMemory {
-    /// the filesystem's size, in bytes.
+    /// the filesystem's size, in bytes, which a quarter of holds the edited sessions.
     pub size_bytes: u64,
-    /// the round's cold build's sessions it was sized from, in bytes.
-    pub sessions_bytes: u64,
+    /// the edited sessions it was sized from: the round's control's, as its owner measured them.
+    pub edited_sessions_bytes: u64,
+    /// the file the bench filled the filesystem with before the timed build, in bytes, so the
+    /// reserve fails as something else holding memory makes it fail.
+    pub filler_bytes: u64,
     /// what it had free as the timed build started, under the reserve.
     pub free_at_start_bytes: u64,
-    /// whether the worktree's sessions were in the filesystem once the timed build and its
-    /// owner were done, as the worktree's link to them said.
-    pub sessions_in_memory_after: bool,
+    /// the worktree's sessions as the namespace saw them as the timed build returned, before its
+    /// owner's upkeep could move them, and once its owner was done.
+    pub at_return: SessionsAfter,
+    pub after: SessionsAfter,
+}
+
+/// a worktree's sessions as a command in a short-memory row's namespace reads them: where the
+/// user's memory root there says they are, and what they hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionsAfter {
+    /// where the worktree's sessions link points; null where its sessions directory isn't a link.
+    pub link: Option<Text>,
+    /// where the memory root's record of the worktree says the sessions are; null where the root
+    /// keeps none of it.
+    pub recorded: Option<Recorded>,
+    /// the bytes the worktree's owner last measured its sessions at, as that record has it.
+    pub recorded_bytes: Option<u64>,
+    /// the blocks the sessions' files take, in bytes, counted at every path, as a hard-linked
+    /// file is counted once for each of its names, and at every file once.
+    pub blocks_per_path_bytes: u64,
+    pub blocks_per_file_bytes: u64,
+}
+
+impl SessionsAfter {
+    /// whether the sessions were in the memory filesystem, both by the worktree's link to them
+    /// and by the memory root's record of the worktree.
+    pub fn in_memory(&self) -> bool {
+        let linked = self
+            .link
+            .as_ref()
+            .is_some_and(|link| link.as_str().starts_with(shikumi_state::memory::MOUNT));
+        linked && self.recorded == Some(Recorded::Memory)
+    }
+}
+
+shikumi_contract::closed_set! {
+    /// where a memory root's record says a worktree's sessions are.
+    Recorded {
+        Memory = "memory": "in the memory root",
+        Short = "short": "on disk: the reserve didn't hold as they were placed",
+        Bound = "bound": "on disk: taken out to keep the user's worktrees within their bound",
+    }
+}
+
+impl Recorded {
+    /// the record's word for `kind`.
+    pub fn of(kind: shikumi_state::memory::Kind) -> Self {
+        use shikumi_state::memory::{Kind, Left};
+        match kind {
+            Kind::Memory => Self::Memory,
+            Kind::Disk(Left::Short) => Self::Short,
+            Kind::Disk(Left::Bound) => Self::Bound,
+        }
+    }
 }
 
 /// what a short-memory row's filesystem had as its timed build started, which the build's
@@ -256,18 +317,22 @@ pub struct ShortMemory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShortStart {
     pub size_bytes: u64,
-    pub sessions_bytes: u64,
+    pub edited_sessions_bytes: u64,
+    pub filler_bytes: u64,
     pub free_at_start_bytes: u64,
 }
 
 impl ShortStart {
-    /// the build's reading, with whether its sessions were in memory after it.
-    pub fn after(self, sessions_in_memory: bool) -> ShortMemory {
+    /// the build's reading, with its sessions as the namespace read them as it returned and after
+    /// its owner.
+    pub fn after(self, at_return: SessionsAfter, after: SessionsAfter) -> ShortMemory {
         ShortMemory {
             size_bytes: self.size_bytes,
-            sessions_bytes: self.sessions_bytes,
+            edited_sessions_bytes: self.edited_sessions_bytes,
+            filler_bytes: self.filler_bytes,
             free_at_start_bytes: self.free_at_start_bytes,
-            sessions_in_memory_after: sessions_in_memory,
+            at_return,
+            after,
         }
     }
 }
@@ -1209,6 +1274,12 @@ impl Scenario {
 
     /// the edit whose file the scenario adds an item to twice in the round's own copy, timing
     /// the second build straight after the first, if it's one of those.
+    /// whether untimed builds of the worktree come before the row's timed one, whose owners it
+    /// may start beside.
+    pub fn led(self) -> bool {
+        self.back_to_back().is_some() || self.own_copy().is_some()
+    }
+
     pub fn back_to_back(self) -> Option<Edit> {
         match self.kind() {
             Kind::BackToBack(edit) => Some(edit),
@@ -1814,6 +1885,14 @@ fn check_context(raw: &RawRecord) -> Result<(), ContractError> {
         }
         _ => {}
     }
+    // a Shikumi build that untimed builds came before says whether their owner was at work as it
+    // started, and only it does.
+    let led = raw.scenario.led() && mechanism != Mechanism::Cargo;
+    match (raw.beside_owner, led) {
+        (None, true) => return fail("says nothing of an owner at work as its timed build started"),
+        (Some(_), false) => return fail("says whether an owner was at work where no build led"),
+        _ => {}
+    }
     Ok(())
 }
 
@@ -1848,6 +1927,7 @@ impl Record {
             peak_memory_bytes,
             conditions,
             short_memory,
+            beside_owner,
         } = parts;
         let model = fixture.model()?;
         let raw = RawRecord {
@@ -1878,6 +1958,7 @@ impl Record {
             placement,
             conditions,
             short_memory,
+            beside_owner,
         };
         check(&raw, &model)?;
         Ok(Self {
@@ -1949,6 +2030,12 @@ impl Record {
     /// the memory filesystem of its own a short-memory row's Shikumi build ran on.
     pub fn memory_of_its_own(&self) -> Option<&ShortMemory> {
         self.raw.short_memory.as_ref()
+    }
+
+    /// whether an owner of the worktree was at work as the timed build started, for a build
+    /// untimed builds came before.
+    pub fn beside_owner(&self) -> Option<bool> {
+        self.raw.beside_owner
     }
 
     pub fn graph(&self) -> GraphFacts {
@@ -2186,7 +2273,8 @@ pub(crate) mod tests {
             "built": null,
             "placement": null,
             "conditions": null,
-            "short_memory": null
+            "short_memory": null,
+            "beside_owner": null
         })
     }
 
@@ -3439,7 +3527,13 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             optional,
-            ["built", "conditions", "placement", "short_memory"]
+            [
+                "beside_owner",
+                "built",
+                "conditions",
+                "placement",
+                "short_memory"
+            ]
         );
         for name in [
             "nix",

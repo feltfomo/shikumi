@@ -1822,8 +1822,10 @@ and reads it again first: a row that changed, a use since the plan, or a generat
 that lists it now leaves it for a later owner to weigh. An
 evicted path the store holds becomes the store's: its record stays and names the store. Any other
 is forgotten with the action rows naming it. Every build registers its worktree in the state
-database, and a worktree whose generations directory is gone leaves the registry at the next
-eviction's plan. What the kept generations alone keep past the bound is said by name, and fails
+database, beside its sandbox setup and its units, since what the registration guards is the
+build's roots: the engine waits for it to land just before it writes them, and a registration
+that fails fails the build with nothing rooted. A worktree whose generations directory is gone
+leaves the registry at the next eviction's plan. What the kept generations alone keep past the bound is said by name, and fails
 nothing.
 
 **Publishing.** The store is filled when something asks it for a store path, and only with what it
@@ -2102,7 +2104,7 @@ Its lifetime rules, each with a test that drives it:
 | Serialized declarations `shikumi.declarations` | JSON with a schema, `declarations.schema.json` version 1.0 | declaration layer | the checker |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 13.1, which reads 13.0 | core | benchmarks, profiling tools |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 13.2, which reads 13.0, each minor additive | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
 | Benchmark record | JSON lines with a schema, `record.schema.json` version 17.1, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.2, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work |
@@ -2241,11 +2243,11 @@ where a running stretch ended, so where cpu-clock samples of the thread are give
 the stretch ran.
 
 The bench names every released trace version, so a record can say which one it read, and reads
-the ones whose lines its types can take as that version meant them. That set is 13.0 and 13.1:
+the ones whose lines its types can take as that version meant them. That set is 13.0 to 13.2:
 every older trace names the build's room for outputs, its adds and its adder, which 13.0's steps,
 resources and wake sources can't read as anything, so an older campaign's traces are read by the
 bench of the commit that measured them. The trace crate's own reader takes its own major's
-minors, 13.0 to 13.1.
+minors, 13.0 to 13.2.
 The bench's records are another matter, since the regression rule compares each row with the last
 campaign's: it reads every record version it can map, 14.0 to 17.1, which share one shape, and each
 record it reads keeps the version it was written at. A record before 17.0 can name the steps and

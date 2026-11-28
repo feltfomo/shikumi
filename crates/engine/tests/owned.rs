@@ -1245,6 +1245,7 @@ fn a_build_asked_to_stop_saves_what_it_finished() {
     let held = format!("{}={marker} {{bb}} sleep 1000", shikumi_testing::MARKER);
     let (ask, asked) = tokio::sync::watch::channel(false);
     let rooting = shikumi_engine::Rooting {
+        registered: shikumi_engine::Registered::done(),
         interrupt: Some(asked),
         ..worktree_rooting(&world)
     };
@@ -3076,6 +3077,7 @@ fn cache_beside(base: &std::path::Path) -> shikumi_engine::Cache {
 /// a rooting in the world's worktree, which may leave an owner its runs' keeps.
 fn worktree_rooting(world: &World) -> shikumi_engine::Rooting {
     shikumi_engine::Rooting {
+        registered: shikumi_engine::Registered::done(),
         generations: shikumi_outputs::Generations::for_worktree(
             world.directory.path(),
             NonZeroUsize::new(2).unwrap(),

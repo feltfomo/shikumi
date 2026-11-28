@@ -22,27 +22,27 @@ pub struct Private {
     mount: File,
 }
 
-/// the size a short-memory row's filesystem takes for sessions of `sessions` bytes: the reserve
-/// and half the sessions, so the reserve holds as the row's cold build starts, on an empty
-/// filesystem, and not once its sessions are there. none where the sessions wouldn't fit the
-/// bound such a filesystem gives them, a quarter of its size, since past it the owner's upkeep
-/// would take them out of memory, which the row is there to show doesn't happen.
-pub fn size_for(sessions: u64) -> Result<u64, String> {
-    if sessions == 0 {
-        return Err(
-            "the round's cold build kept no sessions in memory to size the row by".to_owned(),
-        );
+/// the size a short-memory row's filesystem takes for edited sessions of `edited` bytes: the
+/// bound a filesystem gives sessions is a quarter of its size, and past it the owner's upkeep
+/// takes them out of memory, which the row is there to show doesn't happen, so a quarter of the
+/// size holds them with a tenth to spare. the reserve fails by a filler, [`filler_for`], not by
+/// the size.
+pub fn size_for(edited: u64) -> Result<u64, String> {
+    if edited == 0 {
+        return Err("the round's control kept no sessions in memory to size the row by".to_owned());
     }
     let mib = 1 << 20;
-    let size = (RESERVE + sessions / 2).div_ceil(mib) * mib;
-    if size / 4 < sessions {
-        return Err(format!(
-            "sessions of {sessions} bytes don't fit the bound of a {size}-byte memory filesystem, \
-             a quarter of it, which the reserve and half of them make"
-        ));
-    }
-    Ok(size)
+    Ok((edited.saturating_mul(4) / 10 * 11).div_ceil(mib) * mib)
 }
+
+/// what the filler takes of a filesystem with `room` so the reserve fails by [`FILLER_SHORT`]
+/// and no more, leaving the edit's sessions room to grow; none where it already fails by that.
+pub fn filler_for(room: Room) -> u64 {
+    room.free.saturating_sub(RESERVE - FILLER_SHORT)
+}
+
+/// how far under the reserve the filler leaves the filesystem's free space.
+const FILLER_SHORT: u64 = 64 << 20;
 
 impl Private {
     /// a namespace with a memory filesystem of `size` bytes over /dev/shm, its holder started.
@@ -83,11 +83,33 @@ impl Private {
         shikumi_state::memory::room_at(&self.view().of(Path::new(MOUNT)))
     }
 
+    /// fills `bytes` of the namespace's memory filesystem with a file of the bench's own, its pages
+    /// taken at once, as something else holding memory would hold them.
+    pub fn fill(&self, bytes: u64) -> Result<(), String> {
+        let at = self
+            .view()
+            .of(&Path::new(MOUNT).join("shikumi-bench-filler"));
+        let file = File::create(&at).map_err(|e| format!("making {}: {e}", at.display()))?;
+        rustix::fs::fallocate(&file, rustix::fs::FallocateFlags::empty(), 0, bytes)
+            .map_err(|e| format!("filling {} with {bytes} bytes: {e}", at.display()))
+    }
+
     /// the namespace as the bench reads it from outside, for as long as this lives.
     pub fn view(&self) -> View {
         View {
             holder: self.holder.id(),
         }
+    }
+
+    /// the command that reads the worktree's sessions at `sessions` inside the namespace, as
+    /// [`sessions_reading`] does, through `bench`, this harness's own program, run with `bar
+    /// sessions`; [`read_sessions`] reads what it printed.
+    pub fn sessions_command(&self, bench: &Path, sessions: &Path) -> Result<Command, String> {
+        let mut command = Command::new(bench);
+        command.args(["bar", "sessions"]).arg(sessions);
+        self.join(&mut command)
+            .map_err(|e| format!("joining the row's namespace: {e}"))?;
+        Ok(command)
     }
 
     /// has `command` join the namespace before it execs, as its root, who is the user outside.
@@ -110,6 +132,80 @@ impl Private {
         unsafe { command.pre_exec(hook) };
         Ok(())
     }
+}
+
+/// the worktree's sessions at `sessions` as the command reading them sees them: what the link
+/// there points to, what the user's memory root records of the worktree, and the blocks the
+/// sessions take, at each path and at each file once. a command in a row's namespace calls this,
+/// so the root it finds is the one the row's builds and their owners used.
+pub fn sessions_reading(sessions: &Path) -> Result<crate::record::SessionsAfter, String> {
+    use std::os::unix::fs::MetadataExt;
+    let at = |e: std::io::Error| format!("reading {}: {e}", sessions.display());
+    let link = match std::fs::read_link(sessions) {
+        Ok(target) => Some(
+            shikumi_contract::Text::new(target.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        ),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            None
+        }
+        Err(error) => return Err(at(error)),
+    };
+    let record = match shikumi_state::memory::Root::find() {
+        Some(root) => root.sessions_record(sessions).map_err(at)?,
+        None => None,
+    };
+    let (mut per_path, mut per_file, mut seen) = (0, 0, std::collections::HashSet::new());
+    let mut pending = vec![sessions.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(at(error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(at)?;
+            let meta = entry.metadata().map_err(at)?;
+            if meta.is_dir() {
+                pending.push(entry.path());
+            }
+            let blocks = meta.blocks().saturating_mul(512);
+            per_path += blocks;
+            if seen.insert((meta.dev(), meta.ino())) {
+                per_file += blocks;
+            }
+        }
+    }
+    Ok(crate::record::SessionsAfter {
+        link,
+        recorded: record
+            .as_ref()
+            .map(|record| crate::record::Recorded::of(record.kind)),
+        recorded_bytes: record.map(|record| record.size),
+        blocks_per_path_bytes: per_path,
+        blocks_per_file_bytes: per_file,
+    })
+}
+
+/// what a [`Private::sessions_command`] that ended as `output` read.
+pub fn read_sessions(
+    output: std::io::Result<std::process::Output>,
+) -> Result<crate::record::SessionsAfter, String> {
+    let output = output.map_err(|e| format!("reading the row's sessions in its namespace: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "reading the row's sessions in its namespace: {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("reading the row's sessions in its namespace: {e}"))
 }
 
 /// the namespace's files, read from outside it through its holder's root, which shows the
@@ -160,20 +256,29 @@ impl Drop for Private {
 mod tests {
     use super::*;
 
-    // the size holds the reserve on an empty filesystem and doesn't once the sessions are in
-    // it, and the sessions fit a quarter of it; sessions too large for both are refused by
-    // name, and none at all are refused.
+    // the size's bound holds the edited sessions, the filler leaves the reserve failed by its
+    // margin and no more, a filesystem already that far under it takes no filler, and no
+    // sessions at all are refused.
     #[test]
-    fn a_short_memory_size_holds_the_reserve_only_while_the_sessions_are_out() {
-        let sessions = 475_259_056;
-        let size = size_for(sessions).unwrap();
-        assert!(size >= RESERVE);
-        assert!(size - sessions < RESERVE);
-        assert!(size / 4 >= sessions);
-        assert!(
-            size_for(RESERVE)
-                .unwrap_err()
-                .contains("don't fit the bound")
+    fn a_short_memory_row_s_bound_holds_its_sessions_and_its_filler_fails_the_reserve() {
+        let edited = 926_298_112;
+        let size = size_for(edited).unwrap();
+        assert!(size / 4 >= edited);
+        let room = |free| Room {
+            free,
+            size,
+            available: 20 << 30,
+            total: 32 << 30,
+        };
+        let filler = filler_for(room(size - 494_665_728));
+        let after = room(size - 494_665_728 - filler);
+        assert!(!after.holds_reserve());
+        assert_eq!(after.free, RESERVE - FILLER_SHORT);
+        assert!(after.bound() >= edited);
+        assert_eq!(filler_for(room(RESERVE - FILLER_SHORT)), 0);
+        assert_eq!(
+            filler_for(room(RESERVE - (1 << 20))),
+            FILLER_SHORT - (1 << 20)
         );
         assert!(size_for(0).is_err());
     }

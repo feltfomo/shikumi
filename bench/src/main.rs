@@ -15,7 +15,7 @@ use shikumi_bench::fixture::overhead::{Action, Shape, UnitGraph};
 use shikumi_bench::fixture::rust_workspace::{
     Edit, LargeCrateParams, Percent, RustWorkspace, RustWorkspaceParams,
 };
-use shikumi_bench::record::{Record, Selection};
+use shikumi_bench::record::{Record, Scenario, Selection};
 use shikumi_bench::{measure, store};
 use shikumi_contract::{Identifier, Text};
 
@@ -627,6 +627,14 @@ enum BarCommand {
         )]
         switches: PathBuf,
     },
+    #[command(
+        hide = true,
+        about = "Print, as JSON, a worktree's sessions as this command sees them: a short-memory row runs it in its namespace"
+    )]
+    Sessions {
+        #[arg(help = "The worktree's sessions directory")]
+        sessions: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -727,6 +735,25 @@ struct BarArgs {
         value_parser = placed
     )]
     place: Vec<(shikumi_bench::placement::Placeable, PathBuf)>,
+    #[arg(
+        help = concat!(
+            "A diagnostic: a row each round times, by name, the cold row and the rows in a copy ",
+            "of their own the only ones it takes; the cold row always runs, and every row runs ",
+            "where none is given"
+        ),
+        long = "row",
+        value_parser = named::<Scenario>
+    )]
+    rows: Vec<Scenario>,
+    #[arg(
+        help = concat!(
+            "Stop before a round once the filesystem a path is on has this many bytes in use, as ",
+            "<path>=<bytes>, deleting what the rounds added"
+        ),
+        long = "stop-at-used",
+        value_parser = stopping
+    )]
+    disk_stop: Option<shikumi_bench::bar::DiskStop>,
     #[command(flatten)]
     second: SecondArgs,
 }
@@ -789,6 +816,21 @@ impl SecondArgs {
 }
 
 /// a `--place` value, `<directory>=<place>`, with the directory as a record names it.
+/// a disk stop, `<path>=<bytes>`: the filesystem `path` is on, and the bytes in use there no
+/// round starts at.
+fn stopping(text: &str) -> Result<shikumi_bench::bar::DiskStop, String> {
+    let (at, used) = text
+        .split_once('=')
+        .ok_or_else(|| format!("{text}: not <path>=<bytes>"))?;
+    let used = used
+        .parse()
+        .map_err(|e| format!("{text}: the bytes in use: {e}"))?;
+    Ok(shikumi_bench::bar::DiskStop {
+        at: PathBuf::from(at),
+        used,
+    })
+}
+
 fn placed(text: &str) -> Result<(shikumi_bench::placement::Placeable, PathBuf), String> {
     let (what, at) = text
         .split_once('=')
@@ -1358,6 +1400,14 @@ fn backend(args: BackendArgs) -> Result<(), String> {
 fn bar(command: BarCommand) -> Result<(), String> {
     // a breakdown reads what a job kept, and measures nothing, so it needs none of a measured run's
     // conditions.
+    if let BarCommand::Sessions { sessions } = command {
+        let reading = shikumi_bench::memory_fs::sessions_reading(&sessions)?;
+        println!(
+            "{}",
+            serde_json::to_string(&reading).expect("a reading always serializes")
+        );
+        return Ok(());
+    }
     if let BarCommand::Owner { extra, switches } = command {
         let text =
             fs::read_to_string(&extra).map_err(|e| format!("reading {}: {e}", extra.display()))?;
@@ -1445,6 +1495,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
             (bar, fixture)
         }
         BarCommand::Late { .. }
+        | BarCommand::Sessions { .. }
         | BarCommand::Owner { .. }
         | BarCommand::Structure { .. }
         | BarCommand::Units { .. } => {
@@ -1470,6 +1521,8 @@ fn bar(command: BarCommand) -> Result<(), String> {
         traces: args.traces,
         placement,
         cargo_paths: args.cargo_paths.is_some(),
+        rows: shikumi_bench::bar::rows_chosen(&args.rows)?,
+        disk_stop: args.disk_stop,
     };
     drop(setup);
     let measure = |count: &mut dyn FnMut(&Counted) -> Result<(), String>,

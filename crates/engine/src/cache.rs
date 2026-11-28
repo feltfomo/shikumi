@@ -509,6 +509,7 @@ fn copy_hashing(from: &Path, to: &Path) -> io::Result<shikumi_derivation::Sha256
     let (reader, writer) = io::pipe()?;
     std::thread::scope(|scope| {
         let dumping = scope.spawn(move || {
+            let _site = shikumi_parallel::thread_site();
             let mut out = io::BufWriter::new(writer);
             shikumi_derivation::dump_into(from, &mut out)?;
             out.flush()

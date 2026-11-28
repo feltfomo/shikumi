@@ -675,6 +675,7 @@ mod linux {
             let (give, listener) = std::sync::mpsc::sync_channel::<io::Result<OwnedFd>>(1);
             let (start, started) = std::sync::mpsc::sync_channel::<()>(1);
             let worker = scope.spawn(move || {
+                let _site = shikumi_parallel::thread_site();
                 let installed = install();
                 let ok = installed.is_ok();
                 let _ = give.send(installed);
@@ -685,7 +686,10 @@ mod linux {
             let listener = listener
                 .recv()
                 .expect("the worker says whether its filter is on")?;
-            let serving = scope.spawn(move || serve(&listener, &follow));
+            let serving = scope.spawn(move || {
+                let _site = shikumi_parallel::thread_site();
+                serve(&listener, &follow)
+            });
             let _ = start.send(());
             let done = worker.join().expect("the counted work doesn't panic");
             let (counts, followed) = serving

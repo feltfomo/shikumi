@@ -30,12 +30,13 @@ shikumi_contract::closed_set! {
         TwelveSix = "12.6": "as 12.5, with a queue asked for or granted on the build's runtime thread giving that thread's counters at its ask or its grant",
         Thirteen = "13.0": "a unit's output goes to Shikumi's cache, nothing waits for an output's room, a build line says what it handed the cache, how it placed its executables and an owner's what it copied, and a generation written by files alone is a span of its own",
         ThirteenOne = "13.1": "as 13.0, with a unit's line saying why it ran again with a session of its own on disk",
+        ThirteenTwo = "13.2": "as 13.1, with a wake from a thread Shikumi named saying where it named it",
     }
 }
 
 impl ReadVersion {
     /// the trace crate's own version.
-    pub const CURRENT: Self = Self::ThirteenOne;
+    pub const CURRENT: Self = Self::ThirteenTwo;
 
     /// the version's major and minor numbers, as a header writes them, read from its name in the
     /// set.
@@ -75,7 +76,7 @@ impl ReadVersion {
             | Self::TwelveFour
             | Self::TwelveFive
             | Self::TwelveSix => false,
-            Self::Thirteen | Self::ThirteenOne => true,
+            Self::Thirteen | Self::ThirteenOne | Self::ThirteenTwo => true,
         }
     }
 
@@ -96,7 +97,8 @@ impl ReadVersion {
             | Self::TwelveFive
             | Self::TwelveSix
             | Self::Thirteen
-            | Self::ThirteenOne => true,
+            | Self::ThirteenOne
+            | Self::ThirteenTwo => true,
         }
     }
 
@@ -114,7 +116,11 @@ impl ReadVersion {
             | Self::TwelveTwo
             | Self::TwelveThree
             | Self::TwelveFour => false,
-            Self::TwelveFive | Self::TwelveSix | Self::Thirteen | Self::ThirteenOne => true,
+            Self::TwelveFive
+            | Self::TwelveSix
+            | Self::Thirteen
+            | Self::ThirteenOne
+            | Self::ThirteenTwo => true,
         }
     }
 
@@ -132,7 +138,8 @@ impl ReadVersion {
             | Self::TwelveFive
             | Self::TwelveSix
             | Self::Thirteen
-            | Self::ThirteenOne => Unmounts::Measured,
+            | Self::ThirteenOne
+            | Self::ThirteenTwo => Unmounts::Measured,
         }
     }
 }

@@ -32,7 +32,7 @@ contract_version!(
     /// the trace contract's version.
     TraceVersion,
     13,
-    1,
+    2,
     reads_minors_from = 0
 );
 
@@ -176,7 +176,7 @@ shikumi_contract::closed_set! {
     /// what ended a park of the build's runtime thread: where a watched task's wake was fired,
     /// marked as it's fired, or, with none, what the unpark hook finds of the rest.
     WokenBy {
-        Thread = "thread": "a watched task was woken from a thread outside the runtime and the data-parallel pool, such as one of Shikumi's own",
+        Thread = "thread": "a watched task was woken from a thread outside the runtime and the data-parallel pool, such as one of Shikumi's own, which names where it was started if Shikumi named it",
         Blocking = "blocking": "a watched task was woken from the runtime's blocking pool: a job given to it finished, or fired a wake as it ran",
         Pool = "pool": "a watched task was woken from the data-parallel pool: a batch handed to it finished, or fired a wake as it ran",
         Driver = "driver": "a watched task was woken by the runtime's driver, on the runtime thread while it was parked: an I/O resource turned ready, a signal arrived or a timer fired, which the runtime doesn't say",
@@ -186,11 +186,12 @@ shikumi_contract::closed_set! {
 }
 
 impl WokenBy {
-    /// whether the wake came from a job one of the process's pools ran, whose start names a site.
-    pub fn runs_jobs(self) -> bool {
+    /// whether the wake came from where a site can name it: a job one of the process's pools ran,
+    /// named by the call that started it, or a thread Shikumi started, named by where it did.
+    pub fn sited(self) -> bool {
         match self {
-            Self::Blocking | Self::Pool => true,
-            Self::Thread | Self::Driver | Self::Unwatched | Self::Unseen => false,
+            Self::Blocking | Self::Pool | Self::Thread => true,
+            Self::Driver | Self::Unwatched | Self::Unseen => false,
         }
     }
 }
@@ -248,10 +249,10 @@ impl TryFrom<RawWakeLine> for WakeLine {
                 "a {} wake line says it was woken by {by}, which only an unpark says",
                 raw.source
             ))),
-            (by, Some(site)) if !by.is_some_and(WokenBy::runs_jobs) => {
+            (by, Some(site)) if !by.is_some_and(WokenBy::sited) => {
                 Err(ContractError::new(format!(
                     "a wake line woken by {} names the site {}:{}, which only a wake from a pool's \
-                     job has",
+                     job or a thread has",
                     by.map_or("nothing", WokenBy::as_str),
                     site.file,
                     site.line
@@ -2142,7 +2143,7 @@ mod tests {
         let site = r#"{"file":"crates/a/src/lib.rs","line":3}"#;
         for &by in WokenBy::ALL {
             let read = wake("woke", &format!(r#""{by}""#), site);
-            if by.runs_jobs() {
+            if by.sited() {
                 let lines = read.unwrap();
                 let Line::Wake(line) = &lines[1] else {
                     panic!("{lines:?}");
@@ -2157,7 +2158,7 @@ mod tests {
             } else {
                 let error = read.unwrap_err().to_string();
                 assert!(
-                    error.contains("only a wake from a pool's job"),
+                    error.contains("only a wake from a pool's job or a thread"),
                     "{by}: {error}"
                 );
             }

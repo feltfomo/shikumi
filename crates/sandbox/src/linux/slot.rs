@@ -1313,6 +1313,7 @@ impl Slot {
             std::thread::Builder::new()
                 .name("shikumi-slot".to_owned())
                 .spawn(move || {
+                    let _site = shikumi_parallel::thread_site();
                     // a failure here has reported itself to the slot, or ended its process,
                     // which closes the pipes the slot reads.
                     let _ = spawn_and_wait(&shared.prepared, &life);
