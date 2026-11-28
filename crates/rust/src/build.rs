@@ -271,6 +271,9 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         })
     })?;
     made.queued(Resource::MemoryUpkeep, asked, trace.now());
+    // the one read of the user's memory root a build makes: everything after its placement is
+    // given this, so a test that gives a build its parts reads nothing of the machine's.
+    let memory = building.0.clone();
     let sessions = sessions_dir(plan.root());
     let placing = async {
         let placed = place(building, state, sessions.clone(), trace.lock_waits()).await?;
@@ -367,6 +370,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
             cache: &cache,
             rust_project: request.rust_project.as_deref(),
             toolchain: &request.toolchain,
+            memory: memory.as_ref(),
         },
         (trace, &mut built.chain),
     )
@@ -389,6 +393,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
             database: &database,
             generations: &rooting.generations,
             cache: &cache,
+            memory: memory.as_ref(),
         };
         let count = keeps.len();
         // the build's hold keeps everything a pending path refers to until the worktree's owner
@@ -405,14 +410,20 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                 generation = written;
             }
         }
-    } else if set_aside_in(plan.root())
+    } else if set_aside_in(plan.root(), memory.as_ref())
         .iter()
         .any(|parent| shikumi_engine::has_set_aside(parent))
     {
         // an owner removes what builds set aside once it's done; a build that started none
         // starts one that only removes.
         let owner = request.owner.as_deref();
-        let remover = start_remover(owner, &request.socket, plan.root(), &rooting.generations);
+        let remover = start_remover(
+            owner,
+            &request.socket,
+            plan.root(),
+            memory.as_ref(),
+            &rooting.generations,
+        );
         warnings.extend(remover.await);
     }
     line.reused =
@@ -466,6 +477,8 @@ struct Made<'a> {
     cache: &'a shikumi_state::CacheDir,
     rust_project: Option<&'a Path>,
     toolchain: &'a Toolchain,
+    /// the user's memory root the build was placed in, where there is one.
+    memory: Option<&'a shikumi_state::memory::Root>,
 }
 
 /// what a build works out from what it made, between the engine's return and the hand-over to
@@ -493,6 +506,7 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
         cache,
         rust_project,
         toolchain,
+        memory,
     } = made;
     let bin = bin_dir(plan.root());
     let places: Vec<(Executable<'_>, PathBuf)> = plan
@@ -652,7 +666,7 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
         projected,
         host_variables,
         executables,
-        installed: installed_line(&installed),
+        installed: installed_line(&installed, memory),
         warnings,
     }
 }
@@ -760,7 +774,10 @@ pub(crate) enum Placed {
 
 /// what the trace says of `installed`, with whether the user's memory root's filesystem runs
 /// programs, which is all a copy is ever made for.
-fn installed_line(installed: &BTreeMap<PathBuf, Placed>) -> Option<shikumi_trace::Installed> {
+fn installed_line(
+    installed: &BTreeMap<PathBuf, Placed>,
+    memory: Option<&shikumi_state::memory::Root>,
+) -> Option<shikumi_trace::Installed> {
     if installed.is_empty() {
         return None;
     }
@@ -772,7 +789,7 @@ fn installed_line(installed: &BTreeMap<PathBuf, Placed>) -> Option<shikumi_trace
         linked: count(Placed::Linked),
         kept: count(Placed::Kept),
         copied: count(Placed::Copied),
-        memory_runs_programs: shikumi_state::memory::Root::find()
+        memory_runs_programs: memory
             .and_then(|root| shikumi_state::memory::executes_on(root.dir())),
     })
 }
@@ -876,6 +893,8 @@ struct Handing<'a> {
     database: &'a Database,
     generations: &'a Generations,
     cache: &'a shikumi_state::CacheDir,
+    /// the user's memory root the build was placed in, where there is one.
+    memory: Option<&'a shikumi_state::memory::Root>,
 }
 
 /// hands the worktree's ingest owner what the build left it, the paths it left pending and its
@@ -943,9 +962,7 @@ async fn hand_to_owner(
     )
     .await
     .map_err(RustError::Engine)?;
-    let kept = owner
-        .keep_runs(keeps, shikumi_state::memory::Root::find(), trace)
-        .await;
+    let kept = owner.keep_runs(keeps, handing.memory.cloned(), trace).await;
     let mut chain = Chain::start();
     let ingested = owner
         .run(trace, &mut chain)
@@ -953,7 +970,7 @@ async fn hand_to_owner(
         .map_err(RustError::Engine)?;
     let generation = ingested.generation.clone();
     let running = ingested.into_running();
-    let removed = remove_here(handing.root).await;
+    let removed = remove_here(handing.root, handing.memory).await;
     drop(running);
     let mut warnings: Vec<String> = unstarted.into_iter().collect();
     warnings.extend(kept.warnings);
@@ -1072,10 +1089,11 @@ async fn start_remover(
     owner: Option<&Path>,
     socket: &Path,
     root: &Path,
+    memory: Option<&shikumi_state::memory::Root>,
     generations: &Generations,
 ) -> Option<String> {
     let Some(program) = owner else {
-        return remove_here(root).await;
+        return remove_here(root, memory).await;
     };
     let args = crate::cli::IngestArgs {
         worktree: root.to_owned(),
@@ -1091,7 +1109,7 @@ async fn start_remover(
     // can't slip in before the child would have taken it itself.
     let running = match shikumi_engine::running(generations).await {
         Ok(running) => running.into_file(),
-        Err(_) => return remove_here(root).await,
+        Err(_) => return remove_here(root, memory).await,
     };
     let opened = owner_log(generations.dir());
     let started = match shikumi_parallel::blocking(move || open_log(&opened)).await {
@@ -1113,15 +1131,15 @@ async fn start_remover(
     };
     match started {
         Ok(()) => None,
-        Err(_) => remove_here(root).await,
+        Err(_) => remove_here(root, memory).await,
     }
 }
 
 /// removes what builds of the worktree at `root` set aside, in this process: what a build that
 /// can't hand it to an owner does. what it couldn't remove waits for the next remover, and comes
 /// back as a warning.
-async fn remove_here(root: &Path) -> Option<String> {
-    let parents = set_aside_in(root);
+async fn remove_here(root: &Path, memory: Option<&shikumi_state::memory::Root>) -> Option<String> {
+    let parents = set_aside_in(root, memory);
     shikumi_parallel::blocking(move || {
         let failed: Vec<String> = parents
             .iter()
@@ -1141,13 +1159,16 @@ async fn remove_here(root: &Path) -> Option<String> {
 
 /// every directory a build of the worktree at `root` sets trees aside in for a remover: its
 /// sessions directory, where a keep sets aside the slot it replaces, and each engine work
-/// directory under the user's state, on disk and in memory, where a build that returned sets its
-/// run directories aside.
-pub(crate) fn set_aside_in(root: &Path) -> Vec<PathBuf> {
+/// directory under the user's state, on disk and in the memory root `memory`, where a build that
+/// returned sets its run directories aside.
+pub(crate) fn set_aside_in(
+    root: &Path,
+    memory: Option<&shikumi_state::memory::Root>,
+) -> Vec<PathBuf> {
     let mut parents = vec![sessions_dir(root)];
     if let Ok(state) = StateDir::for_user() {
         parents.extend(
-            shikumi_state::memory::every_work(&state)
+            shikumi_state::memory::every_work(memory, &state)
                 .into_iter()
                 .map(|work| work.engine),
         );
@@ -1493,6 +1514,7 @@ mod tests {
                 cache: &self.cache,
                 rust_project,
                 toolchain: &self.toolchain,
+                memory: None,
             }
         }
     }
@@ -1808,6 +1830,7 @@ mod tests {
                 Some(remover.path()),
                 &directory.path().join("socket"),
                 directory.path(),
+                None,
                 &generations,
             )
             .await;

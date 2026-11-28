@@ -57,7 +57,9 @@ builds every check in the flake's `checks` output for the current system:
 - `clippy`: Clippy on every workspace target, warnings denied.
 - `nextest`: the workspace's tests under cargo-nextest, including a real Cargo baseline run over a tiny
   generated workspace. Every test has a deadline, set in `.config/nextest.toml`: one still running
-  past it is ended and fails by name.
+  past it is ended and fails by name. The run goes through `repo-check writes`, which gives the
+  tests every XDG directory in a scratch home of its own, leaves HOME as it is, and fails the check
+  naming each path a test created, changed or removed in the source tree or `/dev/shm`.
 - `links`: every relative link in a tracked Markdown file reaches a tracked path, and a fragment into a
   Markdown file names one of its headings or HTML anchors.
 - `private-names`: no tracked file or path contains a protected name. The names are held only as salted
@@ -154,7 +156,11 @@ The checks, and the gate's entry, see only what Git tracks, so a new file needs
 `git add --intent-to-add` before the gate sees it. For quick passes while working, run the same tools
 inside `nix develop`: `cargo nextest run`, `cargo clippy --all-targets`, and
 `git ls-files -z | cargo run -q -p repo-check -- links` (or `names`, `history`, `attributes`, `pipes`,
-`errexit`, `removal`, `spawns`, `blocking` or `manifests`).
+`errexit`, `removal`, `spawns`, `blocking` or `manifests`), and `cargo run -q -p repo-check --
+writes --scratch .runtime/scratch-home --watch . --watch /dev/shm --skip ./target --skip ./.runtime --
+cargo nextest run`
+for the test run's writes. Outside the gate's sandbox, `/dev/shm` is the machine's, so that form
+also names what other programs wrote there while the tests ran.
 One conformance check builds on its own with `nix build .#checks.x86_64-linux.conformance-lix-2-95`; its
 reports are `report-cli.txt`, `report-socket.txt` and `report-ssh.txt` in the result, each beside the
 run's stderr, and the build log prints them too. A run's stderr has a line as each of its steps

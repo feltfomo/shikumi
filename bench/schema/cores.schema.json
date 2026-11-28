@@ -183,6 +183,18 @@
             "$ref": "#/$defs/ProcessKey"
           }
         },
+        "io_pressure": {
+          "description": "the machine's stall on storage I/O since boot, from /proc/pressure/io, so a run's writes\ncan be set beside how long the machine's tasks waited on them. null where the kernel\nkeeps no pressure, and in a record before 2.5, which is why it's additive.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stall"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "kind": {
           "type": "string",
           "const": "sample"
@@ -387,7 +399,7 @@
         },
         "minor": {
           "type": "integer",
-          "maximum": 4,
+          "maximum": 5,
           "minimum": 0
         }
       },
@@ -564,28 +576,13 @@
       ]
     },
     "Placement": {
-      "description": "which of a record's cgroups a process is in, read from /proc/<pid>/cgroup each time the process\nis listed, since a process can be moved, as `systemd-run --scope` moves the one it starts.",
-      "oneOf": [
-        {
-          "description": "the job's cgroup or one under it other than a step's, whose CPU its cpu.stat counts.",
-          "type": "string",
-          "const": "job"
-        },
-        {
-          "description": "a job step's cgroup under the job's, or one under that, whose CPU the step's row counts.",
-          "type": "string",
-          "const": "job-step"
-        },
-        {
-          "description": "a Nix daemon connection's unit or one under it.",
-          "type": "string",
-          "const": "daemon"
-        },
-        {
-          "description": "neither, or a cgroup the record doesn't read.",
-          "type": "string",
-          "const": "elsewhere"
-        }
+      "description": "which of a record's cgroups a process is in, read from /proc/<pid>/cgroup each time the\nprocess is listed, since a process can be moved, as `systemd-run --scope` moves the one it\nstarts.",
+      "type": "string",
+      "enum": [
+        "job",
+        "job-step",
+        "daemon",
+        "elsewhere"
       ]
     },
     "Process": {
@@ -597,6 +594,18 @@
         },
         "comm": {
           "$ref": "#/$defs/Comm"
+        },
+        "io": {
+          "description": "its storage I/O so far; null where /proc/<pid>/io can't be read, as another user's can't,\nand in a record before 2.5, which is why it's additive.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProcessIo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "pid": {
           "type": "integer",
@@ -641,6 +650,33 @@
         "user_ticks",
         "system_ticks",
         "cgroup"
+      ]
+    },
+    "ProcessIo": {
+      "description": "what one process had the block layer do for it from its start, from /proc/<pid>/io:\n`read_bytes`, `write_bytes`, and `cancelled_write_bytes`, what it truncated away before\nwriteback. a write is charged to the task that dirtied the page, whichever thread writes it\nback: `task_io_account_write` charges `current` (Linux v7.3,\ninclude/linux/task_io_accounting_ops.h), and mm/page-writeback.c calls it beside the page's\ndirtied counters (read on the kernel's default branch).",
+      "type": "object",
+      "properties": {
+        "cancelled_write_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "read_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "write_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "read_bytes",
+        "write_bytes",
+        "cancelled_write_bytes"
       ]
     },
     "ProcessKey": {
@@ -704,6 +740,27 @@
             "why"
           ]
         }
+      ]
+    },
+    "Stall": {
+      "description": "a pressure file's two totals, or their growth over a window: how long some task, and every\ntask that could run at once, waited on the resource, in microseconds.",
+      "type": "object",
+      "properties": {
+        "full_us": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "some_us": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "some_us",
+        "full_us"
       ]
     },
     "StepCgroup": {

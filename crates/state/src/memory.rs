@@ -327,6 +327,15 @@ impl Root {
         &self.dir
     }
 
+    /// the root's record of the worktree whose sessions directory is `sessions`, none where it
+    /// keeps none of it.
+    pub fn sessions_record(&self, sessions: &Path) -> io::Result<Option<Record>> {
+        match read_record(&self.record_of(sessions))? {
+            Some(Recorded::Sessions(record)) => Ok(Some(record)),
+            Some(Recorded::Beside(_)) | None => Ok(None),
+        }
+    }
+
     /// what's free now. none where the filesystem or the machine can't be read.
     pub fn room(&self) -> Option<Room> {
         room_at(&self.dir)
@@ -629,14 +638,14 @@ fn in_root(root: &Root, state: &StateDir) -> Dirs {
 }
 
 /// the work directories a state directory's builds may work in: on disk, and in the user's
-/// memory root when there is one, whether or not any build made them yet.
-pub fn every_work(state: &StateDir) -> Vec<Dirs> {
+/// memory root `root` when there is one, whether or not any build made them yet.
+pub fn every_work(root: Option<&Root>, state: &StateDir) -> Vec<Dirs> {
     let on_disk = Dirs {
         engine: state.engine(),
         handed: state.handed(),
     };
     std::iter::once(on_disk)
-        .chain(Root::find().map(|root| in_root(&root, state)))
+        .chain(root.map(|root| in_root(root, state)))
         .collect()
 }
 

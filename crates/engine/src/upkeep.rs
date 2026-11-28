@@ -117,11 +117,11 @@ impl Kept {
     }
 }
 
-/// keeps the user's memory root, and lands and sweeps `caching`'s cache, for the owner of the
-/// worktree whose sessions directory is `sessions`. it blocks for [`GAP`] at most each time it
-/// needs the build lock whole. an upkeep another owner is running does the work instead.
-pub fn upkeep(sessions: &Path, caching: Caching<'_>) -> Upkept {
-    let mut kept = keep(Whose::Owner(sessions, Some(caching)), &Unwatched);
+/// keeps the user's memory root `root`, and lands and sweeps `caching`'s cache, for the owner of
+/// the worktree whose sessions directory is `sessions`. it blocks for [`GAP`] at most each time
+/// it needs the build lock whole. an upkeep another owner is running does the work instead.
+pub fn upkeep(root: Option<Root>, sessions: &Path, caching: Caching<'_>) -> Upkept {
+    let mut kept = keep_in(root, Whose::Owner(sessions, Some(caching)), &Unwatched);
     let (landed_bytes, evicted) = (kept.landed_bytes, std::mem::take(&mut kept.evicted));
     Upkept {
         warnings: kept.lines(),
@@ -133,15 +133,15 @@ pub fn upkeep(sessions: &Path, caching: Caching<'_>) -> Upkept {
 /// keeps the user's memory root alone for the owner of the worktree whose sessions directory is
 /// `sessions`, as [`upkeep`] does without a cache, for an owner that only removes what builds set
 /// aside.
-pub fn upkeep_memory(sessions: &Path) -> Vec<String> {
-    keep(Whose::Owner(sessions, None), &Unwatched).lines()
+pub fn upkeep_memory(root: Option<Root>, sessions: &Path) -> Vec<String> {
+    keep_in(root, Whose::Owner(sessions, None), &Unwatched).lines()
 }
 
 /// removes from the user's memory root what serves nothing, as an owner's upkeep starts by
 /// doing, and returns what went wrong or was left: for whoever deleted worktrees or state
 /// directories and won't leave their memory to the next owner, such as a measured job's end.
-pub fn sweep_memory() -> Vec<String> {
-    keep(Whose::Sweep, &Unwatched).lines()
+pub fn sweep_memory(root: Option<Root>) -> Vec<String> {
+    keep_in(root, Whose::Sweep, &Unwatched).lines()
 }
 
 /// what running work in the lane came to, item by item in the order given: its result, or none
@@ -219,12 +219,8 @@ enum Whose<'a> {
     Sweep,
 }
 
-/// [`upkeep`] or [`sweep_memory`], its copy and removals seen by `watch`.
-fn keep(whose: Whose<'_>, watch: &dyn Watch) -> Kept {
-    keep_in(Root::find(), whose, watch)
-}
-
-/// [`keep`] with the user's memory root, if there is one, given. with none, it lands, evicts and
+/// [`upkeep`] or [`sweep_memory`] in the user's memory root, if there is one, given, its copy and
+/// removals seen by `watch`. with none, it lands, evicts and
 /// sweeps the cache alone, under the user's build lock and upkeep lock in the cache, as
 /// [`shikumi_state::memory::Locks`] places them.
 fn keep_in(root: Option<Root>, whose: Whose<'_>, watch: &dyn Watch) -> Kept {
@@ -872,7 +868,10 @@ mod tests {
         let two = Two::new(3);
         let bound = two.root.room().unwrap().bound();
         two.root.set_size(&two.old, bound).unwrap();
-        assert_eq!(upkeep_memory(&two.owner), Vec::<String>::new());
+        assert_eq!(
+            upkeep_memory(Some(two.root.clone()), &two.owner),
+            Vec::<String>::new()
+        );
         assert!(
             !in_memory(&two.old),
             "the oldest worktree stayed in memory past the bound"
@@ -880,7 +879,10 @@ mod tests {
         assert_eq!(kind(&two.root, &two.old), Kind::Disk(Left::Bound));
         assert!(checks_out(&two.old, &key(1)) && checks_out(&two.old, &key(2)));
         assert!(in_memory(&two.owner), "the owner's worktree was taken out");
-        assert_eq!(upkeep_memory(&two.old), Vec::<String>::new());
+        assert_eq!(
+            upkeep_memory(Some(two.root.clone()), &two.old),
+            Vec::<String>::new()
+        );
         assert!(
             in_memory(&two.old),
             "its owner didn't move it back once it fit"
@@ -911,7 +913,10 @@ mod tests {
         assert!(home.is_dir());
         let worktree = two.old.ancestors().nth(3).unwrap().to_owned();
         shikumi_tree::remove_tree(&worktree).unwrap();
-        assert_eq!(upkeep_memory(&two.owner), Vec::<String>::new());
+        assert_eq!(
+            upkeep_memory(Some(two.root.clone()), &two.owner),
+            Vec::<String>::new()
+        );
         assert!(
             !home.exists(),
             "the deleted worktree's sessions stayed in memory"
@@ -938,7 +943,12 @@ mod tests {
         let bound = two.root.room().unwrap().bound();
         two.root.set_size(&two.old, bound).unwrap();
         assert_eq!(
-            keep(Whose::Owner(&two.owner, None), watch).lines(),
+            keep_in(
+                Some(two.root.clone()),
+                Whose::Owner(&two.owner, None),
+                watch
+            )
+            .lines(),
             Vec::<String>::new()
         );
         assert!(!in_memory(&two.old), "the oldest worktree didn't move out");
@@ -1077,7 +1087,13 @@ mod tests {
         let bound = two.root.room().unwrap().bound();
         two.root.set_size(&two.old, bound).unwrap();
         std::thread::scope(|scope| {
-            let running = scope.spawn(|| keep(Whose::Owner(&two.owner, None), &stalls));
+            let running = scope.spawn(|| {
+                keep_in(
+                    Some(two.root.clone()),
+                    Whose::Owner(&two.owner, None),
+                    &stalls,
+                )
+            });
             assert!(
                 shikumi_testing::within(WAIT, || stalls.stalling.load(Ordering::SeqCst)),
                 "the copy never reached a file"
@@ -1119,7 +1135,13 @@ mod tests {
         two.root.set_size(&two.old, bound).unwrap();
         let building = two.root.building().unwrap();
         std::thread::scope(|scope| {
-            let running = scope.spawn(|| keep(Whose::Owner(&two.owner, None), &Unwatched));
+            let running = scope.spawn(|| {
+                keep_in(
+                    Some(two.root.clone()),
+                    Whose::Owner(&two.owner, None),
+                    &Unwatched,
+                )
+            });
             let returned = shikumi_testing::within(WAIT, || running.is_finished());
             // let a blocked upkeep go, so the test ends either way.
             drop(building);
@@ -1207,7 +1229,11 @@ mod tests {
         let bound = two.root.room().unwrap().bound();
         two.root.set_size(&two.old, bound).unwrap();
         let starts = StartsABuild::new(At::Copying);
-        let kept = keep(Whose::Owner(&two.owner, None), &starts);
+        let kept = keep_in(
+            Some(two.root.clone()),
+            Whose::Owner(&two.owner, None),
+            &starts,
+        );
         let beside_build = starts.end();
         assert!(beside_build > 0, "nothing was copied: {kept:?}");
         assert!(
@@ -1220,7 +1246,10 @@ mod tests {
         );
         assert_eq!(kept.stopped, Some((Part::Bound, Stop::Shared)), "{kept:?}");
         assert_eq!(kept.failed, Vec::<String>::new());
-        assert_eq!(upkeep_memory(&two.owner), Vec::<String>::new());
+        assert_eq!(
+            upkeep_memory(Some(two.root.clone()), &two.owner),
+            Vec::<String>::new()
+        );
         assert!(
             !in_memory(&two.old),
             "a later owner didn't make the move once no build ran"
@@ -1254,7 +1283,11 @@ mod tests {
                 .count()
         };
         let starts = StartsABuild::new(At::Removing);
-        let kept = keep(Whose::Owner(&two.owner, None), &starts);
+        let kept = keep_in(
+            Some(two.root.clone()),
+            Whose::Owner(&two.owner, None),
+            &starts,
+        );
         let left = going();
         let beside_build = starts.end();
         assert!(beside_build > 0, "nothing was removed");
@@ -1268,7 +1301,10 @@ mod tests {
         );
         assert_eq!(kept.stopped, Some((Part::Sweep, Stop::Shared)), "{kept:?}");
         assert_eq!(kept.failed, Vec::<String>::new());
-        assert_eq!(upkeep_memory(&two.owner), Vec::<String>::new());
+        assert_eq!(
+            upkeep_memory(Some(two.root.clone()), &two.owner),
+            Vec::<String>::new()
+        );
         assert_eq!(going(), 0, "a later owner didn't remove what was left");
     }
 
@@ -1296,7 +1332,10 @@ mod tests {
             std::fs::create_dir_all(tree.join(key(1)).join("session")).unwrap();
             std::fs::write(tree.join(key(1)).join("session/f"), "x").unwrap();
         }
-        assert_eq!(upkeep_memory(&two.owner), Vec::<String>::new());
+        assert_eq!(
+            upkeep_memory(Some(two.root.clone()), &two.owner),
+            Vec::<String>::new()
+        );
         let stayed: Vec<&PathBuf> = left.iter().filter(|tree| tree.exists()).collect();
         assert_eq!(
             stayed,

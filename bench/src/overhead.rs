@@ -658,6 +658,8 @@ pub async fn measure(
                 },
                 store_valid_paths: None,
                 peak_memory_bytes: None,
+                conditions: None,
+                short_memory: None,
             })
             .map_err(|e| e.to_string())?;
             job.added.extend(added(&finished));

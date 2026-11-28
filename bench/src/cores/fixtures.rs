@@ -48,6 +48,7 @@ pub(super) fn process(pid: u32, ppid: u32, uid: u32, ticks: u64) -> Process {
         user_ticks: ticks,
         system_ticks: 0,
         cgroup: Placement::Elsewhere,
+        io: None,
     }
 }
 

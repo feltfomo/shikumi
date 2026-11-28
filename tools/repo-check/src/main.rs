@@ -1,6 +1,5 @@
-//! the repository's own gate checks over its tracked files. the caller supplies the tracked set on
-//! stdin, NUL-separated: the flake check lists its source tree, which is exactly what Git tracks,
-//! and a developer pipes `git ls-files -z`. both run the same code over the same kind of list.
+//! the repository's own gate checks over its tracked files, and over what a command run inside the
+//! gate writes.
 
 mod attributes;
 mod confined;
@@ -12,6 +11,7 @@ mod names;
 mod pipes;
 mod rust;
 mod shell;
+mod writes;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -48,22 +48,30 @@ enum Command {
     Manifests,
     /// prints the digest line for a name to add to the private-name list.
     Digest,
+    /// what a command, the workspace's tests, wrote outside the scratch home it's given.
+    Writes,
 }
 
 /// what a command reads on stdin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Input {
+    /// the tracked set on stdin, NUL-separated: the flake check lists its source tree, which is
+    /// exactly what Git tracks, and a developer pipes `git ls-files -z`. both run the same code
+    /// over the same kind of list.
     TrackedPaths,
     Name,
+    /// none on stdin: a watch and a command, as arguments.
+    Command,
 }
 
 impl Input {
-    const ALL: [Self; 2] = [Self::TrackedPaths, Self::Name];
+    const ALL: [Self; 3] = [Self::TrackedPaths, Self::Name, Self::Command];
 
-    const fn describe(self) -> &'static str {
+    fn describe(self) -> String {
         match self {
-            Self::TrackedPaths => "NUL-separated tracked paths",
-            Self::Name => "name",
+            Self::TrackedPaths => "< NUL-separated tracked paths".to_owned(),
+            Self::Name => "< name".to_owned(),
+            Self::Command => writes::usage(),
         }
     }
 }
@@ -72,7 +80,7 @@ impl Command {
     /// every command, in the order the help lists them. the help and the parsing both read this, so
     /// a command can't be parsed without being listed, and a variant left out of it is never
     /// constructed, which the gate's Clippy refuses.
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Links,
         Self::Names,
         Self::History,
@@ -84,6 +92,7 @@ impl Command {
         Self::Blocking,
         Self::Manifests,
         Self::Digest,
+        Self::Writes,
     ];
 
     const fn name(self) -> &'static str {
@@ -99,6 +108,7 @@ impl Command {
             Self::Blocking => "blocking",
             Self::Manifests => "manifests",
             Self::Digest => "digest",
+            Self::Writes => "writes",
         }
     }
 
@@ -115,13 +125,19 @@ impl Command {
             | Self::Blocking
             | Self::Manifests => Input::TrackedPaths,
             Self::Digest => Input::Name,
+            Self::Writes => Input::Command,
         }
     }
 
-    fn parse(args: &[String]) -> Option<Self> {
-        match args {
-            [command] => Self::ALL.into_iter().find(|c| c.name() == command),
-            _ => None,
+    /// the command `args` name, and the arguments after its name, which only a command that
+    /// reads its input from its arguments takes.
+    fn parse(args: &[String]) -> Option<(Self, &[String])> {
+        let (name, rest) = args.split_first()?;
+        let command = Self::ALL.into_iter().find(|c| c.name() == name)?;
+        match (command.input(), rest) {
+            (Input::Command, rest) => Some((command, rest)),
+            (Input::TrackedPaths | Input::Name, []) => Some((command, rest)),
+            (Input::TrackedPaths | Input::Name, _) => None,
         }
     }
 }
@@ -141,7 +157,7 @@ fn usage() -> String {
                 [one] => (*one).to_owned(),
                 many => format!("<{}>", many.join("|")),
             };
-            Some(format!("repo-check {commands} < {}", input.describe()))
+            Some(format!("repo-check {commands} {}", input.describe()))
         })
         .collect();
     format!("usage: {}", lines.join("\n       "))
@@ -218,12 +234,13 @@ impl fmt::Display for Finding {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(command) = Command::parse(&args) else {
+    let Some((command, rest)) = Command::parse(&args) else {
         eprintln!("{}", usage());
         return ExitCode::from(2);
     };
     let findings = match command {
         Command::Digest => return digest(),
+        Command::Writes => return watched_writes(rest),
         Command::Links => tracked_paths().and_then(|paths| check_links(&paths)),
         Command::Names => tracked_paths().and_then(|paths| {
             let matcher = names::Matcher::protected();
@@ -368,6 +385,46 @@ fn digest() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// runs the watched command `args` give, and fails, naming each path, when it wrote outside its
+/// scratch home, or as the command did when it failed.
+fn watched_writes(args: &[String]) -> ExitCode {
+    let watch = match writes::Watch::parse(args) {
+        Ok(watch) => watch,
+        Err(error) => {
+            eprintln!("repo-check writes: {error}\n{}", usage());
+            return ExitCode::from(2);
+        }
+    };
+    let (status, written) = match writes::run(&watch) {
+        Ok(ran) => ran,
+        Err(error) => {
+            eprintln!("repo-check writes: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    for path in &written {
+        println!(
+            "{}: {} by the command, outside the scratch home it was given",
+            path.path.display(),
+            path.how
+        );
+    }
+    match (status.success(), written.is_empty()) {
+        (true, true) => ExitCode::SUCCESS,
+        (true, false) => {
+            eprintln!(
+                "repo-check writes: {} paths written outside the scratch home",
+                written.len()
+            );
+            ExitCode::FAILURE
+        }
+        (false, _) => {
+            eprintln!("repo-check writes: the command failed: {status}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn flatten(per_file: Vec<io::Result<Vec<Finding>>>) -> io::Result<Vec<Finding>> {
     let mut findings = Vec::new();
     for result in per_file {
@@ -412,21 +469,27 @@ mod tests {
     #[test]
     fn parses_exactly_one_known_command() {
         let parse = |args: &[&str]| {
-            Command::parse(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            Command::parse(&args).map(|(command, rest)| (command, rest.len()))
         };
-        assert_eq!(parse(&["links"]), Some(Command::Links));
-        assert_eq!(parse(&["names"]), Some(Command::Names));
-        assert_eq!(parse(&["digest"]), Some(Command::Digest));
-        assert_eq!(parse(&["history"]), Some(Command::History));
-        assert_eq!(parse(&["attributes"]), Some(Command::Attributes));
-        assert_eq!(parse(&["errexit"]), Some(Command::Errexit));
-        assert_eq!(parse(&["removal"]), Some(Command::Removal));
-        assert_eq!(parse(&["spawns"]), Some(Command::Spawns));
-        assert_eq!(parse(&["blocking"]), Some(Command::Blocking));
-        assert_eq!(parse(&["manifests"]), Some(Command::Manifests));
+        assert_eq!(parse(&["links"]), Some((Command::Links, 0)));
+        assert_eq!(parse(&["names"]), Some((Command::Names, 0)));
+        assert_eq!(parse(&["digest"]), Some((Command::Digest, 0)));
+        assert_eq!(parse(&["history"]), Some((Command::History, 0)));
+        assert_eq!(parse(&["attributes"]), Some((Command::Attributes, 0)));
+        assert_eq!(parse(&["errexit"]), Some((Command::Errexit, 0)));
+        assert_eq!(parse(&["removal"]), Some((Command::Removal, 0)));
+        assert_eq!(parse(&["spawns"]), Some((Command::Spawns, 0)));
+        assert_eq!(parse(&["blocking"]), Some((Command::Blocking, 0)));
+        assert_eq!(parse(&["manifests"]), Some((Command::Manifests, 0)));
         assert_eq!(parse(&["link"]), None);
         assert_eq!(parse(&[]), None);
         assert_eq!(parse(&["links", "names"]), None);
+        // the one command that reads its arguments takes the rest of the line.
+        assert_eq!(
+            parse(&["writes", "--scratch", "s", "--", "true"]),
+            Some((Command::Writes, 4))
+        );
     }
 
     // the help is generated from the same table the parsing reads; this holds it to naming every
@@ -438,12 +501,13 @@ mod tests {
             help,
             "usage: repo-check <links|names|history|attributes|pipes|errexit|removal|spawns|blocking|manifests> \
              < NUL-separated tracked paths\n       \
-             repo-check digest < name"
+             repo-check digest < name\n       \
+             repo-check writes --scratch <dir> --watch <dir>... [--skip <dir>...] -- <command>..."
         );
         for command in Command::ALL {
             let line = help
                 .lines()
-                .find(|line| line.ends_with(command.input().describe()))
+                .find(|line| line.ends_with(&command.input().describe()))
                 .unwrap_or_else(|| panic!("no help line for {}", command.name()));
             let listed = line
                 .split(|c: char| !c.is_ascii_alphabetic() && c != '-')
@@ -453,7 +517,11 @@ mod tests {
                 "{} is missing from the help:\n{help}",
                 command.name()
             );
-            assert_eq!(Command::parse(&[command.name().to_owned()]), Some(command));
+            let named = [command.name().to_owned()];
+            assert_eq!(
+                Command::parse(&named).map(|(command, _)| command),
+                Some(command)
+            );
         }
     }
 

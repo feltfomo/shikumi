@@ -359,6 +359,12 @@ impl Sampler {
         // the counters only grow, and the kernel never drops one, so each sample writes over the
         // last one's entries in place rather than allocating a map's nodes again.
         compacting(buffer, sample.compaction.get_or_insert_default());
+        // a kernel built without pressure stall information has no file, and a sample says none.
+        buffer.clear();
+        sample.io_pressure = File::open("/proc/pressure/io")
+            .and_then(|mut file| file.read_to_end(buffer))
+            .ok()
+            .and_then(|_| crate::measure::pressure(std::str::from_utf8(buffer).ok()?));
         if *schedstat {
             buffer.clear();
             File::open("/proc/schedstat")?.read_to_end(buffer)?;
@@ -726,10 +732,36 @@ fn read_process(pid: u32, path: &mut String, buffer: &mut Vec<u8>) -> Option<Pro
     path.clear();
     write!(path, "/proc/{pid}").expect("writing to a String can't fail");
     let uid = std::fs::metadata(path.as_str()).ok()?.uid();
+    let at = path.len();
     path.push_str("/stat");
     buffer.clear();
     File::open(path.as_str()).ok()?.read_to_end(buffer).ok()?;
-    parse_stat(pid, uid, buffer)
+    let mut process = parse_stat(pid, uid, buffer)?;
+    path.truncate(at);
+    path.push_str("/io");
+    buffer.clear();
+    // a process refuses its I/O to anyone who can't trace it, as another user's does, which
+    // leaves it listed without. it's asked again each sample: the check is against the process's
+    // credentials and dumpable flag as they are at the read, which it can change.
+    if File::open(path.as_str())
+        .and_then(|mut file| file.read_to_end(buffer))
+        .is_ok()
+    {
+        process.io = parse_io(buffer);
+    }
+    Some(process)
+}
+
+/// a process's block-layer counters from its /proc/<pid>/io; none unless all three are there.
+fn parse_io(io: &[u8]) -> Option<ProcessIo> {
+    use crate::measure::{count, keyed};
+    let [read_bytes, write_bytes, cancelled_write_bytes] =
+        keyed(io, ["read_bytes", "write_bytes", "cancelled_write_bytes"]).map(count);
+    Some(ProcessIo {
+        read_bytes: read_bytes?,
+        write_bytes: write_bytes?,
+        cancelled_write_bytes: cancelled_write_bytes?,
+    })
 }
 
 /// a process from its /proc/<pid>/stat. its name sits in parentheses and may hold spaces and
@@ -755,8 +787,9 @@ fn parse_stat(pid: u32, uid: u32, stat: &[u8]) -> Option<Process> {
         comm,
         user_ticks,
         system_ticks,
-        // the sampler reads the cgroup only for a process it lists.
+        // the sampler reads the cgroup only for a process it lists, and its I/O beside its stat.
         cgroup: Placement::Elsewhere,
+        io: None,
     })
 }
 
@@ -891,8 +924,9 @@ fn wait_exited(pid: u32) -> io::Result<()> {
 /// what the relay does with one line of the command's stderr.
 #[derive(Debug, PartialEq)]
 enum Relayed {
-    /// a build activity's start or stop, or a step mark, into the record.
-    Kept(Line),
+    /// a build activity's start or stop, or a step mark, into the record, boxed since a line can
+    /// be a whole sample.
+    Kept(Box<Line>),
     /// a message or a build's log line, shown on this process's stderr as Nix shows it without
     /// internal-json, so a run that fails still says why.
     Shown(String),
@@ -907,7 +941,7 @@ enum Relayed {
 /// only their stops are kept.
 fn relayed(line: &[u8], at_ns: u64, builds: &mut HashMap<u64, String>) -> Relayed {
     if let Some(mark) = StepMark::parse(line) {
-        return Relayed::Kept(Line::Step(StepLine { at_ns, mark }));
+        return Relayed::Kept(Box::new(Line::Step(StepLine { at_ns, mark })));
     }
     let Some(event) = nixlog::event(line) else {
         return Relayed::Passed;
@@ -916,16 +950,16 @@ fn relayed(line: &[u8], at_ns: u64, builds: &mut HashMap<u64, String>) -> Relaye
         Event::BuildStart { id, derivation } => match Text::new(derivation) {
             Ok(derivation) => {
                 builds.insert(id, nixlog::shown_name(derivation.as_str()).to_owned());
-                Relayed::Kept(Line::BuildStart(BuildStart {
+                Relayed::Kept(Box::new(Line::BuildStart(BuildStart {
                     at_ns,
                     id,
                     derivation,
-                }))
+                })))
             }
             Err(_) => Relayed::Passed,
         },
         Event::Stop { id } if builds.remove(&id).is_some() => {
-            Relayed::Kept(Line::BuildStop(BuildStop { at_ns, id }))
+            Relayed::Kept(Box::new(Line::BuildStop(BuildStop { at_ns, id })))
         }
         event => match nixlog::shown(&event, |id| builds.get(&id).map(String::as_str)) {
             Some(text) => Relayed::Shown(text),
@@ -951,7 +985,7 @@ fn relay(writer: &Mutex<BufWriter<File>>, stderr: ChildStderr) -> io::Result<()>
         let relayed = relayed(&line, at_ns, &mut builds);
         // every line but a step mark is kept as it came, so a reading can follow what Nix
         // reported that the record's own lines don't keep, such as a copy into the store.
-        if !matches!(relayed, Relayed::Kept(Line::Step(_))) {
+        if !matches!(&relayed, Relayed::Kept(kept) if matches!(**kept, Line::Step(_))) {
             write_line(writer, &Line::Stderr(StderrLine::of(&line, at_ns)))?;
         }
         match relayed {
@@ -973,6 +1007,23 @@ fn relay(writer: &Mutex<BufWriter<File>>, stderr: ChildStderr) -> io::Result<()>
 mod tests {
     use super::*;
     use crate::cores::fixtures::*;
+
+    // a process's three block-layer counters are read by name from its /proc/<pid>/io, and one
+    // missing leaves the process without I/O rather than with a zero.
+    #[test]
+    fn a_process_s_io_is_read_by_name_and_all_three_or_none() {
+        let io = b"rchar: 900\nwchar: 800\nsyscr: 3\nread_bytes: 4096\nwrite_bytes: 8192\n\
+                   cancelled_write_bytes: 512\n";
+        assert_eq!(
+            parse_io(io),
+            Some(ProcessIo {
+                read_bytes: 4096,
+                write_bytes: 8192,
+                cancelled_write_bytes: 512
+            })
+        );
+        assert_eq!(parse_io(b"read_bytes: 1\nwrite_bytes: 2\n"), None);
+    }
 
     // /proc/vmstat's compaction counters come back by name and every other line is passed over;
     // a sample's map keeps its entries and takes each new count over the last.
@@ -1020,7 +1071,7 @@ mod tests {
         assert_eq!(StepMark::parse(line.as_bytes()), Some(mark.clone()));
         assert_eq!(
             relayed(line.as_bytes(), 7, &mut HashMap::new()),
-            Relayed::Kept(Line::Step(StepLine { at_ns: 7, mark }))
+            Relayed::Kept(Box::new(Line::Step(StepLine { at_ns: 7, mark })))
         );
         assert_eq!(
             StepMark::parse(b"@shikumi-step {\"edge\":\"start\"}\n"),
@@ -1045,7 +1096,7 @@ mod tests {
         let start = br#"@nix {"action":"start","id":7,"level":3,"type":105,"text":"building","parent":0,"fields":["/nix/store/abc-nextest.drv","",1,1]}"#;
         assert!(matches!(
             relayed(start, 1, &mut builds),
-            Relayed::Kept(Line::BuildStart(_))
+            Relayed::Kept(kept) if matches!(*kept, Line::BuildStart(_))
         ));
         let log = br#"@nix {"action":"result","id":7,"type":101,"fields":["test result: ok"]}"#;
         assert_eq!(

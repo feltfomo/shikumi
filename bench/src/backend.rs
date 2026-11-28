@@ -80,6 +80,8 @@ pub(crate) struct Timed {
     /// the most memory the bench's cgroup held at once from the command's start to its exit, its
     /// owner's work in that time among it; none where it can't be read.
     peak_memory_bytes: Option<u64>,
+    /// the machine around the command, none where it can't be read.
+    conditions: Option<crate::record::Conditions>,
 }
 
 /// the store and the Nix every record of a measurement names, opened once for it.
@@ -146,6 +148,16 @@ pub(crate) struct Job<'a> {
     /// whether the build's calls are counted, which slows them, so its record's times are no
     /// measurement.
     pub(crate) counted: bool,
+    /// the memory filesystem of its own a short-memory row's build runs on.
+    pub(crate) short: Option<Short<'a>>,
+}
+
+/// a short-memory row's build's own memory filesystem: the namespace it and its owner's wait
+/// join, and what the filesystem had as the build started.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Short<'a> {
+    pub(crate) namespace: &'a crate::memory_fs::Private,
+    pub(crate) memory: crate::record::ShortStart,
 }
 
 /// which units' outputs, in one worktree's builds so far, a run that started from an earlier
@@ -318,6 +330,7 @@ pub(crate) async fn row(
     parts: &mut Parts,
 ) -> Result<Row, RowError> {
     parts.next(Part::Timed);
+    let namespace = job.short.map(|short| short.namespace);
     let timed = run(
         shikumi,
         job.root,
@@ -325,6 +338,7 @@ pub(crate) async fn row(
         job.state,
         Some(job.trace),
         job.counted,
+        namespace,
     )
     .await?;
     parts.next(Part::OwnerWait);
@@ -335,6 +349,7 @@ pub(crate) async fn row(
         job.state,
         Some(job.trace),
         timed,
+        namespace,
     )
     .await?;
     parts.next(Part::Trace);
@@ -346,9 +361,9 @@ pub(crate) async fn row(
             .and_then(|said| said.checked_sub(timed.start_ns)),
     };
     // counted before any reference build, which may keep sessions of its own.
-    let work_products = shikumi_parallel::start_blocking({
-        let sessions = shikumi_rust::sessions_dir(job.root);
-        move || work_products(&sessions)
+    let (work_products, in_memory) = shikumi_parallel::start_blocking({
+        let (root, view) = (job.root.to_owned(), namespace.map(|n| n.view()));
+        move || sessions_after(&root, view)
     })
     .await
     .expect("counting files doesn't panic")
@@ -394,14 +409,14 @@ pub(crate) async fn row(
     parts.next(Part::Record);
     let model = job.fixture.model().map_err(|e| e.to_string())?;
     let units = model.graph.units;
-    let expected = job
-        .scenario
-        .expected_built(&model)
-        .ok_or_else(|| "a backend job is a Rust build".to_owned())?;
     let mechanism = match job.executor {
         Executor::OwnedSandbox => Mechanism::OwnedSandbox,
         Executor::Derivation => Mechanism::DerivationPerUnit,
     };
+    let expected = job
+        .scenario
+        .expected_built(&model, mechanism)
+        .ok_or_else(|| "a backend job is a Rust build".to_owned())?;
     let parts = RecordParts {
         started_at_unix_ms: timed.started_at_unix_ms,
         machine: shikumi.machine.clone(),
@@ -446,6 +461,8 @@ pub(crate) async fn row(
         },
         store_valid_paths: None,
         peak_memory_bytes: timed.peak_memory_bytes,
+        conditions: timed.conditions,
+        short_memory: job.short.map(|short| short.memory.after(in_memory)),
     };
     Ok(Row {
         record: Pending::new(parts, digest, job.executor)?,
@@ -464,7 +481,7 @@ pub(crate) async fn reference(
     state: &Path,
     trace: &Path,
 ) -> Result<(Sha256, Vec<String>), String> {
-    build(shikumi, root, executor, state, Some(trace), false).await?;
+    build(shikumi, root, executor, state, Some(trace), false, None).await?;
     let added = added_by(trace).await?;
     let state = state.to_owned();
     let digest = shikumi_parallel::start_blocking(move || state_copy(&state, outputs))
@@ -517,6 +534,7 @@ pub async fn measure(
             crates: &crates,
             iteration,
             counted: false,
+            short: None,
         };
         let mut ran = crate::store::Ran {
             worktrees: vec![root.clone()],
@@ -642,6 +660,22 @@ fn families(
         .collect())
 }
 
+/// the work products the sessions of the worktree at `root` hold after its build, and whether
+/// they were in the memory filesystem of `namespace`, the build's own where it had one: the
+/// worktree's link to them names a path in that filesystem, which the bench sees only through
+/// the namespace.
+fn sessions_after(
+    root: &Path,
+    namespace: Option<crate::memory_fs::View>,
+) -> std::io::Result<(u32, bool)> {
+    let sessions = shikumi_rust::sessions_dir(root);
+    let (at, in_memory) = match namespace {
+        Some(namespace) => namespace.outside(&sessions)?,
+        None => (sessions, false),
+    };
+    Ok((work_products(&at)?, in_memory))
+}
+
 /// the object files in the newest finished session of each crate a build kept under `sessions`,
 /// which rustc names `*.o`; none when it kept no sessions. rustc keeps a crate's newest session
 /// and the one before it (rustc 1.99.0 `rustc_incremental/src/persist/fs.rs`,
@@ -723,9 +757,9 @@ async fn lock(cargo: PathBuf, root: PathBuf) -> Result<(), String> {
     }
 }
 
-/// runs `shikumi build` on the workspace at `root` with its state under `state`, timing it, with
-/// the machine's CPU time across it, when it writes its trace to `trace`; then, outside the timer,
-/// waits for its worktree's owner.
+/// runs `shikumi build` on the workspace at `root` by `executor` with its state under `state`,
+/// timing it, with the machine's CPU time across it, when it writes its trace to `trace`; then,
+/// outside the timer, waits for its worktree's owner. both run in `namespace` when it's given.
 pub(crate) async fn build(
     backend: &Shikumi,
     root: &Path,
@@ -733,9 +767,10 @@ pub(crate) async fn build(
     state: &Path,
     trace: Option<&Path>,
     counted: bool,
+    namespace: Option<&crate::memory_fs::Private>,
 ) -> Result<Timed, String> {
-    let timed = run(backend, root, executor, state, trace, counted).await?;
-    owner_waited(backend, root, executor, state, trace, timed).await
+    let timed = run(backend, root, executor, state, trace, counted, namespace).await?;
+    owner_waited(backend, root, executor, state, trace, timed, namespace).await
 }
 
 /// `timed`, a build [`run`] ran, once its worktree's owner has been waited for, as [`build`]
@@ -747,9 +782,12 @@ async fn owner_waited(
     state: &Path,
     trace: Option<&Path>,
     timed: Timed,
+    namespace: Option<&crate::memory_fs::Private>,
 ) -> Result<Timed, String> {
     let owner_wait_ns = match executor {
-        Executor::OwnedSandbox => Some(wait_for_owner(backend, root, state, trace).await?),
+        Executor::OwnedSandbox => {
+            Some(wait_for_owner(backend, root, state, trace, namespace).await?)
+        }
         Executor::Derivation => None,
     };
     Ok(Timed {
@@ -775,6 +813,7 @@ pub(crate) async fn lead(
         state,
         Some(trace),
         false,
+        None,
     )
     .await
     .map(drop)
@@ -817,8 +856,15 @@ async fn run(
     state: &Path,
     trace: Option<&Path>,
     counted: bool,
+    namespace: Option<&crate::memory_fs::Private>,
 ) -> Result<Timed, String> {
     let mut command = command(backend, root, executor, state, trace)?;
+    if let Some(namespace) = namespace {
+        namespace
+            .join(&mut command)
+            .map_err(|e| format!("joining the row's memory filesystem: {e}"))?;
+    }
+    let around = crate::measure::ConditionsReading::now();
     let peak = crate::measure::PeakMemory::start();
     let started_at_unix_ms = unix_ms();
     let cpu = CpuReading::now().map_err(|e| e.to_string())?;
@@ -844,6 +890,9 @@ async fn run(
         .and_then(|now| now.since(cpu))
         .map_err(|e| e.to_string())?;
     let peak_memory_bytes = peak.and_then(crate::measure::PeakMemory::read);
+    let conditions = around
+        .zip(crate::measure::ConditionsReading::now())
+        .map(|(start, end)| start.until(end));
     // what the build said beside its trace, outside the timer: its warnings and where its
     // incremental sessions came from, which no record carries.
     if let Some(trace) = trace {
@@ -878,6 +927,7 @@ async fn run(
         counts,
         said_ns,
         peak_memory_bytes,
+        conditions,
     })
 }
 
@@ -990,7 +1040,7 @@ pub(crate) async fn traced(
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    wait_for_owner(backend, root, state, Some(trace)).await?;
+    wait_for_owner(backend, root, state, Some(trace), None).await?;
     Ok(followed)
 }
 
@@ -1003,6 +1053,7 @@ async fn wait_for_owner(
     root: &Path,
     state: &Path,
     trace: Option<&Path>,
+    namespace: Option<&crate::memory_fs::Private>,
 ) -> Result<u64, String> {
     let invocation = shikumi_rust::cli::IngestArgs {
         worktree: root.to_owned(),
@@ -1013,12 +1064,21 @@ async fn wait_for_owner(
         keeps: None,
         hold_sockets: Vec::new(),
     };
-    let start_ns = monotonic_ns();
-    let output = tokio::process::Command::new(&backend.shikumi)
+    let mut command = std::process::Command::new(&backend.shikumi);
+    command
         .arg(shikumi_rust::cli::INGEST)
         .args(invocation.args())
         .env("XDG_STATE_HOME", state_home(state)?)
-        .env("XDG_CACHE_HOME", cache_home(state)?)
+        .env("XDG_CACHE_HOME", cache_home(state)?);
+    // the owner works on the memory filesystem its build ran on, so a wait that does the owner's
+    // work has to see that one.
+    if let Some(namespace) = namespace {
+        namespace
+            .join(&mut command)
+            .map_err(|e| format!("joining the row's memory filesystem: {e}"))?;
+    }
+    let start_ns = monotonic_ns();
+    let output = tokio::process::Command::from(command)
         .output()
         .await
         .map_err(|e| format!("running {}: {e}", backend.shikumi.display()))?;
@@ -1463,6 +1523,34 @@ mod tests {
         assert_eq!(work_products(sessions.path()).unwrap(), 2);
     }
 
+    // a short-memory row's sessions are in its namespace's memory filesystem, which outside the
+    // namespace is the machine's: they're counted, and said to be in memory, through the
+    // namespace, where the worktree's link to them finds nothing from outside.
+    #[test]
+    fn a_short_memory_row_s_sessions_are_read_through_its_namespace() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = shikumi_rust::sessions_dir(root.path());
+        std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+        let private = crate::memory_fs::Private::start(16 << 20).unwrap();
+        let mut command = std::process::Command::new("sh");
+        command
+            .args([
+                "-c",
+                "d=/dev/shm/bench-sessions/key/session/p-0abc/s-ho1hx6r9o8-1qjomia-erfgnj6un8 \
+                 && mkdir -p $d && : > $d/0.o && ln -s /dev/shm/bench-sessions \"$1\"",
+                "sh",
+            ])
+            .arg(&sessions);
+        private.join(&mut command).unwrap();
+        let made = command.output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(
+            sessions_after(root.path(), Some(private.view())).unwrap(),
+            (1, true)
+        );
+        assert_eq!(sessions_after(root.path(), None).unwrap(), (0, false));
+    }
+
     // a work directory given relative reaches Shikumi as an absolute state home, which it keeps
     // rather than falling back to the user's own directory.
     #[test]
@@ -1505,6 +1593,7 @@ mod tests {
             counts: None,
             said_ns: None,
             peak_memory_bytes: None,
+            conditions: None,
         }
     }
 

@@ -397,8 +397,17 @@
                 tools = [
                   pkgs.cargo-nextest
                   pkgs.git
+                  repoCheck
                 ];
-                command = "cargo nextest run --offline --workspace --no-tests fail";
+                # the tests get cache, state and config directories of their own, and fail the
+                # check, named, by writing in the source tree or the memory filesystem: what's
+                # writable here that isn't theirs. watching the run the check already makes costs
+                # the walks, where a check of its own would build every test again.
+                command = ''
+                  repo-check writes --scratch "$NIX_BUILD_TOP/scratch-home" \
+                    --watch "$PWD" --watch /dev/shm --skip "$PWD/target" \
+                    -- cargo nextest run --offline --workspace --no-tests fail
+                '';
                 env = testEnv;
               };
               links = repoCheckRun {

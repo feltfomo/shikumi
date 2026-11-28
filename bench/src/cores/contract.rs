@@ -17,7 +17,7 @@ contract_version!(
     /// a record's version.
     CoresVersion,
     2,
-    4,
+    5,
     reads_minors_from = 0
 );
 
@@ -108,10 +108,10 @@ pub enum DaemonSource {
     Unavailable { why: Text },
 }
 
-/// one sample. a process is listed when it's first seen and again whenever its CPU time, parent,
-/// user or name changed since it was last listed, and a daemon unit when it's first seen and
-/// again whenever its CPU changed, so an idle machine's thousands of sleeping processes cost a
-/// record nothing after the first sample.
+/// one sample. a process is listed when it's first seen and again whenever its CPU time, storage
+/// I/O, parent, user or name changed since it was last listed, and a daemon unit when it's first
+/// seen and again whenever its CPU changed, so an idle machine's thousands of sleeping processes
+/// cost a record nothing after the first sample.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Sample {
@@ -139,6 +139,44 @@ pub struct Sample {
     /// it's additive.
     #[serde(default)]
     pub compaction: Option<BTreeMap<Compaction, u64>>,
+    /// the machine's stall on storage I/O since boot, from /proc/pressure/io, so a run's writes
+    /// can be set beside how long the machine's tasks waited on them. null where the kernel
+    /// keeps no pressure, and in a record before 2.5, which is why it's additive.
+    #[serde(default)]
+    pub io_pressure: Option<crate::record::Stall>,
+}
+
+/// what one process had the block layer do for it from its start, from /proc/<pid>/io:
+/// `read_bytes`, `write_bytes`, and `cancelled_write_bytes`, what it truncated away before
+/// writeback. a write is charged to the task that dirtied the page, whichever thread writes it
+/// back: `task_io_account_write` charges `current` (Linux v7.3,
+/// include/linux/task_io_accounting_ops.h), and mm/page-writeback.c calls it beside the page's
+/// dirtied counters (read on the kernel's default branch).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessIo {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub cancelled_write_bytes: u64,
+}
+
+impl ProcessIo {
+    /// what grew from `earlier` to this reading, none of it below zero.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            read_bytes: self.read_bytes.saturating_sub(earlier.read_bytes),
+            write_bytes: self.write_bytes.saturating_sub(earlier.write_bytes),
+            cancelled_write_bytes: self
+                .cancelled_write_bytes
+                .saturating_sub(earlier.cancelled_write_bytes),
+        }
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.read_bytes += other.read_bytes;
+        self.write_bytes += other.write_bytes;
+        self.cancelled_write_bytes += other.cancelled_write_bytes;
+    }
 }
 
 shikumi_contract::closed_set! {
@@ -202,21 +240,22 @@ pub struct Process {
     pub system_ticks: u64,
     /// the cgroup the process was in when it was listed.
     pub cgroup: Placement,
+    /// its storage I/O so far; null where /proc/<pid>/io can't be read, as another user's can't,
+    /// and in a record before 2.5, which is why it's additive.
+    #[serde(default)]
+    pub io: Option<ProcessIo>,
 }
 
-/// which of a record's cgroups a process is in, read from /proc/<pid>/cgroup each time the process
-/// is listed, since a process can be moved, as `systemd-run --scope` moves the one it starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum Placement {
-    /// the job's cgroup or one under it other than a step's, whose CPU its cpu.stat counts.
-    Job,
-    /// a job step's cgroup under the job's, or one under that, whose CPU the step's row counts.
-    JobStep,
-    /// a Nix daemon connection's unit or one under it.
-    Daemon,
-    /// neither, or a cgroup the record doesn't read.
-    Elsewhere,
+shikumi_contract::closed_set! {
+    /// which of a record's cgroups a process is in, read from /proc/<pid>/cgroup each time the
+    /// process is listed, since a process can be moved, as `systemd-run --scope` moves the one it
+    /// starts.
+    Placement {
+        Job = "job": "the job's cgroup or one under it other than a step's, whose CPU its cpu.stat counts",
+        JobStep = "job-step": "a job step's cgroup under the job's, or one under that, whose CPU the step's row counts",
+        Daemon = "daemon": "a Nix daemon connection's unit or one under it",
+        Elsewhere = "elsewhere": "neither, or a cgroup the record doesn't read",
+    }
 }
 
 impl Process {
@@ -478,7 +517,7 @@ const COMM_CAPACITY: usize = 64;
 /// a process's name as its /proc/<pid>/stat gives it, held inline so that sampling a process
 /// allocates nothing. a name longer than 64 bytes is cut there, and a byte outside printable
 /// ASCII is kept as `?`, so a name always reads back as it was written.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Comm {
     bytes: [u8; COMM_CAPACITY],
     len: u8,
@@ -715,11 +754,11 @@ mod tests {
     }
 
     // a record at 2.0, which has no step cgroups, at 2.1, which has no compaction counters, at
-    // 2.2, whose flush marks carry no writeback, at 2.3, which keeps no stderr, or at 2.4 reads,
-    // and one at 1.x, whose processes carry reaped ticks and no cgroup, or at a later minor is
-    // refused, naming the version.
+    // 2.2, whose flush marks carry no writeback, at 2.3, which keeps no stderr, at 2.4, whose
+    // processes and samples carry no I/O, or at 2.5 reads, and one at 1.x, whose processes carry
+    // reaped ticks and no cgroup, or at a later minor is refused, naming the version.
     #[test]
-    fn only_records_at_2_0_to_2_4_read() {
+    fn only_records_at_2_0_to_2_5_read() {
         let lines = [
             Line::Header(header()),
             Line::End(End {
@@ -741,6 +780,7 @@ mod tests {
         assert!(at(2, 2).unwrap().steps.is_empty());
         assert!(at(2, 3).unwrap().steps.is_empty());
         assert!(at(2, 4).unwrap().stderr.is_empty());
+        assert!(at(2, 5).unwrap().samples.is_empty());
         // a 2.0 sample has neither step cgroups nor, without a job cgroup, its usage.
         let mut header = serde_json::to_value(&lines[0]).unwrap();
         header["schema_version"] = serde_json::json!({ "major": 2, "minor": 0 });
@@ -752,7 +792,7 @@ mod tests {
                 "1.{minor} is refused"
             );
         }
-        assert!(at(2, 5).is_err_and(|e| e.contains("2.5")));
+        assert!(at(2, 6).is_err_and(|e| e.contains("2.6")));
         assert!(at(3, 0).is_err());
     }
 

@@ -22,7 +22,7 @@ use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 use crate::steps::{Bucket, Step};
 
-contract_version!(RecordVersion, 17, 0);
+contract_version!(RecordVersion, 17, 1);
 
 shikumi_contract::closed_set! {
     /// a record's version the bench reads, named `major.minor` as its `schema_version` has it.
@@ -34,12 +34,13 @@ shikumi_contract::closed_set! {
         Sixteen = "16.0": "a wait behind a hold its trace's queues name, as a batch's for the write lock, is charged to what that holding step did, where 15.0 charged it to the resource with no holder",
         SixteenOne = "16.1": "as 16.0, with each step past the late bound saying its runtime thread's wait for a CPU across its lateness, which the late rule takes off it",
         Seventeen = "17.0": "each wait for a queued resource is charged from its own ask, or the grant before it, to its grant, a wait behind a hold its trace's queues name to what that holding step did, and each late step says its runtime thread's wait for a CPU, with no output room among a build's resources or steps",
+        SeventeenOne = "17.1": "as 17.0, with the rows a build in a copy of its own times, and the machine's memory, swap and stalls at each build",
     }
 }
 
 impl ReadRecord {
     /// the version the bench writes.
-    pub const CURRENT: Self = Self::Seventeen;
+    pub const CURRENT: Self = Self::SeventeenOne;
 
     /// the version's major and minor numbers, read from its name in the set.
     pub fn numbers(self) -> (u32, u32) {
@@ -96,6 +97,8 @@ pub struct RecordParts {
     pub outcome: Outcome,
     pub store_valid_paths: Option<u64>,
     pub peak_memory_bytes: Option<u64>,
+    pub conditions: Option<Conditions>,
+    pub short_memory: Option<ShortMemory>,
 }
 
 /// the record as written. it owns the published schema and its field descriptions; [`Record`]
@@ -178,6 +181,95 @@ struct RawRecord {
     /// of a placed run only as a diagnostic.
     #[serde(default)]
     placement: Option<crate::placement::Placement>,
+    /// the machine around the build: its memory and swap as the build started, and its stalls
+    /// and swapping over it. null where the bench didn't read them, as for the store's own
+    /// operations, and absent from a record before 17.1, which is why it's additive.
+    #[serde(default)]
+    conditions: Option<Conditions>,
+    /// the memory filesystem a short-memory row's Shikumi build ran on. null for every other
+    /// record, and absent from a record before 17.1.
+    #[serde(default)]
+    short_memory: Option<ShortMemory>,
+}
+
+/// the machine around one build, read by [`crate::measure::ConditionsReading`]. the load the
+/// rest of the machine put on it is the record's CPU, [`Cpu::outside`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Conditions {
+    /// /proc/meminfo's `MemAvailable` and `MemFree` as the build started, in bytes.
+    pub memory_available_bytes: u64,
+    pub memory_free_bytes: u64,
+    /// /proc/meminfo's `SwapTotal` and `SwapFree` as the build started, in bytes.
+    pub swap_total_bytes: u64,
+    pub swap_free_bytes: u64,
+    /// pages swapped in and out over the build, /proc/vmstat's `pswpin` and `pswpout`.
+    pub swapped_in_pages: u64,
+    pub swapped_out_pages: u64,
+    /// the machine's stall on memory over the build, from /proc/pressure/memory; null where the
+    /// kernel keeps no pressure.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub memory_stall: Option<Stall>,
+    /// the same for storage I/O, from /proc/pressure/io.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub io_stall: Option<Stall>,
+}
+
+/// a pressure file's two totals, or their growth over a window: how long some task, and every
+/// task that could run at once, waited on the resource, in microseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Stall {
+    pub some_us: u64,
+    pub full_us: u64,
+}
+
+impl Stall {
+    /// what grew from `earlier` to this reading, none of it below zero.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            some_us: self.some_us.saturating_sub(earlier.some_us),
+            full_us: self.full_us.saturating_sub(earlier.full_us),
+        }
+    }
+}
+
+/// the private memory filesystem a short-memory row's Shikumi build ran on, sized from the
+/// round's cold sessions so its reserve held as the lead build started and didn't as the timed
+/// one did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShortMemory {
+    /// the filesystem's size, in bytes.
+    pub size_bytes: u64,
+    /// the round's cold build's sessions it was sized from, in bytes.
+    pub sessions_bytes: u64,
+    /// what it had free as the timed build started, under the reserve.
+    pub free_at_start_bytes: u64,
+    /// whether the worktree's sessions were in the filesystem once the timed build and its
+    /// owner were done, as the worktree's link to them said.
+    pub sessions_in_memory_after: bool,
+}
+
+/// what a short-memory row's filesystem had as its timed build started, which the build's
+/// [`ShortMemory`] says beside what its sessions did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortStart {
+    pub size_bytes: u64,
+    pub sessions_bytes: u64,
+    pub free_at_start_bytes: u64,
+}
+
+impl ShortStart {
+    /// the build's reading, with whether its sessions were in memory after it.
+    pub fn after(self, sessions_in_memory: bool) -> ShortMemory {
+        ShortMemory {
+            size_bytes: self.size_bytes,
+            sessions_bytes: self.sessions_bytes,
+            free_at_start_bytes: self.free_at_start_bytes,
+            sessions_in_memory_after: sessions_in_memory,
+        }
+    }
 }
 
 impl TryFrom<RawRecord> for Record {
@@ -543,36 +635,29 @@ impl Mechanism {
             OutputAdd,
             Rooting,
         ];
-        match (self, scenario.kind()) {
-            (Self::Cargo, K::RustBuild(_) | K::RustNoOp | K::BackToBack(_)) => Some(&[Compile]),
-            (Self::Cargo, K::DoNothing(_) | K::Substitution | K::Collection | K::Registration) => {
-                None
-            }
+        let Some(change) = scenario.change() else {
+            return match (self, scenario.kind()) {
+                (Self::DerivationPerUnit, K::DoNothing(_)) => Some(DAEMON_DO_NOTHING),
+                (Self::DerivationPerUnit, K::Substitution) => {
+                    Some(&[ValidityQuery, Step::Substitution])
+                }
+                (Self::OwnedSandbox, K::DoNothing(_)) => Some(OWNED_DO_NOTHING),
+                (Self::Store, K::Collection) => Some(&[GarbageCollection]),
+                (Self::Store, K::Registration) => Some(&[SourceAdd]),
+                (Self::Cargo | Self::DerivationPerUnit | Self::OwnedSandbox | Self::Store, _) => {
+                    None
+                }
+            };
+        };
+        match (self, change) {
+            (Self::Cargo, _) => Some(&[Compile]),
             (
                 Self::DerivationPerUnit | Self::OwnedSandbox,
-                K::RustNoOp | K::RustBuild(Some(Edit::IdenticalOutput)),
+                Change::Nothing | Change::Edit(Edit::IdenticalOutput) | Change::SecondWorktree,
             ) => Some(&BACKEND_NO_OP),
-            (Self::DerivationPerUnit, K::RustBuild(_) | K::BackToBack(_)) => {
-                Some(&BACKEND_DERIVATIONS)
-            }
-            (Self::DerivationPerUnit, K::DoNothing(_)) => Some(DAEMON_DO_NOTHING),
-            (Self::DerivationPerUnit, K::Substitution) => {
-                Some(&[ValidityQuery, Step::Substitution])
-            }
-            (Self::DerivationPerUnit, K::Collection | K::Registration) => None,
-            (Self::OwnedSandbox, K::RustBuild(_) | K::BackToBack(_)) => Some(&BACKEND_OWNED),
-            (Self::OwnedSandbox, K::DoNothing(_)) => Some(OWNED_DO_NOTHING),
-            (Self::OwnedSandbox, K::Substitution | K::Collection | K::Registration) => None,
-            (Self::Store, K::Collection) => Some(&[GarbageCollection]),
-            (Self::Store, K::Registration) => Some(&[SourceAdd]),
-            (
-                Self::Store,
-                K::RustBuild(_)
-                | K::RustNoOp
-                | K::BackToBack(_)
-                | K::DoNothing(_)
-                | K::Substitution,
-            ) => None,
+            (Self::DerivationPerUnit, Change::Cold | Change::Edit(_)) => Some(&BACKEND_DERIVATIONS),
+            (Self::OwnedSandbox, Change::Cold | Change::Edit(_)) => Some(&BACKEND_OWNED),
+            (Self::Store, _) => None,
         }
     }
 }
@@ -623,6 +708,15 @@ impl Cpu {
         match *self {
             Self::ProcessTree { machine, .. } | Self::Job { machine, .. } => machine,
         }
+    }
+
+    /// what the rest of the machine ran over the record's window, in CPU nanoseconds: the
+    /// machine's less the job's, so it leaves out the job's own cgroup and the daemon's, which
+    /// the job is charged whole, its other clients' work included. none where the job's can't
+    /// be read.
+    pub fn outside_ns(&self) -> Option<u64> {
+        let (machine, job) = (self.machine(), self.job()?);
+        Some((machine.user_ns + machine.system_ns).saturating_sub(job.user_ns + job.system_ns))
     }
 }
 
@@ -950,6 +1044,25 @@ pub enum Scenario {
     BackToBackLeafEdit,
     /// the same for a public function added to the hub's edited file, twice, back to back.
     BackToBackHubEdit,
+    /// in a copy of the round's fixture of its own, a build after a private function is added
+    /// to the leaf's edited file, straight after the copy's cold build: whatever it waits for of
+    /// the cold build's owner, which still has every output and session to land, is in its wall.
+    EditAfterCold,
+    /// in a copy of its own, a build with nothing changed, straight after the copy's cold build,
+    /// while that build's owner hasn't rooted what it made.
+    NoOpAfterCold,
+    /// in a copy of its own, the third build of a cold build, an edit's build straight after it
+    /// and this one straight after that, each after a private function added to the leaf's
+    /// edited file: it starts while the cold build's owner still copies.
+    EditBesideOwnerCopy,
+    /// a cold build of a second Git worktree of a copy of its own, once the first worktree's
+    /// cold build and its owner are done: what the user's index has from the first worktree,
+    /// before anything is published.
+    SecondWorktreeCold,
+    /// in a copy of its own, on a memory filesystem of its own, a build after a public
+    /// signature changed, which starts with less free there than the reserve while the copy's
+    /// sessions are there: the sessions stay in memory and the runs' outputs go to disk.
+    PublicSignatureShortMemory,
     /// a wide graph of do-nothing units, every one built: the fixed cost an executor adds per unit.
     UnitOverhead,
     /// a chain of do-nothing units, every one built in turn: the latency an executor adds per
@@ -980,14 +1093,45 @@ enum Kind {
     RustBuild(Option<Edit>),
     /// a build of the Rust fixture with nothing changed.
     RustNoOp,
-    /// a build of the Rust fixture after an item is added where `edit` edits, straight after a
-    /// build after another was.
+    /// a build of the round's own copy after an item is added where `edit` edits, straight after
+    /// a build after another was.
     BackToBack(Edit),
+    /// a build of a copy of the round's fixture of its own, in the shape given.
+    OwnCopy(OwnShape),
     /// every unit of a do-nothing graph of this shape, built.
     DoNothing(Shape),
     Substitution,
     Collection,
     Registration,
+}
+
+/// what a row in a copy of its own does with its copy, the copy's cold build first in each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnShape {
+    /// the cold build, then at once a build after an item is added where each of `items` edits,
+    /// none waiting for an owner, then the timed build after an item where `timed` edits, or with
+    /// nothing changed.
+    AfterCold {
+        items: &'static [Edit],
+        timed: Option<Edit>,
+    },
+    /// the cold build and its owner done, a cold build of a second worktree of the copy.
+    SecondWorktree,
+    /// the cold build and its owner done, on a memory filesystem of the row's own, a build after
+    /// the edit, which starts under the reserve.
+    ShortMemory(Edit),
+}
+
+/// what a Rust row's timed build follows, which decides what it has to build and send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// nothing built before it.
+    Cold,
+    /// a build of the same state.
+    Nothing,
+    Edit(Edit),
+    /// a build of the same commit in another worktree, whose outputs the user's index has.
+    SecondWorktree,
 }
 
 /// which scenario measures a do-nothing graph of which shape: the one definition both directions
@@ -1026,6 +1170,22 @@ impl Scenario {
             Self::IdenticalOutputEdit => Kind::RustBuild(Some(Edit::IdenticalOutput)),
             Self::BackToBackLeafEdit => Kind::BackToBack(Edit::OneFunction),
             Self::BackToBackHubEdit => Kind::BackToBack(Edit::PublicItem),
+            Self::EditAfterCold => Kind::OwnCopy(OwnShape::AfterCold {
+                items: &[],
+                timed: Some(Edit::OneFunction),
+            }),
+            Self::NoOpAfterCold => Kind::OwnCopy(OwnShape::AfterCold {
+                items: &[],
+                timed: None,
+            }),
+            Self::EditBesideOwnerCopy => Kind::OwnCopy(OwnShape::AfterCold {
+                items: &[Edit::OneFunction],
+                timed: Some(Edit::OneFunction),
+            }),
+            Self::SecondWorktreeCold => Kind::OwnCopy(OwnShape::SecondWorktree),
+            Self::PublicSignatureShortMemory => {
+                Kind::OwnCopy(OwnShape::ShortMemory(Edit::PublicSignature))
+            }
             Self::UnitOverhead | Self::LatencyFloor | Self::ReachOverhead => Kind::DoNothing(
                 DO_NOTHING
                     .iter()
@@ -1047,8 +1207,8 @@ impl Scenario {
         }
     }
 
-    /// the edit whose file the scenario adds an item to twice, timing the second build straight
-    /// after the first, if it's one of those.
+    /// the edit whose file the scenario adds an item to twice in the round's own copy, timing
+    /// the second build straight after the first, if it's one of those.
     pub fn back_to_back(self) -> Option<Edit> {
         match self.kind() {
             Kind::BackToBack(edit) => Some(edit),
@@ -1056,38 +1216,110 @@ impl Scenario {
         }
     }
 
+    /// what the scenario does with a copy of the round's fixture of its own, with a state of its
+    /// own, if it builds one.
+    pub fn own_copy(self) -> Option<OwnShape> {
+        match self.kind() {
+            Kind::OwnCopy(shape) => Some(shape),
+            _ => None,
+        }
+    }
+
+    /// the edit a short-memory scenario's timed build follows, if it's one.
+    pub fn short_memory(self) -> Option<Edit> {
+        match self.own_copy() {
+            Some(OwnShape::ShortMemory(edit)) => Some(edit),
+            _ => None,
+        }
+    }
+
+    /// what the scenario's timed build follows, for a build of the Rust fixture.
+    fn change(self) -> Option<Change> {
+        match self.kind() {
+            Kind::RustBuild(None) => Some(Change::Cold),
+            Kind::RustNoOp | Kind::OwnCopy(OwnShape::AfterCold { timed: None, .. }) => {
+                Some(Change::Nothing)
+            }
+            Kind::RustBuild(Some(edit))
+            | Kind::BackToBack(edit)
+            | Kind::OwnCopy(
+                OwnShape::AfterCold {
+                    timed: Some(edit), ..
+                }
+                | OwnShape::ShortMemory(edit),
+            ) => Some(Change::Edit(edit)),
+            Kind::OwnCopy(OwnShape::SecondWorktree) => Some(Change::SecondWorktree),
+            Kind::DoNothing(_) | Kind::Substitution | Kind::Collection | Kind::Registration => None,
+        }
+    }
+
+    /// the row a row in a copy of its own is held beside: the same build with nothing of an
+    /// earlier build's still at work, or with the store and memory as the bar's rows have them.
+    pub fn control(self) -> Option<Self> {
+        match self {
+            Self::EditAfterCold | Self::EditBesideOwnerCopy => Some(Self::OneFunctionEdit),
+            Self::NoOpAfterCold => Some(Self::NoOp),
+            Self::SecondWorktreeCold => Some(Self::Cold),
+            Self::PublicSignatureShortMemory => Some(Self::PublicSignatureEdit),
+            Self::Cold
+            | Self::NoOp
+            | Self::OneFunctionEdit
+            | Self::PublicSignatureEdit
+            | Self::PublicItemEdit
+            | Self::IdenticalOutputEdit
+            | Self::BackToBackLeafEdit
+            | Self::BackToBackHubEdit
+            | Self::UnitOverhead
+            | Self::LatencyFloor
+            | Self::ReachOverhead
+            | Self::Substitution
+            | Self::GarbageCollection
+            | Self::CandidateDeletion
+            | Self::PathRegistration => None,
+        }
+    }
+
+    /// whether the scenario's timed build has nothing changed since the build before it, so it
+    /// sends no source.
+    fn changes_nothing(self) -> bool {
+        self.change() == Some(Change::Nothing)
+    }
+
     /// whether the scenario runs rustc, and so has to say whether its units were incremental.
     pub(crate) fn compiles(self) -> bool {
-        matches!(
-            self.kind(),
-            Kind::RustBuild(_) | Kind::RustNoOp | Kind::BackToBack(_)
-        )
+        self.change().is_some()
     }
 
     /// whether every output an executor builds in this scenario is new, so the build has to send
     /// output bytes; `Some(false)` when nothing new can be produced, so it has to send none.
     fn new_outputs(self) -> Option<bool> {
-        match self.kind() {
-            Kind::RustBuild(Some(Edit::IdenticalOutput)) | Kind::RustNoOp => Some(false),
-            Kind::RustBuild(_) | Kind::BackToBack(_) | Kind::DoNothing(_) => Some(true),
-            Kind::Substitution | Kind::Collection | Kind::Registration => None,
+        match (self.change(), self.kind()) {
+            (
+                Some(
+                    Change::Nothing | Change::Edit(Edit::IdenticalOutput) | Change::SecondWorktree,
+                ),
+                _,
+            ) => Some(false),
+            (Some(Change::Cold | Change::Edit(_)), _) | (None, Kind::DoNothing(_)) => Some(true),
+            (None, _) => None,
         }
     }
 
     /// whether the scenario can be run on the fixture.
     fn fits(self, fixture: &Fixture) -> Result<(), ContractError> {
-        let fits = match (self.kind(), fixture) {
+        let fits = match (self.change(), self.kind(), fixture) {
+            (Some(_), _, Fixture::RustWorkspace { .. })
+            | (None, Kind::Substitution, Fixture::RustWorkspace { .. }) => true,
             (
-                Kind::RustBuild(_) | Kind::RustNoOp | Kind::BackToBack(_) | Kind::Substitution,
-                Fixture::RustWorkspace { .. },
+                Some(Change::Cold | Change::Nothing | Change::SecondWorktree),
+                _,
+                Fixture::Checkout { .. },
             ) => true,
-            (Kind::RustBuild(None) | Kind::RustNoOp, Fixture::Checkout { .. }) => true,
-            (
-                Kind::RustBuild(Some(wanted)) | Kind::BackToBack(wanted),
-                Fixture::Checkout { edits, .. },
-            ) => edits.iter().any(|edit| edit.edit == wanted),
-            (Kind::DoNothing(wanted), Fixture::Overhead { shape, .. }) => *shape == wanted,
-            (Kind::Collection | Kind::Registration, Fixture::Overhead { shape, .. }) => {
+            (Some(Change::Edit(wanted)), _, Fixture::Checkout { edits, .. }) => {
+                edits.iter().any(|edit| edit.edit == wanted)
+            }
+            (None, Kind::DoNothing(wanted), Fixture::Overhead { shape, .. }) => *shape == wanted,
+            (None, Kind::Collection | Kind::Registration, Fixture::Overhead { shape, .. }) => {
                 *shape == Shape::Wide
             }
             _ => false,
@@ -1099,14 +1331,22 @@ impl Scenario {
         }
     }
 
-    /// how many units a build in this scenario must compile, by the fixture's model; `None` when
-    /// the scenario isn't a build.
-    pub fn expected_built(self, model: &FixtureModel) -> Option<u32> {
-        match self.kind() {
-            Kind::RustBuild(None) | Kind::DoNothing(_) => Some(model.graph.units),
-            Kind::RustNoOp => Some(0),
-            Kind::RustBuild(Some(edit)) | Kind::BackToBack(edit) => model.rebuilt_by(edit),
-            Kind::Substitution | Kind::Collection | Kind::Registration => None,
+    /// how many units a build in this scenario must compile by `mechanism`, by the fixture's
+    /// model; `None` when the scenario isn't a build. a second worktree's cold build is Cargo's
+    /// whole fixture, since its target directory is the worktree's, and an executor's nothing,
+    /// since every unit's output is the user's from the first worktree's build.
+    pub fn expected_built(self, model: &FixtureModel, mechanism: Mechanism) -> Option<u32> {
+        match (self.change(), self.kind()) {
+            (Some(Change::Cold), _) | (None, Kind::DoNothing(_)) => Some(model.graph.units),
+            (Some(Change::SecondWorktree), _) => match mechanism {
+                Mechanism::Cargo => Some(model.graph.units),
+                Mechanism::DerivationPerUnit | Mechanism::OwnedSandbox | Mechanism::Store => {
+                    Some(0)
+                }
+            },
+            (Some(Change::Nothing), _) => Some(0),
+            (Some(Change::Edit(edit)), _) => model.rebuilt_by(edit),
+            (None, _) => None,
         }
     }
 }
@@ -1312,7 +1552,7 @@ impl Outcome {
                         if trace_version.is_some() { "its" } else { "no" },
                     ));
                 }
-                let Some(expected) = scenario.expected_built(model) else {
+                let Some(expected) = scenario.expected_built(model, raw.candidate.mechanism) else {
                     return fail("its outcome is of another kind".to_owned());
                 };
                 if *expected_built != expected {
@@ -1357,7 +1597,7 @@ impl Outcome {
                     }
                     _ => {}
                 }
-                if scenario == Scenario::NoOp && *source_bytes_sent != 0 {
+                if scenario.changes_nothing() && *source_bytes_sent != 0 {
                     return fail(format!(
                         "{source_bytes_sent} source bytes sent with nothing changed"
                     ));
@@ -1560,6 +1800,20 @@ fn check_context(raw: &RawRecord) -> Result<(), ContractError> {
     if raw.covered_ns > raw.wall_time_ns {
         return fail("covers more time with its buckets than its wall time");
     }
+    // a short-memory row's Shikumi build says what memory filesystem it ran on, and only it does.
+    let short = raw.scenario.short_memory().is_some() && mechanism != Mechanism::Cargo;
+    match (&raw.short_memory, short) {
+        (None, true) => {
+            return fail("names no memory filesystem of its own for a short-memory row");
+        }
+        (Some(_), false) => {
+            return fail("names a memory filesystem of its own outside a short-memory row");
+        }
+        (Some(memory), true) if memory.free_at_start_bytes >= shikumi_state::memory::RESERVE => {
+            return fail("started with its memory filesystem's reserve holding");
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -1592,6 +1846,8 @@ impl Record {
             outcome,
             store_valid_paths,
             peak_memory_bytes,
+            conditions,
+            short_memory,
         } = parts;
         let model = fixture.model()?;
         let raw = RawRecord {
@@ -1620,6 +1876,8 @@ impl Record {
             peak_memory_bytes,
             built,
             placement,
+            conditions,
+            short_memory,
         };
         check(&raw, &model)?;
         Ok(Self {
@@ -1681,6 +1939,16 @@ impl Record {
 
     pub fn outcome(&self) -> &Outcome {
         &self.raw.outcome
+    }
+
+    /// the machine around the build, where the record says.
+    pub fn conditions(&self) -> Option<&Conditions> {
+        self.raw.conditions.as_ref()
+    }
+
+    /// the memory filesystem of its own a short-memory row's Shikumi build ran on.
+    pub fn memory_of_its_own(&self) -> Option<&ShortMemory> {
+        self.raw.short_memory.as_ref()
     }
 
     pub fn graph(&self) -> GraphFacts {
@@ -1916,7 +2184,9 @@ pub(crate) mod tests {
             "store_valid_paths": null,
             "peak_memory_bytes": null,
             "built": null,
-            "placement": null
+            "placement": null,
+            "conditions": null,
+            "short_memory": null
         })
     }
 
@@ -2009,7 +2279,7 @@ pub(crate) mod tests {
     // out, not the current one.
     #[test]
     fn an_older_record_reads_at_its_own_version_and_writes_back_at_it() {
-        const KEPT: [(u32, u32); 5] = [(14, 0), (15, 0), (16, 0), (16, 1), (17, 0)];
+        const KEPT: [(u32, u32); 6] = [(14, 0), (15, 0), (16, 0), (16, 1), (17, 0), (17, 1)];
         for (major, minor) in KEPT {
             let mut line = valid();
             line["schema_version"] = json!({ "major": major, "minor": minor });
@@ -3167,7 +3437,10 @@ pub(crate) mod tests {
                 name.as_str()
             })
             .collect();
-        assert_eq!(optional, ["built", "placement"]);
+        assert_eq!(
+            optional,
+            ["built", "conditions", "placement", "short_memory"]
+        );
         for name in [
             "nix",
             "transport",

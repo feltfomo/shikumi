@@ -272,7 +272,10 @@ async fn keep(tree: &Path, worktrees: &[PathBuf], states: &[PathBuf]) -> Result<
 /// memory root goes, and so does what they added to the store.
 async fn free(tree: &Path, added: Vec<String>) -> Result<(), String> {
     let sweeping = CleanPart::SweepMemory.mark();
-    let left = shikumi_parallel::blocking(shikumi_engine::sweep_memory).await;
+    let left = shikumi_parallel::blocking(|| {
+        shikumi_engine::sweep_memory(shikumi_state::memory::Root::find())
+    })
+    .await;
     drop(sweeping);
     if !left.is_empty() {
         return Err(format!(
@@ -883,6 +886,8 @@ pub async fn collect(
             },
             store_valid_paths: Some(store_valid_paths),
             peak_memory_bytes: None,
+            conditions: None,
+            short_memory: None,
         })
         .map_err(|e| e.to_string())?;
         write(&record)?;

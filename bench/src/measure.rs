@@ -1,6 +1,6 @@
 //! the clocks a measurement reads: the monotonic clock steps are timed on, CPU time of a child
-//! process tree or of the whole machine, the most memory a build held at once, and a description
-//! of the machine itself.
+//! process tree or of the whole machine, the most memory a build held at once, the machine's
+//! memory, swap and stalls around a build, and a description of the machine itself.
 
 use std::io;
 use std::process::{Command, Output};
@@ -9,7 +9,7 @@ use shikumi_contract::Text;
 use shikumi_sandbox::count::Counts;
 use shikumi_trace::{monotonic_ns, unix_ms};
 
-use crate::record::{CpuTime, Machine};
+use crate::record::{Conditions, CpuTime, Machine, Stall};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Measurement {
@@ -26,6 +26,8 @@ pub struct Measurement {
     /// the most memory the measuring process's cgroup held at once over the build, from
     /// [`PeakMemory`]; none where it can't be read.
     pub peak_memory_bytes: Option<u64>,
+    /// the machine around the build, from [`ConditionsReading`]; none where it can't be read.
+    pub conditions: Option<Conditions>,
 }
 
 /// the most memory the cgroup this process is in held at once, from its `memory.peak`, which
@@ -243,6 +245,135 @@ fn cpu_times(stat: &str, per_second: u64) -> io::Result<CpuTime> {
     })
 }
 
+/// the machine around a build, read as it starts and again as it ends: what [`Conditions`]
+/// records. each read is of one /proc file whose text a parser below takes, so a test plants the
+/// text, never the machine's.
+#[derive(Debug, Clone, Copy)]
+pub struct ConditionsReading {
+    memory: MemoryReading,
+    swapped: (u64, u64),
+    memory_stall: Option<Stall>,
+    io_stall: Option<Stall>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MemoryReading {
+    available: u64,
+    free: u64,
+    swap_total: u64,
+    swap_free: u64,
+}
+
+impl ConditionsReading {
+    /// the machine now; none where /proc/meminfo or /proc/vmstat can't be read.
+    /// a kernel without pressure files gives stalls of none.
+    pub fn now() -> Option<Self> {
+        let read = |path: &str| std::fs::read_to_string(path).ok();
+        Some(Self {
+            memory: memory(&read("/proc/meminfo")?)?,
+            swapped: swapped(&read("/proc/vmstat")?)?,
+            memory_stall: read("/proc/pressure/memory").and_then(|text| pressure(&text)),
+            io_stall: read("/proc/pressure/io").and_then(|text| pressure(&text)),
+        })
+    }
+
+    /// the conditions from this reading at a build's start to `end`, at its end: memory and swap
+    /// as it started, and what swapped and stalled in between.
+    pub fn until(self, end: Self) -> Conditions {
+        let grew = |start: Option<Stall>, end: Option<Stall>| Some(end?.since(start?));
+        Conditions {
+            memory_available_bytes: self.memory.available,
+            memory_free_bytes: self.memory.free,
+            swap_total_bytes: self.memory.swap_total,
+            swap_free_bytes: self.memory.swap_free,
+            swapped_in_pages: end.swapped.0.saturating_sub(self.swapped.0),
+            swapped_out_pages: end.swapped.1.saturating_sub(self.swapped.1),
+            memory_stall: grew(self.memory_stall, end.memory_stall),
+            io_stall: grew(self.io_stall, end.io_stall),
+        }
+    }
+}
+
+/// each of `names`' line in a keyed /proc file, /proc/meminfo, /proc/vmstat or /proc/<pid>/io:
+/// the number after the name, which a colon or a space ends, and whatever unit follows it. none
+/// for a name the file has no line of, or whose number doesn't fit. the one reader every keyed
+/// file goes through, so each is read, and overflows, the same way.
+pub(crate) fn keyed<'a, const N: usize>(
+    text: &'a [u8],
+    names: [&str; N],
+) -> [Option<(u64, &'a [u8])>; N] {
+    let mut found = [None; N];
+    for line in text.split(|&b| b == b'\n') {
+        let Some(end) = line.iter().position(|&b| b == b':' || b == b' ') else {
+            continue;
+        };
+        let Some(at) = names
+            .iter()
+            .position(|name| name.as_bytes() == &line[..end])
+        else {
+            continue;
+        };
+        let rest = line[end + 1..].trim_ascii();
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        let number = std::str::from_utf8(&rest[..digits])
+            .ok()
+            .and_then(|digits| digits.parse().ok());
+        found[at] = number.map(|number| (number, rest[digits..].trim_ascii()));
+    }
+    found
+}
+
+/// a keyed count with no unit after it.
+pub(crate) fn count(entry: Option<(u64, &[u8])>) -> Option<u64> {
+    entry.filter(|(_, unit)| unit.is_empty()).map(|(n, _)| n)
+}
+
+/// a keyed /proc/meminfo value, whose kB are KiB, in bytes: the kernel shifts pages by
+/// `PAGE_SHIFT - 10` to print them.
+fn kib(entry: Option<(u64, &[u8])>) -> Option<u64> {
+    entry
+        .filter(|(_, unit)| *unit == b"kB")
+        .and_then(|(kib, _)| kib.checked_mul(1024))
+}
+
+/// /proc/meminfo's available, free and swap lines, as bytes.
+fn memory(meminfo: &str) -> Option<MemoryReading> {
+    let [available, free, swap_total, swap_free] = keyed(
+        meminfo.as_bytes(),
+        ["MemAvailable", "MemFree", "SwapTotal", "SwapFree"],
+    )
+    .map(kib);
+    Some(MemoryReading {
+        available: available?,
+        free: free?,
+        swap_total: swap_total?,
+        swap_free: swap_free?,
+    })
+}
+
+/// /proc/vmstat's pages swapped in and out since boot.
+fn swapped(vmstat: &str) -> Option<(u64, u64)> {
+    let [swapped_in, swapped_out] = keyed(vmstat.as_bytes(), ["pswpin", "pswpout"]).map(count);
+    Some((swapped_in?, swapped_out?))
+}
+
+/// a pressure file's `some` and `full` totals since boot, in microseconds: each line names its
+/// kind first and its `total=` last. the one parser every pressure file goes through.
+pub(crate) fn pressure(text: &str) -> Option<Stall> {
+    let total = |kind: &str| {
+        text.lines()
+            .find(|line| line.starts_with(kind))?
+            .split(' ')
+            .find_map(|field| field.strip_prefix("total="))?
+            .parse()
+            .ok()
+    };
+    Some(Stall {
+        some_us: total("some ")?,
+        full_us: total("full ")?,
+    })
+}
+
 /// runs `command` to completion and measures it, and counts its calls when `counted`, which
 /// slows each call it counts, so a counted run's times are never a measurement. CPU time comes
 /// from the difference in `RUSAGE_CHILDREN` across the run, which counts the child and every
@@ -254,6 +385,7 @@ pub fn run_measured(
     counted: bool,
 ) -> io::Result<(Measurement, Output, Option<Counts>)> {
     let tree = children_rusage()?;
+    let around = ConditionsReading::now();
     let cpu = CpuReading::now()?;
     let peak = PeakMemory::start();
     let started_at_unix_ms = unix_ms();
@@ -267,6 +399,9 @@ pub fn run_measured(
     };
     let wall_time_ns = monotonic_ns() - start_ns;
     let cpu = CpuReading::now()?.since(cpu)?;
+    let conditions = around
+        .zip(ConditionsReading::now())
+        .map(|(start, end)| start.until(end));
     let measurement = Measurement {
         started_at_unix_ms,
         start_ns,
@@ -275,6 +410,7 @@ pub fn run_measured(
         job: cpu.job,
         machine: cpu.machine,
         peak_memory_bytes: peak.and_then(PeakMemory::read),
+        conditions,
     };
     Ok((measurement, output, counts))
 }
@@ -390,27 +526,9 @@ fn writeback() -> crate::cores::Writeback {
     }
 }
 
-/// `Dirty` and `Writeback` from /proc/meminfo's text, whose kB are KiB: the kernel shifts pages
-/// by `PAGE_SHIFT - 10` to print them.
+/// `Dirty` and `Writeback` from /proc/meminfo's text, in bytes.
 fn meminfo_writeback(meminfo: &[u8]) -> crate::cores::Writeback {
-    let mut dirty = None;
-    let mut writeback = None;
-    for line in meminfo.split(|&b| b == b'\n') {
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
-            continue;
-        };
-        let (key, value) = (&line[..colon], &line[colon + 1..]);
-        let field = match key {
-            b"Dirty" => &mut dirty,
-            b"Writeback" => &mut writeback,
-            _ => continue,
-        };
-        *field = std::str::from_utf8(value)
-            .ok()
-            .and_then(|value| value.trim().strip_suffix(" kB"))
-            .and_then(|kib| kib.trim_end().parse::<u64>().ok())
-            .and_then(|kib| kib.checked_mul(1024));
-    }
+    let [dirty, writeback] = keyed(meminfo, ["Dirty", "Writeback"]).map(kib);
     match (dirty, writeback) {
         (Some(dirty_bytes), Some(writeback_bytes)) => crate::cores::Writeback::Read {
             dirty_bytes,
@@ -429,6 +547,62 @@ fn unread(why: &str) -> crate::cores::Writeback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // a pressure file's totals are its `some` and `full` lines' last fields, and a file without
+    // both gives none.
+    #[test]
+    fn a_pressure_file_s_totals_are_its_some_and_full_lines() {
+        let text = "some avg10=1.00 avg60=2.00 avg300=3.00 total=123456\n\
+                    full avg10=0.50 avg60=1.00 avg300=1.50 total=7890\n";
+        assert_eq!(
+            pressure(text),
+            Some(Stall {
+                some_us: 123456,
+                full_us: 7890
+            })
+        );
+        assert_eq!(pressure("some avg10=1.00 total=5\n"), None);
+    }
+
+    // the conditions read from planted /proc text: memory and swap in bytes from kB, and what
+    // swapped and stalled between two readings.
+    #[test]
+    fn conditions_come_from_proc_s_own_text() {
+        let meminfo = "MemTotal: 100 kB\nMemFree: 10 kB\nMemAvailable: 40 kB\nSwapTotal: 8 kB\n\
+                       SwapFree: 6 kB\n";
+        assert_eq!(
+            memory(meminfo),
+            Some(MemoryReading {
+                available: 40 * 1024,
+                free: 10 * 1024,
+                swap_total: 8 * 1024,
+                swap_free: 6 * 1024,
+            })
+        );
+        assert_eq!(swapped("pgpgin 5\npswpin 7\npswpout 9\n"), Some((7, 9)));
+        let reading = |pages: (u64, u64), stall: u64| ConditionsReading {
+            memory: MemoryReading::default(),
+            swapped: pages,
+            memory_stall: Some(Stall {
+                some_us: stall,
+                full_us: stall / 2,
+            }),
+            io_stall: None,
+        };
+        let conditions = reading((7, 9), 100).until(reading((10, 19), 300));
+        assert_eq!(
+            (conditions.swapped_in_pages, conditions.swapped_out_pages),
+            (3, 10)
+        );
+        assert_eq!(
+            conditions.memory_stall,
+            Some(Stall {
+                some_us: 200,
+                full_us: 100
+            })
+        );
+        assert_eq!(conditions.io_stall, None);
+    }
 
     // a flush's writeback is /proc/meminfo's `Dirty` and `Writeback` in bytes, never
     // `WritebackTmp`, and a file that lacks either, or gives one in another unit, is unread

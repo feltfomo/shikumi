@@ -212,7 +212,7 @@
         },
         "minor": {
           "type": "integer",
-          "maximum": 1,
+          "maximum": 2,
           "minimum": 0
         }
       },
@@ -605,6 +605,31 @@
           "description": "the same for a public function added to the hub's edited file, twice, back to back.",
           "type": "string",
           "const": "back-to-back-hub-edit"
+        },
+        {
+          "description": "in a copy of the round's fixture of its own, a build after a private function is added\nto the leaf's edited file, straight after the copy's cold build: whatever it waits for of\nthe cold build's owner, which still has every output and session to land, is in its wall.",
+          "type": "string",
+          "const": "edit-after-cold"
+        },
+        {
+          "description": "in a copy of its own, a build with nothing changed, straight after the copy's cold build,\nwhile that build's owner hasn't rooted what it made.",
+          "type": "string",
+          "const": "no-op-after-cold"
+        },
+        {
+          "description": "in a copy of its own, the third build of a cold build, an edit's build straight after it\nand this one straight after that, each after a private function added to the leaf's\nedited file: it starts while the cold build's owner still copies.",
+          "type": "string",
+          "const": "edit-beside-owner-copy"
+        },
+        {
+          "description": "a cold build of a second Git worktree of a copy of its own, once the first worktree's\ncold build and its owner are done: what the user's index has from the first worktree,\nbefore anything is published.",
+          "type": "string",
+          "const": "second-worktree-cold"
+        },
+        {
+          "description": "in a copy of its own, on a memory filesystem of its own, a build after a public\nsignature changed, which starts with less free there than the reserve while the copy's\nsessions are there: the sessions stay in memory and the runs' outputs go to disk.",
+          "type": "string",
+          "const": "public-signature-short-memory"
         },
         {
           "description": "a wide graph of do-nothing units, every one built: the fixed cost an executor adds per unit.",

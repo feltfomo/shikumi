@@ -652,9 +652,8 @@ struct CompareArgs {
 
 /// the edit of the editing scenario a record names `name`.
 fn editing(name: &str) -> Result<Edit, String> {
-    baseline::SEQUENCE
+    shikumi_bench::bar::ROWS
         .iter()
-        .chain(&baseline::BACK_TO_BACK)
         .find(|scenario| scenario.name() == name)
         .and_then(|scenario| scenario.edit())
         .ok_or_else(|| format!("{name} isn't an editing scenario of the bar"))
@@ -1081,6 +1080,7 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
                 "{}",
                 cores::render_compaction(&cores::compaction(&parsed, &broken.job_steps))
             );
+            print!("{}", cores::render_io(&cores::io(&parsed)));
             Ok(ExitCode::SUCCESS)
         }
         CoresCommand::Check { record } => {
@@ -1137,6 +1137,10 @@ fn verdict(
     let measured = read(records)?;
     let rows = shikumi_bench::verdict::rows(&measured, &read(baseline)?);
     print!("{}", shikumi_bench::verdict::render(&rows));
+    print!(
+        "\nthe machine through each round, over both candidates' builds:\n\n{}",
+        shikumi_bench::verdict::render_conditions(&measured)
+    );
     let between = shikumi_bench::verdict::between(&measured);
     if !between.is_empty() {
         print!(

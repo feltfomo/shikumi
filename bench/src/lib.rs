@@ -12,6 +12,7 @@ pub mod fixture;
 pub mod identity;
 pub mod late;
 pub mod measure;
+pub mod memory_fs;
 pub mod nix;
 pub mod overhead;
 pub mod perf_data;

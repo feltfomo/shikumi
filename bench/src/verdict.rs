@@ -15,13 +15,9 @@ use std::collections::BTreeMap;
 
 use crate::record::{Cpu, Fixture, LateStep, Outcome, ReadRecord, Record, Scenario, Stretch};
 
-/// whether the bar judges `scenario`: the cold build, the edit loop after it and the edits built
-/// back to back.
+/// whether the bar judges `scenario`: one of the rows a round times.
 fn judged(scenario: Scenario) -> bool {
-    crate::baseline::SEQUENCE
-        .iter()
-        .chain(&crate::baseline::BACK_TO_BACK)
-        .any(|judged| *judged == scenario)
+    crate::bar::ROWS.contains(&scenario)
 }
 
 /// one candidate's rounds of a row.
@@ -134,9 +130,18 @@ pub struct Row {
     /// each step of Shikumi's builds past the late bound, late by the trace's rule or not, with
     /// the round it was in.
     pub late: Vec<(u32, LateStep)>,
+    /// for a row in a copy of its own, its control's Shikumi side from the same records and
+    /// candidate, where they measured it; the control is the row's scenario's.
+    pub control: Option<Side>,
 }
 
 impl Row {
+    /// whether Shikumi's rounds of the row spread wider than Cargo's of the same rounds: a row
+    /// whose spread isn't the load both met is broken down by its parts, never averaged away.
+    pub fn spread_wider(&self) -> bool {
+        self.shikumi.max_ns - self.shikumi.min_ns > self.cargo.max_ns - self.cargo.min_ns
+    }
+
     /// the row's steps late by the trace's rule, which fail it.
     pub fn late_steps(&self) -> impl Iterator<Item = &(u32, LateStep)> {
         self.late.iter().filter(|(_, step)| step.is_late())
@@ -214,6 +219,9 @@ pub struct Measured {
     late: Option<Vec<LateStep>>,
     path: Option<Vec<Stretch>>,
     read: ReadRecord,
+    conditions: Option<crate::record::Conditions>,
+    /// what the rest of the machine ran over the build, from the record's CPU.
+    outside_ns: Option<u64>,
 }
 
 impl Measured {
@@ -259,6 +267,8 @@ impl Measured {
             late,
             path,
             read: record.read_version(),
+            conditions: record.conditions().copied(),
+            outside_ns: record.cpu().outside_ns(),
         })
     }
 }
@@ -403,10 +413,147 @@ pub fn rows(measured: &[Measured], last: &[Measured]) -> Vec<Row> {
             paired: differences,
             verdict,
             late,
+            control: None,
         });
+    }
+    // a row's control is found among the same records' rows, once all of them are made.
+    let sides: Vec<(Scenario, Side, usize)> = rows
+        .iter()
+        .enumerate()
+        .map(|(at, row)| (row.scenario, row.shikumi.clone(), at))
+        .collect();
+    let same = |a: &Row, b: &Row| {
+        (&a.records, &a.candidate, &a.fixture, &a.selection)
+            == (&b.records, &b.candidate, &b.fixture, &b.selection)
+    };
+    let controls: Vec<Option<Side>> = rows
+        .iter()
+        .map(|row| {
+            let control = row.scenario.control()?;
+            sides
+                .iter()
+                .find(|(scenario, _, at)| *scenario == control && same(&rows[*at], row))
+                .map(|(_, side, _)| side.clone())
+        })
+        .collect();
+    for (row, control) in rows.iter_mut().zip(controls) {
+        row.control = control;
     }
     rows
 }
+
+/// the machine through each round of `measured`, over every build of both candidates in it: the
+/// most load and the least memory available and swap free as any build started, and what
+/// swapped and how long the machine's tasks all stalled on memory and on I/O across its builds.
+/// a round none of whose records say is left out.
+pub fn render_conditions(measured: &[Measured]) -> String {
+    let mut rounds: BTreeMap<(&str, u32, u32), Vec<&Measured>> = BTreeMap::new();
+    for one in measured.iter().filter(|one| one.conditions.is_some()) {
+        rounds
+            .entry((one.key.records.as_str(), one.job, one.round))
+            .or_default()
+            .push(one);
+    }
+    let mut out = format!(
+        "| records | job | round | builds | {} |\n| --- | --- | --- | --- |{}\n",
+        COLUMNS
+            .iter()
+            .map(|column| column.heading)
+            .collect::<Vec<_>>()
+            .join(" | "),
+        " --- |".repeat(COLUMNS.len())
+    );
+    for ((records, job, round), builds) in &rounds {
+        let cells: Vec<String> = COLUMNS.iter().map(|column| (column.cell)(builds)).collect();
+        out.push_str(&format!(
+            "| {records} | {job} | {round} | {} | {} |\n",
+            builds.len(),
+            cells.join(" | ")
+        ));
+    }
+    out
+}
+
+/// one column of [`render_conditions`]' table: its heading, and its cell for a round's builds,
+/// each of which has conditions.
+struct Column {
+    heading: &'static str,
+    cell: fn(&[&Measured]) -> String,
+}
+
+/// the conditions every build of a round has.
+fn conditions<'a>(builds: &'a [&Measured]) -> impl Iterator<Item = &'a crate::record::Conditions> {
+    builds.iter().filter_map(|one| one.conditions.as_ref())
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / f64::from(1u32 << 30))
+}
+
+/// a stall's full time summed over the builds, or why it isn't there.
+fn full_stall(
+    builds: &[&Measured],
+    which: fn(&crate::record::Conditions) -> Option<crate::record::Stall>,
+) -> String {
+    let full: Option<u64> = conditions(builds)
+        .map(|one| which(one).map(|stall| stall.full_us))
+        .sum();
+    full.map_or_else(
+        || "not read".to_owned(),
+        |us| format!("{:.3}", us as f64 / 1e6),
+    )
+}
+
+const COLUMNS: [Column; 6] = [
+    Column {
+        heading: "outside cores",
+        // the rest of the machine's CPU over the builds against their walls: the outside load
+        // both candidates met, the job's own cgroup and the daemon's left out.
+        cell: |builds| {
+            let outside: Option<u64> = builds.iter().map(|one| one.outside_ns).sum();
+            let wall: u64 = builds.iter().map(|one| one.wall_ns).sum();
+            outside.map_or_else(
+                || "not read".to_owned(),
+                |ns| format!("{:.2}", ns as f64 / wall.max(1) as f64),
+            )
+        },
+    },
+    Column {
+        heading: "least available GiB",
+        cell: |builds| {
+            gib(conditions(builds)
+                .map(|one| one.memory_available_bytes)
+                .min()
+                .unwrap_or(0))
+        },
+    },
+    Column {
+        heading: "least swap free GiB",
+        cell: |builds| {
+            gib(conditions(builds)
+                .map(|one| one.swap_free_bytes)
+                .min()
+                .unwrap_or(0))
+        },
+    },
+    Column {
+        heading: "pages swapped in/out",
+        cell: |builds| {
+            let (pages_in, pages_out) = conditions(builds).fold((0, 0), |(a, b), one| {
+                (a + one.swapped_in_pages, b + one.swapped_out_pages)
+            });
+            format!("{pages_in}/{pages_out}")
+        },
+    },
+    Column {
+        heading: "memory full stall s",
+        cell: |builds| full_stall(builds, |one| one.memory_stall),
+    },
+    Column {
+        heading: "I/O full stall s",
+        cell: |builds| full_stall(builds, |one| one.io_stall),
+    },
+];
 
 /// two Shikumi candidates of one row, compared within the rounds both built.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -621,6 +768,8 @@ pub fn render(rows: &[Row]) -> String {
     );
     let mut failed = String::new();
     let mut gaps = String::new();
+    let mut controls = String::new();
+    let mut spreads = String::new();
     for row in rows {
         let scenario = row.scenario.name();
         let candidate = row.candidate.as_deref().unwrap_or("unnamed");
@@ -662,6 +811,36 @@ pub fn render(rows: &[Row]) -> String {
             row.wins,
             row.pairs,
         ));
+        if let Some(control) = row.scenario.control() {
+            let worst = |side: &Side| {
+                format!(
+                    "median {} s, worst {} s",
+                    seconds(side.median_ns),
+                    seconds(side.max_ns)
+                )
+            };
+            controls.push_str(&match &row.control {
+                Some(side) => format!(
+                    "- {named_row}: {}; its control {}: {}; Cargo's worst {} s\n",
+                    worst(&row.shikumi),
+                    control.name(),
+                    worst(side),
+                    seconds(row.cargo.max_ns)
+                ),
+                None => format!(
+                    "- {named_row}: {}; its control {} wasn't measured in these records\n",
+                    worst(&row.shikumi),
+                    control.name()
+                ),
+            });
+        }
+        if row.spread_wider() {
+            spreads.push_str(&format!(
+                "- {named_row}: Shikumi {} s from its fastest round to its slowest, Cargo {} s\n",
+                seconds(row.shikumi.max_ns - row.shikumi.min_ns),
+                seconds(row.cargo.max_ns - row.cargo.min_ns)
+            ));
+        }
         if !row.late.is_empty() {
             failed.push_str(&format!(
                 "- {named_row}: {} late steps, of {} past the bound before each one's wait for a \
@@ -730,6 +909,17 @@ pub fn render(rows: &[Row]) -> String {
     if !gaps.is_empty() {
         out.push_str("\nthe gap above the floor on each median round's critical path:\n\n");
         out.push_str(&gaps);
+    }
+    if !controls.is_empty() {
+        out.push_str("\neach row in a copy of its own beside its control, Shikumi's sides:\n\n");
+        out.push_str(&controls);
+    }
+    if !spreads.is_empty() {
+        out.push_str(
+            "\nrows whose Shikumi rounds spread wider than Cargo's in the same rounds, each to be \
+             broken down by its parts:\n\n",
+        );
+        out.push_str(&spreads);
     }
     out
 }
@@ -890,6 +1080,8 @@ mod tests {
             late: (!cargo).then_some(late),
             path: (!cargo).then(Vec::new),
             read: ReadRecord::CURRENT,
+            conditions: None,
+            outside_ns: None,
         }
     }
 
@@ -1043,6 +1235,41 @@ mod tests {
         assert_eq!(
             rows(&unpaired, &[])[0].verdict,
             Verdict::Failed(Failure::Unpaired, Vec::new())
+        );
+    }
+
+    // each round's conditions are read across both candidates' builds in it: the outside cores
+    // over their walls, the least memory and swap, and the stalls summed; a round none of whose
+    // records say is left out.
+    #[test]
+    fn a_round_s_conditions_are_read_across_its_builds() {
+        let at = |available: u64, stall: u64| crate::record::Conditions {
+            memory_available_bytes: available << 30,
+            memory_free_bytes: 0,
+            swap_total_bytes: 8 << 30,
+            swap_free_bytes: 4 << 30,
+            swapped_in_pages: 1,
+            swapped_out_pages: 2,
+            memory_stall: Some(crate::record::Stall {
+                some_us: stall,
+                full_us: stall,
+            }),
+            io_stall: None,
+        };
+        // two builds of 2 s each beside 6 s of the rest of the machine's CPU: 1.5 cores outside.
+        let mut cargo = measured(true, 0, 2_000_000_000, Vec::new());
+        cargo.conditions = Some(at(20, 500_000));
+        cargo.outside_ns = Some(4_000_000_000);
+        let mut ours = measured(false, 0, 2_000_000_000, Vec::new());
+        ours.conditions = Some(at(18, 250_000));
+        ours.outside_ns = Some(2_000_000_000);
+        let unread = measured(false, 1, 1, Vec::new());
+        let table = render_conditions(&[cargo, ours, unread]);
+        let rows: Vec<&str> = table.lines().skip(2).collect();
+        assert_eq!(rows.len(), 1, "{table}");
+        assert!(
+            rows[0].ends_with("| 0 | 2 | 1.50 | 18.0 | 4.0 | 2/4 | 0.750 | not read |"),
+            "{table}"
         );
     }
 

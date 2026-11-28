@@ -1174,7 +1174,7 @@ Every candidate's and every backend's speed claims are measured with the same fi
   never reads, whose rebuilt output is byte-identical. It runs with incremental compilation on and
   off, and builds
   the target selection it's given with the Cargo command `shikumi build` plans that selection from.
-- **The result record.** One JSON line per measured build, in a published schema at version 16.1, so
+- **The result record.** One JSON line per measured build, in a published schema at version 17.1, so
   comparing a candidate with the baseline is a join on the record's fields. Each record names the
   commit that measured it, which run of its campaign it came from and, for a candidate with build
   slots, how many; one without them is refused. A Rust build names its target selection, and rows
@@ -1187,7 +1187,9 @@ Every candidate's and every backend's speed claims are measured with the same fi
   read, and the bar refuses to measure without it; the daemon's cgroup is given with
   `--daemon-cgroup`. It also
   carries the most
-  memory the bench's cgroup held at once over the build, from its `memory.peak`, a bucket per
+  memory the bench's cgroup held at once over the build, from its `memory.peak`, the machine
+  around the build, its available and free memory and free swap as it started and the pages it
+  swapped and the time its tasks stalled on memory and on I/O over it, a bucket per
   kind of step the build paid for, and the outcome its scenario claims: units built and skipped
   against the fixture's model, bytes sent, what its outputs are held to, every step of its
   trace that started later than its recorded reasons allow, and which version that trace was:
@@ -1200,6 +1202,9 @@ Every candidate's and every backend's speed claims are measured with the same fi
   output differs from an empty start's by design; Cargo's have no reference. A row whose units
   compile incrementally says what they started from: how many were seeded, how many of its outputs
   a seeded run made, the work products their sessions hold and how many of those rustc reused.
+  A short-memory row's Shikumi record names its memory filesystem: its size, the sessions it was
+  sized from and what it had free as the build started, which has to be under the reserve, and
+  whether the worktree's sessions were still in it once the build and its owner were done.
   Every candidate's model of an edit is the same: a crate rebuilds when a file rustc read for it
   changed or a crate it depends on rebuilt, never for a file rustc didn't read. A build that finds
   every unit by its reads, a no-op or one after an edit to a file no unit read, pays only its
@@ -1225,7 +1230,9 @@ Every candidate's and every backend's speed claims are measured with the same fi
   it builds in place, each edit stacked on the last as the baseline stacks them, with a state of
   its own for each Shikumi build, and for each Shikumi build one more for the reference builds its
   rows are held to. Its reference builds run once its timed builds are done, side by side, each
-  building a copy of the state its row built, taken before an edit changed it. Builds with the same toolchain give the same outputs for the same source, so
+  building a copy of the state its row built, taken before an edit changed it, and sharing the
+  cores between them, as many at once as there are and each with its share of the slots, since a
+  build opens a daemon connection for each slot and a daemon's socket refuses past its limit. Builds with the same toolchain give the same outputs for the same source, so
   each Shikumi build's copy and its reference copy end every crate root with a static of their
   own, which no program reads and which changes each output and nothing else of the work; Cargo's
   copy has none. A round whose Shikumi builds recorded an output at the same store path is
@@ -1236,7 +1243,18 @@ Every candidate's and every backend's speed claims are measured with the same fi
   candidate builds back to back twice for the leaf and twice for the hub: an item the workspace
   never had goes into the edit's file, a private function for the leaf and a public one for the
   hub, a build follows, another item goes in at once, and the timed build follows with no pause,
-  so its wall holds whatever it waits for of the first build's owner. A Shikumi row records
+  so its wall holds whatever it waits for of the first build's owner. Five rows then build copies
+  of the round's fixture of their own, written before their builds, each with a state of its own
+  and a salt past every copy before it: a one-function edit straight after the copy's cold build;
+  a no-op straight after it; the third build of a cold build, an edit's build at once and another
+  edit's at once, so it starts while the cold build's owner still copies; a cold build of a
+  second Git worktree of the copy once the first's cold build and its owner are done, which
+  Cargo builds as a cold build of its own copy; and public-signature on a memory filesystem of the
+  row's own, a user and mount namespace's with a filesystem mounted over `/dev/shm`, sized from
+  what the round's cold build's sessions took so the reserve holds as its cold build starts and
+  doesn't as the edit's does, which the row refuses to time otherwise. Each is held beside a
+  control among the bar's rows: the one-function edit, the no-op, the cold build and the
+  public-signature edit. A Shikumi row records
   how long its worktree's owner was waited for after the build, outside its timer. Every row carries the
   job's and the machine's CPU over its window, and a round's records are written only once the round is measured
   whole. Once they are, the round's trees go, so does what its builds put in the user's memory
@@ -1251,7 +1269,15 @@ Every candidate's and every backend's speed claims are measured with the same fi
   or salt, so the rows line up across campaigns. A row is judged on its pairs: in each round the
   two candidates built one after the other, under whatever load the machine had then, so the
   table gives Shikumi's wall minus Cargo's for every round, with the median and range of those
-  differences. A row meets when that median is below zero and ties when it's zero. It fails when
+  differences. Each row in a copy of its own is set beside its control: both rows' Shikumi
+  median and worst round, and Cargo's worst. A row whose Shikumi rounds spread wider than Cargo's
+  in the same rounds is named, to be broken down by its parts rather than averaged. A table of
+  the machine through each round follows, over both candidates' builds in it: the outside cores,
+  the machine's CPU less the job's over the builds against their walls, so the job's own cgroup
+  and the daemon's are left out; the least memory available and swap free as a build started;
+  and the pages swapped and the time every task fully stalled on memory and on I/O across them.
+  A row meets
+  when that median is below zero and ties when it's zero. It fails when
   it's above zero, when Shikumi's median is above the last campaign's, or when a Shikumi build
   waited for something its trace didn't say: a step past its reasons by more than 5 ms once its
   runtime thread's wait for a CPU is taken off, judged whole where no wait was recorded. The table
@@ -1313,10 +1339,18 @@ Every candidate's and every backend's speed claims are measured with the same fi
   stretch, and on stderr how long its reads took.
 - **What a build kept off the store.** `shikumi-bench bar structure` reads a job's `--records` and
   the traces it kept, and checks each Shikumi build: it sent no unit output's bytes to the store,
-  added no output any build of the job handed Shikumi's cache, and placed no executable by copy
-  where the memory root's filesystem runs programs. It prints each check's builds held, broken and
-  not observed, names every broken one, and fails when one is. A trace names no hold's paths, so a
-  hold of a cached output isn't read, and it says so.
+  added, held or rooted no output any build of the job handed Shikumi's cache, the untimed builds
+  that led to it included, and placed no executable by copy where the memory root's filesystem
+  runs programs. A short-memory row's build also worked on disk as it started short of the
+  reserve, which its build line's `short` says of its run directories and the copies it handed
+  alike, with every unit it ran a tool for seeded from its session, and its record says its
+  sessions were in memory after it. It prints each check's builds held, broken and
+  not observed, names every broken one, and fails when one is. Beside the checks it prints, for
+  each build an untimed build led to, whether it started inside a lead's owner's window, from that
+  owner's trace's start to its last span's end, or that it wasn't observed beside one; and each
+  build's owners' landing: the snapshot bytes and output bytes their line says they copied, and
+  the snapshot publishes from their spans, over their window from the first's start to the last's
+  end and summed.
 - **Tool time by how units ran.** `shikumi-bench bar units` reads a job's `--records` and the
   traces it kept, and sums each Shikumi build's units' tool intervals by how they ran: by
   derivation, or in the owned sandbox fused with their pair or apart, seeded from a session or not.
@@ -1334,7 +1368,7 @@ Every candidate's and every backend's speed claims are measured with the same fi
   unlinks, renames, mkdirs, rmdirs, mounts, unmounts and connects their process trees make, the
   ingest owner's included, by the program that made each. A counted build is slowed by its
   counting, so a counted round writes one line per build to `--counts`, in a published schema at
-  version 1.0, and no record. `verdict --counts` sets each Shikumi build's counts beside Cargo's,
+  version 1.2, and no record. `verdict --counts` sets each Shikumi build's counts beside Cargo's,
   as the
   counted rounds' median and per crate the scenario builds. Counting needs Linux 5.8 or later.
 - **What a run measures.** `--checkout` names the checkout a bar, a cold run or a comparison
@@ -1381,9 +1415,11 @@ Every candidate's and every backend's speed claims are measured with the same fi
   store, keep their times. A job runs in a cgroup of its own, as the run queue's scopes and
   `systemd-run --user --scope` give it. Nix's messages and build log lines still reach the
   terminal. A host without the run time, the command's cgroup or the daemon's slice is named
-  in the record and on stderr. Each sample also carries `/proc/vmstat`'s compaction counters. The
-  record is JSON lines in a published schema at version 2.4, which reads records at 2.0 to 2.3
-  too, and the recorder prints its own CPU over the run.
+  in the record and on stderr. Each sample also carries `/proc/vmstat`'s compaction counters, the
+  machine's I/O stall from `/proc/pressure/io`, and each listed process's block-layer reads and
+  writes from its `/proc/<pid>/io`, which `cores read` sums by where each process ran and by its
+  name. The record is JSON lines in a published schema at version 2.5, which reads records at 2.0
+  to 2.4 too, and the recorder prints its own CPU over the run.
   `cores mark <start|end> <name>` writes a step mark for a script. The bar marks its setup, open
   and close, each round and each step of a round: its write, preparation, edits, flushes, builds,
   check, reference builds, records and clean, with a reference copy inside the edit that needs

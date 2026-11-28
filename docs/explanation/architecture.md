@@ -2104,11 +2104,11 @@ Its lifetime rules, each with a test that drives it:
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist |
 | Build trace | JSON lines with a schema, `trace.schema.json` version 13.1, which reads 13.0 | core | benchmarks, profiling tools |
 | Cache manifest | JSON with a schema | core | core on other machines |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 17.0, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
-| Operation counts | JSON lines with a schema, `counts.schema.json` version 1.1, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 17.1, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims |
+| Operation counts | JSON lines with a schema, `counts.schema.json` version 1.2, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work |
 | Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 6.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement |
-| Cores record | JSON lines with a schema, `cores.schema.json` version 2.4 | benchmark harness | every breakdown of a gate's, a job's or a reading's CPU by step |
+| Cores record | JSON lines with a schema, `cores.schema.json` version 2.5 | benchmark harness | every breakdown of a gate's, a job's or a reading's CPU by step, and of its storage I/O by process |
 
 A contract changes only through a reviewed design change, by a version bump its schema records. Ten
 contracts are current: the five benchmark contracts, with their schemas in `bench/schema/`; the build
@@ -2209,10 +2209,10 @@ end or the grant after it, and where it ended, its own start or its ask: on its 
 lateness. A trace that records none, or a stretch without readings at both ends, says why.
 
 `bar structure` reads the same kept traces for what [Shikumi's cache](#shikumis-cache) promises a
-build: no unit output's bytes sent to the store, no output any build of the job handed the cache
-among the store paths a build added, and no executable placed by copy where the memory root's
-filesystem runs programs, which a build line's `installed` says. A trace names no hold's paths, so
-that much of the promise isn't read there, and the reader says so. `bar units` reads the same kept
+build: no unit output's bytes sent to the store, no output any build of the job handed the cache,
+the untimed builds a row ran before its timed one included, among the store paths a build or its
+owner added, held or rooted, which their build lines name, and no executable placed by copy where
+the memory root's filesystem runs programs, which a build line's `installed` says. `bar units` reads the same kept
 traces for their units' tool time. The trace names no unit kind,
 only how a unit ran, so that's what it sums by: the executor and, in the owned sandbox, whether the
 unit's process was its pair's and whether it started from a session. Both readers find a record's
@@ -2247,10 +2247,12 @@ resources and wake sources can't read as anything, so an older campaign's traces
 bench of the commit that measured them. The trace crate's own reader takes its own major's
 minors, 13.0 to 13.1.
 The bench's records are another matter, since the regression rule compares each row with the last
-campaign's: it reads every record version it can map, 14.0 to 17.0, which share one shape, and each
+campaign's: it reads every record version it can map, 14.0 to 17.1, which share one shape, and each
 record it reads keeps the version it was written at. A record before 17.0 can name the steps and
 the resource 13.0 dropped, `output-wait`, `eviction` and `output-room`; the bench reads them as
-they were written and refuses them in a 17.0 record. What else differs between the versions is
+they were written and refuses them in a 17.0 record or later. A record before 17.1 has no rows in
+copies of their own and says nothing of the machine around each build. What else differs between
+the versions is
 what a critical path's waits mean, so a verdict over an older record says which version it read
 and what that version charged a wait to. The bench changes a candidate's own files only by
 running that candidate. It reads a candidate's state database from a copy made by SQLite's online

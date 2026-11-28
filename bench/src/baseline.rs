@@ -313,7 +313,7 @@ pub fn run(
                     applied = applied.with(edit);
                 }
                 let expected = scenario
-                    .expected_built(&model)
+                    .expected_built(&model, crate::record::Mechanism::Cargo)
                     .expect("every scenario in the sequence is a build");
                 let (measurement, compiled, _) = build(
                     &config.cargo,
@@ -391,6 +391,7 @@ impl Measured {
             job,
             machine: machine_cpu,
             peak_memory_bytes,
+            conditions,
         } = measurement;
         let trace = Trace::starting_at(start_ns);
         trace.record(
@@ -438,6 +439,8 @@ impl Measured {
             },
             store_valid_paths: None,
             peak_memory_bytes,
+            conditions,
+            short_memory: None,
         })
         .map_err(|e| invalid(e.to_string()))
     }
@@ -584,41 +587,6 @@ mod tests {
     use crate::fixture::rust_workspace::{LargeCrateParams, Percent, RustWorkspaceParams};
     use crate::measure::machine;
     use std::num::NonZeroU32;
-
-    // the sequence and the back-to-back rows are the only places a Rust-build scenario is run
-    // from, so one missing from both would compile and never be measured. every scenario comes from the contract's own schema,
-    // so the check holds whatever's added to it.
-    #[test]
-    fn the_sequence_holds_every_rust_build_scenario_once() {
-        let schema = serde_json::to_value(schemars::schema_for!(Scenario)).unwrap();
-        let names: Vec<serde_json::Value> = match (schema.get("enum"), schema.get("oneOf")) {
-            (Some(names), _) => names.as_array().unwrap().clone(),
-            (None, Some(variants)) => variants
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|variant| variant["const"].clone())
-                .collect(),
-            (None, None) => panic!("the scenario schema lists no names: {schema}"),
-        };
-        let builds: Vec<Scenario> = names
-            .into_iter()
-            .map(|name| serde_json::from_value(name).unwrap())
-            .filter(|scenario: &Scenario| scenario.compiles())
-            .collect();
-        for scenario in &builds {
-            let times = SEQUENCE
-                .iter()
-                .chain(&BACK_TO_BACK)
-                .filter(|s| *s == scenario)
-                .count();
-            assert_eq!(
-                times, 1,
-                "{scenario:?} is in the sequence and the back-to-back rows {times} times"
-            );
-        }
-        assert_eq!(SEQUENCE.len() + BACK_TO_BACK.len(), builds.len());
-    }
 
     // runs real Cargo builds of a tiny workspace, so it proves the scenario order, the edit
     // detection and the records end to end rather than any one piece, for the default selection

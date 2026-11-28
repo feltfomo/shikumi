@@ -16,7 +16,7 @@ contract_version!(
     /// a count's version.
     CountsVersion,
     1,
-    1,
+    2,
     reads_minors_from = 0
 );
 

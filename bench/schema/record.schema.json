@@ -30,6 +30,18 @@
       "description": "the Shikumi commit whose code took the measurement: the candidate's, or the harness's own\nfor a baseline it ran.",
       "$ref": "#/$defs/Commit"
     },
+    "conditions": {
+      "description": "the machine around the build: its memory and swap as the build started, and its stalls\nand swapping over it. null where the bench didn't read them, as for the store's own\noperations, and absent from a record before 17.1, which is why it's additive.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Conditions"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "covered_ns": {
       "description": "the wall time at least one bucket's run covered, in nanoseconds; the rest went to work no\nbucket names, such as scheduling and waiting.",
       "type": "integer",
@@ -121,6 +133,18 @@
           "type": "null"
         }
       ]
+    },
+    "short_memory": {
+      "description": "the memory filesystem a short-memory row's Shikumi build ran on. null for every other\nrecord, and absent from a record before 17.1.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ShortMemory"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "slots": {
       "description": "how many units the candidate let run at once; null for a candidate without build slots,\nwhich Cargo and the store's own operations are.",
@@ -372,6 +396,76 @@
       "description": "a Git commit's full hash in lowercase hex.",
       "type": "string",
       "pattern": "^[0-9a-f]{40}$"
+    },
+    "Conditions": {
+      "description": "the machine around one build, read by [`crate::measure::ConditionsReading`]. the load the\nrest of the machine put on it is the record's CPU, [`Cpu::outside`].",
+      "type": "object",
+      "properties": {
+        "io_stall": {
+          "description": "the same for storage I/O, from /proc/pressure/io.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stall"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "memory_available_bytes": {
+          "description": "/proc/meminfo's `MemAvailable` and `MemFree` as the build started, in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "memory_free_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "memory_stall": {
+          "description": "the machine's stall on memory over the build, from /proc/pressure/memory; null where the\nkernel keeps no pressure.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stall"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "swap_free_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "swap_total_bytes": {
+          "description": "/proc/meminfo's `SwapTotal` and `SwapFree` as the build started, in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "swapped_in_pages": {
+          "description": "pages swapped in and out over the build, /proc/vmstat's `pswpin` and `pswpout`.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "swapped_out_pages": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "memory_available_bytes",
+        "memory_free_bytes",
+        "swap_total_bytes",
+        "swap_free_bytes",
+        "swapped_in_pages",
+        "swapped_out_pages"
+      ]
     },
     "Cpu": {
       "description": "the CPU time a record counts over the build: the job's, which is its own cgroup's and the\ndaemon's together, so a build is charged for its work wherever it ran and for nothing else the\nmachine ran meanwhile. the whole machine's over the same window is in every record beside it,\nso the load the build ran under shows.",
@@ -1406,7 +1500,7 @@
           "const": 17
         },
         "minor": {
-          "const": 0
+          "const": 1
         }
       },
       "additionalProperties": false,
@@ -1666,6 +1760,31 @@
           "const": "back-to-back-hub-edit"
         },
         {
+          "description": "in a copy of the round's fixture of its own, a build after a private function is added\nto the leaf's edited file, straight after the copy's cold build: whatever it waits for of\nthe cold build's owner, which still has every output and session to land, is in its wall.",
+          "type": "string",
+          "const": "edit-after-cold"
+        },
+        {
+          "description": "in a copy of its own, a build with nothing changed, straight after the copy's cold build,\nwhile that build's owner hasn't rooted what it made.",
+          "type": "string",
+          "const": "no-op-after-cold"
+        },
+        {
+          "description": "in a copy of its own, the third build of a cold build, an edit's build straight after it\nand this one straight after that, each after a private function added to the leaf's\nedited file: it starts while the cold build's owner still copies.",
+          "type": "string",
+          "const": "edit-beside-owner-copy"
+        },
+        {
+          "description": "a cold build of a second Git worktree of a copy of its own, once the first worktree's\ncold build and its owner are done: what the user's index has from the first worktree,\nbefore anything is published.",
+          "type": "string",
+          "const": "second-worktree-cold"
+        },
+        {
+          "description": "in a copy of its own, on a memory filesystem of its own, a build after a public\nsignature changed, which starts with less free there than the reserve while the copy's\nsessions are there: the sessions stay in memory and the runs' outputs go to disk.",
+          "type": "string",
+          "const": "public-signature-short-memory"
+        },
+        {
           "description": "a wide graph of do-nothing units, every one built: the fixed cost an executor adds per unit.",
           "type": "string",
           "const": "unit-overhead"
@@ -1834,6 +1953,62 @@
           "type": "string",
           "const": "fan-in"
         }
+      ]
+    },
+    "ShortMemory": {
+      "description": "the private memory filesystem a short-memory row's Shikumi build ran on, sized from the\nround's cold sessions so its reserve held as the lead build started and didn't as the timed\none did.",
+      "type": "object",
+      "properties": {
+        "free_at_start_bytes": {
+          "description": "what it had free as the timed build started, under the reserve.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sessions_bytes": {
+          "description": "the round's cold build's sessions it was sized from, in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sessions_in_memory_after": {
+          "description": "whether the worktree's sessions were in the filesystem once the timed build and its\nowner were done, as the worktree's link to them said.",
+          "type": "boolean"
+        },
+        "size_bytes": {
+          "description": "the filesystem's size, in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "size_bytes",
+        "sessions_bytes",
+        "free_at_start_bytes",
+        "sessions_in_memory_after"
+      ]
+    },
+    "Stall": {
+      "description": "a pressure file's two totals, or their growth over a window: how long some task, and every\ntask that could run at once, waited on the resource, in microseconds.",
+      "type": "object",
+      "properties": {
+        "full_us": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "some_us": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "some_us",
+        "full_us"
       ]
     },
     "Step": {

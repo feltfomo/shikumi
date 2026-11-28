@@ -31,7 +31,43 @@ use crate::cargo_path::CargoPath;
 use crate::counts::Counted;
 use crate::fixture::checkout::{self, Checkout, EditFile, Graph, Snapshot};
 use crate::fixture::rust_workspace::{Edit, Edits, RustWorkspace, RustWorkspaceParams};
-use crate::record::{Candidate, CheckoutEdit, Fixture, Record, Scenario};
+use crate::record::{
+    Candidate, CheckoutEdit, Fixture, Mechanism, OwnShape, Record, Scenario, ShortStart,
+};
+
+/// the rows that each build a copy of the round's fixture of their own, with a state of their
+/// own, in the order a round times them, after the rest.
+pub const OWN_COPY: [Scenario; 5] = [
+    Scenario::EditAfterCold,
+    Scenario::NoOpAfterCold,
+    Scenario::EditBesideOwnerCopy,
+    Scenario::SecondWorktreeCold,
+    Scenario::PublicSignatureShortMemory,
+];
+
+/// every row a round times, in the order it times them: the cold build and the edit loop after
+/// it, the edits built back to back, then the rows in copies of their own.
+pub const ROWS: [Scenario; SEQUENCE.len() + BACK_TO_BACK.len() + OWN_COPY.len()] = rows();
+
+const fn rows() -> [Scenario; SEQUENCE.len() + BACK_TO_BACK.len() + OWN_COPY.len()] {
+    let mut rows = [Scenario::Cold; SEQUENCE.len() + BACK_TO_BACK.len() + OWN_COPY.len()];
+    let mut at = 0;
+    while at < rows.len() {
+        rows[at] = if at < SEQUENCE.len() {
+            SEQUENCE[at]
+        } else if at < SEQUENCE.len() + BACK_TO_BACK.len() {
+            BACK_TO_BACK[at - SEQUENCE.len()]
+        } else {
+            OWN_COPY[at - SEQUENCE.len() - BACK_TO_BACK.len()]
+        };
+        at += 1;
+    }
+    rows
+}
+
+/// writes a copy of a round's fixture at the path it's given, which doesn't exist yet or is
+/// empty: the one way every copy of a round is written, its own copies' included.
+type Writer = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 
 /// what a bar measurement runs.
 #[derive(Debug, Clone)]
@@ -107,13 +143,22 @@ struct Prepared {
 /// one round's fixture, as its records name it, with how its copies are written and edited.
 struct Round {
     fixture: Fixture,
+    copies: Copies,
     /// what each of its packages' units' names begin with.
     prefixes: Vec<String>,
     /// the workspace's root, from the repository's.
     workspace: PathBuf,
+    source: Source,
+}
+
+/// how a round's copies are written.
+struct Copies {
+    /// writes one copy of the fixture, unsalted.
+    write: Writer,
+    /// whether a Shikumi copy's `Cargo.lock` is written for it, as a generated workspace's is.
+    lock: bool,
     /// every crate root, from the repository's root, where each Shikumi build's salt goes.
     roots: Vec<String>,
-    source: Source,
 }
 
 enum Source {
@@ -169,16 +214,23 @@ enum RoundStep {
     Flush,
     /// one candidate's timed build of the scenario.
     Time(Scenario, Side),
+    /// the copies a row in a copy of its own builds, written before any of its builds: one for
+    /// each candidate and one for each Shikumi build's reference, the reference with the row's
+    /// edits in it already.
+    Copy(Scenario),
 }
 
-/// what round `number` does with `shikumi` Shikumi builds, in order: each scenario's edit, then
-/// each candidate's build, each right after a flush; then each back-to-back scenario's builds,
-/// each after a flush too.
-fn round_steps(number: u32, shikumi: usize) -> Vec<RoundStep> {
+/// what round `number` does with `shikumi` Shikumi builds over `rows`, in order: each row's
+/// edit, or its copies for a row in a copy of its own, then each candidate's build, each right
+/// after a flush.
+fn round_steps(number: u32, shikumi: usize, rows: &[Scenario]) -> Vec<RoundStep> {
     let mut steps = Vec::new();
-    for (index, scenario) in SEQUENCE.into_iter().chain(BACK_TO_BACK).enumerate() {
+    for (index, &scenario) in rows.iter().enumerate() {
         if scenario.edit().is_some() {
             steps.push(RoundStep::Edit(scenario));
+        }
+        if scenario.own_copy().is_some() {
+            steps.push(RoundStep::Copy(scenario));
         }
         for side in order(number, index, shikumi) {
             steps.extend([RoundStep::Flush, RoundStep::Time(scenario, side)]);
@@ -413,6 +465,7 @@ impl<M> Parts<M> {
 fn step_part(step: RoundStep, candidate: &dyn Fn(Side) -> String) -> String {
     match step {
         RoundStep::Edit(scenario) => format!("edit {}", scenario.name()),
+        RoundStep::Copy(scenario) => format!("copy {}", scenario.name()),
         RoundStep::Flush => "flush".to_owned(),
         RoundStep::Time(scenario, side) => format!("build {} {}", scenario.name(), candidate(side)),
     }
@@ -521,7 +574,7 @@ pub async fn measure(
     for round in 0..bar.rounds + bar.counted_rounds {
         let counted = round >= bar.rounds;
         let dir = bar.work_dir.join(format!("round-{round}"));
-        let trees = Trees::new(&dir, shikumi.len(), bar.cargo_paths && !counted);
+        let trees = Trees::new(&dir, shikumi.len(), bar.cargo_paths && !counted, 0);
         let _round = mark(round, counted, None);
         let part = |part: RoundPart| mark(round, counted, Some(part.name()));
         // a round's trees are its own once they're written, since writing refuses a directory
@@ -606,38 +659,31 @@ async fn write_round(
             let params: &RustWorkspaceParams = params;
             let workspace = RustWorkspace::generate(*seed + u64::from(number), params.clone())
                 .map_err(|e| e.to_string())?;
-            let base = workspace.render();
+            let base = Arc::new(workspace.render());
             let fixture = Fixture::RustWorkspace {
                 seed: workspace.seed(),
                 parameters: workspace.params().clone(),
                 digest: base.digest(),
             };
-            trees
-                .write(move |tree| {
-                    base.write_new(tree)
-                        .map_err(|e| format!("writing the workspace to {}: {e}", tree.display()))
-                })
-                .await?;
-            side_by_side(
-                trees
-                    .shikumi
-                    .iter()
-                    .zip(&trees.reference)
-                    .zip(sessions)
-                    .flat_map(|((tree, reference), session)| {
-                        [session.lock(tree), session.lock(reference)]
-                    }),
-            )
-            .await?;
-            Round {
-                fixture,
-                prefixes: workspace.unit_prefixes(),
-                workspace: PathBuf::new(),
+            let write: Writer = Arc::new(move |tree: &Path| {
+                base.write_new(tree)
+                    .map_err(|e| format!("writing the workspace to {}: {e}", tree.display()))
+            });
+            let copies = Copies {
+                write,
+                lock: true,
                 roots: workspace
                     .crate_graph()
                     .into_iter()
                     .map(|(name, _)| format!("crates/{name}/src/lib.rs"))
                     .collect(),
+            };
+            write_copies(&copies, sessions, trees).await?;
+            Round {
+                fixture,
+                copies,
+                prefixes: workspace.unit_prefixes(),
+                workspace: PathBuf::new(),
                 source: Source::Generated(workspace),
             }
         }
@@ -650,17 +696,21 @@ async fn write_round(
         } => {
             let salt = *salt + u64::from(number);
             let snapshot = prepared.snapshot.clone();
-            trees
-                .write(move |tree| {
-                    snapshot
-                        .write_new(tree, salt)
-                        .map_err(|e| format!("writing the checkout to {}: {e}", tree.display()))
-                })
-                .await?;
+            let write: Writer = Arc::new(move |tree: &Path| {
+                snapshot
+                    .write_new(tree, salt)
+                    .map_err(|e| format!("writing the checkout to {}: {e}", tree.display()))
+            });
             let workspace = Path::new(manifest)
                 .parent()
                 .map(Path::to_owned)
                 .unwrap_or_default();
+            let copies = Copies {
+                write,
+                lock: false,
+                roots: prepared.snapshot.roots().map(str::to_owned).collect(),
+            };
+            write_copies(&copies, sessions, trees).await?;
             // read from the first round's copy, and the same for every round after it.
             let graph = match &mut prepared.graph {
                 Some(graph) => &*graph,
@@ -702,9 +752,9 @@ async fn write_round(
             };
             Round {
                 fixture,
+                copies,
                 prefixes: graph.prefixes.clone(),
                 workspace,
-                roots: prepared.snapshot.roots().map(str::to_owned).collect(),
                 source: Source::Checkout {
                     snapshot: prepared.snapshot.clone(),
                     edits: prepared.edits.clone(),
@@ -713,13 +763,34 @@ async fn write_round(
             }
         }
     };
-    trees.salt(&round.roots).await?;
+    Ok(round)
+}
+
+/// writes the round's fixture to each of `trees`' copies, side by side, with each Shikumi copy's
+/// `Cargo.lock` where the round writes one, its salt at every crate root, and each copy a
+/// committed Git repository.
+async fn write_copies(copies: &Copies, sessions: &[Session], trees: &Trees) -> Result<(), String> {
+    let write = copies.write.clone();
+    trees.write(move |tree| write(tree)).await?;
+    if copies.lock {
+        side_by_side(
+            trees
+                .shikumi
+                .iter()
+                .zip(&trees.reference)
+                .zip(sessions)
+                .flat_map(|((tree, reference), session)| {
+                    [session.lock(tree), session.lock(reference)]
+                }),
+        )
+        .await?;
+    }
+    trees.salt(&copies.roots).await?;
     side_by_side(trees.all().map(|tree| {
         let tree = tree.to_owned();
         async move { repository(&tree).await }
     }))
-    .await?;
-    Ok(round)
+    .await
 }
 
 /// runs each of `jobs` as a task of its own, side by side, and once every one has ended gives back
@@ -827,6 +898,15 @@ pub(crate) fn kept_as(
         .into_owned()
 }
 
+/// where the trace of the `index`th untimed build that led to a timed build is kept, beside the
+/// timed build's kept at `kept_at`, as [`kept_as`] names it.
+pub(crate) fn lead_kept_as(kept_at: &str, index: usize) -> PathBuf {
+    PathBuf::from(match index {
+        0 => format!("{kept_at}-lead.jsonl"),
+        _ => format!("{kept_at}-lead-{index}.jsonl"),
+    })
+}
+
 /// writes a back-to-back row's edit digests to `to`: the file's after its lead edit, which its
 /// lead build starts from, after its timed edit, and as its timed build starts, which the
 /// timed build checked was the timed edit's.
@@ -905,7 +985,7 @@ async fn measure_round(
     let Run {
         bar,
         shikumi,
-        sessions,
+        sessions: _,
         isolation,
         cargo,
         job: _,
@@ -955,7 +1035,11 @@ async fn measure_round(
     let copying = || mark(number, counted, Some(RoundPart::Copy.name()));
     // the back-to-back scenario whose items each build's reference copy has.
     let mut referenced: Vec<Option<Scenario>> = vec![None; shikumi.len()];
-    for step in round_steps(number, shikumi.len()) {
+    // each row in a copy of its own's copies, once written.
+    let mut own_rows: Vec<(Scenario, OwnRow)> = Vec::new();
+    // what each Shikumi build's sessions took in memory after the round's cold build.
+    let mut cold_sessions: Vec<Option<u64>> = vec![None; shikumi.len()];
+    for step in round_steps(number, shikumi.len(), &ROWS) {
         let candidate = |side: Side| match side {
             Side::Cargo => "cargo".to_owned(),
             Side::Shikumi(at) => shikumi[at]
@@ -983,10 +1067,18 @@ async fn measure_round(
                     })
                     .await?;
                 // an edit rewrites its file whole, so a crate root it rewrote takes its salt again.
-                if round.roots.contains(&written) {
+                if round.copies.roots.contains(&written) {
                     trees.salt(std::slice::from_ref(&written)).await?;
                 }
                 applied = applied.with(edit);
+                continue;
+            }
+            RoundStep::Copy(scenario) => {
+                let _step = crate::cores::Marked::start(name);
+                let own = OwnRow::write(run, round, trees, scenario).await?;
+                ran.worktrees
+                    .extend(own.roots.iter().chain(&own.reference_roots).cloned());
+                own_rows.push((scenario, own));
                 continue;
             }
             RoundStep::Flush => {
@@ -1006,6 +1098,34 @@ async fn measure_round(
             None => crate::cores::Marked::start(name),
         };
         let built = async {
+            let candidate_name = candidate(side);
+            let kept_at = match &bar.traces {
+                Some(traces) => kept_as(traces, counted, number, scenario, &candidate_name),
+                None => kept_as(&trees.dir, counted, number, scenario, &candidate_name),
+            };
+            let timing = Timing {
+                run,
+                round,
+                model: &model,
+                number,
+                counted,
+                kept_at: &kept_at,
+                cargo_run: &cargo_run,
+            };
+            if let Some((_, own)) = own_rows.iter().find(|(row, _)| *row == scenario) {
+                let taken = own
+                    .step(&timing, scenario, side, &cold_sessions, &mut parts, ran)
+                    .await?;
+                take_row(
+                    &mut rows,
+                    &mut counts,
+                    round,
+                    shikumi[0].selection,
+                    scenario,
+                    taken,
+                );
+                return Ok(());
+            }
             // a back-to-back row's first build follows an edit of this candidate's copy, and its
             // timed build follows another at once. each adds an item to the edit's file the
             // workspace never had, so neither is of a state an earlier build made, which Shikumi
@@ -1013,118 +1133,69 @@ async fn measure_round(
             // a back-to-back row's edited file, with its digest after each edit: an edit the file
             // doesn't show, or a write between the timed edit and its build, stops the job, which
             // keeps the round.
-            let mut edited = None;
-            let lead = match scenario.back_to_back() {
-                Some(edit) => {
-                    let (path, _) = round.source.patch(edit, applied);
-                    let tree = match side {
-                        Side::Cargo => &trees.cargo,
-                        Side::Shikumi(at) => &trees.shikumi[at],
-                    };
-                    let file = tree.join(&path);
-                    parts.next(Part::LeadEdit);
-                    let lead_edit = match append(&file, &item(edit, scenario, "lead")).await {
-                        Ok(digest) => digest,
-                        Err(error) => return Err(kept(ran, trees, error)),
-                    };
-                    parts.next(Part::Lead);
-                    let lead = match side {
-                        Side::Cargo => {
-                            lead_cargo(bar, isolation, &cargo_root, scenario).await?;
-                            None
-                        }
-                        Side::Shikumi(at) => {
-                            let name = crate::record::Scenario::name(scenario);
-                            let trace = trees.dir.join(format!("trace-{at}-{name}-lead.jsonl"));
-                            ran.traces.push(trace.clone());
-                            backend::lead(
-                                &shikumi[at],
-                                &shikumi_roots[at],
-                                &trees.state[at],
-                                &trace,
-                            )
+            let mut leads = Vec::new();
+            if let Some(edit) = scenario.back_to_back() {
+                let (path, _) = round.source.patch(edit, applied);
+                let tree = match side {
+                    Side::Cargo => &trees.cargo,
+                    Side::Shikumi(at) => &trees.shikumi[at],
+                };
+                let file = tree.join(&path);
+                parts.next(Part::LeadEdit);
+                let lead_edit = match append(&file, &item(edit, scenario, ItemFor::Lead(0))).await {
+                    Ok(digest) => digest,
+                    Err(error) => return Err(kept(ran, trees, error)),
+                };
+                parts.next(Part::Lead);
+                match side {
+                    Side::Cargo => lead_cargo(bar, isolation, &cargo_root, scenario).await?,
+                    Side::Shikumi(at) => {
+                        let name = crate::record::Scenario::name(scenario);
+                        let trace = trees.dir.join(format!("trace-{at}-{name}-lead.jsonl"));
+                        ran.traces.push(trace.clone());
+                        backend::lead(&shikumi[at], &shikumi_roots[at], &trees.state[at], &trace)
                             .await?;
-                            Some(trace)
-                        }
-                    };
-                    parts.next(Part::TimedEdit);
-                    let timed = item(edit, scenario, "timed");
-                    let timed_edit = match append(&file, &timed).await {
-                        Ok(digest) => digest,
-                        Err(error) => return Err(kept(ran, trees, error)),
-                    };
-                    edited = Some((file, lead_edit, timed_edit));
-                    // each build's reference is built from the state its timed build is of.
-                    if let Side::Shikumi(at) = side
-                        && referenced[at] != Some(scenario)
-                    {
-                        referenced[at] = Some(scenario);
-                        ran.worktrees.extend(rows.changing(at, copying).await?);
-                        let reference = trees.reference[at].join(&path);
-                        append(&reference, &item(edit, scenario, "lead")).await?;
-                        append(&reference, &timed).await?;
+                        leads.push(trace);
                     }
-                    lead
                 }
-                None => None,
-            };
-            let candidate = candidate(side);
-            // the round's directory goes with the round, so what's kept of it goes beside the
-            // traces, or with the round when the job keeps no traces.
-            let kept_at = match &bar.traces {
-                Some(traces) => kept_as(traces, counted, number, scenario, &candidate),
-                None => kept_as(&trees.dir, counted, number, scenario, &candidate),
-            };
-            if let Some((file, lead_edit, timed_edit)) = &edited {
-                if let Err(error) = unchanged(file, *timed_edit).await {
-                    return Err(kept(ran, trees, error));
+                parts.next(Part::TimedEdit);
+                let timed = item(edit, scenario, ItemFor::Timed);
+                let timed_edit = match append(&file, &timed).await {
+                    Ok(digest) => digest,
+                    Err(error) => return Err(kept(ran, trees, error)),
+                };
+                // each build's reference is built from the state its timed build is of.
+                if let Side::Shikumi(at) = side
+                    && referenced[at] != Some(scenario)
+                {
+                    referenced[at] = Some(scenario);
+                    ran.worktrees.extend(rows.changing(at, copying).await?);
+                    let reference = trees.reference[at].join(&path);
+                    append(&reference, &item(edit, scenario, ItemFor::Lead(0))).await?;
+                    append(&reference, &timed).await?;
                 }
-                keep_edits(
-                    Path::new(&format!("{kept_at}.edits.txt")),
-                    *lead_edit,
-                    *timed_edit,
-                )
-                .await?;
+                checked_edits(&file, (lead_edit, timed_edit), &kept_at)
+                    .await
+                    .map_err(|error| kept(ran, trees, error))?;
             }
-            let expected = scenario
-                .expected_built(&model)
-                .expect("every scenario in the sequence is a build");
-            let (row, counted_by, run_identity) = match side {
+            let taken = match side {
                 Side::Cargo => {
-                    let (measurement, compiled, counted_by) =
-                        cargo_row(bar, isolation, &cargo_root, scenario, counted, &mut parts)
-                            .await?;
-                    parts.next(Part::CargoCheck);
-                    cargo_check(&cargo_root, scenario, compiled, expected).await?;
-                    parts.next(Part::Record);
-                    let measured = Measured {
-                        scenario,
-                        incremental: true,
-                        iteration: number,
-                        measurement,
-                        compiled,
-                        expected,
-                    };
-                    let record = measured
-                        .record(
-                            &shikumi[0].machine,
-                            &cargo_run,
-                            shikumi[0].selection,
-                            cargo,
-                            &round.fixture,
-                            model.graph.units,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    if let Some(timings) = &trees.timings {
+                    let mut taken = time_cargo(&timing, scenario, &cargo_root, &mut parts).await?;
+                    if let (Some(timings), Made::Done(_)) = (&trees.timings, &taken.row) {
                         parts.next(Part::Timings);
                         let root = timings.join(&round.workspace);
                         // the copy follows Cargo's own: a back-to-back row's first build, then the
                         // item the timed build was of.
                         if let Some(edit) = scenario.back_to_back() {
                             let (path, _) = round.source.patch(edit, applied);
-                            append(&timings.join(&path), &item(edit, scenario, "lead")).await?;
+                            append(
+                                &timings.join(&path),
+                                &item(edit, scenario, ItemFor::Lead(0)),
+                            )
+                            .await?;
                             lead_cargo(bar, isolation, &root, scenario).await?;
-                            append(&timings.join(&path), &item(edit, scenario, "timed")).await?;
+                            append(&timings.join(&path), &item(edit, scenario, ItemFor::Timed))
+                                .await?;
                         }
                         let (wall_ns, html) =
                             cargo_timings(bar, isolation, &root, scenario).await?;
@@ -1141,81 +1212,51 @@ async fn measure_round(
                                 .map_err(|e| format!("Cargo's {scenario:?} timings: {e}"))?,
                         );
                     }
-                    (Made::Done(record), counted_by, &cargo_run)
+                    taken.run = cargo_run.clone();
+                    taken
                 }
                 Side::Shikumi(at) => {
                     let name = crate::record::Scenario::name(scenario);
-                    let trace = trees.dir.join(format!("trace-{at}-{name}.jsonl"));
-                    ran.traces.extend(backend::row_traces(&trace));
-                    let job = Job {
+                    let target = Target {
+                        at,
                         root: &shikumi_roots[at],
                         state: &trees.state[at],
-                        trace: &trace,
-                        executor: Executor::OwnedSandbox,
-                        scenario,
-                        fixture: &round.fixture,
-                        crates: &round.prefixes,
-                        iteration: number,
-                        counted,
+                        trace: trees.dir.join(format!("trace-{at}-{name}.jsonl")),
+                        lineage: &mut lineages[at],
+                        short: None,
+                        leads: &leads,
+                        trees,
                     };
-                    let row = backend::row(
-                        &shikumi[at],
-                        &sessions[at],
-                        &job,
-                        &mut lineages[at],
-                        &mut parts,
-                    )
-                    .await;
-                    parts.next(Part::Keep);
-                    if bar.traces.is_some() {
-                        keep_trace(job.trace, Path::new(&format!("{kept_at}.jsonl"))).await?;
+                    let (pending, counted_by, expected) =
+                        time_shikumi(&timing, scenario, target, &mut parts, ran).await?;
+                    // the short-memory row's filesystem is sized from what the cold build's
+                    // sessions took, as the owner measured them after it.
+                    if scenario == Scenario::Cold {
+                        cold_sessions[at] = sessions_bytes(&shikumi_roots[at]).await;
                     }
-                    let row = match row {
-                        Ok(row) => row,
-                        Err(backend::RowError::Refused(why)) => return Err(kept(ran, trees, why)),
-                        Err(other) => return Err(other.into()),
-                    };
-                    ran.added.extend(row.added);
-                    // the timed build's wait outlasts the first build's owner too, so the lead's
-                    // owner traces are whole by now.
-                    if let Some(lead) = &lead {
-                        ran.added.extend(backend::added_by(lead).await?);
-                        if bar.traces.is_some() {
-                            keep_trace(lead, Path::new(&format!("{kept_at}-lead.jsonl"))).await?;
-                        }
-                    }
-                    let [_, trace] = backend::row_traces(&trace);
+                    let [_, trace] =
+                        backend::row_traces(&trees.dir.join(format!("trace-{at}-{name}.jsonl")));
                     let place = Place {
                         state: trees.dir.join(format!("reference-state-{at}-{name}")),
                         trace,
                         copy: trees.dir.join(format!("reference-{at}-{name}")),
                     };
-                    (
-                        Made::Waiting(at, row.record, place),
-                        row.counts,
-                        &shikumi[at].run,
-                    )
+                    Taken {
+                        row: Made::Waiting(at, pending, place),
+                        counted_by,
+                        run: shikumi[at].run.clone(),
+                        expected,
+                    }
                 }
             };
-            if let Some(counted_by) = counted_by {
-                let candidate = match &row {
-                    Made::Done(record) => record.candidate(),
-                    Made::Waiting(_, pending, _) => pending.candidate(),
-                };
-                counts.push(Counted::new(
-                    run_identity,
-                    round.fixture.clone(),
-                    shikumi[0].selection,
-                    scenario,
-                    candidate.clone(),
-                    expected,
-                    counted_by,
-                ));
-            }
-            match row {
-                Made::Done(record) => rows.done(record),
-                Made::Waiting(at, pending, place) => rows.waiting(at, pending, place),
-            }
+            take_row(
+                &mut rows,
+                &mut counts,
+                round,
+                shikumi[0].selection,
+                scenario,
+                taken,
+            );
             Ok::<_, String>(())
         }
         .await;
@@ -1227,26 +1268,584 @@ async fn measure_round(
     Ok((rows, counts, paths))
 }
 
+/// what the worktree at `root`'s sessions took in the user's memory root when its owner last
+/// measured them, from the root's record of them; none where the root keeps no record of them.
+async fn sessions_bytes(root: &Path) -> Option<u64> {
+    let sessions = shikumi_rust::sessions_dir(root);
+    shikumi_parallel::blocking(move || {
+        let record = shikumi_state::memory::Root::find()?
+            .sessions_record(&sessions)
+            .ok()??;
+        Some(record.size)
+    })
+    .await
+}
+
+/// a timed build's row as its step leaves it, with what its counts are of.
+struct Taken {
+    row: Made,
+    counted_by: Option<Counts>,
+    run: crate::record::RunIdentity,
+    expected: u32,
+}
+
+/// takes `taken` into the round: its counts, if its build was counted, then its row.
+fn take_row(
+    rows: &mut Rows,
+    counts: &mut Vec<Counted>,
+    round: &Round,
+    selection: crate::record::Selection,
+    scenario: Scenario,
+    taken: Taken,
+) {
+    if let Some(counted_by) = taken.counted_by {
+        let candidate = match &taken.row {
+            Made::Done(record) => record.candidate(),
+            Made::Waiting(_, pending, _) | Made::WaitingOwn(_, pending, _, _) => {
+                pending.candidate()
+            }
+        };
+        counts.push(Counted::new(
+            &taken.run,
+            round.fixture.clone(),
+            selection,
+            scenario,
+            candidate.clone(),
+            taken.expected,
+            counted_by,
+        ));
+    }
+    match taken.row {
+        Made::Done(record) => rows.done(record),
+        Made::Waiting(at, pending, place) => rows.waiting(at, pending, place),
+        Made::WaitingOwn(at, pending, place, root) => rows.waiting_own(at, pending, place, root),
+    }
+}
+
+/// what a timed build takes from its round's step.
+struct Timing<'a> {
+    run: &'a Run<'a>,
+    round: &'a Round,
+    model: &'a crate::record::FixtureModel,
+    number: u32,
+    counted: bool,
+    /// where the step's trace is kept, before each file's own ending.
+    kept_at: &'a str,
+    cargo_run: &'a crate::record::RunIdentity,
+}
+
+/// where one Shikumi build's timed build runs, and what's taken in with it.
+struct Target<'a> {
+    at: usize,
+    root: &'a Path,
+    state: &'a Path,
+    trace: PathBuf,
+    /// which outputs, in this copy's builds so far, a seeded run made.
+    lineage: &'a mut backend::Lineage,
+    short: Option<backend::Short<'a>>,
+    /// the traces of the untimed builds before it, whose owners its own wait outlasts.
+    leads: &'a [PathBuf],
+    /// the trees a refusal keeps.
+    trees: &'a Trees,
+}
+
+/// Cargo's timed build of `scenario` at `root`, checked, and its record.
+async fn time_cargo(
+    timing: &Timing<'_>,
+    scenario: Scenario,
+    root: &Path,
+    parts: &mut Parts,
+) -> Result<Taken, String> {
+    let run = timing.run;
+    let expected = scenario
+        .expected_built(timing.model, Mechanism::Cargo)
+        .expect("every row is a build");
+    let (measurement, compiled, counted_by) = cargo_row(
+        run.bar,
+        run.isolation,
+        root,
+        scenario,
+        timing.counted,
+        parts,
+    )
+    .await?;
+    parts.next(Part::CargoCheck);
+    cargo_check(root, scenario, compiled, expected).await?;
+    parts.next(Part::Record);
+    let record = Measured {
+        scenario,
+        incremental: true,
+        iteration: timing.number,
+        measurement,
+        compiled,
+        expected,
+    }
+    .record(
+        &run.shikumi[0].machine,
+        timing.cargo_run,
+        run.shikumi[0].selection,
+        run.cargo,
+        &timing.round.fixture,
+        timing.model.graph.units,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Taken {
+        row: Made::Done(record),
+        counted_by,
+        run: timing.cargo_run.clone(),
+        expected,
+    })
+}
+
+/// Shikumi build `target.at`'s timed build of `scenario`: its record, waiting on the reference
+/// its caller plans, its counts and how many units it had to build. its trace and its leads' are
+/// kept beside the job's, and what they added goes in `ran`.
+async fn time_shikumi(
+    timing: &Timing<'_>,
+    scenario: Scenario,
+    target: Target<'_>,
+    parts: &mut Parts,
+    ran: &mut crate::store::Ran,
+) -> Result<(Pending, Option<Counts>, u32), String> {
+    let run = timing.run;
+    let expected = scenario
+        .expected_built(timing.model, Mechanism::OwnedSandbox)
+        .expect("every row is a build");
+    ran.traces.extend(backend::row_traces(&target.trace));
+    let job = Job {
+        root: target.root,
+        state: target.state,
+        trace: &target.trace,
+        executor: Executor::OwnedSandbox,
+        scenario,
+        fixture: &timing.round.fixture,
+        crates: &timing.round.prefixes,
+        iteration: timing.number,
+        counted: timing.counted,
+        short: target.short,
+    };
+    let row = backend::row(
+        &run.shikumi[target.at],
+        &run.sessions[target.at],
+        &job,
+        target.lineage,
+        parts,
+    )
+    .await;
+    parts.next(Part::Keep);
+    if run.bar.traces.is_some() {
+        keep_trace(
+            &target.trace,
+            Path::new(&format!("{}.jsonl", timing.kept_at)),
+        )
+        .await?;
+    }
+    let row = match row {
+        Ok(row) => row,
+        Err(backend::RowError::Refused(why)) => return Err(kept(ran, target.trees, why)),
+        Err(other) => return Err(other.into()),
+    };
+    ran.added.extend(row.added);
+    // the timed build's wait outlasts its leads' owners too, so their traces are whole by now.
+    for (index, lead) in target.leads.iter().enumerate() {
+        ran.added.extend(backend::added_by(lead).await?);
+        if run.bar.traces.is_some() {
+            keep_trace(lead, &lead_kept_as(timing.kept_at, index)).await?;
+        }
+    }
+    Ok((row.record, row.counts, expected))
+}
+
+/// refuses a timed build whose edited file at `file` isn't what its timed edit left, then keeps
+/// the file's digests, as its last untimed build started and after its timed edit, beside the
+/// step's kept trace at `kept_at`.
+async fn checked_edits(
+    file: &Path,
+    (lead, timed): (shikumi_contract::Sha256, shikumi_contract::Sha256),
+    kept_at: &str,
+) -> Result<(), String> {
+    unchanged(file, timed).await?;
+    keep_edits(Path::new(&format!("{kept_at}.edits.txt")), lead, timed).await
+}
+
+/// a row's copies of its own: its trees, each Shikumi copy's workspace root and its reference's,
+/// canonical, and Cargo's.
+struct OwnRow {
+    shape: OwnShape,
+    trees: Trees,
+    roots: Vec<PathBuf>,
+    reference_roots: Vec<PathBuf>,
+    cargo_root: PathBuf,
+}
+
+impl OwnRow {
+    /// writes `scenario`'s copies under the round's directory, each reference copy with the row's
+    /// edits already in it, since its build is of the state the row's timed build ends in.
+    async fn write(
+        run: &Run<'_>,
+        round: &Round,
+        trees: &Trees,
+        scenario: Scenario,
+    ) -> Result<Self, String> {
+        let shape = scenario
+            .own_copy()
+            .expect("a copy step is a row in a copy of its own's");
+        let own = Trees::own(&trees.dir, scenario, run.shikumi.len());
+        shikumi_parallel::blocking({
+            let dir = own.dir.clone();
+            move || std::fs::create_dir(&dir).map_err(|e| format!("making {}: {e}", dir.display()))
+        })
+        .await?;
+        write_copies(&round.copies, run.sessions, &own).await?;
+        let file = |edit: Edit| round.source.patch(edit, Edits::default());
+        for (build, reference) in own.reference.iter().enumerate() {
+            match shape {
+                OwnShape::AfterCold { items, timed } => {
+                    for (index, edit) in items.iter().enumerate() {
+                        let (path, _) = file(*edit);
+                        append(
+                            &reference.join(path),
+                            &item(*edit, scenario, ItemFor::Lead(index)),
+                        )
+                        .await?;
+                    }
+                    if let Some(edit) = timed {
+                        let (path, _) = file(edit);
+                        append(&reference.join(path), &item(edit, scenario, ItemFor::Timed))
+                            .await?;
+                    }
+                }
+                OwnShape::SecondWorktree => {}
+                OwnShape::ShortMemory(edit) => {
+                    let (path, contents) = file(edit);
+                    own.write_edit(
+                        reference,
+                        Some(build),
+                        (&path, &contents),
+                        &round.copies.roots,
+                    )
+                    .await?;
+                }
+            }
+        }
+        let canonical = |tree: &Path| {
+            let workspace = tree.join(&round.workspace);
+            async move {
+                shikumi_parallel::blocking(move || std::fs::canonicalize(&workspace))
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        };
+        let mut roots = Vec::new();
+        let mut reference_roots = Vec::new();
+        for build in 0..run.shikumi.len() {
+            roots.push(canonical(&own.shikumi[build]).await?);
+            reference_roots.push(canonical(&own.reference[build]).await?);
+        }
+        Ok(Self {
+            shape,
+            cargo_root: own.cargo.join(&round.workspace),
+            trees: own,
+            roots,
+            reference_roots,
+        })
+    }
+
+    /// times `side`'s build of the row: its untimed builds first, then its timed one, marking
+    /// each part in `parts`, and noting in `ran` what it starts and adds. `cold_sessions` is what
+    /// the round's cold build's sessions took, for each Shikumi build.
+    async fn step(
+        &self,
+        timing: &Timing<'_>,
+        scenario: Scenario,
+        side: Side,
+        cold_sessions: &[Option<u64>],
+        parts: &mut Parts,
+        ran: &mut crate::store::Ran,
+    ) -> Result<Taken, String> {
+        let run = timing.run;
+        let (tree, build) = match side {
+            Side::Cargo => (&self.trees.cargo, None),
+            Side::Shikumi(at) => (&self.trees.shikumi[at], Some(at)),
+        };
+        let mut root = match side {
+            Side::Cargo => self.cargo_root.clone(),
+            Side::Shikumi(at) => self.roots[at].clone(),
+        };
+        let mut leads = Vec::new();
+        // the namespace a short-memory row's Shikumi build runs in, held until its owners are done.
+        let mut private = None;
+        let mut short = None;
+        match self.shape {
+            OwnShape::AfterCold { items, timed } => {
+                // the edited file, for a row that edits, with its digest as each untimed build
+                // starts.
+                let file = items
+                    .first()
+                    .copied()
+                    .or(timed)
+                    .map(|edit| tree.join(timing.round.source.patch(edit, Edits::default()).0));
+                parts.next(Part::LeadEdit);
+                let mut lead_edit = match &file {
+                    Some(file) => Some(digest(file).await?),
+                    None => None,
+                };
+                parts.next(Part::Lead);
+                self.cold(run, scenario, (side, &root), (false, None))
+                    .await?;
+                if let Side::Shikumi(at) = side {
+                    leads.push(self.lead_trace(at, 0));
+                }
+                for (index, edit) in items.iter().enumerate() {
+                    parts.next(Part::LeadEdit);
+                    let file = file.as_ref().expect("a row with items edits a file");
+                    lead_edit =
+                        match append(file, &item(*edit, scenario, ItemFor::Lead(index))).await {
+                            Ok(digest) => Some(digest),
+                            Err(error) => return Err(kept(ran, &self.trees, error)),
+                        };
+                    parts.next(Part::Lead);
+                    match side {
+                        Side::Cargo => lead_cargo(run.bar, run.isolation, &root, scenario).await?,
+                        Side::Shikumi(at) => {
+                            let trace = self.lead_trace(at, index + 1);
+                            backend::lead(&run.shikumi[at], &root, &self.trees.state[at], &trace)
+                                .await?;
+                            leads.push(trace);
+                        }
+                    }
+                }
+                parts.next(Part::TimedEdit);
+                if let (Some(edit), Some(file), Some(lead_edit)) = (timed, &file, lead_edit) {
+                    let timed_edit = match append(file, &item(edit, scenario, ItemFor::Timed)).await
+                    {
+                        Ok(digest) => digest,
+                        Err(error) => return Err(kept(ran, &self.trees, error)),
+                    };
+                    checked_edits(file, (lead_edit, timed_edit), timing.kept_at)
+                        .await
+                        .map_err(|error| kept(ran, &self.trees, error))?;
+                }
+            }
+            OwnShape::SecondWorktree => {
+                if let Side::Shikumi(at) = side {
+                    parts.next(Part::Lead);
+                    self.cold(run, scenario, (side, &root), (true, None))
+                        .await?;
+                    leads.push(self.lead_trace(at, 0));
+                    parts.next(Part::TimedEdit);
+                    let second = self.trees.dir.join(format!("second-{at}"));
+                    worktree_add(&self.trees.shikumi[at], &second).await?;
+                    let workspace = second.join(&timing.round.workspace);
+                    root = shikumi_parallel::blocking(move || std::fs::canonicalize(&workspace))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    ran.worktrees.push(root.clone());
+                }
+            }
+            OwnShape::ShortMemory(edit) => {
+                parts.next(Part::Lead);
+                match side {
+                    Side::Cargo => {
+                        self.cold(run, scenario, (side, &root), (false, None))
+                            .await?
+                    }
+                    Side::Shikumi(at) => {
+                        let sessions = cold_sessions[at].ok_or_else(|| {
+                            format!(
+                                "{} is sized from the round's cold build's sessions, and none \
+                                 were measured",
+                                scenario.name()
+                            )
+                        })?;
+                        let namespace = crate::memory_fs::Private::start(
+                            crate::memory_fs::size_for(sessions)?,
+                        )?;
+                        self.cold(run, scenario, (side, &root), (true, Some(&namespace)))
+                            .await?;
+                        leads.push(self.lead_trace(at, 0));
+                        short = Some(sessions);
+                        private = Some(namespace);
+                    }
+                }
+                parts.next(Part::TimedEdit);
+                let (path, contents) = timing.round.source.patch(edit, Edits::default());
+                self.trees
+                    .write_edit(tree, build, (&path, &contents), &timing.round.copies.roots)
+                    .await?;
+            }
+        }
+        let at = match side {
+            Side::Cargo => return time_cargo(timing, scenario, &root, parts).await,
+            Side::Shikumi(at) => at,
+        };
+        let short = match (&private, short) {
+            (Some(namespace), Some(sessions)) => Some(backend::Short {
+                namespace,
+                memory: self.under_reserve(scenario, namespace, sessions, &root, ran)?,
+            }),
+            _ => None,
+        };
+        let target = Target {
+            at,
+            root: &root,
+            state: &self.trees.state[at],
+            trace: self.trees.dir.join(format!("trace-{at}.jsonl")),
+            // the copy's builds are its own, so which of its outputs a seeded run made starts
+            // here.
+            lineage: &mut backend::Lineage::default(),
+            short,
+            leads: &leads,
+            trees: &self.trees,
+        };
+        let [_, reference_trace] = backend::row_traces(&target.trace);
+        let (pending, counted_by, expected) =
+            time_shikumi(timing, scenario, target, parts, ran).await?;
+        // what joined the namespace has exited by now, the timed build's owner with the wait.
+        drop(private);
+        let place = Place {
+            state: self.trees.dir.join(format!("reference-state-{at}")),
+            trace: reference_trace,
+            copy: self.trees.dir.join(format!("reference-copy-{at}")),
+        };
+        Ok(Taken {
+            row: Made::WaitingOwn(at, pending, place, self.reference_roots[at].clone()),
+            counted_by,
+            run: run.shikumi[at].run.clone(),
+            expected,
+        })
+    }
+
+    /// where Shikumi build `at`'s untimed build at `index` among the row's keeps its trace.
+    fn lead_trace(&self, at: usize, index: usize) -> PathBuf {
+        self.trees
+            .dir
+            .join(format!("trace-{at}-lead-{index}.jsonl"))
+    }
+
+    /// `side`'s cold build of its copy at `root`, the first build of every shape, its owner waited
+    /// for when `waited` says, in `namespace` where it's given. a Shikumi build's trace is its
+    /// first lead's.
+    async fn cold(
+        &self,
+        run: &Run<'_>,
+        scenario: Scenario,
+        (side, root): (Side, &Path),
+        (waited, namespace): (bool, Option<&crate::memory_fs::Private>),
+    ) -> Result<(), String> {
+        let at = match side {
+            Side::Cargo => return lead_cargo(run.bar, run.isolation, root, scenario).await,
+            Side::Shikumi(at) => at,
+        };
+        let trace = self.lead_trace(at, 0);
+        let state = &self.trees.state[at];
+        match waited {
+            true => backend::build(
+                &run.shikumi[at],
+                root,
+                Executor::OwnedSandbox,
+                state,
+                Some(&trace),
+                false,
+                namespace,
+            )
+            .await
+            .map(drop),
+            false => backend::lead(&run.shikumi[at], root, state, &trace).await,
+        }
+    }
+
+    /// what the row's memory filesystem `namespace` has as its timed build starts, refused
+    /// unless it's under the reserve with the copy's sessions, `sessions` bytes as the round's
+    /// cold build took, in it: the row is there to time that start and nothing else.
+    fn under_reserve(
+        &self,
+        scenario: Scenario,
+        namespace: &crate::memory_fs::Private,
+        sessions: u64,
+        root: &Path,
+        ran: &mut crate::store::Ran,
+    ) -> Result<ShortStart, String> {
+        let room = namespace
+            .room()
+            .ok_or("the row's memory filesystem can't be read")?;
+        let mut refused = |why: String| Err(kept(ran, &self.trees, why));
+        if room.holds_reserve() {
+            return refused(format!(
+                "{} would start with {} bytes free of its {}-byte memory filesystem, where the \
+                 reserve holds",
+                scenario.name(),
+                room.free,
+                room.size
+            ));
+        }
+        let link = std::fs::read_link(shikumi_rust::sessions_dir(root));
+        if !link.is_ok_and(|target| target.starts_with(shikumi_state::memory::MOUNT)) {
+            return refused(format!(
+                "{}'s cold build left its sessions out of memory",
+                scenario.name()
+            ));
+        }
+        Ok(ShortStart {
+            size_bytes: room.size,
+            sessions_bytes: sessions,
+            free_at_start_bytes: room.free,
+        })
+    }
+}
+
+/// adds a Git worktree of the repository at `repository` at `to`, at its commit, with the
+/// user's and the system's Git configuration left out, as [`repository`] makes it.
+async fn worktree_add(repository: &Path, to: &Path) -> Result<(), String> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(["worktree", "add", "--quiet", "--detach"])
+        .arg(to)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| format!("running git in {}: {e}", repository.display()))?;
+    match output.status.success() {
+        true => Ok(()),
+        false => Err(format!(
+            "git worktree add {} in {}: {}",
+            to.display(),
+            repository.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
+
 /// a row as its build's step leaves it: Cargo's record, made, or a Shikumi build's at `at`, waiting
-/// on its reference, with where that reference would go.
+/// on its reference, with where that reference would go; for a row in a copy of its own, the
+/// reference copy's root it's planned of too.
 enum Made {
     Done(Record),
     Waiting(usize, Pending, Place),
+    WaitingOwn(usize, Pending, Place, PathBuf),
 }
 
-/// builds the references `rows` wait on, side by side, as many at once as this process may use
-/// cores, and finishes their records, noting what the builds added in `ran`. a record a digest
-/// refuses keeps its round, as one refused as it was timed does.
+/// builds the references `rows` wait on, side by side, and finishes their records, noting what
+/// the builds added in `ran`. a record a digest refuses keeps its round, as one refused as it
+/// was timed does.
 async fn finish_rows(
     shikumi: &[Shikumi],
     mut rows: Rows,
     ran: &mut crate::store::Ran,
     trees: &Trees,
 ) -> Result<Vec<Record>, String> {
-    let limit = std::thread::available_parallelism().unwrap_or(std::num::NonZeroUsize::MIN);
+    let cores = std::thread::available_parallelism().unwrap_or(std::num::NonZeroUsize::MIN);
+    let (limit, slots) = sharing(cores, rows.unbuilt());
     let (added, built) = rows
         .build(limit, |planned| {
-            let (shikumi, planned) = (shikumi[planned.at].clone(), planned.clone());
+            let shikumi = Shikumi {
+                slots,
+                ..shikumi[planned.at].clone()
+            };
+            let planned = planned.clone();
             async move {
                 backend::reference(
                     &shikumi,
@@ -1266,6 +1865,23 @@ async fn finish_rows(
         Err(RowError::Refused(why)) => Err(kept(ran, trees, why)),
         Err(other) => Err(other.into()),
     }
+}
+
+/// how many of `planned` reference builds run at once and with how many slots each, on `cores`:
+/// every one at once, up to the cores, each with an equal share of them. a build opens a daemon
+/// connection for each slot it has, so builds side by side with every core's slots each would
+/// open the cores' square, past what a daemon's socket takes at once: a socket-activated daemon's
+/// unit, under systemd 262, refuses past its `MaxConnections`, 64 unless the unit sets another
+/// (systemd.socket(5)), each refused connection a reset on the client's side.
+fn sharing(
+    cores: std::num::NonZeroUsize,
+    planned: usize,
+) -> (std::num::NonZeroUsize, std::num::NonZeroUsize) {
+    let at_once = std::num::NonZeroUsize::new(planned.min(cores.get()))
+        .unwrap_or(std::num::NonZeroUsize::MIN);
+    let slots = std::num::NonZeroUsize::new(cores.get() / at_once.get())
+        .unwrap_or(std::num::NonZeroUsize::MIN);
+    (at_once, slots)
 }
 
 /// a round's rows in the order they were timed, each Shikumi row's record waiting on the reference
@@ -1362,6 +1978,22 @@ impl Rows {
         self.rows.push(Row::Waiting(pending, reference));
     }
 
+    /// the row of a Shikumi build in a copy of its own, whose reference, if it needs one, is
+    /// planned of the reference copy at `root`, which nothing changes after.
+    fn waiting_own(&mut self, at: usize, pending: Pending, place: Place, root: PathBuf) {
+        let reference = pending.needs_reference().then(|| {
+            self.planned.push(Planned {
+                at,
+                root,
+                executor: pending.reference_executor(),
+                place,
+                digest: None,
+            });
+            self.planned.len() - 1
+        });
+        self.rows.push(Row::Waiting(pending, reference));
+    }
+
     /// readies Shikumi build `at`'s reference copy for a change: the state a reference unbuilt yet
     /// is planned of is copied first, under the mark `mark` starts, and the copy's canonical root
     /// comes back, a worktree the round's builds will use.
@@ -1393,6 +2025,14 @@ impl Rows {
         .await?;
         planned.root = root.clone();
         Ok(Some(root))
+    }
+
+    /// how many planned references aren't built yet.
+    fn unbuilt(&self) -> usize {
+        self.planned
+            .iter()
+            .filter(|planned| planned.digest.is_none())
+            .count()
     }
 
     /// builds every planned reference not built yet with `build`, side by side, at most `limit` at
@@ -1539,6 +2179,10 @@ pub(crate) async fn repository(tree: &Path) -> Result<(), String> {
 #[derive(Debug, Clone)]
 struct Trees {
     dir: PathBuf,
+    /// what each Shikumi build's salt counts from: the round's own copies' from none, and each
+    /// row's copies of its own from past every salt before them, so no two copies of a round
+    /// share a salt and no build finds another's outputs.
+    salt_from: u64,
     cargo: PathBuf,
     shikumi: Vec<PathBuf>,
     state: Vec<PathBuf>,
@@ -1548,9 +2192,10 @@ struct Trees {
 }
 
 impl Trees {
-    fn new(dir: &Path, shikumi: usize, timings: bool) -> Self {
+    fn new(dir: &Path, shikumi: usize, timings: bool, salt_from: u64) -> Self {
         Self {
             dir: dir.to_owned(),
+            salt_from,
             cargo: dir.join("cargo"),
             timings: timings.then(|| dir.join("cargo-timings")),
             shikumi: (0..shikumi)
@@ -1572,26 +2217,69 @@ impl Trees {
             .chain(self.reference.iter().map(PathBuf::as_path))
     }
 
-    /// appends each Shikumi build's salt, its index plus one, to every one of `roots` in its copy
-    /// and its reference copy, on the blocking pool. Cargo's copy stays as the fixture renders it.
+    /// the trees of `scenario`, a row in a copy of its own, under the round's directory `round`,
+    /// salted past the round's own copies and every such row's before it.
+    fn own(round: &Path, scenario: Scenario, builds: usize) -> Self {
+        let at = OWN_COPY
+            .iter()
+            .position(|own| *own == scenario)
+            .expect("a row in a copy of its own is one of OWN_COPY");
+        Self::new(
+            &round.join(format!("own-{}", scenario.name())),
+            builds,
+            false,
+            (at as u64 + 1) * builds as u64,
+        )
+    }
+
+    /// the salt Shikumi build `at`'s copies take.
+    fn salt_of(&self, at: usize) -> String {
+        crate::fixture::salt(
+            "SHIKUMI_BENCH_CANDIDATE_SALT",
+            self.salt_from + at as u64 + 1,
+        )
+    }
+
+    /// appends each Shikumi build's salt to every one of `roots` in its copy and its reference
+    /// copy, on the blocking pool. Cargo's copy stays as the fixture renders it.
     async fn salt(&self, roots: &[String]) -> Result<(), String> {
         let (trees, roots) = (self.clone(), roots.to_vec());
         shikumi_parallel::blocking(move || {
-            use std::io::Write;
             for (at, (copy, reference)) in trees.shikumi.iter().zip(&trees.reference).enumerate() {
-                let salt = crate::fixture::salt("SHIKUMI_BENCH_CANDIDATE_SALT", at as u64 + 1);
+                let salt = trees.salt_of(at);
                 for tree in [copy, reference] {
                     for root in &roots {
-                        let path = tree.join(root);
-                        std::fs::OpenOptions::new()
-                            .append(true)
-                            .open(&path)
-                            .and_then(|mut file| file.write_all(salt.as_bytes()))
-                            .map_err(|e| format!("salting {}: {e}", path.display()))?;
+                        salt_file(&tree.join(root), &salt)?;
                     }
                 }
             }
             Ok(())
+        })
+        .await
+    }
+
+    /// writes an edit's file, `path` from the repository's root, whole as `contents` into `tree`,
+    /// which is Cargo's copy or one of Shikumi build `at`'s, and salts it again where it's a
+    /// crate root and the copy is Shikumi's.
+    async fn write_edit(
+        &self,
+        tree: &Path,
+        at: Option<usize>,
+        (path, contents): (&str, &[u8]),
+        roots: &[String],
+    ) -> Result<(), String> {
+        let file = tree.join(path);
+        let salt = at
+            .filter(|_| roots.iter().any(|root| root == path))
+            .map(|at| self.salt_of(at));
+        let contents = contents.to_vec();
+        shikumi_parallel::blocking(move || {
+            std::fs::write(&file, contents)
+                .map_err(|e| format!("writing the edit to {}: {e}", file.display()))?;
+            match salt {
+                Some(salt) => salt_file(&file, &salt),
+                None => Ok(()),
+            }
         })
         .await
     }
@@ -1610,6 +2298,16 @@ impl Trees {
     }
 }
 
+/// appends `salt` to the file at `path`.
+fn salt_file(path: &Path, salt: &str) -> Result<(), String> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(salt.as_bytes()))
+        .map_err(|e| format!("salting {}: {e}", path.display()))
+}
+
 /// marks the round `trees` holds as one its job keeps, its candidates' states with it, as
 /// [`crate::store::end_job`] keeps a round that failed on what a build did, and gives back
 /// `error`.
@@ -1618,10 +2316,23 @@ fn kept(ran: &mut crate::store::Ran, trees: &Trees, error: String) -> String {
     error
 }
 
-/// the item a back-to-back row adds to `edit`'s file before its `which` build: a private function
-/// for the leaf's edit, which changes nothing a dependent reads, and a public one for the hub's,
+/// which build an item a row adds is before: its untimed builds' by their place among the row's
+/// items, or its timed one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemFor {
+    Lead(usize),
+    Timed,
+}
+
+/// the item a row adds to `edit`'s file before the build `which` says: a private function for
+/// the leaf's edit, which changes nothing a dependent reads, and a public one for the hub's,
 /// which changes its interface as the edit does.
-fn item(edit: Edit, scenario: Scenario, which: &str) -> String {
+fn item(edit: Edit, scenario: Scenario, which: ItemFor) -> String {
+    let which = match which {
+        ItemFor::Lead(0) => "lead".to_owned(),
+        ItemFor::Lead(index) => format!("lead_{index}"),
+        ItemFor::Timed => "timed".to_owned(),
+    };
     let name = format!(
         "shikumi_bench_{}_{which}",
         scenario.name().replace('-', "_")
@@ -1676,14 +2387,19 @@ fn landed(before: &[u8], after: &[u8], text: &str) -> Result<(), String> {
     ))
 }
 
-/// refuses a timed build whose edited file isn't what its timed edit left, `timed`: another
-/// write between the edit and the build would make it measure another state.
-async fn unchanged(path: &Path, timed: shikumi_contract::Sha256) -> Result<(), String> {
+/// the digest of the file at `path` as it reads now.
+async fn digest(path: &Path) -> Result<shikumi_contract::Sha256, String> {
     let reading = path.to_owned();
     let now = shikumi_parallel::blocking(move || std::fs::read(reading))
         .await
         .map_err(|e| format!("reading {}: {e}", path.display()))?;
-    match shikumi_contract::Sha256::of(&now) == timed {
+    Ok(shikumi_contract::Sha256::of(&now))
+}
+
+/// refuses a timed build whose edited file isn't what its timed edit left, `timed`: another
+/// write between the edit and the build would make it measure another state.
+async fn unchanged(path: &Path, timed: shikumi_contract::Sha256) -> Result<(), String> {
+    match digest(path).await? == timed {
         true => Ok(()),
         false => Err(format!(
             "{} changed between its timed edit and its timed build",
@@ -1773,6 +2489,125 @@ async fn cargo_check(
 mod tests {
     use super::*;
 
+    /// the rows a round times in the copies the round writes for every row, the bar's eight,
+    /// which the planted rounds below walk.
+    const IN_THE_ROUND_S_COPY: &[Scenario] = ROWS.split_at(SEQUENCE.len() + BACK_TO_BACK.len()).0;
+
+    // the references of a round share the cores: as many at once as there are, up to the cores,
+    // each with an equal share, so their slots, and the daemon connections a build opens for
+    // each, never come to more than the cores together.
+    #[test]
+    fn references_share_the_cores_so_their_connections_stay_within_them() {
+        let n = |value: usize| std::num::NonZeroUsize::new(value).unwrap();
+        for cores in [1, 2, 7, 16, 64] {
+            for planned in 0..=80 {
+                let (at_once, slots) = sharing(n(cores), planned);
+                assert!(
+                    at_once.get() * slots.get() <= cores,
+                    "{cores} cores, {planned} planned"
+                );
+                assert!(at_once.get() <= planned.max(1));
+            }
+        }
+        assert_eq!(sharing(n(16), 3), (n(3), n(5)));
+        assert_eq!(sharing(n(16), 40), (n(16), n(1)));
+        assert_eq!(sharing(n(16), 1), (n(1), n(16)));
+    }
+
+    // the bar's rows are the only place a Rust-build scenario is run from, so one missing from
+    // them would compile and never be measured.
+    #[test]
+    fn the_rows_hold_every_rust_build_scenario_once() {
+        let builds: Vec<Scenario> = every_scenario()
+            .into_iter()
+            .filter(|scenario| scenario.compiles())
+            .collect();
+        for scenario in &builds {
+            let times = ROWS.iter().filter(|row| *row == scenario).count();
+            assert_eq!(times, 1, "{scenario:?} is in the bar's rows {times} times");
+        }
+        assert_eq!(ROWS.len(), builds.len());
+    }
+
+    /// every scenario the record contract names, from its own schema, so a check over them holds
+    /// whatever's added to it.
+    fn every_scenario() -> Vec<Scenario> {
+        let schema = serde_json::to_value(schemars::schema_for!(Scenario)).unwrap();
+        let variants = schema["oneOf"].as_array().unwrap();
+        variants
+            .iter()
+            .map(|variant| serde_json::from_value(variant["const"].clone()).unwrap())
+            .collect()
+    }
+
+    // a row is in `OWN_COPY` exactly when its kind builds a copy of its own, and in
+    // `BACK_TO_BACK` exactly when its kind is a back-to-back row's, so a list can't drift from
+    // what the record says of a scenario.
+    #[test]
+    fn each_row_list_holds_exactly_the_scenarios_of_its_kind() {
+        for scenario in every_scenario() {
+            assert_eq!(
+                OWN_COPY.contains(&scenario),
+                scenario.own_copy().is_some(),
+                "{scenario:?}"
+            );
+            assert_eq!(
+                BACK_TO_BACK.contains(&scenario),
+                scenario.back_to_back().is_some(),
+                "{scenario:?}"
+            );
+        }
+    }
+
+    // every row in a copy of its own comes after the rows of the round's own copy, writes its
+    // copies in a step of its own before its builds, times each candidate after a flush, and is
+    // held beside a control among the bar's sequence.
+    #[test]
+    fn every_own_copy_row_writes_its_copies_then_times_each_candidate() {
+        for scenario in OWN_COPY {
+            let at = ROWS.iter().position(|row| *row == scenario).unwrap();
+            assert!(at >= SEQUENCE.len() + BACK_TO_BACK.len(), "{scenario:?}");
+            for builds in [1, 2] {
+                let steps = round_steps(0, builds, &ROWS);
+                let copy = steps
+                    .iter()
+                    .position(|step| *step == RoundStep::Copy(scenario))
+                    .unwrap_or_else(|| panic!("{scenario:?} writes no copies of its own"));
+                for side in 0..=builds {
+                    assert_eq!(steps[copy + 1 + 2 * side], RoundStep::Flush);
+                    assert!(matches!(
+                        steps[copy + 2 + 2 * side],
+                        RoundStep::Time(timed, _) if timed == scenario
+                    ));
+                }
+            }
+            let control = scenario
+                .control()
+                .expect("a row in a copy of its own has a control");
+            assert!(
+                SEQUENCE.contains(&control),
+                "{scenario:?}'s control {control:?}"
+            );
+        }
+    }
+
+    // no two copies of a round share a salt: each row in a copy of its own counts past every
+    // build's salt before it, so no build finds another copy's outputs.
+    #[test]
+    fn every_copy_of_a_round_takes_a_salt_of_its_own() {
+        for builds in [1usize, 2, 3] {
+            let mut salts = std::collections::BTreeSet::new();
+            let dir = Path::new("/round");
+            let copies = std::iter::once(Trees::new(dir, builds, false, 0))
+                .chain(OWN_COPY.map(|scenario| Trees::own(dir, scenario, builds)));
+            for trees in copies {
+                for at in 0..builds {
+                    assert!(salts.insert(trees.salt_of(at)), "{builds} builds");
+                }
+            }
+        }
+    }
+
     // the marks a bar writes on stderr for its rounds and their steps are step lines `cores read`
     // pairs: each reads back as written, and within a round each build's name is its own.
     #[test]
@@ -1783,7 +2618,7 @@ mod tests {
             Side::Shikumi(at) => format!("shikumi-{at}"),
         };
         for counted in [false, true] {
-            let steps = round_steps(3, 2);
+            let steps = round_steps(3, 2, &ROWS);
             let mut names: Vec<Text> = std::iter::once(step_name(3, counted, None))
                 .chain(RoundPart::ALL.map(|part| step_name(3, counted, Some(part.name()))))
                 .chain(
@@ -1828,7 +2663,7 @@ mod tests {
         for part in RoundPart::ALL {
             names.insert(step_name(0, false, Some(part.name())));
         }
-        for step in round_steps(0, 2) {
+        for step in round_steps(0, 2, &ROWS) {
             let RoundStep::Time(..) = step else { continue };
             let build = step_name(0, false, Some(&step_part(step, &candidate)));
             names.insert(build.clone());
@@ -1921,16 +2756,12 @@ mod tests {
     #[test]
     fn every_timed_job_follows_a_flush() {
         for (number, shikumi) in (0..4).flat_map(|number| [(number, 1), (number, 2)]) {
-            let steps = round_steps(number, shikumi);
+            let steps = round_steps(number, shikumi, &ROWS);
             let timed = steps
                 .iter()
                 .filter(|step| matches!(step, RoundStep::Time(..)))
                 .count();
-            assert_eq!(
-                timed,
-                (1 + shikumi) * (SEQUENCE.len() + BACK_TO_BACK.len()),
-                "round {number}"
-            );
+            assert_eq!(timed, (1 + shikumi) * ROWS.len(), "round {number}");
             for (at, step) in steps.iter().enumerate() {
                 if matches!(step, RoundStep::Time(..)) {
                     assert_eq!(
@@ -1969,26 +2800,41 @@ mod tests {
         }
     }
 
-    // within a round, the items the back-to-back rows add, lead and timed for each row, differ
-    // from each other, so each of those builds is of a state of its own; only the hub's are
-    // public.
+    // within a round, the items the rows add, lead and timed for each row and each of a row's
+    // leads, differ from each other, so each of those builds is of a state of its own; only the
+    // hub's are public.
     #[test]
     fn back_to_back_builds_each_add_an_item_of_their_own() {
         let items = [
-            item(Edit::OneFunction, Scenario::BackToBackLeafEdit, "lead"),
-            item(Edit::OneFunction, Scenario::BackToBackLeafEdit, "timed"),
-            item(Edit::PublicItem, Scenario::BackToBackHubEdit, "lead"),
-            item(Edit::PublicItem, Scenario::BackToBackHubEdit, "timed"),
+            item(
+                Edit::OneFunction,
+                Scenario::BackToBackLeafEdit,
+                ItemFor::Lead(0),
+            ),
+            item(
+                Edit::OneFunction,
+                Scenario::BackToBackLeafEdit,
+                ItemFor::Timed,
+            ),
+            item(
+                Edit::PublicItem,
+                Scenario::BackToBackHubEdit,
+                ItemFor::Lead(0),
+            ),
+            item(
+                Edit::PublicItem,
+                Scenario::BackToBackHubEdit,
+                ItemFor::Timed,
+            ),
+            item(
+                Edit::OneFunction,
+                Scenario::EditBesideOwnerCopy,
+                ItemFor::Lead(1),
+            ),
         ];
         let distinct: std::collections::BTreeSet<&String> = items.iter().collect();
         assert_eq!(distinct.len(), items.len());
         assert!(!items[0].contains("pub fn") && items[2].contains("pub fn"));
-        for scenario in BACK_TO_BACK {
-            assert!(
-                scenario.back_to_back().is_some(),
-                "{scenario:?} times no edit"
-            );
-        }
     }
 
     // an edit the file's bytes don't show is refused by its bytes, whatever its stat would say:
@@ -2049,7 +2895,7 @@ mod tests {
             Scenario::BackToBackHubEdit,
             "sffp382x+k91ryby7",
         );
-        let to = PathBuf::from(format!("{kept_at}-lead.jsonl"));
+        let to = lead_kept_as(&kept_at, 0);
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
@@ -2164,7 +3010,7 @@ mod tests {
     #[test]
     fn a_round_s_copies_are_written_side_by_side() {
         let directory = tempfile::tempdir().unwrap();
-        let trees = Trees::new(directory.path(), 2, true);
+        let trees = Trees::new(directory.path(), 2, true, 0);
         let copies = trees.all().count();
         let started = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
         let written = tokio::runtime::Builder::new_current_thread()
@@ -2322,6 +3168,8 @@ mod tests {
             .unwrap(),
             store_valid_paths: None,
             peak_memory_bytes: None,
+            conditions: None,
+            short_memory: None,
         }
     }
 
@@ -2415,7 +3263,7 @@ mod tests {
             }
         };
         let mut planned = 0;
-        for (iteration, step) in (0u32..).zip(round_steps(0, builds)) {
+        for (iteration, step) in (0u32..).zip(round_steps(0, builds, IN_THE_ROUND_S_COPY)) {
             match step {
                 RoundStep::Edit(scenario) => {
                     for at in 0..builds {
@@ -2426,6 +3274,9 @@ mod tests {
                     }
                 }
                 RoundStep::Flush => {}
+                RoundStep::Copy(scenario) => {
+                    unreachable!("{scenario:?} isn't a row of the round's copy")
+                }
                 RoundStep::Time(_, Side::Cargo) => {
                     let mut line = crate::record::tests::valid();
                     line["iteration"] = serde_json::json!(iteration);
@@ -2555,7 +3406,7 @@ mod tests {
         let (after, _) = run_planted(Order::AfterTimed, planting());
         let after = after.unwrap();
         assert_eq!(each_row.unwrap(), after);
-        let shikumi = round_steps(0, 2)
+        let shikumi = round_steps(0, 2, IN_THE_ROUND_S_COPY)
             .iter()
             .filter(|step| matches!(step, RoundStep::Time(_, Side::Shikumi(_))))
             .count();

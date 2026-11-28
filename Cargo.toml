@@ -93,3 +93,8 @@ dbg_macro = "deny"
 multiple_unsafe_ops_per_block = "deny"
 todo = "deny"
 undocumented_unsafe_blocks = "deny"
+
+# full debuginfo is much of what a rebuild of the tests writes to disk, as `cores read` measures
+# it, and nothing here reads more of it than a backtrace's files and lines.
+[profile.dev]
+debug = "line-tables-only"

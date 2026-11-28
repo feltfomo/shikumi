@@ -216,12 +216,7 @@ async fn fall_back(
         let root = shikumi_state::memory::Root::find();
         let size = root
             .as_ref()
-            .and_then(|root| root.records().ok())
-            .and_then(|records| {
-                records
-                    .into_iter()
-                    .find(|record| record.sessions == sessions)
-            })
+            .and_then(|root| root.sessions_record(&sessions).ok().flatten())
             .map(|record| record.size);
         let bound = root.and_then(|root| root.room()).map(|room| room.bound());
         eprintln!(

@@ -89,6 +89,7 @@ pub async fn compare(comparing: &Comparing) -> Result<String, String> {
             &state,
             Some(&cold_trace),
             false,
+            None,
         )
         .await?;
         let patch = comparing.workspace.patch(comparing.edit, Edits::default());
