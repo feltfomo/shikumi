@@ -66,9 +66,13 @@ impl Checkout {
     }
 
     /// the files `commit` tracks, read from the repository's objects, so what's on disk in the
-    /// repository's own worktree doesn't matter.
-    pub fn snapshot(&self, commit: &str) -> Result<Snapshot, CheckoutError> {
-        Snapshot::read(&self.repository(), commit)
+    /// repository's own worktree doesn't matter, as a round building `manifest` writes them.
+    pub fn snapshot(&self, commit: &str, manifest: &str) -> Result<Snapshot, CheckoutError> {
+        let mut snapshot = Snapshot::read(&self.repository(), commit)?;
+        snapshot.own_workspace = snapshot
+            .outside_any_workspace(manifest)
+            .then(|| manifest.to_owned());
+        Ok(snapshot)
     }
 
     /// every edit, in [`Edit`]'s order, each checked against `snapshot`: it rewrites a file the
@@ -137,15 +141,41 @@ enum Entry {
     Symlink { target: Vec<u8> },
 }
 
+/// what a tracked entry is, from its mode, before its object is read.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    File { executable: bool },
+    Symlink,
+}
+
 /// the files one commit tracks, by their paths from the repository's root.
 #[derive(Debug)]
 pub struct Snapshot {
     commit: Commit,
     entries: BTreeMap<String, Entry>,
-    /// the crate roots a salt is appended to: `src/lib.rs` and `src/main.rs` beside every tracked
-    /// `Cargo.toml` that declares a package. a package whose roots are elsewhere isn't salted,
-    /// which the runner refuses for a workspace member.
-    roots: BTreeSet<String>,
+    /// the crate roots a salt is appended to, each with its package's directory, as the
+    /// repository's root or a path ending in `/`. a workspace member with none isn't salted,
+    /// which the runner refuses.
+    roots: BTreeMap<String, String>,
+    /// the manifest a round gives an empty `[workspace]` table, where no tracked manifest from
+    /// its directory up to the repository's root declares a workspace. Cargo looks for a
+    /// workspace above a package that declares none, and a round's copy is written under the
+    /// bench's work directory, which can be inside another workspace, as a worktree's
+    /// `.runtime/` is; the table ends the search at the copy's root, where a developer's own
+    /// checkout ends it.
+    own_workspace: Option<String>,
+}
+
+/// the table a lone package's manifest is given, so the copy is a workspace of its own.
+const OWN_WORKSPACE: &[u8] = b"\n[workspace]\n";
+
+/// whether `manifest`, a `Cargo.toml`'s bytes, declares a workspace: a `[workspace]` table or one
+/// of its subtables.
+fn declares_workspace(manifest: &[u8]) -> bool {
+    manifest.split(|&b| b == b'\n').any(|line| {
+        let line = line.trim_ascii();
+        line == b"[workspace]" || line.starts_with(b"[workspace.")
+    })
 }
 
 impl Snapshot {
@@ -168,26 +198,27 @@ impl Snapshot {
         for record in listing.split(|&b| b == 0).filter(|r| !r.is_empty()) {
             listed.push(Listed::parse(record)?);
         }
+        // every entry's kind is known before any object is read, so a submodule, whose commit
+        // the repository doesn't hold, is refused by name rather than asked for.
+        let kinds = listed
+            .iter()
+            .map(|listed| match listed.mode.as_str() {
+                "100644" => Ok(Kind::File { executable: false }),
+                "100755" => Ok(Kind::File { executable: true }),
+                "120000" => Ok(Kind::Symlink),
+                mode => Err(CheckoutError::new(format!(
+                    "{} is tracked with mode {mode}, a submodule or a kind of file a \
+                     checkout fixture can't hold",
+                    listed.path
+                ))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let blobs = cat_blobs(repository, listed.iter().map(|l| l.oid.as_str()))?;
         let mut entries = BTreeMap::new();
-        for (listed, bytes) in listed.into_iter().zip(blobs) {
-            let entry = match listed.mode.as_str() {
-                "100644" => Entry::File {
-                    bytes,
-                    executable: false,
-                },
-                "100755" => Entry::File {
-                    bytes,
-                    executable: true,
-                },
-                "120000" => Entry::Symlink { target: bytes },
-                mode => {
-                    return Err(CheckoutError::new(format!(
-                        "{} is tracked with mode {mode}, a submodule or a kind of file a \
-                         checkout fixture can't hold",
-                        listed.path
-                    )));
-                }
+        for ((listed, kind), bytes) in listed.into_iter().zip(kinds).zip(blobs) {
+            let entry = match kind {
+                Kind::File { executable } => Entry::File { bytes, executable },
+                Kind::Symlink => Entry::Symlink { target: bytes },
             };
             entries.insert(listed.path, entry);
         }
@@ -196,7 +227,25 @@ impl Snapshot {
             commit,
             entries,
             roots,
+            own_workspace: None,
         })
+    }
+
+    /// whether no tracked `Cargo.toml` from `manifest`'s directory up to the repository's root
+    /// declares a workspace, so Cargo's search from it would go on above the copy.
+    fn outside_any_workspace(&self, manifest: &str) -> bool {
+        let mut dir = Path::new(manifest).parent();
+        while let Some(at) = dir {
+            let candidate = at.join("Cargo.toml");
+            if let Some(Entry::File { bytes, .. }) =
+                candidate.to_str().and_then(|c| self.entries.get(c))
+                && declares_workspace(bytes)
+            {
+                return false;
+            }
+            dir = at.parent();
+        }
+        true
     }
 
     pub fn commit(&self) -> &Commit {
@@ -205,12 +254,18 @@ impl Snapshot {
 
     /// the crate roots a salt is appended to, as paths from the repository's root.
     pub fn roots(&self) -> impl Iterator<Item = &str> {
-        self.roots.iter().map(String::as_str)
+        self.roots.keys().map(String::as_str)
     }
 
     /// whether `path` is a crate root the salt is appended to.
     pub fn is_root(&self, path: &str) -> bool {
-        self.roots.contains(path)
+        self.roots.contains_key(path)
+    }
+
+    /// whether the package in `dir`, the repository's root or a path ending in `/`, has a crate
+    /// root the salt is appended to.
+    pub fn salts_package(&self, dir: &str) -> bool {
+        self.roots.values().any(|package| package == dir)
     }
 
     /// whether the commit tracks `path` as a file.
@@ -224,6 +279,10 @@ impl Snapshot {
             let mut salted = bytes.to_vec();
             salted.extend_from_slice(super::salt("SHIKUMI_BENCH_SALT", salt).as_bytes());
             Cow::Owned(salted)
+        } else if self.own_workspace.as_deref() == Some(path) {
+            let mut owned = bytes.to_vec();
+            owned.extend_from_slice(OWN_WORKSPACE);
+            Cow::Owned(owned)
         } else {
             Cow::Borrowed(bytes)
         }
@@ -282,10 +341,14 @@ impl Snapshot {
     }
 }
 
-/// the crate roots of every package a tracked `Cargo.toml` declares, by Cargo's default layout.
-/// a manifest declares a package when one of its lines is the `[package]` table's header.
-fn roots(entries: &BTreeMap<String, Entry>) -> BTreeSet<String> {
-    let mut roots = BTreeSet::new();
+/// the crate roots of every package a tracked `Cargo.toml` declares, each with its package's
+/// directory: its library's root and its binaries', where the manifest names them, and otherwise
+/// where Cargo finds them, `src/lib.rs`, `src/main.rs`, `src/bin/*.rs` and `src/bin/*/main.rs`
+/// unless `autolib` or `autobins` is off (cargo 1.99, src/cargo/util/toml/targets.rs). only a file
+/// the commit tracks is a root. a manifest that doesn't parse as TOML declares nothing here:
+/// Cargo can't build it either, and a workspace member left with no root is refused by the graph.
+fn roots(entries: &BTreeMap<String, Entry>) -> BTreeMap<String, String> {
+    let mut roots = BTreeMap::new();
     for (path, entry) in entries {
         let Some(dir) = path.strip_suffix("Cargo.toml") else {
             continue;
@@ -296,16 +359,66 @@ fn roots(entries: &BTreeMap<String, Entry>) -> BTreeSet<String> {
         let Entry::File { bytes, .. } = entry else {
             continue;
         };
-        let package = bytes
-            .split(|&b| b == b'\n')
-            .any(|line| line.trim_ascii() == b"[package]");
-        if !package {
+        let Some(manifest) = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Table>(text).ok())
+        else {
             continue;
+        };
+        let Some(package) = manifest.get("package").and_then(toml::Value::as_table) else {
+            continue;
+        };
+        let discovers = |key: &str| package.get(key).and_then(toml::Value::as_bool) != Some(false);
+        let text = |table: Option<&toml::Value>, key: &str| {
+            table
+                .and_then(|table| table.get(key))
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+        };
+        let mut found: Vec<String> = Vec::new();
+        match text(manifest.get("lib"), "path") {
+            Some(lib) => found.push(lib),
+            None if discovers("autolib") => found.push("src/lib.rs".to_owned()),
+            None => {}
         }
-        for root in ["src/lib.rs", "src/main.rs"] {
-            let root = format!("{dir}{root}");
+        let bins = manifest.get("bin").and_then(toml::Value::as_array);
+        for bin in bins.into_iter().flatten() {
+            match (text(Some(bin), "path"), text(Some(bin), "name")) {
+                (Some(path), _) => found.push(path),
+                (None, Some(name)) => {
+                    if package.get("name").and_then(toml::Value::as_str) == Some(name.as_str()) {
+                        found.push("src/main.rs".to_owned());
+                    }
+                    found.extend([
+                        format!("src/bin/{name}.rs"),
+                        format!("src/bin/{name}/main.rs"),
+                    ]);
+                }
+                (None, None) => {}
+            }
+        }
+        if discovers("autobins") {
+            found.push("src/main.rs".to_owned());
+            let bin_dir = format!("{dir}src/bin/");
+            let tracked = entries
+                .range(bin_dir.clone()..)
+                .map(|(tracked, _)| tracked)
+                .take_while(|tracked| tracked.starts_with(&bin_dir));
+            for tracked in tracked {
+                let rest = &tracked[bin_dir.len()..];
+                let file = rest.ends_with(".rs") && !rest.contains('/');
+                let directory = rest
+                    .strip_suffix("/main.rs")
+                    .is_some_and(|name| !name.contains('/'));
+                if file || directory {
+                    found.push(format!("src/bin/{rest}"));
+                }
+            }
+        }
+        for root in found {
+            let root = format!("{dir}{}", root.strip_prefix("./").unwrap_or(&root));
             if matches!(entries.get(&root), Some(Entry::File { .. })) {
-                roots.insert(root);
+                roots.insert(root, dir.to_owned());
             }
         }
     }
@@ -445,8 +558,14 @@ fn cat_blobs<'a>(
             )))
         }
     });
+    // a read that stopped early leaves git writing into a pipe nobody reads, so it's ended
+    // rather than waited for. the kill can't fail: git isn't reaped until the wait below, so at
+    // worst it signals a zombie.
+    if read.is_err() {
+        let _ = child.kill();
+    }
     let output = child.wait_with_output().map_err(failed)?;
-    if !output.status.success() {
+    if read.is_ok() && !output.status.success() {
         return Err(CheckoutError::new(format!(
             "git cat-file in {}: {}",
             repository.display(),
@@ -476,11 +595,11 @@ impl EditFile {
 }
 
 /// the checkouts `validate` can read, by the label records name them by. each commit's snapshot
-/// is read once, however many records name it.
+/// is read once for each manifest, however many records name it.
 #[derive(Debug, Default)]
 pub struct Checkouts {
     dirs: HashMap<Identifier, Checkout>,
-    read: Mutex<HashMap<(Identifier, Commit), Arc<Known>>>,
+    read: Mutex<HashMap<(Identifier, Commit, String), Arc<Known>>>,
 }
 
 /// a commit's snapshot and its edits, as `validate` reads them once per commit.
@@ -512,7 +631,7 @@ impl Checkouts {
                 "the record's checkout {label} isn't given; pass --checkout {label}=<dir>"
             ))
         })?;
-        let key = (label.clone(), commit.clone());
+        let key = (label.clone(), commit.clone(), manifest.to_owned());
         let cached = self
             .read
             .lock()
@@ -522,7 +641,7 @@ impl Checkouts {
         let read = match cached {
             Some(read) => read,
             None => {
-                let snapshot = checkout.snapshot(&commit.to_string())?;
+                let snapshot = checkout.snapshot(&commit.to_string(), manifest)?;
                 let edits = checkout.edits(&snapshot)?;
                 let read = Arc::new(Known { snapshot, edits });
                 self.read
@@ -689,12 +808,14 @@ pub fn graph(
         } else {
             format!("{dir}/")
         };
-        if !["src/lib.rs", "src/main.rs"]
-            .iter()
-            .any(|file| snapshot.is_root(&format!("{dir}{file}")))
-        {
+        if !snapshot.salts_package(&dir) {
+            let place = if dir.is_empty() {
+                "the repository's root"
+            } else {
+                &dir
+            };
             return Err(CheckoutError::new(format!(
-                "workspace member {} has no crate root at {dir}src/lib.rs or {dir}src/main.rs, \
+                "workspace member {} has no library or binary root the commit tracks in {place}, \
                  so a salt can't make its outputs new",
                 package.name
             )));
@@ -902,12 +1023,221 @@ mod tests {
         }
 
         fn snapshot(&self) -> Snapshot {
-            self.checkout().snapshot(&self.commit).unwrap()
+            self.checkout()
+                .snapshot(&self.commit, "Cargo.toml")
+                .unwrap()
         }
     }
 
     fn label() -> Identifier {
         Identifier::new("upstream").unwrap()
+    }
+
+    /// a committed repository at `repository` of `files`, each a path and its bytes.
+    fn commit_files(repository: &Path, files: &[(&str, &[u8])]) -> String {
+        for (path, bytes) in files {
+            let path = repository.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+        }
+        for args in [
+            &["init", "-q"][..],
+            &["add", "."][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@localhost",
+                "commit",
+                "-q",
+                "-m",
+                "fixture",
+            ][..],
+        ] {
+            let status = git_command(repository).args(args).status().unwrap();
+            assert!(
+                status.success(),
+                "git {args:?} failed in the test's repository"
+            );
+        }
+        let commit = git(repository, &["rev-parse"], "HEAD").unwrap();
+        String::from_utf8(commit).unwrap().trim().to_owned()
+    }
+
+    // a commit with a submodule is refused by the submodule's path and mode before any object is
+    // read, since the repository holds no object for it.
+    #[test]
+    fn a_submodule_is_refused_by_name_before_any_object_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let repository = dir.path().join("fixture/repository");
+        let head = commit_files(&repository, &[("Cargo.toml", b"[workspace]\n")]);
+        let added = git_command(&repository)
+            .args(["update-index", "--add", "--cacheinfo"])
+            .arg(format!("160000,{head},vendored"))
+            .status()
+            .unwrap();
+        assert!(added.success(), "git update-index failed");
+        let committed = git_command(&repository)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@localhost",
+                "commit",
+                "-q",
+                "-m",
+                "s",
+            ])
+            .status()
+            .unwrap();
+        assert!(committed.success(), "git commit failed");
+        let refused = Checkout::new(dir.path().join("fixture"))
+            .snapshot("HEAD", "Cargo.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("vendored") && refused.contains("160000"),
+            "{refused}"
+        );
+    }
+
+    // a read that stops at a missing object, ahead of more output than a pipe holds, returns its
+    // error rather than waiting on a git blocked writing the rest.
+    #[test]
+    fn a_read_that_stops_early_ends_git_rather_than_waiting_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let repository = dir.path().join("repository");
+        let big = vec![b'x'; 256 * 1024];
+        commit_files(&repository, &[("big", &big)]);
+        let oid = String::from_utf8(git(&repository, &["rev-parse"], "HEAD:big").unwrap()).unwrap();
+        let oid = oid.trim().to_owned();
+        let missing = "1".repeat(oid.len());
+        let names = [missing, oid.clone(), oid.clone(), oid];
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(cat_blobs(&repository, names.iter().map(String::as_str)));
+        });
+        let read = received
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the read hung on a git blocked writing into a pipe nobody reads");
+        assert!(read.is_err(), "a missing object read as a blob");
+    }
+
+    // a lone package's copy, written under a directory another workspace holds as a bench's work
+    // directory inside a worktree is, is a workspace of its own: Cargo reads it there, and the
+    // digest is of what's written. a package a workspace above it in the repository holds keeps
+    // its manifest as tracked.
+    #[test]
+    fn a_lone_package_s_copy_is_a_workspace_of_its_own_under_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let repository = dir.path().join("fixture/repository");
+        let lone: &[u8] = b"[package]\nname = \"lone\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let commit = commit_files(
+            &repository,
+            &[("Cargo.toml", lone), ("src/lib.rs", b"pub fn f() {}\n")],
+        );
+        let snapshot = Checkout::new(dir.path().join("fixture"))
+            .snapshot(&commit, "Cargo.toml")
+            .unwrap();
+        let outer = dir.path().join("outer");
+        std::fs::create_dir_all(&outer).unwrap();
+        std::fs::write(outer.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        let copy = outer.join("work/round-0/cargo");
+        snapshot.write_new(&copy, 7).unwrap();
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let read = Command::new(cargo)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--no-deps",
+                "--offline",
+            ])
+            .current_dir(&copy)
+            .env("CARGO_HOME", dir.path().join("cargo-home"))
+            .output()
+            .unwrap();
+        assert!(
+            read.status.success(),
+            "Cargo didn't read the copy as its own workspace: {}",
+            String::from_utf8_lossy(&read.stderr)
+        );
+        let written = std::fs::read(copy.join("Cargo.toml")).unwrap();
+        assert_eq!(
+            snapshot.salted("Cargo.toml", lone, 7).as_ref(),
+            written.as_slice()
+        );
+
+        let held = dir.path().join("held/repository");
+        let member: &[u8] = b"[package]\nname = \"member\"\nversion = \"0.1.0\"\n";
+        let commit = commit_files(
+            &held,
+            &[
+                ("Cargo.toml", b"[workspace]\nmembers = [\"member\"]\n"),
+                ("member/Cargo.toml", member),
+                ("member/src/lib.rs", b"pub fn f() {}\n"),
+            ],
+        );
+        let snapshot = Checkout::new(dir.path().join("held"))
+            .snapshot(&commit, "member/Cargo.toml")
+            .unwrap();
+        assert_eq!(
+            snapshot.salted("member/Cargo.toml", member, 7).as_ref(),
+            member
+        );
+    }
+
+    // a package's crate roots are where its manifest puts them, as tree-sitter v0.27.2's core
+    // crate puts its library in binding_rust/lib.rs, and otherwise where Cargo finds them: a
+    // library at its own path leaves no root at src/lib.rs, binaries come from `[[bin]]` and
+    // src/bin/, and a package with `autobins` off gets none Cargo would have found. its build
+    // script is no root.
+    #[test]
+    fn a_package_s_crate_roots_are_where_its_manifest_puts_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let repository = dir.path().join("fixture/repository");
+        let core: &[u8] = b"[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+            build = \"binding_rust/build.rs\"\n\n[lib]\npath = \"binding_rust/lib.rs\"\n\n\
+            [[bin]]\nname = \"tool\"\npath = \"tools/run.rs\"\n\n[[bin]]\nname = \"named\"\n";
+        let quiet: &[u8] = b"[package]\nname = \"quiet\"\nversion = \"0.1.0\"\nautobins = false\n";
+        let commit = commit_files(
+            &repository,
+            &[
+                (
+                    "Cargo.toml",
+                    b"[workspace]\nmembers = [\"lib\", \"quiet\"]\n",
+                ),
+                ("lib/Cargo.toml", core),
+                ("lib/binding_rust/lib.rs", b"pub fn f() {}\n"),
+                ("lib/binding_rust/build.rs", b"fn main() {}\n"),
+                ("lib/src/lib.rs", b"// not the library\n"),
+                ("lib/tools/run.rs", b"fn main() {}\n"),
+                ("lib/src/bin/named.rs", b"fn main() {}\n"),
+                ("lib/src/bin/extra/main.rs", b"fn main() {}\n"),
+                ("lib/src/bin/extra/util.rs", b"pub fn g() {}\n"),
+                ("quiet/Cargo.toml", quiet),
+                ("quiet/src/lib.rs", b"pub fn h() {}\n"),
+                ("quiet/src/main.rs", b"fn main() {}\n"),
+            ],
+        );
+        let snapshot = Checkout::new(dir.path().join("fixture"))
+            .snapshot(&commit, "Cargo.toml")
+            .unwrap();
+        assert_eq!(
+            snapshot.roots().collect::<Vec<_>>(),
+            [
+                "lib/binding_rust/lib.rs",
+                "lib/src/bin/extra/main.rs",
+                "lib/src/bin/named.rs",
+                "lib/tools/run.rs",
+                "quiet/src/lib.rs",
+            ]
+        );
+        assert!(snapshot.salts_package("lib/") && snapshot.salts_package("quiet/"));
+        assert!(
+            !snapshot.salts_package(""),
+            "the workspace's root is no package"
+        );
     }
 
     // a round writes the commit's files with the salt on each package's crate roots and nothing

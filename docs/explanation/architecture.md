@@ -2253,6 +2253,13 @@ same pool alongside, and so do the per-thread cpu-clock captures. A switch-out's
 where a running stretch ended, so where cpu-clock samples of the thread are given, they name what
 the stretch ran.
 
+`bar thread` reads one per-thread capture whole, for a thread no trace names, such as the bench's
+own. A capture recorded with `--switch-events` keeps both ends of every stretch, so its records
+alone give the window, and `perf script` prints them in time order on one pass, which is enough at
+the size of one process's capture. What it can't show is a record perf skipped, so the reading
+counts the file's switch records on the pool beside the decode and refuses a capture whose two
+counts differ.
+
 The bench names every released trace version, so a record can say which one it read, and reads
 the ones whose lines its types can take as that version meant them. That set is 13.0 to 13.2:
 every older trace names the build's room for outputs, its adds and its adder, which 13.0's steps,

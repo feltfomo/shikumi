@@ -32,6 +32,7 @@ shikumi-trace.workspace = true
 shikumi-transport.workspace = true
 shikumi-tree.workspace = true
 tokio.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 shikumi-transport = { workspace = true, features = ["memory"] }

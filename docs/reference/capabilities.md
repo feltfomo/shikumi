@@ -1158,7 +1158,8 @@ Every candidate's and every backend's speed claims are measured with the same fi
   file, a digest of its contents and how many packages it rebuilds, which come from Cargo's own
   unit graph for the selection's command. A round builds the commit afresh with a salt of its own,
   an unnamed const and a `#[used]` static of the crate's own test build that every package's
-  `src/lib.rs` and `src/main.rs` ends with, so its sources and every output built from them,
+  library and binary roots end with, where its manifest puts them or otherwise where Cargo finds
+  them, `src/lib.rs`, `src/main.rs` and `src/bin/`, so its sources and every output built from them,
   binaries included, are new to the store while every binary links what it would unsalted; a
   workspace member the salt doesn't reach is refused. Both candidates resolve registry crates offline from a Cargo home
   given with the checkout.
@@ -1230,8 +1231,8 @@ Every candidate's and every backend's speed claims are measured with the same fi
   reference its outputs are checked against.
 - **The bar against Cargo.** `shikumi-bench bar` takes `shikumi build` and Cargo with incremental
   on through every Rust scenario in the same rounds. `bar rust-workspace` generates each round's
-  workspace from the run's seed plus the round, and `bar checkout` builds a checkout fixture's
-  commit salted with the run's salt plus the round. `--second-checkout`, with its own
+  workspace from the run's seed plus the round, and `bar checkout --fixture <dir>` builds a checkout
+  fixture's commit salted with the run's salt plus the round. `--second-checkout`, with its own
   `--second-shikumi` and `--second-toolchain`, times a second Shikumi build in the same rounds,
   refused as the first is when its checkout doesn't build it, so two builds of Shikumi are compared
   under the same load. Either way a round is a committed Git repository for each candidate, which
@@ -1275,10 +1276,10 @@ Every candidate's and every backend's speed claims are measured with the same fi
   many bytes added as the most any round before it added, the bar deletes what the rounds before
   it gathered, in one call, says what that freed, and goes on; a round that would still reach the
   stop isn't started, and the bar deletes what its rounds added and fails naming the stop. `bar --row
-  <scenario>`, a diagnostic, times only the rows given, with the cold row they measure against: it
-  takes rows in a copy of their own other than the short-memory row, which is sized from a row of
-  the round's own copy. The cold runs and the overhead measurements do the same for
-  each iteration.
+  <scenario>` times only the rows given, with the cold row they measure against: a row of the
+  round's own copy with every row before it there, since it builds on them, and rows in a copy of
+  their own other than the short-memory row, which is sized from a row of the round's own copy.
+  The cold runs and the overhead measurements do the same for each iteration.
 - **The bar's verdict.** `shikumi-bench verdict` reads the bar's records and gives a row for the
   cold build and each edit: the medians and ranges of wall time for both candidates, both sides'
   CPU as the machine's, how many of the rounds Shikumi won, and the same row from the last
@@ -1356,6 +1357,17 @@ Every candidate's and every backend's speed claims are measured with the same fi
   remainder line, or why it isn't split, then, per build, each wait for
   admission on its critical path with the time a build slot sat free over it and the longest such
   stretch, and on stderr how long its reads took.
+- **A thread's whole window broken down.** `shikumi-bench bar thread --capture <file>` reads a
+  per-thread perf capture recorded with `--switch-events` and kernel chains on its context-switch
+  samples, through `perf script` from `--perf`, and breaks down each thread it followed, or each
+  `--tid`, over its window: from its first record to its last, or from `--from-ns` to `--to-ns` on
+  the capture's clock. The parts are on its CPU, waiting for a CPU after a switch-out that left it
+  runnable, and off its CPU by the kernel chain of its last context-switch sample before the
+  switch-out, past the scheduler's frames and cut to `--frames` of them, with a part of its own for a
+  switch-out no sample came before. Each part counts its stretches. Time before a thread's first
+  record, past its last, and from a lost record to the thread's next is the remainder. A capture
+  whose switch records perf printed a different number of than the file holds, or that holds none,
+  is refused. It reads any thread a capture followed, the bench's own included, with no trace.
 - **What a build kept off the store.** `shikumi-bench bar structure` reads a job's `--records` and
   the traces it kept, and checks each Shikumi build: it sent no unit output's bytes to the store,
   added, held or rooted no output any build of the job handed Shikumi's cache, the untimed builds

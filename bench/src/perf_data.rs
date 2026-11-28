@@ -509,6 +509,15 @@ pub fn record_counts(path: &Path) -> Result<BTreeMap<u32, u64>, String> {
     Ok(counts)
 }
 
+/// how many PERF_RECORD_SWITCH records `counts`, as [`record_counts`] gives them, holds: the
+/// switch records a per-thread capture with `--switch-events` wrote.
+pub fn switch_records(counts: &BTreeMap<u32, u64>) -> u64 {
+    counts
+        .get(&Kind::Switch.number())
+        .copied()
+        .unwrap_or_default()
+}
+
 /// `counts` as perf's `report --stats` prints its aggregated stats (ui/stdio/hist.c's
 /// `events_stats__fprintf` at linux-7.3): the total, then each type that has records, in the
 /// types' order, with its share.

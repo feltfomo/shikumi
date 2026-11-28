@@ -717,6 +717,7 @@ dependencies = [
  "shikumi-tree",
  "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]

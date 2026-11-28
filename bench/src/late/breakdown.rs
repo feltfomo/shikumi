@@ -123,6 +123,11 @@ impl fmt::Display for Part {
 
 /// a kernel chain as a part names it: past the scheduler's own frames, its next three.
 fn chain(kernel: &[String]) -> String {
+    chain_to(kernel, 3)
+}
+
+/// a kernel chain past the scheduler's own frames, to at most `depth` frames.
+pub(super) fn chain_to(kernel: &[String], depth: usize) -> String {
     const SCHEDULER: &[&str] = &[
         "schedule",
         "__schedule",
@@ -136,7 +141,7 @@ fn chain(kernel: &[String]) -> String {
         .iter()
         .map(|frame| frame.split('+').next().unwrap_or(frame).trim())
         .skip_while(|frame| SCHEDULER.contains(frame))
-        .take(3)
+        .take(depth)
         .collect();
     if named.is_empty() {
         "an unnamed kernel path".to_owned()

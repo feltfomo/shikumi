@@ -218,22 +218,32 @@ fn store_bytes(paths: &[String]) -> u64 {
     bytes
 }
 
-/// the rows a round times, from those a diagnostic `chosen`, in [`ROWS`]' order: every row where
-/// none is chosen. a row in the round's own copy starts from what the rows before it left there,
-/// so of those only the cold row may be chosen, and it always runs, since the rows in a copy of
-/// their own measure against it, a short-memory row sizing its filesystem from its sessions.
+/// the rows a round times, from those `chosen`, in [`ROWS`]' order: every row where none is
+/// chosen. a row in the round's own copy starts from what the rows before it left there, so one
+/// may be chosen only with every row before it in that copy; the cold row always runs, since the
+/// rows in a copy of their own measure against it, a short-memory row sizing its filesystem from
+/// its sessions.
 pub fn rows_chosen(chosen: &[Scenario]) -> Result<Vec<Scenario>, String> {
     if chosen.is_empty() {
         return Ok(ROWS.to_vec());
     }
-    if let Some(shared) = chosen
-        .iter()
-        .find(|row| **row != Scenario::Cold && !OWN_COPY.contains(row))
-    {
-        return Err(format!(
-            "{} builds on the rows before it in the round's copy, so it runs only with every row",
-            shared.name()
-        ));
+    let shared = ROWS.iter().filter(|row| !OWN_COPY.contains(row));
+    // the first row of the round's copy that wasn't chosen, once one is passed.
+    let mut before: Option<Scenario> = None;
+    for row in shared {
+        let taken = *row == Scenario::Cold || chosen.contains(row);
+        match (before, taken) {
+            (Some(missing), true) => {
+                return Err(format!(
+                    "{} builds on the rows before it in the round's copy, so it runs only with {} \
+                     and every row before that",
+                    row.name(),
+                    missing.name()
+                ));
+            }
+            (None, false) => before = Some(*row),
+            _ => {}
+        }
     }
     // a short-memory row is sized from its control, a row of the round's own copy.
     if let Some(short) = chosen.iter().find(|row| row.short_memory().is_some()) {
@@ -680,9 +690,9 @@ pub async fn measure(
             manifest,
             salt,
         } => {
-            let (checkout, commit) = (checkout.clone(), commit.clone());
+            let (checkout, commit, building) = (checkout.clone(), commit.clone(), manifest.clone());
             let (snapshot, edits) = shikumi_parallel::blocking(move || {
-                let snapshot = checkout.snapshot(&commit)?;
+                let snapshot = checkout.snapshot(&commit, &building)?;
                 let edits = checkout.edits(&snapshot)?;
                 Ok::<_, checkout::CheckoutError>((snapshot, edits))
             })
@@ -2866,11 +2876,11 @@ mod tests {
         );
     }
 
-    // a diagnostic's chosen rows run in the round's order with the cold row they measure against,
-    // no choice runs every row, and a row in the round's own copy past the cold one is refused by
-    // name, since it builds on the rows before it.
+    // chosen rows run in the round's order with the cold row they measure against, no choice runs
+    // every row, and a row of the round's own copy runs only with every row before it there, since
+    // it builds on them: one chosen without them is refused, naming the first missing.
     #[test]
-    fn a_chosen_row_runs_with_the_cold_row_and_a_shared_copy_s_row_is_refused() {
+    fn a_chosen_row_runs_with_the_cold_row_and_every_row_before_it_in_the_round_s_copy() {
         assert_eq!(rows_chosen(&[]).unwrap(), ROWS.to_vec());
         assert_eq!(
             rows_chosen(&[Scenario::NoOpAfterCold, Scenario::EditAfterCold]).unwrap(),
@@ -2884,8 +2894,26 @@ mod tests {
         assert_eq!(rows_chosen(&[Scenario::Cold]).unwrap(), [Scenario::Cold]);
         let refused = rows_chosen(&[Scenario::OneFunctionEdit]).unwrap_err();
         assert!(
-            refused.contains(&Scenario::OneFunctionEdit.name()),
+            refused.contains(&Scenario::OneFunctionEdit.name())
+                && refused.contains(&Scenario::NoOp.name()),
             "{refused}"
+        );
+        // the rows of the round's copy up to one, with every row before it, are a choice.
+        assert_eq!(
+            rows_chosen(&[
+                Scenario::NoOp,
+                Scenario::OneFunctionEdit,
+                Scenario::PublicSignatureEdit,
+                Scenario::SecondWorktreeCold,
+            ])
+            .unwrap(),
+            [
+                Scenario::Cold,
+                Scenario::NoOp,
+                Scenario::OneFunctionEdit,
+                Scenario::PublicSignatureEdit,
+                Scenario::SecondWorktreeCold
+            ]
         );
     }
 

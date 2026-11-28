@@ -1,6 +1,7 @@
 //! the late-step breakdown: each late step of a job's Shikumi builds, its lateness split into what
 //! the build's runtime thread was doing over it, from the job's kept traces and, when it kept one,
-//! its perf capture. how a step is cut and what each part says is in
+//! its perf capture; and beside it, any thread's whole window from a per-thread capture of its
+//! switch records, in `window`. how a step is cut and what each part says is in
 //! docs/explanation/architecture.md, under "The benchmark harness"; late steps are the trace
 //! crate's own rule, [`shikumi_trace::late`]. this file reads each build's trace, finds its
 //! runtime thread, and hands what's known of it to the breakdown.
@@ -18,6 +19,7 @@ mod script;
 mod system;
 mod thread;
 mod wakes;
+mod window;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -37,6 +39,7 @@ pub use self::render::render;
 pub use self::script::{Switch, scan};
 pub use self::thread::Thread;
 pub use self::wakes::Wakes;
+pub use self::window::{Bounds, Spent, Window, read_windows, render_windows};
 use crate::record::Record;
 
 /// one build's late steps broken down, with the record it belongs to.

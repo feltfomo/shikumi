@@ -579,6 +579,47 @@ enum BarCommand {
     },
     #[command(
         about = concat!(
+            "Break each thread's whole window in a per-thread perf capture down: on its CPU, ",
+            "waiting for a CPU, and off it by the kernel chain sampled before each switch-out, ",
+            "with what no record covers as the remainder"
+        )
+    )]
+    Thread {
+        #[arg(
+            help = "A per-thread perf capture recorded with --switch-events and kernel chains on its context-switch samples, on the monotonic clock",
+            long
+        )]
+        capture: PathBuf,
+        #[arg(
+            help = "A thread to read, by its tid; once per thread, every thread the capture followed when none is given",
+            long
+        )]
+        tid: Vec<i64>,
+        #[arg(
+            help = "Where the window starts, in ns on the capture's clock; each thread's first record when not given",
+            long
+        )]
+        from_ns: Option<u64>,
+        #[arg(
+            help = "Where the window ends, in ns on the capture's clock; each thread's last record when not given",
+            long
+        )]
+        to_ns: Option<u64>,
+        #[arg(
+            help = "How many kernel frames past the scheduler's name a stretch off its CPU",
+            long,
+            default_value = "3"
+        )]
+        frames: usize,
+        #[arg(
+            help = "The perf program that reads the capture",
+            long,
+            default_value = "perf"
+        )]
+        perf: PathBuf,
+    },
+    #[command(
+        about = concat!(
             "Sum each of a job's Shikumi builds' tool time by how its units ran: the executor, and in ",
             "the owned sandbox whether a unit was fused with its pair and seeded from a session, ",
             "beside the build's memory word, from the job's records and kept traces"
@@ -849,7 +890,7 @@ struct CheckoutArgs {
         ),
         long
     )]
-    checkout: PathBuf,
+    fixture: PathBuf,
     #[arg(help = "The name the records give the repository, an identifier", long)]
     label: String,
     #[arg(help = "The checkout's commit to build, as Git names it", long)]
@@ -1461,6 +1502,25 @@ fn bar(command: BarCommand) -> Result<(), String> {
         });
         return late(&records, &traces, files);
     }
+    if let BarCommand::Thread {
+        capture,
+        tid,
+        from_ns,
+        to_ns,
+        frames,
+        perf,
+    } = command
+    {
+        let bounds = shikumi_bench::late::Bounds {
+            tids: tid,
+            from_ns,
+            to_ns,
+            frames,
+        };
+        let windows = shikumi_bench::late::read_windows(&perf, &capture, bounds)?;
+        print!("{}", shikumi_bench::late::render_windows(&windows));
+        return Ok(());
+    }
     let setup = shikumi_bench::bar::BarPart::Setup.mark();
     // the bar judges each build by the job's CPU, so one whose job can't be read is refused before
     // it measures anything, never recorded without it.
@@ -1487,7 +1547,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
         }
         BarCommand::Checkout { bar, checkout } => {
             let fixture = BarFixture::Checkout {
-                checkout: Checkout::new(checkout.checkout),
+                checkout: Checkout::new(checkout.fixture),
                 label: Identifier::new(checkout.label).map_err(|e| format!("--label: {e}"))?,
                 commit: checkout.revision,
                 manifest: checkout.manifest,
@@ -1497,6 +1557,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
             (bar, fixture)
         }
         BarCommand::Late { .. }
+        | BarCommand::Thread { .. }
         | BarCommand::Sessions { .. }
         | BarCommand::Owner { .. }
         | BarCommand::Structure { .. }
@@ -1707,9 +1768,16 @@ fn schema(write: Option<PathBuf>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
 
     use super::{Cli, Command, Generate};
+
+    // every subcommand's arguments are well formed, two of one name among them included, which
+    // clap would otherwise find only when the subcommand is run.
+    #[test]
+    fn the_command_line_is_well_formed() {
+        Cli::command().debug_assert();
+    }
 
     fn large_crate(extra: &[&str]) -> Result<bool, clap::Error> {
         let args = ["shikumi-bench", "generate", "rust-workspace", "--seed", "1"];
