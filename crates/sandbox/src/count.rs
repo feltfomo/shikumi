@@ -777,16 +777,23 @@ mod linux {
             );
         }
 
+        /// the namespace-only half of the link test, as a test binary names it.
+        const LINKED_INSIDE: &str =
+            "count::linux::tests::a_call_through_a_link_is_recorded_where_it_lands_inside";
+
         // a call made through a link into another mount is recorded at the link's target, so the
-        // mount it's matched to is the one its bytes land on.
+        // mount it's matched to is the one its bytes land on. the other mount is a memory
+        // filesystem of the test's own, so nothing of the machine's is written.
         #[test]
         fn a_call_through_a_link_is_recorded_where_it_lands() {
+            shikumi_testing::passes_with_memory(LINKED_INSIDE, 16 << 20);
+        }
+
+        #[test]
+        #[ignore = "run in a namespace of its own by a_call_through_a_link_is_recorded_where_it_lands"]
+        fn a_call_through_a_link_is_recorded_where_it_lands_inside() {
+            shikumi_testing::in_memory_of_its_own();
             let other = std::path::Path::new(shikumi_testing::MEMORY);
-            assert!(
-                other.is_dir(),
-                "the test needs {}, a tmpfs, to link into",
-                other.display()
-            );
             let (here, there) = (
                 tempfile::tempdir().unwrap(),
                 tempfile::tempdir_in(other).unwrap(),
@@ -811,6 +818,29 @@ mod linux {
                 calls.iter().any(|call| call.operation == Operation::Create
                     && call.paths == std::slice::from_ref(&landed)),
                 "{calls:?}"
+            );
+        }
+
+        // the link test's namespace-only half refuses to run any other way, as `--run-ignored
+        // all` runs it, and says why. it's run here not through its wrapper but in a namespace
+        // with a memory filesystem of its own all the same, so even a half that wouldn't refuse
+        // writes nothing of the machine's.
+        #[test]
+        fn the_link_test_run_outside_its_namespace_refuses_and_says_why() {
+            let mut command = shikumi_testing::rerun(LINKED_INSIDE);
+            shikumi_testing::in_namespace(&mut command, Some(16 << 20));
+            let ran = command.output().unwrap();
+            let (stdout, stderr) = (
+                String::from_utf8_lossy(&ran.stdout),
+                String::from_utf8_lossy(&ran.stderr),
+            );
+            assert!(
+                !ran.status.success() && !stdout.contains("1 passed"),
+                "a namespace-only test ran outside its namespace:\n{stdout}\n{stderr}"
+            );
+            assert!(
+                stderr.contains("runs only in a namespace with a memory filesystem of its own"),
+                "the refusal doesn't say why:\n{stdout}\n{stderr}"
             );
         }
 

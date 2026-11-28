@@ -813,6 +813,7 @@ fn a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk()
 #[test]
 #[ignore = "run in a namespace of its own by a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk"]
 fn a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk_inside() {
+    shikumi_testing::in_memory_of_its_own();
     let world = World::new();
     let sessions = std::path::Path::new(shikumi_testing::MEMORY).join("sessions");
     runtime().block_on(async {
@@ -872,6 +873,31 @@ fn a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk_i
             "the worktree's session didn't survive the run that ran out of room"
         );
     });
+}
+
+// a test meant to run only in the namespace `passes_with_memory` makes refuses to run any other
+// way, as `--run-ignored all` runs it, and says why. it's run here not through that wrapper but
+// in a namespace with a memory filesystem of its own all the same, so even a test that wouldn't
+// refuse writes nothing of the machine's.
+#[test]
+fn an_inside_test_run_outside_its_namespace_refuses_and_says_why() {
+    let mut command = shikumi_testing::rerun(
+        "a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk_inside",
+    );
+    shikumi_testing::in_namespace(&mut command, Some(8 << 20));
+    let ran = command.output().unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr),
+    );
+    assert!(
+        !ran.status.success() && !stdout.contains("1 passed"),
+        "a namespace-only test ran outside its namespace:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("runs only in a namespace with a memory filesystem of its own"),
+        "the refusal doesn't say why:\n{stdout}\n{stderr}"
+    );
 }
 
 /// a finished trace's lines, read back through its contract.

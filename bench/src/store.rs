@@ -1251,6 +1251,7 @@ mod tests {
     #[test]
     #[ignore = "run in a namespace of its own by a_job_that_fails_after_its_builds_leaves_nothing_of_its_own"]
     fn a_job_that_fails_after_its_builds_leaves_nothing_of_its_own_inside() {
+        shikumi_testing::in_memory_of_its_own();
         use shikumi_state::memory::{Root, place};
         let directory = tempfile::tempdir().unwrap();
         let job = directory.path().join("round-0");
@@ -1318,6 +1319,7 @@ mod tests {
     #[test]
     #[ignore = "run in a namespace of its own by a_round_a_build_s_record_refused_is_kept_with_nothing_rooted"]
     fn a_round_a_build_s_record_refused_is_kept_with_nothing_rooted_inside() {
+        shikumi_testing::in_memory_of_its_own();
         let directory = tempfile::tempdir().unwrap();
         let job = directory.path().join("round-4");
         let worktree = job.join("shikumi-0");
@@ -1682,6 +1684,7 @@ mod tests {
     #[test]
     #[ignore = "run in a namespace of its own by a_cleaned_job_leaves_nothing_in_the_memory_root"]
     fn a_cleaned_job_leaves_nothing_in_the_memory_root_inside() {
+        shikumi_testing::in_memory_of_its_own();
         use shikumi_state::memory::{Root, Work, place};
         let directory = tempfile::tempdir().unwrap();
         let job = directory.path().join("round-0");

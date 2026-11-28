@@ -865,6 +865,7 @@ mod tests {
     #[test]
     #[ignore = "run in a namespace of its own by the_bound_takes_the_oldest_out_and_its_owner_moves_it_back"]
     fn the_bound_takes_the_oldest_out_and_its_owner_moves_it_back_inside() {
+        shikumi_testing::in_memory_of_its_own();
         let two = Two::new(3);
         let bound = two.root.room().unwrap().bound();
         two.root.set_size(&two.old, bound).unwrap();
@@ -908,6 +909,7 @@ mod tests {
     #[test]
     #[ignore = "run in a namespace of its own by a_deleted_worktree_s_memory_goes_with_the_next_upkeep"]
     fn a_deleted_worktree_s_memory_goes_with_the_next_upkeep_inside() {
+        shikumi_testing::in_memory_of_its_own();
         let two = Two::new(20);
         let home = two.root.home_of(&two.old);
         assert!(home.is_dir());
@@ -968,6 +970,7 @@ mod tests {
     #[test]
     #[ignore = "run in a namespace of its own by a_copy_step_never_holds_the_build_lock"]
     fn a_copy_step_never_holds_the_build_lock_inside() {
+        shikumi_testing::in_memory_of_its_own();
         /// each copy step, by whether the build lock was held whole as it ran: a look at it that
         /// waits for nothing finds it held.
         struct CopySteps {
@@ -1021,6 +1024,7 @@ mod tests {
     #[test]
     #[ignore = "run in a namespace of its own by a_slot_written_mid_copy_is_discarded"]
     fn a_slot_written_mid_copy_is_discarded_inside() {
+        shikumi_testing::in_memory_of_its_own();
         #[derive(Debug, Default)]
         struct Writes(std::sync::Mutex<Option<PathBuf>>);
         impl Watch for Writes {
@@ -1064,6 +1068,7 @@ mod tests {
     #[test]
     #[ignore = "run in a namespace of its own by a_stalled_copy_step_doesn_t_hold_a_starting_build"]
     fn a_stalled_copy_step_doesn_t_hold_a_starting_build_inside() {
+        shikumi_testing::in_memory_of_its_own();
         use std::sync::atomic::AtomicBool;
         #[derive(Debug, Default)]
         struct Stalls {
@@ -1130,6 +1135,7 @@ mod tests {
     #[test]
     #[ignore = "run in a namespace of its own by an_upkeep_returns_while_a_build_holds_on_throughout"]
     fn an_upkeep_returns_while_a_build_holds_on_throughout_inside() {
+        shikumi_testing::in_memory_of_its_own();
         let two = Two::new(3);
         let bound = two.root.room().unwrap().bound();
         two.root.set_size(&two.old, bound).unwrap();
@@ -1225,6 +1231,7 @@ mod tests {
     #[test]
     #[ignore = "run in a namespace of its own by a_copy_stops_once_a_build_starts"]
     fn a_copy_stops_once_a_build_starts_inside() {
+        shikumi_testing::in_memory_of_its_own();
         let two = Two::new(20);
         let bound = two.root.room().unwrap().bound();
         two.root.set_size(&two.old, bound).unwrap();
@@ -1270,6 +1277,7 @@ mod tests {
     #[test]
     #[ignore = "run in a namespace of its own by a_removal_stops_once_a_build_starts"]
     fn a_removal_stops_once_a_build_starts_inside() {
+        shikumi_testing::in_memory_of_its_own();
         let two = Two::new(20);
         let worktree = two.old.ancestors().nth(3).unwrap().to_owned();
         shikumi_tree::remove_tree(&worktree).unwrap();
@@ -1322,6 +1330,7 @@ mod tests {
     #[test]
     #[ignore = "run in a namespace of its own by what_a_stopped_move_left_goes_with_the_next_upkeep"]
     fn what_a_stopped_move_left_goes_with_the_next_upkeep_inside() {
+        shikumi_testing::in_memory_of_its_own();
         let two = move_out(3, &Unwatched);
         let left = [
             two.root.move_ends(&two.old, Direction::In).copy,

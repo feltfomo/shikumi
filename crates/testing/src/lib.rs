@@ -221,12 +221,45 @@ pub fn in_namespace(command: &mut std::process::Command, memory: Option<u64>) {
     unsafe { command.pre_exec(hook) };
 }
 
+/// in a test [`rerun_with_memory`] runs, the size of the memory filesystem its namespace mounted
+/// over [`MEMORY`], which [`in_memory_of_its_own`] checks for.
+const MEMORY_GIVEN: &str = "SHIKUMI_TESTING_MEMORY";
+
 /// this test binary, set to run only its ignored test `name`, in the namespace [`with_memory`]
-/// makes.
+/// makes, told the size it was given.
 pub fn rerun_with_memory(name: &str, bytes: u64) -> std::process::Command {
     let mut command = rerun(name);
     with_memory(&mut command, bytes);
+    command.env(MEMORY_GIVEN, bytes.to_string());
     command
+}
+
+/// stops the test that calls it, saying why, unless it runs where [`rerun_with_memory`] runs it,
+/// with [`MEMORY`] the memory filesystem of its own it was given: run any other way, as
+/// `--run-ignored all` runs every ignored test, [`MEMORY`] is the machine's, which the test would
+/// write. the size is checked as well as the variable, since a memory filesystem the size of the
+/// one asked for is the namespace's own, and the variable alone could reach a test from a shell.
+pub fn in_memory_of_its_own() {
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("this test")
+        .to_owned();
+    let given = std::env::var(MEMORY_GIVEN).ok();
+    let Some(given) = given.as_deref().and_then(|given| given.parse::<u64>().ok()) else {
+        panic!(
+            "{test} runs only in a namespace with a memory filesystem of its own over {MEMORY}, \
+             as the test that names it runs it through `passes_with_memory`; run any other way, \
+             {MEMORY} is the machine's, so it stops before writing there"
+        );
+    };
+    let size =
+        shikumi_state::memory::space_at(std::path::Path::new(MEMORY)).map(|space| space.size);
+    assert_eq!(
+        size,
+        Some(given),
+        "{test} was told it has a {given}-byte memory filesystem over {MEMORY}, and that isn't \
+         what's mounted there, so it stops before writing the machine's"
+    );
 }
 
 /// runs this test binary's ignored test `test` as [`rerun_with_memory`] does, and fails with what

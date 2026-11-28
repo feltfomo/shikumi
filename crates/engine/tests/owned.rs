@@ -2929,6 +2929,7 @@ fn a_run_that_fills_memory_runs_again_on_disk_and_the_next_build_starts_in_memor
 #[test]
 #[ignore = "run in a namespace of its own by a_run_that_fills_memory_runs_again_on_disk_and_the_next_build_starts_in_memory"]
 fn a_run_that_fills_memory_runs_again_on_disk_inside() {
+    shikumi_testing::in_memory_of_its_own();
     let world = World::new();
     let work = Path::new(MEMORY).join("work");
     let plan = Arc::new(world.shells(&[
@@ -2983,6 +2984,7 @@ fn a_unit_runs_again_on_disk_at_most_once() {
 #[test]
 #[ignore = "run in a namespace of its own by a_unit_runs_again_on_disk_at_most_once"]
 fn a_unit_runs_again_on_disk_at_most_once_inside() {
+    shikumi_testing::in_memory_of_its_own();
     let world = World::new();
     let work = Path::new(MEMORY).join("work");
     let fails = format!("echo 'write: {}' >&2; exit 1", shikumi_engine::NO_SPACE);
@@ -3020,6 +3022,7 @@ fn a_genuine_error_while_memory_is_low_fails_once_with_its_own_words() {
 #[test]
 #[ignore = "run in a namespace of its own by a_genuine_error_while_memory_is_low_fails_once_with_its_own_words"]
 fn a_genuine_error_while_memory_is_low_fails_once_with_its_own_words_inside() {
+    shikumi_testing::in_memory_of_its_own();
     let world = World::new();
     let work = Path::new(MEMORY).join("work");
     // 3 MiB taken leaves 5 MiB, above the room of 4 MiB as the unit starts; the 2 MiB it
