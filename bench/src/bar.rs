@@ -99,19 +99,52 @@ pub struct Bar {
 }
 
 /// the disk the bar stops on: no round starts once the filesystem `at` is on has `used` bytes
-/// or more in use, its size less what an unprivileged writer may still use.
+/// or more in use, as `df` counts them, from what `read` says of it, [`blocks_at`] for a bar.
 #[derive(Debug, Clone)]
 pub struct DiskStop {
     pub at: PathBuf,
     pub used: u64,
+    pub read: fn(&Path) -> Result<Blocks, String>,
+}
+
+/// a filesystem's blocks, as statvfs counts them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Blocks {
+    pub total: u64,
+    pub free: u64,
+    /// what an unprivileged writer may still use, which is fewer than `free` by what the
+    /// filesystem keeps back.
+    pub available: u64,
+    /// one block's bytes.
+    pub size: u64,
+}
+
+impl Blocks {
+    /// the bytes in use, as `df` gives its used: the blocks less the free ones.
+    fn in_use(self) -> u64 {
+        self.total
+            .saturating_sub(self.free)
+            .saturating_mul(self.size)
+    }
+}
+
+/// the blocks of the filesystem `path` is on, read now.
+pub fn blocks_at(path: &Path) -> Result<Blocks, String> {
+    let stat = rustix::fs::statvfs(path)
+        .map_err(|e| format!("reading the space on {}: {e}", path.display()))?;
+    Ok(Blocks {
+        total: stat.f_blocks,
+        free: stat.f_bfree,
+        available: stat.f_bavail,
+        size: stat.f_frsize,
+    })
 }
 
 impl DiskStop {
     /// refuses round `round` if the disk is at the stop, read now.
     fn before(&self, round: u32) -> Result<(), String> {
-        let space = shikumi_state::memory::space_at(&self.at)
-            .ok_or_else(|| format!("reading the space on {}", self.at.display()))?;
-        self.refuses(round, space.size.saturating_sub(space.free))
+        let blocks = (self.read)(&self.at)?;
+        self.refuses(round, blocks.in_use())
     }
 
     /// refuses round `round` where `used` bytes are in use, at or past the stop.
@@ -2671,16 +2704,39 @@ mod tests {
             .collect()
     }
 
-    // a disk that grows to the stop stops the next round, naming the stop, and one under it
-    // doesn't.
+    // /home's reading as statvfs gave it when the stand-in stopped: df's used is 664.6 GB, under
+    // the stop, while the size less what's available is 706 GB, past it.
+    fn home(_: &Path) -> Result<Blocks, String> {
+        Ok(Blocks {
+            total: 243_923_968,
+            free: 81_658_635,
+            available: 71_513_131,
+            size: 4096,
+        })
+    }
+
+    // a disk that's grown past the stop by df's count.
+    fn past(_: &Path) -> Result<Blocks, String> {
+        Ok(Blocks {
+            total: 243_923_968,
+            free: 70_000_000,
+            available: 60_000_000,
+            size: 4096,
+        })
+    }
+
+    // the stop counts in use as df does: a disk under it by df's count starts its round, though
+    // its size less what's available is past it, and one past it by df's count doesn't, naming
+    // the round and the stop.
     #[test]
-    fn a_round_doesn_t_start_once_the_disk_reaches_the_stop() {
-        let stop = DiskStop {
+    fn a_round_doesn_t_start_once_the_disk_reaches_the_stop_as_df_counts_it() {
+        let stop = |read| DiskStop {
             at: PathBuf::from("/home"),
             used: 690_000_000_000,
+            read,
         };
-        assert_eq!(stop.refuses(3, 689_999_999_999), Ok(()));
-        let refused = stop.refuses(4, 690_000_000_001).unwrap_err();
+        assert_eq!(stop(home).before(0), Ok(()));
+        let refused = stop(past).before(4).unwrap_err();
         assert!(
             refused.contains("round 4") && refused.contains("690000000000"),
             "{refused}"

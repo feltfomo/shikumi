@@ -828,6 +828,7 @@ fn stopping(text: &str) -> Result<shikumi_bench::bar::DiskStop, String> {
     Ok(shikumi_bench::bar::DiskStop {
         at: PathBuf::from(at),
         used,
+        read: shikumi_bench::bar::blocks_at,
     })
 }
 
