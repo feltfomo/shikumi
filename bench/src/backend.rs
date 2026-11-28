@@ -1640,6 +1640,7 @@ mod tests {
                 parts: Vec::new(),
                 holds: Vec::new(),
                 ran_out: None,
+                session_ran_out: None,
             })
         };
         let incremental = [family("rust-dev"), family("rust-dev-incremental")];
@@ -1736,6 +1737,7 @@ mod tests {
                 parts: Vec::new(),
                 holds: Vec::new(),
                 ran_out: None,
+                session_ran_out: None,
             })
         };
         let ran = |seeded| UnitOutcome::Ran {

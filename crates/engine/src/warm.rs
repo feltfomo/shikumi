@@ -123,6 +123,18 @@ impl Counts {
     }
 }
 
+/// where a run's program works on its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Session {
+    /// where its worktree keeps the key's, seeded from the best source that checks out: in the
+    /// key's slot when the run can leave a session to keep in place of what it took, as `keeps`
+    /// says, and in a copy otherwise.
+    Worktree { keeps: bool },
+    /// in a directory of the run's own on disk, unseeded, for a run again after one whose session
+    /// ran out of room in the memory filesystem.
+    OnDisk,
+}
+
 /// where a run's session is between its runs' moves, and the claim on it.
 #[derive(Debug)]
 pub(crate) enum Place {
@@ -247,6 +259,14 @@ impl WarmDir {
     /// through the bind, wherever its output is.
     pub(crate) fn bound_at(&self) -> &Path {
         &self.warm.bound_at
+    }
+
+    /// the session, for a run that works on it in its key's slot.
+    pub(crate) fn slot_session(&self) -> Option<PathBuf> {
+        match self.place() {
+            Place::Slot { .. } => Some(self.session()),
+            Place::Own { .. } => None,
+        }
     }
 
     fn take(&mut self) -> Place {
@@ -431,6 +451,14 @@ fn give_back_slot(sessions: &Path, slot: &Path) -> io::Result<()> {
     if let Some(taken) = taken
         && taken.sessions == finished(&session)?
     {
+        // rustc 1.99.0 collects a session a compile left unfinished only as a later compile
+        // finishes (`rustc_incremental/src/persist/fs.rs`, `finalize_session_directory`), so one
+        // a run left as it failed would hold the room of a filesystem it filled until then.
+        for (path, finished) in sessions_in(&session)? {
+            if !finished {
+                shikumi_tree::remove_tree(&session.join(path))?;
+            }
+        }
         if let Some((at, text)) = taken.reads {
             let reads = session.join(at);
             if !reads.exists() {
@@ -743,10 +771,20 @@ fn take(sessions: &Path, slot: &Path, reads: &Path) -> io::Result<Found> {
     Ok(Found::Session(text, seeded))
 }
 
-/// the finished rustc sessions in the incremental directory `session`, each by its path there:
-/// rustc 1.99.0 keeps a crate's sessions in a directory of its own, each `s-` and its stem, and one
-/// still being written ends in `-working` (`rustc_incremental/src/persist/fs.rs`).
+/// the finished rustc sessions in the incremental directory `session`, each by its path there.
 fn finished(session: &Path) -> io::Result<Vec<String>> {
+    let mut found: Vec<String> = sessions_in(session)?
+        .into_iter()
+        .filter_map(|(path, finished)| finished.then_some(path))
+        .collect();
+    found.sort_unstable();
+    Ok(found)
+}
+
+/// the rustc sessions in the incremental directory `session`, each by its path there and whether
+/// it's finished: rustc 1.99.0 keeps a crate's sessions in a directory of its own, each `s-` and
+/// its stem, and one still being written ends in `-working` (`rustc_incremental/src/persist/fs.rs`).
+fn sessions_in(session: &Path) -> io::Result<Vec<(String, bool)>> {
     let mut found = Vec::new();
     for crate_dir in fs::read_dir(session)? {
         let crate_dir = crate_dir?;
@@ -755,15 +793,12 @@ fn finished(session: &Path) -> io::Result<Vec<String>> {
         }
         for entry in fs::read_dir(crate_dir.path())? {
             let name = entry?.file_name().to_string_lossy().into_owned();
-            if name.starts_with("s-") && !name.ends_with("-working") && !name.ends_with(".lock") {
-                found.push(format!(
-                    "{}/{name}",
-                    crate_dir.file_name().to_string_lossy()
-                ));
+            if name.starts_with("s-") && !name.ends_with(".lock") {
+                let path = format!("{}/{name}", crate_dir.file_name().to_string_lossy());
+                found.push((path, !name.ends_with("-working")));
             }
         }
     }
-    found.sort_unstable();
     Ok(found)
 }
 
@@ -899,30 +934,38 @@ fn place(
 }
 
 impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
-    /// a run's warm directory for `warm`, seeded from the best source that checks out and suits
-    /// the work's environment, where `placement` puts the run. `keeps` says whether the run can
-    /// leave a session to keep in place of what it took; one that can't seeds from a copy, so the
-    /// worktree's session stays. a run that goes to disk works in its key's slot all the same,
-    /// since the slot is bound into the run wherever its output is, so sessions keep their place
-    /// in memory when outputs don't fit there. it never fails: when warm state can't be had at
-    /// all, the unit runs without a warm directory and the build is told why. seeding is a step of
-    /// `chain`'s sequence from `start`, the moment the caller took as the unit's work began, so
-    /// what the caller does to ready the seed, such as asking the plan for `warm`, is inside the
-    /// step rather than between spans.
+    /// a run's warm directory for `warm`, where `session` says, beside the run where `placement`
+    /// puts it. a run that seeds from its worktree's session and can't leave one to keep in its
+    /// place seeds from a copy, so the worktree's session stays. a run that goes to disk works in
+    /// its key's slot all the same, since the slot is bound into the run wherever its output is,
+    /// so sessions keep their place in memory when outputs don't fit there. it never fails: when
+    /// warm state can't be had at all, the unit runs without a warm directory and the build is
+    /// told why. seeding is a step of `chain`'s sequence from `start`, the moment the caller took
+    /// as the unit's work began, so what the caller does to ready the seed, such as asking the
+    /// plan for `warm`, is inside the step rather than between spans.
     pub(crate) async fn seed<P: Plan>(
         &self,
         context: &Context<'_, P, T::Hold>,
         warm: Warm,
-        (keeps, placement): (bool, crate::owned::Placement),
+        (session, placement): (Session, crate::owned::Placement),
         chain: &mut Chain,
         start: Moment,
     ) -> Option<WarmDir> {
-        let (sessions, own) = (
-            context.store.sessions.clone(),
-            context.store.own_dir(placement),
-        );
-        let (key, reads) = (warm.key.to_hex(), warm.reads.clone());
-        let placed = blocking(move || place((&sessions, own), &key, &reads, keeps)).await;
+        let keeps = session == (Session::Worktree { keeps: true });
+        let placed = match session {
+            Session::Worktree { keeps } => {
+                let (sessions, own) = (
+                    context.store.sessions.clone(),
+                    context.store.own_dir(placement),
+                );
+                let (key, reads) = (warm.key.to_hex(), warm.reads.clone());
+                blocking(move || place((&sessions, own), &key, &reads, keeps)).await
+            }
+            Session::OnDisk => {
+                let dir = context.store.own_dir(crate::owned::Placement::Disk);
+                Ok((Place::Own { dir }, None))
+            }
+        };
         let (place, found) = match placed {
             Ok(placed) => placed,
             Err(error) => {
@@ -962,7 +1005,10 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 self.clear(&dir, context).await;
             }
         }
-        if dir.seed == Seed::Empty && self.restore(&dir, context).await {
+        if dir.seed == Seed::Empty
+            && session != Session::OnDisk
+            && self.restore(&dir, context).await
+        {
             dir.seed = Seed::Snapshot;
         }
         if dir.seed == Seed::Empty {
@@ -1878,7 +1924,10 @@ mod tests {
                 .seed(
                     &context,
                     warm,
-                    (true, crate::owned::Placement::Work),
+                    (
+                        Session::Worktree { keeps: true },
+                        crate::owned::Placement::Work,
+                    ),
                     &mut chain,
                     stamped,
                 )

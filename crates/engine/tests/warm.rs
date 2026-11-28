@@ -58,6 +58,9 @@ struct Warmed {
     /// whether it removes and leaves an older session holding a hard link to a work product it
     /// keeps.
     linked: bool,
+    /// MiB the program writes into a session of its crate's it hasn't finished, before anything
+    /// else, as rustc writes its session's files, failing if the write does.
+    fills: Option<u32>,
 }
 
 impl Warmed {
@@ -76,6 +79,7 @@ impl Warmed {
             unreadable: false,
             product: false,
             linked: false,
+            fills: None,
         }
     }
 }
@@ -142,7 +146,14 @@ impl Plan for Warmed {
         } else {
             String::new()
         };
-        let script = format!("{bb} rm -f {AT}/reads; {product}{output}; {end}");
+        let fills = match self.fills {
+            Some(mib) => format!(
+                "{bb} mkdir -p {AT}/c/s-fill-working; \
+                 {bb} dd if=/dev/zero of={AT}/c/s-fill-working/fill bs=1M count={mib} || exit 1; "
+            ),
+            None => String::new(),
+        };
+        let script = format!("{bb} rm -f {AT}/reads; {fills}{product}{output}; {end}");
         Ok(Action::new(
             StoreName::new("warmed".to_owned()).map_err(|e| e.to_string())?,
             Family::new("test").map_err(|e| e.to_string())?,
@@ -785,6 +796,91 @@ fn a_failed_compile_leaves_the_worktrees_session_to_the_next_build() {
         );
         assert_eq!(built.seeds.own, 1);
     });
+}
+
+// a build on disk whose sessions are in a memory filesystem they outgrow, as one that started
+// under its reserve keeps them, runs the unit whose session write ran out of room again once, with
+// a session of its own on disk and unseeded, and builds; the worktree's session it took stays the
+// worktree's, and the next build seeds from it.
+#[test]
+fn a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk() {
+    shikumi_testing::passes_with_memory(
+        "a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk_inside",
+        8 << 20,
+    );
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk"]
+fn a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk_inside() {
+    let world = World::new();
+    let sessions = std::path::Path::new(shikumi_testing::MEMORY).join("sessions");
+    runtime().block_on(async {
+        let engine = world.engine(Some(sessions.clone())).await;
+        world
+            .build(&engine, Warmed::new(&world.store, "first", 1, true))
+            .await;
+        let outgrown = Warmed {
+            fills: Some(16),
+            ..Warmed::new(&world.store, "outgrown", 1, true)
+        };
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(Arc::new(outgrown), &trace, shikumi_trace::Chain::start())
+            .await
+            .expect("a build whose sessions outgrew their memory filesystem failed");
+        let text = String::from_utf8_lossy(&world.nar(&built.units[0].output).await).into_owned();
+        assert_eq!(
+            seeded_with(&text),
+            "none",
+            "the run again was seeded from the session that ran out of room"
+        );
+        assert!(
+            built.warnings.is_empty(),
+            "the run that ran out of room left warnings: {:?}",
+            built.warnings
+        );
+        drop(built);
+        let lines = trace_lines(trace);
+        let unit = lines
+            .iter()
+            .find_map(|line| match line {
+                shikumi_trace::Line::Unit(unit) => Some(unit),
+                _ => None,
+            })
+            .expect("the build's trace has its unit's line");
+        assert_eq!(
+            unit.session_ran_out,
+            Some(shikumi_trace::RanOut::NoSpace),
+            "the unit's line doesn't say its session ran out of room"
+        );
+        assert_eq!(unit.ran_out, None);
+        let compiles = lines
+            .iter()
+            .filter(|line| {
+                matches!(line, shikumi_trace::Line::Span(span)
+                    if span.step() == shikumi_trace::Step::Compile)
+            })
+            .count();
+        assert_eq!(compiles, 2, "the unit didn't run once more, and only once");
+        let (next, _) = world
+            .build(&engine, Warmed::new(&world.store, "second", 1, true))
+            .await;
+        assert_eq!(
+            seeded_with(&next),
+            "first",
+            "the worktree's session didn't survive the run that ran out of room"
+        );
+    });
+}
+
+/// a finished trace's lines, read back through its contract.
+fn trace_lines(trace: Arc<Trace>) -> Vec<shikumi_trace::Line> {
+    let finished = Arc::try_unwrap(trace).unwrap().finish().unwrap();
+    let mut bytes = Vec::new();
+    finished.write(&mut bytes).unwrap();
+    shikumi_trace::read(std::str::from_utf8(&bytes).unwrap())
+        .expect("a real build's trace validates against its contract")
 }
 
 // a session whose reads file can't be read, for any reason but its absence, is a warning, not a

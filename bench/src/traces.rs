@@ -1,8 +1,8 @@
 //! the build trace versions the bench knows, which a record names, and the reader that takes the
-//! ones it reads. it reads the trace crate's own version alone: every older trace names the
-//! build's room for outputs, its adds and its adder, which this version's steps, resources and
-//! wake sources can't read as anything, so an older campaign's traces are read by the bench of the
-//! commit that measured them, while its records still read here.
+//! ones it reads. it reads the trace crate's own major alone: every older trace names the build's
+//! room for outputs, its adds and its adder, which this major's steps, resources and wake sources
+//! can't read as anything, so an older campaign's traces are read by the bench of the commit that
+//! measured them, while its records still read here.
 
 use std::path::{Path, PathBuf};
 
@@ -29,12 +29,13 @@ shikumi_contract::closed_set! {
         TwelveFive = "12.5": "as 12.4, with a span timed on the build's runtime thread giving that thread's time on a CPU and its run delay at the span's start and end",
         TwelveSix = "12.6": "as 12.5, with a queue asked for or granted on the build's runtime thread giving that thread's counters at its ask or its grant",
         Thirteen = "13.0": "a unit's output goes to Shikumi's cache, nothing waits for an output's room, a build line says what it handed the cache, how it placed its executables and an owner's what it copied, and a generation written by files alone is a span of its own",
+        ThirteenOne = "13.1": "as 13.0, with a unit's line saying why it ran again with a session of its own on disk",
     }
 }
 
 impl ReadVersion {
     /// the trace crate's own version.
-    pub const CURRENT: Self = Self::Thirteen;
+    pub const CURRENT: Self = Self::ThirteenOne;
 
     /// the version's major and minor numbers, as a header writes them, read from its name in the
     /// set.
@@ -74,7 +75,7 @@ impl ReadVersion {
             | Self::TwelveFour
             | Self::TwelveFive
             | Self::TwelveSix => false,
-            Self::Thirteen => true,
+            Self::Thirteen | Self::ThirteenOne => true,
         }
     }
 
@@ -94,7 +95,8 @@ impl ReadVersion {
             | Self::TwelveFour
             | Self::TwelveFive
             | Self::TwelveSix
-            | Self::Thirteen => true,
+            | Self::Thirteen
+            | Self::ThirteenOne => true,
         }
     }
 
@@ -112,7 +114,7 @@ impl ReadVersion {
             | Self::TwelveTwo
             | Self::TwelveThree
             | Self::TwelveFour => false,
-            Self::TwelveFive | Self::TwelveSix | Self::Thirteen => true,
+            Self::TwelveFive | Self::TwelveSix | Self::Thirteen | Self::ThirteenOne => true,
         }
     }
 
@@ -129,7 +131,8 @@ impl ReadVersion {
             | Self::TwelveFour
             | Self::TwelveFive
             | Self::TwelveSix
-            | Self::Thirteen => Unmounts::Measured,
+            | Self::Thirteen
+            | Self::ThirteenOne => Unmounts::Measured,
         }
     }
 }

@@ -619,6 +619,32 @@ fn short_of_room(work: &Path) -> Option<bool> {
     Some(room.free < RUN_ROOM.min(room.size / RUN_ROOM_SHARE))
 }
 
+/// what says `error`, a run's that wrote at `dir`, failed for want of room on the memory
+/// filesystem `dir` is on: its own words, or less free than a run's room as it failed. a compile
+/// error a run would have hit anyway, caught by the second, costs a run again that fails the same
+/// way.
+fn ran_out_at(error: &EngineError, dir: &Path) -> Option<shikumi_trace::RanOut> {
+    if names_no_space(error) {
+        return Some(shikumi_trace::RanOut::NoSpace);
+    }
+    short_of_room(dir)
+        .filter(|short| *short)
+        .map(|_| shikumi_trace::RanOut::FreeSpace)
+}
+
+/// what says `error`, a run's whose session is `session`, failed for want of room in the memory
+/// filesystem the session is on, as [`ran_out_at`] reads it. none for a session on disk, where a
+/// session of the run's own would be on the same filesystem.
+pub(crate) fn session_ran_out(
+    error: &EngineError,
+    session: &Path,
+) -> Option<shikumi_trace::RanOut> {
+    if shikumi_state::memory::in_memory_at(session) != Some(true) {
+        return None;
+    }
+    ran_out_at(error, session)
+}
+
 /// what the C library calls `ENOSPC` in the C locale, which every program in the owned sandbox
 /// runs in: the sandbox's environment names no locale and its view holds no locale data, and
 /// rustc never sets one. it's how a compiler's error says it ran out of room, glibc's
@@ -691,18 +717,10 @@ impl Staging {
         self.filled.store(true, Ordering::SeqCst);
     }
 
-    /// what says `error`, a run's in the memory filesystem, failed for want of room there: its
-    /// own words, or less free than a run's room as it failed. none for a build whose work
-    /// directory isn't in memory. a compile error a run would have hit anyway, caught by the
-    /// second, costs a run on disk that fails the same way.
+    /// what says `error`, a run's in the memory filesystem, failed for want of room there, as
+    /// [`ran_out_at`] reads it. none for a build whose work directory isn't in memory.
     pub(crate) fn ran_out(&self, error: &EngineError) -> Option<shikumi_trace::RanOut> {
-        let work = self.in_memory()?;
-        if names_no_space(error) {
-            return Some(shikumi_trace::RanOut::NoSpace);
-        }
-        short_of_room(work)
-            .filter(|short| *short)
-            .map(|_| shikumi_trace::RanOut::FreeSpace)
+        ran_out_at(error, self.in_memory()?)
     }
 
     /// sets the build's directory aside whole, every run directory in it, for a remover off every

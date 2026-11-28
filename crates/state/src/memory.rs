@@ -851,7 +851,7 @@ fn in_memory(_: &rustix::fs::StatFs) -> bool {
 }
 
 fn filesystem(path: &Path) -> Option<Filesystem> {
-    let memory = in_memory(&rustix::fs::statfs(path).ok()?);
+    let memory = in_memory_at(path)?;
     let space = space_at(path)?;
     Some(Filesystem {
         memory,
@@ -890,6 +890,11 @@ pub fn room_at(path: &Path) -> Option<Room> {
         available,
         total,
     })
+}
+
+/// whether the filesystem `path` is on is a memory filesystem, none where it can't be read.
+pub fn in_memory_at(path: &Path) -> Option<bool> {
+    rustix::fs::statfs(path).ok().map(|stat| in_memory(&stat))
 }
 
 /// whether a program can run from the filesystem `path` is on, none where it can't be read: a

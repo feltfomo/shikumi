@@ -32,7 +32,7 @@ contract_version!(
     /// the trace contract's version.
     TraceVersion,
     13,
-    0,
+    1,
     reads_minors_from = 0
 );
 
@@ -632,19 +632,35 @@ pub struct UnitLine {
     #[serde(default)]
     pub holds: Vec<Hold>,
     /// why the unit ran again on disk after its run in the memory root failed, null for a unit
-    /// that ran once: the build's memory filled, and the unit's spans before its last run are
+    /// that didn't: the build's memory filled, and the unit's spans before its run again are
     /// that failed run's.
     #[serde(default)]
     pub ran_out: Option<RanOut>,
+    /// why the unit ran again with a session of its own on disk, unseeded, after a run whose
+    /// session was in the memory root failed for want of room there, null for a unit that
+    /// didn't. absent from every trace before a run again could take its session out of memory,
+    /// which is why it's additive.
+    #[serde(default)]
+    pub session_ran_out: Option<RanOut>,
 }
 
 shikumi_contract::closed_set! {
-    /// what said a unit's run in the memory root failed for want of room there, which sends it to
-    /// run again on disk, once.
+    /// what said a unit's run failed for want of room in the memory root, for its run directory or
+    /// for its session, which sends it to run again with that one on disk, once.
     RanOut {
         NoSpace = "no-space": "the run's own error named the filesystem as full",
-        FreeSpace = "free-space": "the memory filesystem had less free than the build's room for its outputs when the run failed",
+        FreeSpace = "free-space": "the memory filesystem had less free than a run's room when the run failed",
     }
+}
+
+/// what a unit's run can run out of room for in the memory root, each of which a run again puts
+/// on disk once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    /// the run's directory, its output and its program's scratch.
+    Run,
+    /// the session its program works on.
+    Session,
 }
 
 shikumi_contract::closed_set! {
@@ -1143,8 +1159,9 @@ struct Recorded {
     parts: Vec<(UnitName, Part)>,
     /// each unit's holds of a bounded resource, its times already offsets.
     holds: Vec<(UnitName, Hold)>,
-    /// each unit that ran again on disk once the memory root filled, and what said so.
-    ran_out: Vec<(UnitName, RanOut)>,
+    /// each unit that ran again with its run directory or its session on disk once the memory
+    /// root filled, and what said so.
+    ran_out: Vec<(UnitName, Room, RanOut)>,
     build: Option<BuildLine>,
     failed: bool,
     added: std::collections::BTreeSet<String>,
@@ -1498,10 +1515,10 @@ impl Trace {
         }
     }
 
-    /// records that `unit` runs again on disk, for its unit's line, since its run in the memory
-    /// root failed for want of room, as `why` says.
-    pub fn ran_out(&self, unit: &UnitName, why: RanOut) {
-        self.recorded().ran_out.push((unit.clone(), why));
+    /// records that `unit` runs again with what `room` names on disk, for its unit's line, since
+    /// its run failed for want of room for it in the memory root, as `why` says.
+    pub fn ran_out(&self, unit: &UnitName, room: Room, why: RanOut) {
+        self.recorded().ran_out.push((unit.clone(), room, why));
     }
 
     /// records what happened to each of many units, taking the trace's lock once.
@@ -1587,11 +1604,17 @@ impl Trace {
         for (unit, hold) in recorded.holds {
             holds.entry(text(unit)).or_default().push(hold);
         }
-        let mut ran_out: std::collections::HashMap<Text, RanOut> = recorded
-            .ran_out
-            .into_iter()
-            .map(|(unit, why)| (text(unit), why))
-            .collect();
+        let (mut run_out, mut session_out) = (
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        );
+        for (unit, room, why) in recorded.ran_out {
+            let out = match room {
+                Room::Run => &mut run_out,
+                Room::Session => &mut session_out,
+            };
+            out.insert(text(unit), why);
+        }
         Ok(Finished {
             header: Header {
                 schema_version: TraceVersion,
@@ -1608,7 +1631,8 @@ impl Trace {
                         tool: tools.remove(&unit),
                         parts: parts.remove(&unit).unwrap_or_default(),
                         holds: holds.remove(&unit).unwrap_or_default(),
-                        ran_out: ran_out.remove(&unit),
+                        ran_out: run_out.remove(&unit),
+                        session_ran_out: session_out.remove(&unit),
                         unit,
                         outcome,
                     }
@@ -1807,6 +1831,7 @@ mod tests {
             ),
             Line::Unit(UnitLine {
                 ran_out: None,
+                session_ran_out: None,
                 unit,
                 outcome: Outcome::Reused,
                 tool: Some(Interval {
@@ -2677,7 +2702,7 @@ mod tests {
         ] {
             let error = read(&document).expect_err(version).to_string();
             assert!(
-                error.contains(&format!("{version} is not the supported version")),
+                error.contains(&format!("version {version} is not")),
                 "{version}: {error}"
             );
         }

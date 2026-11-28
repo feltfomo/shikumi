@@ -63,6 +63,23 @@ enum Recipe {
     Write(Written),
 }
 
+/// an owned unit's run that failed: why, and what said the session it worked on in its key's slot
+/// ran out of room in the memory filesystem, if it was there and did.
+#[derive(Debug)]
+struct Failed {
+    error: EngineError,
+    session: Option<shikumi_trace::RanOut>,
+}
+
+impl From<EngineError> for Failed {
+    fn from(error: EngineError) -> Self {
+        Self {
+            error,
+            session: None,
+        }
+    }
+}
+
 /// an action to run, with its derivation.
 struct Ran {
     action: Action,
@@ -2591,7 +2608,7 @@ where
             return false;
         };
         self.staging.fill();
-        self.trace.ran_out(name, why);
+        self.trace.ran_out(name, shikumi_trace::Room::Run, why);
         true
     }
 
@@ -3028,6 +3045,9 @@ where
             Some(owned) => {
                 let fused = release.is_some();
                 let mut release = release;
+                let mut session = crate::warm::Session::Worktree {
+                    keeps: !self.metadata[unit],
+                };
                 let (staged, seeded) = loop {
                     let placement = self.staging.placement();
                     let build_slot = crate::queue::Claim {
@@ -3041,16 +3061,25 @@ where
                         &mut *admitted,
                     );
                     let attempt = self
-                        .owned_run(owned, made, inputs, claimed, placement, chain)
+                        .owned_run(owned, made, inputs, claimed, (placement, session), chain)
                         .await;
                     match attempt {
                         // a run in memory that failed for want of room there runs again on disk,
                         // once: every run that starts after it goes to disk too, so the run again
                         // is on disk.
-                        Err(error)
+                        Err(failed)
                             if placement == crate::owned::Placement::Work
-                                && self.ran_out(&error, name) => {}
-                        attempt => break attempt?,
+                                && self.ran_out(&failed.error, name) => {}
+                        // a run whose session in the memory filesystem ran out of room there runs
+                        // again with a session of its own on disk, which is never in a slot, so
+                        // once.
+                        Err(Failed {
+                            session: Some(why), ..
+                        }) => {
+                            self.trace.ran_out(name, shikumi_trace::Room::Session, why);
+                            session = crate::warm::Session::OnDisk;
+                        }
+                        attempt => break attempt.map_err(|failed| failed.error)?,
                     }
                 };
                 let path = staged.address.path().clone();
@@ -3208,10 +3237,10 @@ where
             .collect()
     }
 
-    /// one run of an owned unit, seeded for and placed where `placement` says, with a fused
-    /// pair's `release`, its claim on a build slot, its place for unit work and its admission:
-    /// what it staged and whether it was seeded. a run that fails gives back the session it took,
-    /// which is still the worktree's latest.
+    /// one run of an owned unit, placed where `placement` says with its session where `session`
+    /// says, with a fused pair's `release`, its claim on a build slot, its place for unit work and
+    /// its admission: what it staged and whether it was seeded. a run that fails gives back the
+    /// session it took, which is still the worktree's latest.
     async fn owned_run<'p>(
         self: &Arc<Self>,
         owned: &crate::owned::Owned,
@@ -3223,9 +3252,9 @@ where
             Option<&mut Place<'p>>,
             &mut crate::queue::Admission<'p>,
         ),
-        placement: crate::owned::Placement,
+        (placement, session): (crate::owned::Placement, crate::warm::Session),
         chain: &mut Chain,
-    ) -> Result<(crate::owned::Staged, bool), EngineError> {
+    ) -> Result<(crate::owned::Staged, bool), Failed> {
         let Made {
             unit, action, drv, ..
         } = made;
@@ -3279,20 +3308,14 @@ where
         let mut running = self.running_in(unit, action, drv, (out, env));
         running.named = match named {
             Ok(named) => named,
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         // seeding reads no input the build adds, so it runs while they're added.
         let warm = match wanted {
             Some(warm) => {
                 let context = self.warm_context(owned, name);
-                core.seed(
-                    &context,
-                    warm,
-                    (!self.metadata[unit], placement),
-                    chain,
-                    seeding,
-                )
-                .await
+                core.seed(&context, warm, (session, placement), chain, seeding)
+                    .await
             }
             None => None,
         };
@@ -3342,12 +3365,18 @@ where
             }
             (Ok(staged), None) => staged,
             (Err(error), warm) => {
+                // what ran out of room is read before the session goes back, which can set it
+                // aside.
+                let session = warm
+                    .as_ref()
+                    .and_then(crate::warm::WarmDir::slot_session)
+                    .and_then(|session| crate::owned::session_ran_out(&error, &session));
                 // a compile that failed finished no session, so the one it took is
                 // still the worktree's latest.
                 if let Some(warm) = warm {
                     core.give_back(&self.warm_context(owned, name), warm).await;
                 }
-                return Err(error);
+                return Err(Failed { error, session });
             }
         };
         Ok((staged, seeded))

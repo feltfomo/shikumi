@@ -656,11 +656,14 @@ Two executors run the same actions, and a language backend never knows which one
   stops for a later owner once a build starts. It checks each file it copies before and after,
   and holds builds off only to make a move's target and to land it, a short step each. A run
   whose output doesn't fit in memory, which its own words or the free space left say, runs again
-  on disk, once, and the build's later runs go there too, their sessions staying in memory. Where
+  on disk, once, and the build's later runs go there too, their sessions staying in memory. A run
+  whose session in memory runs out of room the same way runs again once with a session of its own
+  on disk, unseeded. Where
   the memory filesystem forbids execution, executables and proc macros' dylibs are placed by copy,
   said by name, and a place still holding the copy an earlier build made of the same output is
   kept. A build's trace says where its work was, and why, in its build line's `memory`, and a unit
-  that ran again on disk says why in its `ran_out`. The memory filesystem's presence, size and limits
+  that ran again on disk says why in its `ran_out`, or in its `session_ran_out` for its session. The
+  memory filesystem's presence, size and limits
   are verified on NixOS only; where `/dev/shm` isn't one, or is too small, builds work on disk. How
   it all fits is in [the architecture](../explanation/architecture.md#the-memory-root).
 - **No wait without a reason.** A build's steps start as soon as the data they need exists, and
