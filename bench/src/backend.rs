@@ -688,8 +688,9 @@ fn families(
         .collect())
 }
 
-/// whether an owner of the worktree at `root` is at work now: one holds a share of the
-/// worktree's running lock, as /proc/locks lists it.
+/// whether an owner of the worktree at `root` is at work now: a process /proc/locks lists a
+/// lock for on the worktree's running lock's inode holds that file open, as its /proc/<pid>/fd
+/// says.
 fn owner_at_work(root: &Path) -> std::io::Result<bool> {
     let generations = shikumi_outputs::Generations::for_worktree(root, std::num::NonZeroUsize::MIN);
     let lock = shikumi_engine::running_lock(&generations);
@@ -698,23 +699,42 @@ fn owner_at_work(root: &Path) -> std::io::Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    Ok(lock_held(&std::fs::read_to_string("/proc/locks")?, &meta))
+    let holds = |pid: u32| holds_open(pid, &lock);
+    Ok(lock_held(
+        &std::fs::read_to_string("/proc/locks")?,
+        &meta,
+        holds,
+    ))
 }
 
-/// whether `locks`, /proc/locks' text, lists a lock on the file `meta` is of. it names the file
-/// by its device's major and minor in hex and its inode, `MM:mm:inode`, as Linux 7.3.3's lists
-/// `3: FLOCK  ADVISORY  READ 733490 00:25:269 0 EOF`.
-fn lock_held(locks: &str, meta: &std::fs::Metadata) -> bool {
+/// whether process `pid` has `file` open, by its /proc/<pid>/fd links; a process gone, or one
+/// whose descriptors can't be read, doesn't.
+fn holds_open(pid: u32, file: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .any(|target| target == file)
+}
+
+/// whether `locks`, /proc/locks' text, lists a lock that a process `holds` the file `meta` is of
+/// open for. a line names its file by a device and an inode, `MM:mm:inode`, as Linux 7.3.3's lists
+/// `3: FLOCK  ADVISORY  READ 733490 00:25:269 0 EOF`, after the holder's pid. the device there is
+/// the filesystem's, which on btrfs isn't the subvolume's device `stat` gives, so a line is
+/// matched by its inode and held only by a process that has the file open.
+fn lock_held(locks: &str, meta: &std::fs::Metadata, holds: impl Fn(u32) -> bool) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let file = format!(
-        "{:02x}:{:02x}:{}",
-        rustix::fs::major(meta.dev()),
-        rustix::fs::minor(meta.dev()),
-        meta.ino()
-    );
-    locks
-        .lines()
-        .any(|line| line.split_whitespace().any(|field| field == file))
+    let inode = meta.ino().to_string();
+    locks.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        fields.windows(2).any(|pair| {
+            pair[1].rsplit(':').next() == Some(inode.as_str())
+                && pair[1].matches(':').count() == 2
+                && pair[0].parse::<u32>().is_ok_and(&holds)
+        })
+    })
 }
 
 /// the worktree at `root`'s sessions as a command in the short-memory row's namespace reads them.
@@ -1617,26 +1637,44 @@ mod tests {
         assert_eq!(sessions_after(root.path(), None).unwrap(), 0);
     }
 
-    // a lock on the file is found by its device and inode, as /proc/locks names it, and a lock on
-    // another file isn't.
+    // a lock on the file is found by its inode whatever device /proc/locks names, as btrfs names
+    // the filesystem's where stat gives the subvolume's, and it counts only for a process that has
+    // the file open; a lock on another file, or on the same inode for a process without the file,
+    // doesn't.
     #[test]
-    fn a_lock_is_found_by_its_file() {
+    fn a_lock_is_found_by_its_file_and_its_holder() {
         use std::os::unix::fs::MetadataExt;
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("running.lock");
         std::fs::write(&file, "").unwrap();
         let meta = std::fs::metadata(&file).unwrap();
-        let named = format!(
+        // a device other than the one stat gives, as on btrfs.
+        let elsewhere = format!(
             "{:02x}:{:02x}:{}",
             rustix::fs::major(meta.dev()),
-            rustix::fs::minor(meta.dev()),
+            rustix::fs::minor(meta.dev()) + 1,
             meta.ino()
         );
-        let held = format!("1: FLOCK  ADVISORY  READ 4242 {named} 0 EOF\n");
-        assert!(lock_held(&held, &meta));
-        let other = format!("1: FLOCK  ADVISORY  READ 4242 {named}0 0 EOF\n");
-        assert!(!lock_held(&other, &meta));
-        assert!(!lock_held("", &meta));
+        let held = format!("1: FLOCK  ADVISORY  READ 4242 {elsewhere} 0 EOF\n");
+        assert!(lock_held(&held, &meta, |pid| pid == 4242));
+        assert!(!lock_held(&held, &meta, |_| false));
+        let other = format!("1: FLOCK  ADVISORY  READ 4242 {elsewhere}0 0 EOF\n");
+        assert!(!lock_held(&other, &meta, |_| true));
+        assert!(!lock_held("", &meta, |_| true));
+    }
+
+    // this process holds a file it opened, by its /proc/self/fd links, and not one it didn't.
+    #[test]
+    fn a_process_holds_the_files_it_has_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let (open, closed) = (
+            directory.path().join("open"),
+            directory.path().join("closed"),
+        );
+        let _file = std::fs::File::create(&open).unwrap();
+        std::fs::write(&closed, "").unwrap();
+        assert!(holds_open(std::process::id(), &open));
+        assert!(!holds_open(std::process::id(), &closed));
     }
 
     // a work directory given relative reaches Shikumi as an absolute state home, which it keeps
