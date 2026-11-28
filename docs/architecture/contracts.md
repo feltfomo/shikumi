@@ -1,0 +1,116 @@
+# Contracts
+
+Every machine contract is JSON with a published schema, and changes only through a reviewed design
+change, by a version bump its schema records. The build trace is the contract a build's every reader
+shares, so its lines are described here.
+
+| Contract | Format | Owner | Readers | Status |
+| --- | --- | --- | --- | --- |
+| Registry document `shikumi.registry` | JSON with a schema, `registry.schema.json` version 1.0 | `shikumi-registry`'s checker produces it from the serialized declarations | every step and service, repository tools, the viewer | Current |
+| Serialized declarations `shikumi.declarations` | JSON with a schema, `declarations.schema.json` version 1.0 | declaration layer | the checker | Current |
+| Evaluation answer `shikumi.evaluation` | JSON with a schema, `evaluation.schema.json` version 1.0 | the declaration layer's `produce.nix`, for each evaluation | the producer, which assembles the serialized declarations from the answers | Current |
+| Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep | Current |
+| Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist | Current |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 13.2, which reads 13.0, each minor additive | core | benchmarks, profiling tools | Current |
+| Cache manifest | JSON with a schema | core | core on other machines | Accepted target |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 17.1, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims | Current |
+| Operation counts | JSON lines with a schema, `counts.schema.json` version 1.2, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work | Current |
+| Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 6.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's | Current |
+| Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement | Current |
+| Cores record | JSON lines with a schema, `cores.schema.json` version 2.5 | benchmark harness | every breakdown of a gate's, a job's or a reading's CPU by step, and of its storage I/O by process | Current |
+
+Eleven contracts are current:
+
+- the five benchmark contracts, with their schemas in `bench/schema/`;
+- the build trace, owned by `shikumi-trace` with its schema in `crates/trace/schema/`;
+- the registry document, the serialized declarations, each evaluation's answer and the toolchain
+  context, with their schemas in `crates/registry/schema/`;
+- the lock, with its schemas in `crates/lock/schema/`.
+
+## The build trace
+
+A trace is a header line, then a line per run of a step, then a line per unit, then lock wait lines,
+then wake lines, and it ends with a build line. Every time is on the monotonic clock from the trace's
+start.
+
+### The header
+
+The header holds when the trace started on the Unix clock and on the machine's monotonic clock, which
+puts the spans on the clock of whatever process timed the build.
+
+### Spans and their releases
+
+Each run of a step says what released it:
+
+- the command's start;
+- the step whose data it needed;
+- a time part way through another unit's step, as a fused pair releases its metadata unit;
+- a resource it queued for, and when it asked and got it.
+
+A queue behind one of the build's own steps also names that step and when it held the resource,
+`held-by`, as a write queued for the state database's write lock names the write that held it. So a
+reading says whose hold the queue waited on, and the critical path counts the wait as that step's
+work. A step it names was written before it and ended by its start, which reading a trace checks.
+
+A span timed on the build's runtime thread also gives that thread's time on a CPU and its run delay,
+the time it sat runnable waiting for a CPU, read from its schedstat beside the span's start and end. A
+queue asked for or granted on that thread gives the same counters beside its ask and its grant. A span,
+ask or grant read on another thread or in another process gives none.
+
+### Unit lines
+
+A line per unit says which executor ran it, and whether as one process with its pair, or that it was
+reused. Where its program said, it gives when the tool it runs started and exited: the Rust builder
+stamps rustc's start and exit on the clock the trace reads and prints them in a line the backend
+names, which the engine keeps out of what the program printed.
+
+The same line holds each part of the unit's setup and of its program's work around its tool, and each
+bounded resource the unit held, with when it was granted and given back. Its unmounts part also says
+how many of its slot's last entries it took down and the CPU its slot's process spent on them. Beside
+the part's wall time, that tells work from waiting, on the kernel's mount lock among others.
+
+### Lock wait lines
+
+A lock wait line is written for each time the build found a lock file's lock held by another holder:
+the lock's path, when the taker found it held and when it held it. It's recorded by the hook the taker
+gives the lock's one taking function, from inside the blocking job that waited. A lock taken at once
+has none.
+
+### Wake lines
+
+A wake line is written for each time the build's runtime thread parked and came back, and for each
+input the gatherer took, saying which arm of its wait took it. The runtime's park and unpark hooks
+record the thread's, and whether it blocked. Linux counts the thread's voluntary switches: one counted
+since the park means the thread waited, while none means the runtime's driver had an event ready at
+once. A kernel that keeps no such count leaves it unmeasured.
+
+Each unpark also says what woke the thread. The build's root future and each task the engine's
+scheduler spawns are wrapped so their wakers mark, as they fire, where the wake came from: another
+thread, the blocking pool, the data-parallel pool, or Tokio's driver on the runtime thread itself. The
+driver covers I/O, signals and timers without saying which, since Tokio's stable API doesn't.
+
+The first mark since the last unpark is the one written, and a mark from a job of either pool also
+names the file and line of the call that started the job. With none, the unpark hook names a task no
+wrapper watches that another thread woke, which waits in the runtime's global queue, or calls the wake
+unseen. So a reading puts each wait of the runtime thread on what ended it, with no profiler beside
+the build.
+
+### The build line
+
+A build ends its trace with a line saying the source and output bytes it sent. When it keeps
+incremental sessions, the line says how many work products those took from the sessions they were
+seeded with, since a session is kept after its unit's line.
+
+The line names every store path it added: the engine records each where it adds it or has it built,
+and the paths its roots' links gained, so a measurement can delete what each of its jobs made. It names
+the outputs it handed Shikumi's cache and how it placed its executables, and an owner's names what it
+copied to the cache's disk tier. A build that fails still writes its trace, ending in a failed line
+that names what it added before it stopped.
+
+Its steps are the same closed set a benchmark record's buckets name, so a measurement and a trace of
+the same build agree.
+
+## The state database
+
+The state database isn't a contract: no other program reads it. It's the core's internal state, with a
+versioned schema and migrations so a newer Shikumi opens an older database.

@@ -2,7 +2,7 @@
 //! run directories and the copies it hands the cache's front tier are in memory or on the user's
 //! disk, makes them there, and keeps the record of every worktree that builds, which the root's
 //! upkeep reads. what the root is, what it may hold, and how it's placed in, bounded, swept and
-//! moved between is in docs/explanation/architecture.md, under The memory root.
+//! moved between is in docs/architecture/memory-root.md.
 //!
 //! every directory under the root has its record beside it, its name with [`RECORD`] after it:
 //! for a worktree's sessions, where they are, when a build of it last started and what its owner

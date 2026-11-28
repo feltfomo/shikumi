@@ -1,6 +1,6 @@
 //! the declarations reference page, rendered from the vocabulary: the declaration record Shikumi
 //! checks, the manifest, the catalog, the constructors a repository writes extension schemas with,
-//! and the finding codes. `docs/reference/declarations.md` is this page as tracked, and the gate's
+//! and the finding codes. `docs/capabilities/declarations-reference.md` is this page as tracked, and the gate's
 //! `declarations-reference` check fails when the two differ.
 
 use std::fmt::Write as _;
@@ -15,7 +15,7 @@ const INTRODUCTION: &str = "\
 What a project's declaration and the repository's manifest may contain, and the finding codes the
 checker reports. `shikumi registry reference` generates this page from the vocabulary the checker
 checks with, so it can't describe anything else; regenerate it rather than editing it.
-[The capability page](capabilities.md#declarations) says how declarations work.
+[The declarations capability page](declarations.md) says how declarations work.
 ";
 
 // the text before a definition's table, naming each file, field and placeholder from its own

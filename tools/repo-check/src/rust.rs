@@ -172,6 +172,6 @@ mod tests {
     #[test]
     fn only_rust_files_are_read() {
         assert!(applies("crates/a/src/lib.rs"));
-        assert!(!applies("docs/reference/rust-style.md"));
+        assert!(!applies("docs/guides/rust-style.md"));
     }
 }

@@ -1,7 +1,7 @@
 //! the store snapshots of warm state: per key, the content-addressed store path of the snapshot
 //! recorded last, what its run read from its environment, and whether it may be shared. how
-//! snapshots are published and found is in docs/explanation/architecture.md, under Rust below the
-//! crate.
+//! snapshots are published and found is in
+//! docs/architecture/rust-incremental.md, under Lifecycle.
 
 use rusqlite::OptionalExtension;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};

@@ -1,15 +1,15 @@
 //! the owned sandbox as an executor: a unit's program runs in one of the build's slots, in
 //! Shikumi's own sandbox, seeing exactly what a daemon's Linux sandbox would show the action's
 //! derivation's builder, and its output is addressed by content and kept in Shikumi's cache,
-//! asserted as docs/explanation/architecture.md says under Provenance. what a run sees, its
-//! slot's view and what bounds the view are there too, under Execution.
+//! asserted as docs/architecture/provenance.md says. what a run sees, its slot's view
+//! and what bounds the view are in sandbox.md beside it.
 //!
 //! [`Staging`] owns the run directories outputs are written in, where a dependent binds an output
 //! from, and the move of those that staged an output into the cache's front tier. when each
-//! directory goes is under Execution too. it also
+//! directory goes is in execution.md there. it also
 //! places each run, in the engine's work directory or, once the memory filesystem that's on has
 //! filled, on disk, and says whether a run that failed there did so for want of room, as
-//! docs/explanation/architecture.md says under The memory root.
+//! docs/architecture/memory-root.md says.
 //!
 //! it also runs a fused pair's codegen unit with a [`Release`], and keeps the engine's jobserver.
 

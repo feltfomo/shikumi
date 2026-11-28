@@ -1,6 +1,6 @@
 //! the source-reads index: per key, what each run of a unit read of the source its action exposes,
 //! in the backend's words, beside the output it gave. how a build uses it is in
-//! docs/explanation/architecture.md, under Early cutoff.
+//! docs/architecture/cutoff.md, under The source-reads index.
 
 use std::collections::HashMap;
 

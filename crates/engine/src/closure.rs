@@ -2,7 +2,7 @@
 //! whoever needs them first, and kept, and so is the closure of each path a unit reads once a
 //! unit has made it: a unit's closure is the union of its inputs' kept closures, so the paths
 //! under an input many units share, such as a toolchain, are walked once rather than once a unit.
-//! what that costs is in docs/explanation/architecture.md, under Scale.
+//! what that costs is in docs/architecture/scale.md, under Closures.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};

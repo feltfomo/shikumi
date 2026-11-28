@@ -1,0 +1,62 @@
+# Provenance
+
+Some mechanisms put an output in front of a consumer without a Nix sandbox having produced it from the
+unit's declared inputs: warm state, reuse through the fingerprint memo, and Shikumi running the
+compiler itself. Nix can't tell such an output from a real one, because an input-addressed path is
+accepted from whoever registers it first, and a binary cache then hands it to everyone. So every
+output carries a provenance, owned by the core, and only built outputs reach a shared cache.
+
+| Provenance | Means |
+| --- | --- |
+| Built | a sandboxed derivation produced it from its declared inputs |
+| Asserted | Shikumi produced or reused it some other way |
+
+What it gives you: [provenance](../capabilities/provenance.md).
+
+## The rule
+
+An asserted output is local only. It's never pushed to a shared cache, and never re-addressed into a
+downstream input that gets pushed, until a sandboxed build confirms its bytes. The push path enforces
+that. CI and the push path build cold under the sandbox, so shared caches hold only built outputs. On a
+developer machine, asserted outputs are bounded by a periodic cold rebuild of the units they cover.
+
+An output a sandbox built from an asserted input rests on unconfirmed bytes, so it's recorded asserted
+too. Whoever produces an output records it before registering it in the store, since a valid output
+without a record is one the push path can't vouch for.
+
+## Reuse through what a unit read
+
+Reuse through the [source-reads index](cutoff.md#the-source-reads-index) is reuse through a fingerprint
+memo: the output found stands for the unit's action without a sandbox having run that action. A build
+treats such a hit as asserted for that use, whichever executor runs it. Every unit it builds on the
+hit, directly or through other units, is recorded asserted, so the push path refuses it, since a cold
+build of the same inputs could give the unit, and so its dependents, other bytes.
+
+The found output's own record stays what its own action earned, and the use isn't kept past the build.
+The next build that takes the same hit treats it the same way, and one that finds the unit by its own
+action, which a derivation of that action records, needs no hit at all.
+
+## What's current
+
+**Current:** the records and the refusal.
+
+- **Records.** Each output's provenance, the NAR hash it had, the output family it was produced in and
+  its non-redistributable mark are a row in [the state database](roots-and-state.md#one-owner-for-shared-state),
+  owned by `shikumi-state` in `crates/state/`. A record only moves towards built and towards marked,
+  and built bytes vouch for an asserted record only in its own family, even when a merge brings them.
+  Re-addressing carries an output's record to its content-addressed path.
+- **Confirmation.** The engine builds the action that asserted an output as its derivation, in the
+  action's own family, and compares the bytes with the record before re-adding them. The same bytes
+  make the output built; other bytes leave it asserted and point the action index at the built output;
+  an action in another family is refused before anything is built.
+
+## The push path
+
+The push path, `shikumi-push` in `crates/push/`, is the one way to a shared cache. It walks the runtime
+closure of what it pushes and the direct inputs of the derivations that built it. It refuses,
+uploading nothing, when a pushed path has no record, when anything it reached is asserted, or when the
+cache is public and anything is marked.
+
+A path without a record that it only reached, such as a toolchain, passes. It uploads to a local file
+binary cache, through the same writer the CLI transport adds sources with; substitution and signing
+are targets.

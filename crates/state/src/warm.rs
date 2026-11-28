@@ -2,7 +2,7 @@
 //! worktree, so an output one worktree used stays rooted for another until it goes unused for long
 //! enough. Shikumi keeps these because Nix's collector has no notion of recent use. expiring is a
 //! range delete on the time index; what each operation costs is in
-//! docs/explanation/architecture.md, under Scale.
+//! docs/architecture/scale.md.
 
 use shikumi_derivation::StorePath;
 

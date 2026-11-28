@@ -1,7 +1,7 @@
 //! what let each step of a build start, and the check that holds a build to it: a step starts as
 //! soon as the data it needs exists, and waits otherwise only for a bounded resource that's full.
-//! the rule, and why it's checked rather than reviewed, is in docs/explanation/architecture.md,
-//! under Execution.
+//! the rule, and why it's checked rather than reviewed, is in
+//! docs/architecture/scheduling.md, under No wait without a reason.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

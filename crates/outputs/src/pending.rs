@@ -1,6 +1,6 @@
 //! the generation a build names for its worktree's ingest owner to write, in a file beside the
-//! generations, `pending`; who writes it, and when, is in docs/explanation/architecture.md, under
-//! Execution. every write of it is whole, and none is synced: the records it names are the state
+//! generations, `pending`; who writes it, and when, is in docs/architecture/execution.md,
+//! under The generation. every write of it is whole, and none is synced: the records it names are the state
 //! database's, which keeps its own commits, and a file an unclean end of the system leaves torn
 //! is read as a build that never said what it roots.
 //!

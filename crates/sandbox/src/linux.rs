@@ -3,7 +3,7 @@
 //! private root and `pivot_root`.
 //!
 //! a slot's process, its namespaces and what a run sees, outlives and ends with are in
-//! docs/explanation/architecture.md, under Execution. the run namespace is pivoted into the slot's
+//! docs/architecture/sandbox.md. the run namespace is pivoted into the slot's
 //! root, a tmpfs the control namespace mounted at the root directory and shares with it, so every
 //! mount the control namespace makes under the root reaches the run namespace too, and the host's
 //! tree is nowhere in it. [`slot`] works out what a run changes there.

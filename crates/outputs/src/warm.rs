@@ -5,7 +5,7 @@
 //!
 //! a refresh expires old entries, checks the rest are still valid, and writes the next generation
 //! of the manifest. what it costs, and why it belongs to an eviction pass rather than to every
-//! build, is in docs/explanation/architecture.md, under Scale.
+//! build, is in docs/architecture/scale.md.
 
 use std::collections::BTreeSet;
 use std::fmt;

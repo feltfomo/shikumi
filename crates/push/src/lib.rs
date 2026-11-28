@@ -12,7 +12,7 @@
 //!
 //! a path in the closure without a record is one Shikumi didn't produce, such as a toolchain, and
 //! passes. every refusal is reported together, and nothing is uploaded when there's one. what makes
-//! an output asserted is in docs/explanation/architecture.md, under Provenance.
+//! an output asserted is in docs/architecture/provenance.md.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;

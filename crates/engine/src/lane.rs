@@ -3,8 +3,8 @@
 //! giving way before each of its steps to a sharer that waits. work that may not run beside a
 //! sharer at all holds no lock: a look before each of its steps finds whether one is in, and the
 //! work stops at the first that does, leaving the rest to a later worker. who works in which
-//! lane, and what a sharer waits for, is in docs/explanation/architecture.md, under The memory
-//! root and Shikumi's cache. [`shikumi_state::turns`] is what keeps a sharer from waiting past
+//! lane, and what a sharer waits for, is in docs/architecture/memory-root.md and
+//! cache.md. [`shikumi_state::turns`] is what keeps a sharer from waiting past
 //! the chunk in progress, and how a look reads the lock.
 
 use std::io;

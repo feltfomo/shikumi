@@ -864,7 +864,7 @@
           ]
         },
         {
-          "description": "a commit of a real repository, which can't be regenerated: the record carries what a\ngenerated workspace's model would give, and `validate` checks its digests against the\nrepository. docs/reference/capabilities.md says how a round salts it.",
+          "description": "a commit of a real repository, which can't be regenerated: the record carries what a\ngenerated workspace's model would give, and `validate` checks its digests against the\nrepository. docs/bench/fixtures.md says how a round salts it.",
           "type": "object",
           "properties": {
             "commit": {

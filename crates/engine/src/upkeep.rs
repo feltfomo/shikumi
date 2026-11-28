@@ -4,8 +4,8 @@
 //! cache's front-tier copies are landed in its disk tier, and the cache's least recently used
 //! outputs are let go; or the removal alone for a caller that deletes worktrees no owner follows.
 //! what of it holds the user's build lock, why the rest runs only while none of the user's builds
-//! does, and what's left when it stops, is in docs/explanation/architecture.md, under The memory
-//! root and Shikumi's cache.
+//! does, and what's left when it stops, is in docs/architecture/memory-root.md
+//! and cache.md.
 
 use std::io;
 use std::path::{Path, PathBuf};

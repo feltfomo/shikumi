@@ -1,8 +1,8 @@
 //! where a private store keeps its state: its database, its roots, its collection lock and, while
 //! a collection runs, the socket a copy hands its temporary root to. when and why the state moves
 //! out of the store, how long a moved directory lives and what removes it, and what happens when
-//! the temporary directory is cleaned, are in docs/explanation/architecture.md, under the context
-//! cache.
+//! the temporary directory is cleaned, are in
+//! docs/architecture/context-cache.md.
 //!
 //! the move is for Lix 2.95, which connects to a socket path longer than a socket address holds
 //! through a helper whose failure isn't the error its collection-socket retry catches (lix 2.95.4

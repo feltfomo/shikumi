@@ -10,7 +10,7 @@
 //! is (see [`crate::scan`]), so a new module, included file or crate root is built before it's
 //! tracked. a directory Git doesn't know is listed whole, by the same rule. which of these files a
 //! unit actually read decides when it's built again, not the source's store path; how, and what
-//! hashing a source costs, is in docs/explanation/architecture.md, under Language backends.
+//! hashing a source costs, is in docs/architecture/rust-sources.md.
 //!
 //! a package inside the workspace is laid out from the workspace's root, holding only its own
 //! files at their places there, so a path a crate builds from `CARGO_MANIFEST_DIR`, such as a

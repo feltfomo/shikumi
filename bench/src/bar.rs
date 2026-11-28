@@ -1,5 +1,5 @@
-//! `shikumi-bench bar`, the user's bar, whose rounds docs/reference/capabilities.md describes,
-//! under Benchmark fixtures. a round's workspace has a third copy beside the two the candidates
+//! `shikumi-bench bar`, the user's bar, whose rounds docs/bench/bar.md describes. a
+//! round's workspace has a third copy beside the two the candidates
 //! build in place, for the reference builds, which [`Rows`] runs once the round's timed builds are
 //! done: a build roots its outputs in the worktree it built, so one in Shikumi's copy would change
 //! what Shikumi's next build roots. a bar can time two

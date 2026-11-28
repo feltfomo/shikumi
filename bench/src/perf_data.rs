@@ -2,8 +2,8 @@
 //! scheduler wakeups inside given windows, its tasks' COMM records, its kernel map and where its
 //! ring buffers lost records, the data section's pieces walked side by side on the pool; a capture's records counted
 //! by type; and the kernel symbols that name a sample's addresses. why the bench decodes captures
-//! itself rather than through `perf script` is in docs/explanation/architecture.md, under "The
-//! benchmark harness". the maintained reader, linux-perf-data 0.13, walks one cursor in time order
+//! itself rather than through `perf script` is in docs/architecture/bench.md, under
+//! "Reading perf.data". the maintained reader, linux-perf-data 0.13, walks one cursor in time order
 //! (its `PerfRecordIter` in src/file_reader.rs), so it would read on one core as perf does.
 //!
 //! the format is perf's own, as tools/perf/util/header.h and include/uapi/linux/perf_event.h have

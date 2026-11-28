@@ -1,6 +1,6 @@
 //! Cargo's critical path in one of a bar's builds, read from the report `cargo build --timings`
 //! writes: what Shikumi's path is held beside, in the same terms where the report can say them.
-//! where a bar takes it from is on docs/reference/capabilities.md, under Benchmark fixtures. a
+//! where a bar takes it from is on docs/bench/bar.md, under Cargo's critical path. a
 //! line per build lives beside the timing records, never in them.
 //!
 //! the report names, for each unit, when rustc ran and which units its end, or its metadata, let

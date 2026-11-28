@@ -3,7 +3,7 @@
 //! derivation here has the output without running anything, once a hold says the store still has
 //! it. the index is a hint, never a promise: the store collects what nothing roots, and the hold
 //! is what decides. a row whose output the store has lost is retired by the warm manifest's
-//! refresh; what lookups and the refresh cost is in docs/explanation/architecture.md, under Scale.
+//! refresh; what lookups and the refresh cost is in docs/architecture/scale.md.
 
 use std::collections::HashMap;
 

@@ -11,7 +11,7 @@ gate, the benchmark harness that every speed claim is measured with, and the cor
 Projects declare themselves, pick their packages from one catalog and their toolchains from one
 owner each, and come out as one validated registry document, which `shikumi registry` prints,
 evaluated against the nixpkgs the repository's own lock pins and cached until a declaration changes.
-[The capability page](docs/reference/capabilities.md) gives each part's status.
+[The capabilities](docs/capabilities/README.md) give each part's status.
 
 The docs start at [docs/README.md](docs/README.md).
 

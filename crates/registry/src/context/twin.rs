@@ -1,8 +1,8 @@
 //! the twin of a private store: the same copies at another location, for an evaluator that reads a
 //! store at its real location, as Lix does (lix 2.95.4 libstore/local-fs-store.hh:70-74 and
 //! libexpr/eval.cc:566-572, 2.96.0 local-fs-store.hh:70-74 and eval.cc:563-569). what the twin is
-//! for, and how evaluations use it, are in docs/explanation/architecture.md, under the context
-//! cache.
+//! for, and how evaluations use it, are in
+//! docs/architecture/context-cache.md.
 //!
 //! the twin is real directories holding hard links to the store's files, not links to the store:
 //! every implementation refuses a store whose root, or a directory above it, is a symlink (cppnix

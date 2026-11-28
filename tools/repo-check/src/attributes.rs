@@ -1,5 +1,5 @@
 //! the lint-silencing check: no tracked Rust file carries an `allow` or `expect` attribute, outer or
-//! inner, on its own or inside `cfg_attr`, since docs/reference/rust-style.md has a finding fixed
+//! inner, on its own or inside `cfg_attr`, since docs/guides/rust-style.md has a finding fixed
 //! rather than silenced. a workspace lint can't hold that: Clippy's `allow_attributes` refuses
 //! `allow` alone, and a lint set to `forbid` refuses both only for that one lint, so this reads the
 //! source itself: each attribute's path, in what [`crate::rust`] says is code.
@@ -22,7 +22,7 @@ pub(crate) fn check(path: &str, contents: &[u8]) -> Vec<Finding> {
                 path,
                 Position::of(contents, at),
                 format!(
-                    "an `{name}` attribute silences a lint; fix the finding instead, as docs/reference/rust-style.md says"
+                    "an `{name}` attribute silences a lint; fix the finding instead, as docs/guides/rust-style.md says"
                 ),
             ));
         }

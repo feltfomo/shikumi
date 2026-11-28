@@ -2,8 +2,8 @@
 //! keeps, which make each run's session the slot's own, and a generation whose store part
 //! changed, which asks the store. a build hands it nothing to add: what the units made is in
 //! Shikumi's cache already. the owner's lifetime, the locks that keep one generation writer at a
-//! time, and what survives a crash are in docs/explanation/architecture.md, under Execution and
-//! Shikumi's cache.
+//! time, and what survives a crash are in docs/architecture/execution.md, under The
+//! ingest owner, and in cache.md beside it.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -343,7 +343,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
     /// cache's disk tier, as steps of the user's upkeep lane, `root`'s where there is one: side by
     /// side, each only while none of the user's builds runs. a publish the lane doesn't start
     /// leaves its session kept in its slot and its snapshot out of the generation. why the keeps
-    /// don't wait is in docs/explanation/architecture.md, under Execution's rule against file
+    /// don't wait is in docs/architecture/execution.md, under One rule, against file
     /// work beside a compiler. a key's lock goes as its slot is kept, and a publish takes it
     /// again. each keep and each publish is a span of the run's in `trace`, ending as the key's
     /// lock goes.

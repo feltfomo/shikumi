@@ -3,7 +3,7 @@
 //! view for the build and changes what its runs see by the difference between them. this crate
 //! doesn't know what a unit, an action or a store path is; the engine decides what to bind. what a
 //! run sees, what outlives it and the invariant that holds between runs are in
-//! docs/explanation/architecture.md, under Execution.
+//! docs/architecture/sandbox.md.
 //!
 //! it runs on Linux only: anywhere else [`Sandbox::probe`] says it's unavailable.
 //!

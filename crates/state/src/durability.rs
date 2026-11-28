@@ -1,6 +1,6 @@
 //! what losing each kind of write to a power cut costs, which decides whether its commit waits
 //! for the disk. why a lost provenance record isn't safe, and what a lost miss costs, is in
-//! docs/explanation/architecture.md, under Caches and roots.
+//! docs/architecture/roots-and-state.md, under Durability.
 
 /// the kinds of write the state database takes, each with what losing it to a power cut costs:
 /// the one list below, from which the enum, [`Kind::ALL`] and [`Kind::durability`] are made, so

@@ -1,7 +1,8 @@
 //! what a unit of a package read of its source, in the words the engine's source-reads index
 //! keeps: a compile's files from rustc's dep-info, and a build script run's declared files and
 //! directories, or its package's files when it declared none. which reads a unit has, and why, is
-//! in docs/explanation/architecture.md, under Language backends.
+//! in docs/architecture/rust-sources.md, under What a unit is built from, and in rust-backend.md
+//! beside it, under Build scripts.
 
 use shikumi_derivation::Sha256;
 use shikumi_rust_builder::{Directive, normalize, read_source_reads};

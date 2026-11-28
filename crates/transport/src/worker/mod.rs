@@ -1,7 +1,7 @@
 //! the store transport over the daemon's worker protocol, the one programmatic interface CppNix,
 //! Determinate Nix and Lix share, over a unix socket or `ssh-ng`. it owns the two connection pools
-//! and how each batch maps onto requests; both are described in docs/explanation/architecture.md,
-//! under Store transport.
+//! and how each batch maps onto requests; both are described in
+//! docs/architecture/store-transport.md.
 
 mod connection;
 mod hold;

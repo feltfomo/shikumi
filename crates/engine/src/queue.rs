@@ -1,5 +1,5 @@
 //! a bounded resource, such as the engine's build slots, granted by priority. what a grant
-//! promises and why is in docs/explanation/architecture.md, under Early cutoff; this file holds how
+//! promises and why is in docs/architecture/scheduling.md; this file holds how
 //! it's kept.
 //!
 //! the state is one heap of waiters under one lock. a grant is sent to its waiter as the permit
@@ -56,7 +56,7 @@ pub(crate) enum Stage {
     Finishing,
 }
 
-/// a unit's place for unit work, as docs/explanation/architecture.md says under Early cutoff: held
+/// a unit's place for unit work, as docs/architecture/scheduling.md says: held
 /// across the work before its process and after it, given back while it waits for a build slot
 /// and while its process runs, and taken again as the process exits, at [`Stage::Finishing`].
 #[derive(Debug)]
@@ -98,7 +98,7 @@ impl<'t> Place<'t> {
     }
 }
 
-/// a unit's admission, as docs/explanation/architecture.md says under Early cutoff: taken before
+/// a unit's admission, as docs/architecture/scheduling.md says: taken before
 /// its place for unit work, and given back as its process exits, or as its own work ends for a
 /// unit that runs none.
 #[derive(Debug)]

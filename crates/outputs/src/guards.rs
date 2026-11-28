@@ -1,7 +1,7 @@
 //! the guards a no-op build decides on without the daemon: when every one holds, what the build
 //! would root is what the worktree roots already, rooted in a way the next collection keeps, and
 //! the build opens no connection. when any fails, the build asks the store, as
-//! docs/explanation/architecture.md says under Scale. every check reads files: the links, the
+//! docs/architecture/scale.md says. every check reads files: the links, the
 //! generation's lists, the daemon's registration, the store's paths and the cache's copies, never
 //! the store's database.
 

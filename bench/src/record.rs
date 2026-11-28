@@ -824,7 +824,7 @@ pub enum Fixture {
     },
     /// a commit of a real repository, which can't be regenerated: the record carries what a
     /// generated workspace's model would give, and `validate` checks its digests against the
-    /// repository. docs/reference/capabilities.md says how a round salts it.
+    /// repository. docs/bench/fixtures.md says how a round salts it.
     Checkout {
         /// a name for the repository, given by whoever measured it, since its own needn't be
         /// public.

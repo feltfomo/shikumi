@@ -2,8 +2,8 @@
 
 This guide covers every doc in `docs/`, whoever the reader is, and the comments in the code.
 [Placing docs](placing.md) says where a doc goes, and [maintaining docs](maintaining.md) says what
-keeps it true. Two page types have guides of their own: [architecture pages](reference/architecture-pages.md)
-and [capability pages](reference/capability-pages.md).
+keeps it true. Two page types have guides of their own: [architecture pages](architecture-pages.md)
+and [capability pages](capability-pages.md).
 
 ## Write for one reader doing one thing
 
@@ -17,7 +17,7 @@ following [Diátaxis](https://diataxis.fr/):
 | look something up      | reference   | exact, complete and terse, the way a table is  |
 | understand why         | explanation | prose about design, constraints and trade-offs |
 
-The guides at the top of `docs/`, this one included, are rules for working here and sit outside the
+The guides in `docs/guides/`, this one included, are rules for working here and sit outside the
 four. So do records, which keep what happened: a benchmark campaign, an investigation, an audit.
 
 Don't mix types on one page. A reference page that stops to justify a design loses the reader who
@@ -41,14 +41,21 @@ detail start.
 Dense docs get skimmed, and skimming misses the line that mattered. These limits are targets, so
 break one when the content needs it, not by habit.
 
-- A paragraph makes one point in about five sentences at most.
+- A paragraph or list item makes one point in at most 5 sentences.
 - A table cell holds a phrase. Anything that needs a full sentence goes below the table.
-- A page past roughly 400 lines is probably two page types, so split it.
+- A page past 400 lines is probably two page types, or two responsibilities, so split it.
 - Prose names a path only where the reader has to open that file.
 - Give every term one name and keep using it. Define a term the reader might not know when it first
   appears.
 
 Use headings for navigation, not for every thought. Most ideas fit in a paragraph.
+
+The gate's `docs-length` check holds the first and third targets on every page outside
+`docs/records/`. A block or a page goes over on purpose by saying why, in a comment the rendered
+page doesn't show. A paragraph or list item takes `<!-- long-block: <reason> -->` after its text, on
+its last line, since a comment that starts a line ends the paragraph. A page takes
+`<!-- long-page: <reason> -->` on a line of its own. A marker on a block or page within its target
+fails the check too, so a reason doesn't outlive what it excused.
 
 ## Say it plainly
 
@@ -68,7 +75,7 @@ Leave these out:
 
 A doc states what's true of the product. Progress through a plan, such as "in progress" or a
 roadmap's stage names, belongs in the planning record outside this repository. A capability's status
-is the exception, in the vocabulary [the capability-pages guide](reference/capability-pages.md#status)
+is the exception, in the vocabulary [the capability-pages guide](capability-pages.md#status)
 defines.
 
 ## Code comments
@@ -97,7 +104,7 @@ Fixed legal and third-party notices are exempt and stay exactly as written.
 
 - The page opens with what the reader needs, then a diagram, snippet or table.
 - It answers one page type, and links out for the others.
-- No paragraph runs long, and no table cell is a sentence.
+- No paragraph runs long, which `docs-length` holds, and no table cell is a sentence.
 - Every snippet came from something that runs.
 - Every link resolves, which the gate's `links` check holds.
 - Nothing names a private consumer or the maintainer's machines, which the `private-names` check holds

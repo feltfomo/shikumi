@@ -1,9 +1,9 @@
 # Capability pages
 
-How to write and keep a capability page, such as Shikumi's [`reference/capabilities.md`](capabilities.md).
-Read [the writing guide](../writing.md) first; its prose rules apply here.
-[Placing docs](../placing.md) says where material that isn't a capability goes, and
-[maintaining docs](../maintaining.md#when-code-changes) says which changes update the page.
+How to write and keep a capability page: the map at [`capabilities/README.md`](../capabilities/README.md)
+and each part beside it. Read [the writing guide](writing.md) first; its prose rules apply here.
+[Placing docs](placing.md) says where material that isn't a capability goes, and
+[maintaining docs](maintaining.md#when-code-changes) says which changes update the page.
 
 A capability page is for someone deciding whether and how to use Shikumi: an engineer adopting it in a
 repository, a reviewer judging a claim, someone reading what it produced. It says what Shikumi
@@ -50,5 +50,12 @@ that would need updating every time the contract changes is too detailed. Where 
 contract describe the same boundary, the contract's schema is the authority for exact behavior and the
 page says what that behavior gives the reader.
 
-A long capability page doesn't have to split. Split it when a part has a different reader or a
-different owner.
+Split a part off when it has a different reader or a different owner, and split a page by
+responsibility when it passes the writing guide's page target, keeping the original as the map.
+
+## Shape of a part
+
+A part opens with what the reader gets in two or three sentences, then a line linking its twin in
+`architecture/`, the part of the same file name, as "How it works:". Each capability under it gets a
+heading of its own, a table holds its limits, numbers and status, and a sentence or two says what
+happens when it can't work. How it works belongs on the twin, not here.

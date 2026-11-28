@@ -1,7 +1,7 @@
 //! the stat cache: each file's digest, and what a reader made of its bytes on the way, kept beside
 //! what `lstat` said of the file when it was hashed, so a later run rehashes only the files whose
 //! stat changed. which entries are trusted, and why that's sound, is in
-//! docs/explanation/architecture.md, under the context cache.
+//! docs/architecture/context-cache.md, under Cheap hits.
 //!
 //! it also owns what any cache that trusts a stat shares with it: [`Stat`] and its rule for a
 //! change made in the tick a run began, [`replace`], which writes a cache file whole, [`clock`],

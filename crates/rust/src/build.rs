@@ -4,8 +4,8 @@
 //! runs' keeps and any generation that asks the store left to the worktree's ingest owner, with
 //! the hold that keeps the store's part of it until the owner roots it. what the command does
 //! while it connects, when it connects at all, what it hands the owner and where its work is
-//! placed are in docs/explanation/architecture.md, under Language backends, Execution, Shikumi's
-//! cache and The memory root.
+//! placed are in docs/architecture/, in rust-backend.md, execution.md, cache.md and
+//! memory-root.md.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;

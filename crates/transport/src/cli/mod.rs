@@ -1,7 +1,7 @@
 //! the store transport over the Nix CLI. it's the conformance oracle and the fallback that works
 //! wherever a Nix CLI does, so it uses only commands all four supported implementations share and
 //! runs as whatever user starts it. which command serves each operation is in
-//! docs/explanation/architecture.md, under Store transport. `nix derivation add` reads one
+//! docs/architecture/store-transport.md. `nix derivation add` reads one
 //! derivation, so it's a process per derivation, with independent ones added at once.
 
 mod derivation_json;

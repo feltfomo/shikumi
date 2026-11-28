@@ -1,7 +1,7 @@
 //! the owned sandbox's jobserver: one pool of tokens, a token per core, which every program an
 //! engine runs, their threads, and the derivations it builds at the same time share. why it exists,
-//! how long a pool lasts and what crosses into the sandbox is in docs/explanation/architecture.md,
-//! under Execution.
+//! how long a pool lasts and what crosses into the sandbox is in
+//! docs/architecture/scheduling.md, under One jobserver.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

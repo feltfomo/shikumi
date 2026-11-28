@@ -1,14 +1,14 @@
 //! the owned sandbox's warm state: where a unit's warm directory comes from before its program
 //! runs, and what's done with the one it leaves. the order a build seeds from, what's published and
-//! when, and the bounds on the sessions directory are in docs/explanation/architecture.md, under
-//! Rust below the crate.
+//! when, and the bounds on the sessions directory are in
+//! docs/architecture/rust-incremental.md.
 //!
 //! a worktree's sessions sit in its sessions directory, one slot per key, each a `session`
 //! directory and the stats recorded when it was kept, under a lock file of the key's own. a run
 //! that keeps its key's session works in that slot, holding the key's lock from its seed to its
 //! keep, so the session never moves through a directory the worktree's other keys share. what
-//! the stats catch, and what they don't, is in docs/explanation/architecture.md, under
-//! Integrity.
+//! the stats catch, and what they don't, is in docs/architecture/rust-incremental.md,
+//! under Integrity.
 //!
 //! the kernel drops a key's lock when its holder ends, killed or not, so whoever takes it next
 //! knows the holder is gone, whichever pid namespace either is in. a holder that took the

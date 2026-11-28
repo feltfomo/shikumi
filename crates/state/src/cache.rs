@@ -1,7 +1,7 @@
 //! Shikumi's own cache of what the owned sandbox made: where it lives on disk and its index in the
 //! database. the index is the user's, so a second worktree finds what the first made. how the
-//! two tiers, the owner, leases and eviction fit together is in docs/explanation/architecture.md,
-//! under Shikumi's cache.
+//! two tiers, the owner, leases and eviction fit together is in
+//! docs/architecture/cache.md.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

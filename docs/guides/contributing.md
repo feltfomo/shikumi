@@ -1,8 +1,8 @@
 # Contributing
 
 Everyone who changes this repository reads this page, people and agents both. It covers the dev
-shell, the gate, the benchmark harness, tests, dependencies and scratch. [The philosophy](philosophy.md)
-has the reasons behind these rules, and [`docs/ai/`](ai/working.md) adds the rules that apply only to
+shell, the gate, the benchmark harness, tests, dependencies and scratch. [The philosophy](../philosophy.md)
+has the reasons behind these rules, and [working as an agent](agents.md) adds the rules that apply only to
 agents.
 
 The tree holds three things. The repository's own tooling: a dev shell, the gate, the benchmark
@@ -18,7 +18,7 @@ its nix-unit tests; the registry document's crate in `crates/registry/`, which h
 the producer and the context cache it evaluates through; the lock's crate in `crates/lock/`; and the
 `shikumi` command in `crates/cli/`, whose subcommands are the registry viewer, the lock's writer and
 the build. The rest of Shikumi is designed and not built; [the capability
-page](reference/capabilities.md) gives each part's status.
+page](../capabilities/README.md) gives each part's status.
 
 ## The shell
 
@@ -42,7 +42,7 @@ machine rather than from the host's Nix settings.
 nix run .#gate
 ```
 
-[The root AGENTS.md's Gates section](../AGENTS.md#gates) owns the gate: its checks, what each runs,
+[The root AGENTS.md's Gates section](../../AGENTS.md#gates) owns the gate: its checks, what each runs,
 the quick forms to run while you work, and what a new file needs before the checks can see it. Run
 those quick forms inside the shell.
 
@@ -52,7 +52,7 @@ on the Nix file it names.
 ## The benchmark harness
 
 `shikumi-bench`, in `bench/`, generates the benchmark fixtures, runs the plain-Cargo baseline and
-validates result records. [The capability page](reference/capabilities.md#benchmark-fixtures) says
+validates result records. [The benchmark harness reference](../bench/README.md) says
 what each fixture and the baseline measure.
 
 ```fish
@@ -84,7 +84,7 @@ shikumi-bench store gc --work-dir "$HOME/small" --units 2000 --builds 4 --keep 2
 
 When you change a type in one of the harness's contracts or in the build trace, regenerate its
 tracked schema in the same change; a test fails until you do.
-[The Rust style guide](reference/rust-style.md#contracts) says how contract types are written.
+[The Rust style guide](rust-style.md#contracts) says how contract types are written.
 
 ```fish
 cargo run -q -p shikumi-bench -- schema --write .
@@ -115,10 +115,10 @@ The Nix side takes no input beyond nixpkgs and nix-unit.
 
 ## Commits
 
-The root [AGENTS.md owns the commit rules](../AGENTS.md#commits). Stage files by name.
+The root [AGENTS.md owns the commit rules](../../AGENTS.md#commits). Stage files by name.
 
 ## Scratch
 
-Scratch lives where [the root AGENTS.md](../AGENTS.md#where-things-live) puts it. The work that
+Scratch lives where [the root AGENTS.md](../../AGENTS.md#where-things-live) puts it. The work that
 creates scratch removes it, apart from evidence someone asked to keep, and a probe worth keeping
 becomes a maintained test or tool before the work is done.

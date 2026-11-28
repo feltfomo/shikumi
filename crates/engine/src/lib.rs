@@ -6,8 +6,8 @@
 //! many units and confirmations run at once, across every build on the engine, whichever executor
 //! runs them, and every task belongs to the build that started it, so dropping a build's future
 //! stops everything it was doing; [`interruptible`] ties that to Ctrl-C. what a drop ends, in the
-//! sandbox and in the daemon, is in docs/explanation/architecture.md, under Execution and Store
-//! transport.
+//! sandbox and in the daemon, is in docs/architecture/execution.md and
+//! store-transport.md.
 //!
 //! every check whose answer decides what's reused or named holds what it found, in one hold for
 //! the whole build, which [`Built`] hands to the caller to keep until it has rooted the outputs.
@@ -374,7 +374,7 @@ impl Registering {
 
 /// a directory a build works in and, for one in memory, the same on disk, where the build's work
 /// goes on once the memory filesystem is full. what fills it, and how a run that failed for want
-/// of room runs again on disk, is in docs/explanation/architecture.md, under The memory root.
+/// of room runs again on disk, is in docs/architecture/memory-root.md.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkPlace<T = PathBuf> {
     pub dir: T,
@@ -596,7 +596,7 @@ pub(crate) struct Core<T> {
     pub(crate) units: Arc<queue::Queue>,
     /// one permit per unit started and not yet past its process, granted in the slots' order
     /// before a unit-work place: four times the slots. what it bounds is in
-    /// docs/explanation/architecture.md, under Early cutoff.
+    /// docs/architecture/scheduling.md, under Admission.
     pub(crate) admission: Arc<queue::Queue>,
     /// how many builds and confirmations have started on the engine, which orders their claims on
     /// its slots.

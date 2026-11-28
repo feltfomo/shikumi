@@ -2,7 +2,7 @@
 //! the build's runtime thread was doing over it, from the job's kept traces and, when it kept one,
 //! its perf capture; and beside it, any thread's whole window from a per-thread capture of its
 //! switch records, in `window`. how a step is cut and what each part says is in
-//! docs/explanation/architecture.md, under "The benchmark harness"; late steps are the trace
+//! docs/architecture/bench.md, under "Breaking a late step down"; late steps are the trace
 //! crate's own rule, [`shikumi_trace::late`]. this file reads each build's trace, finds its
 //! runtime thread, and hands what's known of it to the breakdown.
 

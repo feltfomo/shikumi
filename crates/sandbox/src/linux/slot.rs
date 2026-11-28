@@ -1172,7 +1172,7 @@ fn record(directory: &OwnedFd) -> io::Result<Recorded> {
 /// when its process mounted it. the mountpoints are empty in the copy the slot holds, which has
 /// none of the binds the slot's process makes in the view, and the process takes down any it no
 /// longer needs. a mountpoint is known by its name, and nothing is asked of it. why the view is
-/// listed whole is in docs/explanation/architecture.md, under Why slots. a program may have taken
+/// listed whole is in docs/architecture/sandbox.md, under Why slots. a program may have taken
 /// every permission off the view, so it's emptied before anything else is read of it.
 fn clear(opened: &Opened, entries: &Members) -> io::Result<()> {
     let (directory, recorded) = (&*opened.fd, &opened.recorded);

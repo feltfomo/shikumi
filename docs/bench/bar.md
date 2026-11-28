@@ -1,0 +1,195 @@
+# The bar
+
+`shikumi-bench bar` takes `shikumi build` and Cargo with incremental on through every Rust scenario in
+the same rounds, and `shikumi-bench verdict` judges the records it wrote. Rows are judged on pairs
+built one after the other in each round, so load that slows a round slows both candidates.
+
+## Rounds
+
+`bar rust-workspace` generates each round's workspace from the run's seed plus the round, and
+`bar checkout --fixture <dir>` builds a checkout fixture's commit salted with the run's salt plus the
+round.
+
+`--second-checkout`, with its own `--second-shikumi` and `--second-toolchain`, times a second Shikumi
+build in the same rounds, so two builds of Shikumi are compared under the same load. It's refused as
+the first is when its checkout doesn't build it.
+
+Either way a round is a committed Git repository for each candidate, which it builds in place, each
+edit stacked on the last as the baseline stacks them. Each Shikumi build has a state of its own, and
+one more for the reference builds its rows are held to.
+
+### Reference builds
+
+A round's reference builds run once its timed builds are done, side by side. Each builds a copy of
+the state its row built, taken before an edit changed it. They share the cores between them, as many
+at once as there are and each with its share of the slots, since a build opens a daemon connection
+for each slot and a daemon's socket refuses past its limit.
+
+Builds with the same toolchain give the same outputs for the same source. So each Shikumi build's copy
+and its reference copy end every crate root with a static of their own, which no program reads and
+which changes each output and nothing else of the work; Cargo's copy has none. A round whose Shikumi
+builds recorded an output at the same store path is refused, naming the paths, since the second would
+have built over the first's outputs.
+
+### Turns and timing
+
+The candidates take turns inside a scenario, the first turn moving on with each scenario and round so
+each goes first as often as any other. No two measured builds overlap. The disk takes every write
+before each timed build, outside its timer, so no build pays for the one before it.
+
+### Back-to-back builds
+
+After the edits, each candidate builds back to back twice for the leaf and twice for the hub. An item
+the workspace never had goes into the edit's file, a private function for the leaf and a public one
+for the hub, and a build follows. Another item goes in at once, and the timed build follows with no
+pause, so its wall holds whatever it waits for of the first build's owner.
+
+### Rows in copies of their own
+
+Five rows then build copies of the round's fixture of their own, written before their builds. Each
+has a state of its own and a salt past every copy before it. Each is held beside a control among the
+bar's rows: the one-function edit, the no-op, the cold build and the public-signature edit.
+
+| Row | Builds |
+| --- | --- |
+| a one-function edit | straight after the copy's cold build |
+| a no-op | straight after the copy's cold build |
+| edit beside the owner's copy | the third build of a cold build, an edit's build at once and another edit's at once, so it starts while the cold build's owner still copies |
+| a second worktree | a cold build of a second Git worktree of the copy once the first's cold build and its owner are done; Cargo builds it as a cold build of its own copy |
+| short memory | public-signature on a memory filesystem of the row's own |
+
+The short-memory row's filesystem is a user and mount namespace's, mounted over `/dev/shm`. It's
+sized from what the round's cold build's sessions took, so the reserve holds as its cold build starts
+and doesn't as the edit's does; the row refuses to time otherwise.
+
+### What a row records
+
+A Shikumi row records how long its worktree's owner was waited for after the build, outside its
+timer. Every row carries the job's and the machine's CPU over its window. A round's records are
+written only once the round is measured whole.
+
+## The clean
+
+Once a round's records are written, the round's trees go, and so does what its builds put in the
+user's memory root. What they added to the store is gathered and, with every other round's, deleted in
+one `nix store delete --skip-live` call as the bar ends, however it ends, outside every timer. So a
+bar ends with the store and the memory root as they began; a path something else roots stays. Each
+round says on stderr how many store paths it added and the bytes they take.
+
+### A disk stop
+
+`bar --stop-at-used <path>=<bytes>` holds a round back from that many bytes in use on the filesystem
+the path is on, counted as `df` counts them. A round would reach the stop when the bytes in use, with
+as many bytes added as the most any round before it added, reach it.
+
+- Before such a round, the bar deletes what the rounds before it gathered, in one call, says what
+  that freed, and goes on.
+- A round that would still reach the stop isn't started: the bar deletes what its rounds added and
+  fails naming the stop.
+
+## Timing only some rows
+
+`bar --row <scenario>` times only the rows given, with the cold row they measure against.
+
+- A row of the round's own copy runs with every row before it there, since it builds on them.
+- It takes a row in a copy of its own in that copy, other than the short-memory row, which is sized
+  from a row of the round's own copy.
+
+The cold runs and the overhead measurements do the same for each iteration.
+
+## The verdict
+
+`shikumi-bench verdict` reads the bar's records and gives a row for the cold build and each edit:
+
+- the medians and ranges of wall time for both candidates;
+- both sides' CPU as the machine's;
+- how many of the rounds Shikumi won;
+- the same row from the last campaign's records, which `--baseline` names.
+
+A fixture names its row by its shape, not its seed or salt, so the rows line up across campaigns.
+
+### Pairs
+
+A row is judged on its pairs: in each round the two candidates built one after the other, under
+whatever load the machine had then. So the table gives Shikumi's wall minus Cargo's for every round,
+with the median and range of those differences.
+
+Each row in a copy of its own is set beside its control: both rows' Shikumi median and worst round,
+and Cargo's worst. A row whose Shikumi rounds spread wider than Cargo's in the same rounds is named,
+to be broken down by its parts rather than averaged.
+
+### The machine through each round
+
+A table of the machine through each round follows, over both candidates' builds in it:
+
+- the outside cores, the machine's CPU less the job's over the builds against their walls, so the
+  job's own cgroup and the daemon's are left out;
+- the least memory available and swap free as a build started;
+- the pages swapped and the time every task fully stalled on memory and on I/O across them.
+
+### Meeting the bar
+
+| A row | When |
+| --- | --- |
+| meets | the median of its differences is below zero |
+| ties | that median is zero |
+| fails | that median is above zero, Shikumi's median is above the last campaign's, or a Shikumi build waited for something its trace didn't say |
+
+An unexplained wait is a step past its reasons by more than 5 ms once its runtime thread's wait for a
+CPU is taken off, judged whole where no wait was recorded. The table names the steps, and gives per
+row the CPU wait on a line of its own and how many steps the bound alone counts. None of those has a
+margin: a spread of differences is answered with more rounds.
+
+### The floor and the critical path
+
+Each row also sets the floor beside both wall times: rustc's and the linker's own runs along its
+median round's critical path, which each Shikumi record carries from its trace. Beside it is the
+builder's share of the compile and link steps on that path.
+
+The rest of the path is broken down by what it was spent on. A wait for a full resource is split by
+what its holders were doing over it, its holders being units and the steps a queue names as holding
+it. Any of the path that isn't the compiler, the linker or a full resource is named as a finding.
+
+### Cargo's critical path
+
+Cargo's records carry no critical path, since Cargo writes no per-unit timing unless it's asked to,
+which changes the command the bar times. With `--cargo-paths`, each timed round builds Cargo's side
+again, untimed and with `--timings`, in a copy of its own that follows the timed one's. It appends
+Cargo's critical path for each build in a published schema at version 6.0:
+
+- rustc's runs;
+- waits for a job slot while every job ran a rustc;
+- what Cargo's report doesn't name, to its 10 ms resolution.
+
+These sit beside the timed walls and never in them. A row whose path crosses a compile that didn't
+say when its compiler ran isn't measured.
+
+### Two Shikumi builds
+
+Each Shikumi build a run timed has rows of its own, named by its package's and toolchain's store
+hashes. Each is paired with the Cargo build of the same round and never with the other Shikumi
+build's. The two are set against each other only in a table of their own: their difference in each
+round both built, each on its own salted copy of the one workload, which judges neither.
+
+## Operation counts
+
+After its timed rounds a bar runs `--counted-rounds` more, one by default. Their builds of every
+candidate run under a seccomp listener that counts the calls their process trees make, the ingest
+owner's included, by the program that made each. The calls counted are syncs, creates, unlinks,
+renames, mkdirs, rmdirs, mounts, unmounts and connects.
+
+A counted build is slowed by its counting, so a counted round writes one line per build to
+`--counts`, in a published schema at version 1.2, and no record. `verdict --counts` sets each
+Shikumi build's counts beside Cargo's, as the counted rounds' median and per crate the scenario
+builds. Counting needs Linux 5.8 or later.
+
+## Placed directories, a diagnostic
+
+`bar --place <directory>=<place>` moves one of Shikumi's own directories for every round to a
+directory under the place given, such as a tmpfs. The directories are `run-directories` (with the
+cache's front tier), `sessions` and `state`. The move is a link made before the round's first build
+and removed at its end.
+
+The bench checks the state database's write-ahead log and shared memory land in the place. Every
+record and count names the placement, and `verdict` shows a placed run's rows only as diagnostics,
+with what their numbers would give. No campaign places anything.

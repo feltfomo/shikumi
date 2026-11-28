@@ -1,7 +1,7 @@
 //! every evaluation's command line, built in one place, so every one gets the same refusals and the
 //! copying evaluation differs from them only where the settings table says. what each refusal keeps
-//! a declaration from is in docs/explanation/architecture.md, under the declaration layer and the
-//! context cache.
+//! a declaration from is in docs/architecture/declarations.md and
+//! context-cache.md.
 
 use std::ffi::OsString;
 use std::path::Path;

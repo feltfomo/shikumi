@@ -3,7 +3,7 @@
 What a project's declaration and the repository's manifest may contain, and the finding codes the
 checker reports. `shikumi registry reference` generates this page from the vocabulary the checker
 checks with, so it can't describe anything else; regenerate it rather than editing it.
-[The capability page](capabilities.md#declarations) says how declarations work.
+[The declarations capability page](declarations.md) says how declarations work.
 
 ## The declaration record
 

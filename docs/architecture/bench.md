@@ -1,0 +1,155 @@
+# The benchmark harness
+
+The benchmark harness is a maintained component, the `shikumi-bench` crate in `bench/`, and it's
+current. It owns the fixture generators, the native-tool baselines and the benchmark contracts in
+[the contracts table](contracts.md). Every speed claim in Shikumi is measured through it.
+
+What it gives you: [the benchmark harness](../bench/README.md).
+
+## Counted rounds
+
+After its timed rounds a bar runs counted rounds, in which every build of both candidates runs under
+`shikumi_sandbox::count`. A seccomp filter on the build's thread hands each sync, create, unlink,
+rename, mkdir, rmdir, mount, unmount and connect its process tree makes to a listener, which counts it
+by the program that made it and lets it go on. Counting slows every call it counts, so a counted round
+gives counts and no timings, and the verdict sets each row's counts beside Cargo's, per crate the
+scenario builds.
+
+## What a measurement measures
+
+A measurement measures one checkout. The bench builds that checkout's own flake outputs, fetched as
+Git tracks the checkout: its `shikumi` package, built with the release profile, and its
+`rust-toolchain`, the builder every Rust unit runs among it. A `--shikumi` or `--toolchain` that isn't
+one of those store paths is refused, naming both, so no row measures a binary or a builder the checkout
+doesn't make. Every record and count of the run names them, with the digest of the checkout's diff
+from its commit, in a field earlier records omit, which is why it's additive.
+
+A diagnostic run can place Shikumi's own directories elsewhere, one typed set of them the option, the
+records and the verdict all read. Its records name the placement in another additive field, and the
+verdict never judges its rows.
+
+The verdict judges a row on its pairs, Shikumi's wall minus Cargo's in each round the two built one
+after the other, so load that slows a round moves both halves together. There's one definition of the
+pairs, read by the verdict and its table.
+
+## Breaking a late step down
+
+A late step is broken down by the same harness, from what a job kept. `bar late` takes every step past
+the trace's late bound, marks those its wait for a CPU keeps from being late, and cuts each one's
+stretch at every record's edge. Each piece goes to the one part its record gives it: the trace's park
+and unpark lines, and when the job kept a perf capture, the runtime thread's switch records and its
+own stacks.
+
+A park is named by the wake that ended it and, for a pool's job, the file and line that started the
+job, so parts group by both; a piece a lock wait line covers names that lock's path. A piece no record
+covers is the remainder, kept apart from every part, so a breakdown never sums by construction. A park
+a blocking-pool job's wake ended that names no site, under no lock wait and with no kernel chain, is a
+remainder of its own beside it, since the parts give it a kind and nothing else. A piece no record was
+there for is not observed, naming which.
+
+The runtime thread is the one a per-thread capture followed inside the build's trace, else the
+`shikumi` main thread the system-wide capture saw most there. With a wakeup capture, a stretch off its
+CPU is named by the wakeup that ended it, its waker's task and kernel path, and from the wakeup to the
+switch-in is the thread's runnable part. `bar late` also sets each critical-path wait for admission
+beside the build slots held over it, on the path `shikumi_trace::path` walks, the same one the critical
+path's breakdown reads.
+
+Each step's lateness is also split by the runtime thread's counters where it began, its release's end
+or the grant after it, and where it ended, its own start or its ask. The parts are on its CPU, waiting
+for a CPU, parked as the rest, and as remainder any growth past the lateness. A trace that records
+none, or a stretch without readings at both ends, says why.
+
+## Structure and units
+
+`bar structure` reads the same kept traces for what [Shikumi's cache](cache.md) promises a build. No
+unit output's bytes are sent to the store. No output any build of the job handed the cache is among
+the store paths a build or its owner added, held or rooted, which their build lines name, the untimed
+builds a row ran before its timed one included. No executable is placed by copy where the memory
+root's filesystem runs programs, which a build line's `installed` says.
+
+`bar units` reads the same kept traces for their units' tool time. The trace names no unit kind, only
+how a unit ran, so that's what it sums by: the executor and, in the owned sandbox, whether the unit's
+process was its pair's and whether it started from a session. Both readers find a record's kept trace
+through one function in the bench's trace reader.
+
+## Reading perf.data
+
+A system-wide capture of a measured job runs to tens of gigabytes, and `perf script` decodes all of it
+on one thread whatever it's asked for. So the bench reads perf.data itself. The traces are read first,
+since their late steps give the windows the capture is needed in.
+
+The data section is cut where perf ended a round of flushing its buffers, each cut checked by walking
+the records after it, and the pieces are walked side by side on the data-parallel pool. Only samples
+inside a window are decoded, and a thread's stretch is never drawn across the unread time between two
+windows.
+
+A capture on any clock but the monotonic one is refused, since the traces' times are monotonic and
+another clock's would place every sample wrong. A lost or compressed record isn't read past silently:
+the bench refuses compressed records, and places each ring-buffer loss after the last sample on its
+CPU. No stretch is drawn over a loss, so the time it covers is the remainder.
+
+### Widening the read
+
+A switch record names only the task leaving its CPU. So a thread's state at a moment is in the capture
+only as far as its next switch-out, whose CPU's sample before it says when the thread came on, and that
+switch-out can lie any distance past a window.
+
+The first walk indexes each round by the span of times its samples carry. Wherever a late step's start
+or end isn't covered by one of its thread's stretches, the read widens around that step, twice as far
+each time. It walks only the rounds whose times reach the new stretch, until the step is covered or
+its build is read to its ends.
+
+The per-thread stack captures, which need perf's unwinding, go through `perf script` on the same pool
+alongside, and so do the per-thread cpu-clock captures. A switch-out's stack says only where a running
+stretch ended, so where cpu-clock samples of the thread are given, they name what the stretch ran.
+
+### A thread's whole window
+
+`bar thread` reads one per-thread capture whole, for a thread no trace names, such as the bench's own.
+A capture recorded with `--switch-events` keeps both ends of every stretch, so its records alone give
+the window. `perf script` prints them in time order on one pass, which is enough at the size of one
+process's capture. What it can't show is a record perf skipped, so the reading counts the file's switch
+records on the pool beside the decode and refuses a capture whose two counts differ.
+
+## Versions it reads
+
+The bench names every released trace version, so a record can say which one it read, and reads the
+ones whose lines its types can take as that version meant them. That set is 13.0 to 13.2. Every older
+trace names the build's room for outputs, its adds and its adder, which 13.0's steps, resources and
+wake sources can't read as anything. So an older campaign's traces are read by the bench of the commit
+that measured them. The trace crate's own reader takes its own major's minors, 13.0 to 13.2.
+
+The bench's records are another matter, since the regression rule compares each row with the last
+campaign's. It reads every record version it can map, 14.0 to 17.1, which share one shape, and each
+record it reads keeps the version it was written at.
+
+- A record before 17.0 can name the steps and the resource 13.0 dropped, `output-wait`, `eviction` and
+  `output-room`. The bench reads them as they were written and refuses them in a 17.0 record or later.
+- A record before 17.1 has no rows in copies of their own and says nothing of the machine around each
+  build.
+- What else differs between the versions is what a critical path's waits mean, so a verdict over an
+  older record says which version it read and what that version charged a wait to.
+
+## A candidate's own files
+
+The bench changes a candidate's own files only by running that candidate. It reads a candidate's state
+database from a copy made by SQLite's online backup, the source opened read-only, since opening a
+database brings its schema up to the opener's version and an older candidate would then refuse its own
+state.
+
+## A job ends as it began
+
+A job ends with the machine as it found it, however it went. As it starts each worktree and build, it
+notes them, along with what it has gathered of their adds.
+
+A job that fails waits for each worktree's owner, since an owner still at work would add after its
+trace was read. It then takes every path its traces name, removes its tree and what its builds put in
+the memory root, deletes those paths, and fails with its own error beside any the clean ran into.
+
+A round that failed on what a build did, a record the checks refused or an edit the file's bytes don't
+show, keeps its tree beside where it was instead, as evidence. Its lead builds' traces stay in it, and
+a copy of each candidate's state database is made into it. Its roots are released first, so it holds
+no store path and the deletes still take every path its builds added. The error says where it's kept.
+
+A back-to-back row checks each edit by the file's bytes after it, and checks the timed build's file
+again as that build starts.

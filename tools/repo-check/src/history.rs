@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn only_pages_under_docs_outside_the_records_are_read() {
-        assert!(applies("docs/reference/capabilities.md"));
+        assert!(applies("docs/capabilities/README.md"));
         assert!(!applies("docs/records/2026-gate.md"));
         assert!(!applies("README.md"));
         assert!(!applies("docs/diagram.svg"));

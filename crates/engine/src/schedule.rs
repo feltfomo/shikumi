@@ -1,8 +1,8 @@
 //! the dataflow schedule of one build: the walk, the run, the gatherer that holds what the units
 //! made until they're done, the hand-over to Shikumi's cache, and the shutdown every part of a
 //! build ends through. what each part does and why, and what it costs, is in
-//! docs/explanation/architecture.md, under Early cutoff, Execution, Shikumi's cache, Provenance
-//! and Scale.
+//! docs/architecture/, in cutoff.md, scheduling.md, execution.md, cache.md,
+//! provenance.md and scale.md.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;

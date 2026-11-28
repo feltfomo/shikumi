@@ -1,7 +1,7 @@
 //! the keyed file set: exactly the files an evaluation may read from the checkout, each with the
 //! digest the cache key is built from. which files those are, why the lock enters the key as its
-//! pins rather than as files, and what listing them costs are in docs/explanation/architecture.md,
-//! under the context cache. what's in the set derives from `layer.rs`, the one definition of the
+//! pins rather than as files, and what listing them costs are in
+//! docs/architecture/context-cache.md. what's in the set derives from `layer.rs`, the one definition of the
 //! files the layer reads, so the set and what the layer reads can't drift apart.
 
 use std::collections::BTreeSet;

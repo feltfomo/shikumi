@@ -2,7 +2,7 @@
 //! its evaluation could read or be changed by, and the private store those evaluations read their
 //! copies from, with its roots, its locks, its temporaries and the maintenance that bounds them.
 //! what a key covers, how runs share the store, where everything lives, what maintenance keeps and
-//! what each step costs are in docs/explanation/architecture.md, under the context cache.
+//! what each step costs are in docs/architecture/context-cache.md.
 //!
 //! every file here that another run could read while it's written is written under a name from
 //! `owned` and renamed into place, so a reader sees the old file or the new one.
@@ -575,7 +575,7 @@ impl Cache {
         self.forget_unused();
         // the lock is taken alone without waiting and let go before the collection takes it
         // itself, so a run whose shared hold comes in between makes the collection wait for that
-        // run's copies, as architecture.md says.
+        // run's copies, as the architecture's context-cache.md says.
         if self.copies() > COPIES && self.uncontended() {
             let mut command = self.command(nix_store);
             command.arg("--store").arg(self.store_url(None)).arg("--gc");

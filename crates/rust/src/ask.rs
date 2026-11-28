@@ -1,7 +1,7 @@
 //! asking Cargo and rustc what a workspace's plan is, and the plan cache that answers in their
 //! place when nothing they'd read has changed: an entry keeps what they printed beside the key it
 //! holds for (`key`), built from the read set (`discover`). where an entry lives, why a hit is
-//! sound and what one costs are in docs/explanation/architecture.md, under Language backends.
+//! sound and what one costs are in docs/architecture/rust-backend.md, under The plan cache.
 
 mod discover;
 mod key;

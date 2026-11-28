@@ -2,8 +2,8 @@
 //! given back to every program the process starts, and its descriptor table, grown once while the
 //! process has one thread.
 //!
-//! why a build does each, and in which order it starts, is in docs/explanation/architecture.md,
-//! under Execution.
+//! why a build does each, and in which order it starts, is in
+//! docs/architecture/scheduling.md, under Open descriptors.
 
 use std::fmt;
 use std::num::NonZeroUsize;

@@ -5,6 +5,7 @@ mod attributes;
 mod confined;
 mod errexit;
 mod history;
+mod length;
 mod links;
 mod manifests;
 mod names;
@@ -31,6 +32,8 @@ enum Command {
     Names,
     /// history markers in the product docs.
     History,
+    /// pages and blocks of the product docs past the writing guide's targets, unmarked.
+    Length,
     /// attributes that silence a lint in the Rust source.
     Attributes,
     /// pipes into a reader that stops early, under pipefail.
@@ -80,10 +83,11 @@ impl Command {
     /// every command, in the order the help lists them. the help and the parsing both read this, so
     /// a command can't be parsed without being listed, and a variant left out of it is never
     /// constructed, which the gate's Clippy refuses.
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Links,
         Self::Names,
         Self::History,
+        Self::Length,
         Self::Attributes,
         Self::Pipes,
         Self::Errexit,
@@ -100,6 +104,7 @@ impl Command {
             Self::Links => "links",
             Self::Names => "names",
             Self::History => "history",
+            Self::Length => "length",
             Self::Attributes => "attributes",
             Self::Pipes => "pipes",
             Self::Errexit => "errexit",
@@ -117,6 +122,7 @@ impl Command {
             Self::Links
             | Self::Names
             | Self::History
+            | Self::Length
             | Self::Attributes
             | Self::Pipes
             | Self::Errexit
@@ -253,6 +259,16 @@ fn main() -> ExitCode {
         Command::History => {
             tracked_paths().and_then(|paths| check_each(&paths, history::applies, history::check))
         }
+        Command::Length => tracked_paths().and_then(|paths| {
+            let mut findings = check_each(&paths, length::applies, length::check)?;
+            if !paths.iter().any(|path| path == length::GUIDE) {
+                findings.push(Finding::file(
+                    length::GUIDE,
+                    "isn't tracked, so nothing states the targets the docs-length check holds",
+                ));
+            }
+            Ok(findings)
+        }),
         Command::Attributes => {
             tracked_paths().and_then(|paths| check_each(&paths, rust::applies, attributes::check))
         }
@@ -476,6 +492,7 @@ mod tests {
         assert_eq!(parse(&["names"]), Some((Command::Names, 0)));
         assert_eq!(parse(&["digest"]), Some((Command::Digest, 0)));
         assert_eq!(parse(&["history"]), Some((Command::History, 0)));
+        assert_eq!(parse(&["length"]), Some((Command::Length, 0)));
         assert_eq!(parse(&["attributes"]), Some((Command::Attributes, 0)));
         assert_eq!(parse(&["errexit"]), Some((Command::Errexit, 0)));
         assert_eq!(parse(&["removal"]), Some((Command::Removal, 0)));
@@ -499,7 +516,7 @@ mod tests {
         let help = usage();
         assert_eq!(
             help,
-            "usage: repo-check <links|names|history|attributes|pipes|errexit|removal|spawns|blocking|manifests> \
+            "usage: repo-check <links|names|history|length|attributes|pipes|errexit|removal|spawns|blocking|manifests> \
              < NUL-separated tracked paths\n       \
              repo-check digest < name\n       \
              repo-check writes --scratch <dir> --watch <dir>... [--skip <dir>...] -- <command>..."

@@ -3,8 +3,8 @@
 //! fetched as fixed-output derivations and unpacked as units, and the workspace's own packages are
 //! added to the store by content. each library crate is a metadata unit and a codegen unit,
 //! which the owned sandbox runs as one process; build scripts, proc macros, binaries and tests
-//! are units of their own. how the units fit together is in docs/explanation/architecture.md,
-//! under Language backends.
+//! are units of their own. how the units fit together is in
+//! docs/architecture/rust-backend.md.
 //!
 //! every unit runs [`shikumi_rust_builder`]'s program, whichever executor runs it, so both give
 //! the same bytes from the same command.

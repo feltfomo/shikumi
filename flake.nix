@@ -352,7 +352,7 @@
               worktreeLeak = sourceOf ./nix/declarations/tests/worktree-leak;
               references = sourceOf ./crates/registry/fixtures;
               vocabulary = ./crates/registry/fixtures/vocabulary.json;
-              referencePage = ./docs/reference/declarations.md;
+              referencePage = ./docs/capabilities/declarations-reference.md;
             }
             // {
               # rustfmt reads sources only, so this check leaves out the vendored dependencies and
@@ -421,6 +421,10 @@
               docs-history = repoCheckRun {
                 name = "docs-history";
                 subcommand = "history";
+              };
+              docs-length = repoCheckRun {
+                name = "docs-length";
+                subcommand = "length";
               };
               lint-attributes = repoCheckRun {
                 name = "lint-attributes";

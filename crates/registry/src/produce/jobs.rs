@@ -2,8 +2,8 @@
 //! system and the toolchain context once per system, every job against the evaluator of the copy it
 //! reads, as many evaluator processes at once as the process has cores, and each answer read on
 //! Rayon's pool as it arrives. how a failure is isolated to its project, what that costs, and how
-//! the evaluator processes end with the run are in docs/explanation/architecture.md, under the
-//! declaration layer.
+//! the evaluator processes end with the run are in
+//! docs/architecture/declarations.md, under Isolation and Cost.
 //!
 //! a project comes out exactly as it would evaluated alone, however batches split around a failure,
 //! only because the evaluator is pure and a failed evaluation leaves nothing behind; the batching

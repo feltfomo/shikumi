@@ -2,8 +2,8 @@
 //! that keeps a release from passing a lease, stable names, the hand-over's record of rows, the
 //! owner's landing, eviction and sweep, and publishing to the store what something asks it for.
 //! the cache's layout and index are `shikumi-state`'s `cache` module; the two tiers, who writes
-//! what and when, and what each lock keeps are in docs/explanation/architecture.md, under
-//! Shikumi's cache.
+//! what and when, and what each lock keeps are in
+//! docs/architecture/cache.md.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;

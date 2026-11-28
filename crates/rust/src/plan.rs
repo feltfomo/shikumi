@@ -1,7 +1,7 @@
 //! the units a workspace builds, and each one's action: Cargo's unit graph made into the engine's
 //! units, with a library's build unit split into a metadata unit and a codegen unit, paired, and a
 //! registry crate's unpacking as a unit of its own. how they fit together is in
-//! docs/explanation/architecture.md, under Language backends.
+//! docs/architecture/rust-backend.md, under Units.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;

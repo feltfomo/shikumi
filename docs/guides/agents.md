@@ -1,7 +1,7 @@
 # Working as an agent
 
 These rules cover how an agent works in this repository. Everything in
-[contributing](../contributing.md) applies too. This page adds what only matters to an agent, because
+[contributing](contributing.md) applies too. This page adds what only matters to an agent, because
 an agent knows only the intent that's written down where it looks.
 
 ## Find the rules before you change anything
@@ -46,7 +46,7 @@ relying on an API. Web search never settles a question about this repository or 
 
 ## Use the dev shell
 
-Run toolchain commands inside `nix develop`, as [contributing](../contributing.md#the-shell) says.
+Run toolchain commands inside `nix develop`, as [contributing](contributing.md#the-shell) says.
 Don't call a tool by a store path you found somewhere; if a tool is missing, the shell is what needs
 changing, and that's a change to report, not to work around.
 
@@ -61,6 +61,6 @@ A failure that comes and goes is a defect showing itself, and a run that didn't 
 
 ## Leave nothing behind
 
-Scratch goes in `.runtime/<task>/`, as [contributing](../contributing.md#scratch) describes. Before you
+Scratch goes in `.runtime/<task>/`, as [contributing](contributing.md#scratch) describes. Before you
 report, delete the disposable scratch you created, by its literal path, and list what you kept as
 evidence and where it is.

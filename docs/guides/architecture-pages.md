@@ -1,8 +1,10 @@
 # Architecture pages
 
-How to write and keep an architecture page, such as Shikumi's
-[`explanation/architecture.md`](../explanation/architecture.md). Read [the writing guide](../writing.md)
-first; its prose rules apply here.
+How to write and keep an architecture page: the map at
+[`architecture/README.md`](../architecture/README.md) and each part beside it. Read
+[the writing guide](writing.md) first; its prose rules apply here. A part opens with a line linking
+its twin in `capabilities/`, the part of the same file name, as "What it gives you:", where one
+exists.
 
 An architecture page is for an engineer who is about to change the system, or who needs to know where
 a change belongs. It answers what the system is for, who owns each part, how work moves through it,
@@ -35,9 +37,11 @@ the core.
 Protected invariants are the rules a change must not break. State each as a rule a reviewer can check,
 and link the contract or test that holds it. Keep four things apart: what the code does today, the
 invariants it's required to hold, known places where it doesn't hold one yet, and improvements
-accepted for later. Code that breaks an established invariant is a defect, recorded as a known
-violation with its owner. It doesn't demote the invariant to a future target. Only a guarantee the
-system never claimed, a stronger rule not yet adopted, is written as a target.
+accepted for later.
+
+Code that breaks an established invariant is a defect, recorded as a known violation with its owner.
+It doesn't demote the invariant to a future target. Only a guarantee the system never claimed, a
+stronger rule not yet adopted, is written as a target.
 
 Dependencies are the allowed directions between parts and the outside systems the system relies on,
 with the pins that matter. The repository's declared rules, such as the root AGENTS.md's protected
@@ -54,7 +58,7 @@ concern can take a page while another takes a sentence. Don't impose a named ind
 system that wasn't built as one, and don't describe the system in a vocabulary its code doesn't use.
 
 Use a diagram where it explains a real flow or dependency direction that prose would make the reader
-assemble in their head. Draw it in Mermaid, as [the writing guide](../writing.md#show-before-you-tell)
+assemble in their head. Draw it in Mermaid, as [the writing guide](writing.md#show-before-you-tell)
 says. Every box is something a reader can open, and every edge is a call, a dependency or a handoff
 the code makes. A diagram of intended structure is labelled as a target. Don't draw a diagram for
 symmetry with another page.
@@ -68,7 +72,7 @@ mechanism replaces the open section in the same change, and the rejected candida
 
 ## What stays out
 
-[Placing docs](../placing.md) says where each kind of material goes. The page names a contract, says
+[Placing docs](placing.md) says where each kind of material goes. The page names a contract, says
 why it's there and links its schema; copying a contract's fields or numbers into the page makes a
 second authority that drifts. Capability, support and limitation statements go on
 [the capability page](capability-pages.md), measured results in records, and procedures in how-to
@@ -78,7 +82,7 @@ event, as the writing guide's history rule allows.
 
 ## Keeping it true
 
-[Maintaining docs](../maintaining.md#when-code-changes) says which changes update the page. A reviewer
+[Maintaining docs](maintaining.md#when-code-changes) says which changes update the page. A reviewer
 who finds the code and the page disagreeing treats it as a defect in whichever is wrong, and source
 wins until someone decides otherwise.
 

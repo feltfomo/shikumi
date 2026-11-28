@@ -2,7 +2,7 @@
 
 These are Shikumi's laws. They decide what Shikumi may depend on, which Nix it runs on, where a
 concern's code goes and what counts as proof that it works. The root AGENTS.md turns them into rules
-for each change, and the [architecture](explanation/architecture.md) says how the system keeps them.
+for each change, and the [architecture](architecture/README.md) says how the system keeps them.
 A rule that contradicts a law is wrong, or the law is, and either one changes only on purpose.
 
 The goal behind all of them is a build system other repositories can adopt without trusting it
@@ -48,7 +48,7 @@ millions of compile units badly, so nothing per unit goes through them.
 
 The Nix side depends on nixpkgs and nix-unit and nothing else: no flake frameworks, no effect
 libraries, no other Nix library. The Rust side may use crates under the
-[dependency rules](contributing.md#dependencies). Shikumi depends on no external run queue or lease
+[dependency rules](guides/contributing.md#dependencies). Shikumi depends on no external run queue or lease
 service. If it needs a lease, the concept is its own, and a repository plugs its provider in.
 
 ## Contracts are data with a schema
@@ -85,7 +85,7 @@ An output in a shared cache was built by a sandboxed derivation from its declare
 else. Shikumi may produce or reuse an output some faster way on a developer's machine, but such an
 output is asserted, stays local and is never shared until a sandboxed build confirms its bytes. A
 cached unit's output is reproducible, and each backend proves it by building twice and comparing.
-[The architecture](explanation/architecture.md#provenance) has the mechanism.
+[The architecture](architecture/provenance.md) has the mechanism.
 
 ## Speed is measured, not claimed
 
@@ -98,7 +98,7 @@ numbers.
 
 Product docs say what Shikumi is, does and will do, and how to work in it. They ship in the same
 change as the code that makes them stale. Plans, roadmaps and research live outside this repository,
-and nothing in it depends on them. [Writing docs](writing.md) and [maintaining docs](maintaining.md)
+and nothing in it depends on them. [Writing docs](guides/writing.md) and [maintaining docs](guides/maintaining.md)
 hold the rest.
 
 ## Correctness first
@@ -110,4 +110,4 @@ a broken invariant, even when the test passes. An invariant that's hard to keep 
 changing one is an explicit, reviewed change that states the old rule and the new one.
 
 Get the algorithm and data layout right before optimizing, and measure before doing anything unusual.
-Whether to take a library or write the code is [contributing's call](contributing.md#dependencies).
+Whether to take a library or write the code is [contributing's call](guides/contributing.md#dependencies).

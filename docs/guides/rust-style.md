@@ -2,8 +2,8 @@
 
 How Rust in this repository is written: the lints the gate holds, manifests, errors, contracts, one
 definition per shape, types, unsafe code, removing a tree, concurrency and tests. Read it with
-[the writing guide](../writing.md#code-comments), which owns comments, and
-[contributing](../contributing.md#dependencies), which owns adding a crate.
+[the writing guide](writing.md#code-comments), which owns comments, and
+[contributing](contributing.md#dependencies), which owns adding a crate.
 
 Every rule here is enforced by the gate or followed by every crate in the tree. The gate settles
 layout and lints; this page covers what it can't check.
@@ -35,7 +35,7 @@ in the tree carries an `#[allow]` or `#[expect]`.
 
 - One Cargo workspace at the root, with resolver 3, edition 2024 and `rust-version = "1.89"`. A
   crate takes its edition, `rust-version`, licence and repository from `[workspace.package]`.
-- Dependencies follow [contributing's rules](../contributing.md#dependencies). A crate never names
+- Dependencies follow [contributing's rules](contributing.md#dependencies). A crate never names
   its own version of a shared dependency.
 - A crate that isn't for publishing says `publish = false` and has a one-line `description`.
 - The gate builds with the toolchain nixpkgs pins, not with 1.89, so the declared minimum isn't
@@ -127,7 +127,7 @@ A measurement is the exception: it runs alone, so it doesn't measure its neighbo
 baseline measures from one thread, because its CPU time comes from `RUSAGE_CHILDREN`, which another
 thread reaping a child would disturb.
 
-Async code runs on Tokio, one runtime per process, as [the architecture](../explanation/architecture.md#the-core)
+Async code runs on Tokio, one runtime per process, as [the architecture](../architecture/execution.md#the-core)
 says. The store transport's operations are async, and the conformance harness drives them from one
 current-thread runtime. Independent CLI invocations and daemon requests run as tasks in a `JoinSet`
 with a bounded number in flight, owned by the call that started them. A child process is killed, and
@@ -139,7 +139,7 @@ job in the trace's wake lines, and the gate's `lint-blocking` check fails a `spa
 
 ## Algorithms
 
-When [contributing](../contributing.md#dependencies) says to write an algorithm yourself rather than
+When [contributing](contributing.md#dependencies) says to write an algorithm yourself rather than
 take a crate, say why in the item's doc comment, as `bench/src/rng.rs` does. Measure before doing
 anything unusual for speed.
 

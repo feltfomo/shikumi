@@ -7,7 +7,7 @@
 //! nixpkgs it runs on. `session` runs one composition through the cache, `jobs` runs its
 //! evaluations, and `command` builds each one's command line.
 //! how the evaluator processes end with a run, and why none is tied to its parent's death, are in
-//! docs/explanation/architecture.md, under the declaration layer.
+//! docs/architecture/declarations.md, under Isolation.
 
 mod command;
 mod jobs;

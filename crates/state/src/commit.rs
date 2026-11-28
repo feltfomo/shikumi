@@ -3,7 +3,7 @@
 //! each write under a savepoint of its own, then answers every caller once that transaction has
 //! committed, and, when what it kept is a kind whose loss isn't a miss, once the WAL holding it is
 //! on the disk. why writes are grouped, what a failure takes with it, what a lost commit costs and
-//! how long the thread lives are in docs/explanation/architecture.md, under Caches and roots.
+//! how long the thread lives are in docs/architecture/roots-and-state.md.
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};

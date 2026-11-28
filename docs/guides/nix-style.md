@@ -1,7 +1,7 @@
 # Nix style
 
 How Nix in this repository is designed: values before syntax, kernels and stages, laziness, the
-module system, layout and list order. Read it with [the writing guide](../writing.md#code-comments),
+module system, layout and list order. Read it with [the writing guide](writing.md#code-comments),
 which owns comments.
 
 The gate's `format` check formats every `.nix` file with nixfmt, and its `nix-lint` check lints them

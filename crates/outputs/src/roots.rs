@@ -3,8 +3,8 @@
 //! manifests. a manifest is a content-addressed store path whose references are the live outputs,
 //! so one indirect root on it keeps their whole closure, and removing the link releases them to the
 //! next collection. how the tree is split, why a directory registers one root, how writers keep it
-//! whole and what a deleted worktree leaves behind are in docs/explanation/architecture.md, under
-//! Caches and roots.
+//! whole and what a deleted worktree leaves behind are in
+//! docs/architecture/roots-and-state.md.
 
 use std::collections::BTreeSet;
 use std::fmt;

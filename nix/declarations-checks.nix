@@ -135,7 +135,7 @@ in
       ''
         shikumi registry reference > generated.md
         diff -u ${referencePage} generated.md || {
-          echo "docs/reference/declarations.md is stale; regenerate it with shikumi registry reference" >&2
+          echo "docs/capabilities/declarations-reference.md is stale; regenerate it with shikumi registry reference" >&2
           exit 1
         }
         touch $out

@@ -8,9 +8,10 @@ disagree, this file wins.
 - Plans, roadmaps and research live outside this repository. Nothing here depends on them.
 - `docs/` is product documentation: what Shikumi does and how to use it. Its front door is
   [docs/README.md](docs/README.md). [The philosophy](docs/philosophy.md) holds the laws behind these
-  rules. Read [contributing](docs/contributing.md) before any change, [writing](docs/writing.md) before
-  any doc or comment, and [working as an agent](docs/ai/working.md) if you're one. The Nix and Rust
-  style guides are in [docs/reference/](docs/reference/).
+  rules. Read [contributing](docs/guides/contributing.md) before any change,
+  [writing](docs/guides/writing.md) before any doc or comment, and
+  [working as an agent](docs/guides/agents.md) if you're one. The Nix and Rust style guides are in
+  [docs/guides/](docs/guides/).
 - `.runtime/` is gitignored. Scratch work and anything you keep as evidence of a run go there, never in
   a tracked path.
 
@@ -142,10 +143,13 @@ builds every check in the flake's `checks` output for the current system:
   checkout itself tells them apart.
 - `lock-merge`: two branches that each pin a different toolchain source with `shikumi lock pin`
   merge without a conflict, and the same pin moved on both branches conflicts in its one shard.
-- `declarations-reference`: `docs/reference/declarations.md` is exactly what `shikumi registry
+- `declarations-reference`: `docs/capabilities/declarations-reference.md` is exactly what `shikumi registry
   reference` generates from the vocabulary.
 - `docs-history`: no page under `docs/` outside `docs/records/` carries a history marker: a phase or
   band number, a date, an effort, or changelog phrasing such as "as of" or "no longer".
+- `docs-length`: no page under `docs/` outside `docs/records/` runs past 400 lines, and none of
+  its paragraphs or list items past 5 sentences, unless it carries the marker
+  [the writing guide](docs/guides/writing.md#keep-it-light) gives for going over, with its reason.
 - `rust-toolchain`: the flake's `rust-toolchain` package builds, the Rust builder in it compiled by
   rustc from its own files and the crates its `Cargo.toml` names, as the benchmark harness builds it.
 - `rust-builder-lock`: nix-unit cases in `nix/rust-builder/tests.nix` that edit the parsed
@@ -155,7 +159,7 @@ builds every check in the flake's `checks` output for the current system:
 The checks, and the gate's entry, see only what Git tracks, so a new file needs
 `git add --intent-to-add` before the gate sees it. For quick passes while working, run the same tools
 inside `nix develop`: `cargo nextest run`, `cargo clippy --all-targets`, and
-`git ls-files -z | cargo run -q -p repo-check -- links` (or `names`, `history`, `attributes`, `pipes`,
+`git ls-files -z | cargo run -q -p repo-check -- links` (or `names`, `history`, `length`, `attributes`, `pipes`,
 `errexit`, `removal`, `spawns`, `blocking` or `manifests`), and `cargo run -q -p repo-check --
 writes --scratch .runtime/scratch-home --watch . --watch /dev/shm --skip ./target --skip ./.runtime --
 cargo nextest run`

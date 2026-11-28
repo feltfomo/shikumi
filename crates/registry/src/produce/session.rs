@@ -1,7 +1,7 @@
 //! one run of the producer over one checkout: what Git tracks there, its lock, the cache and the
 //! files seen so far, and the parts of a composition, each from the cache or from a copy of its
 //! files evaluated against a store database of its own. how parts are keyed, copied and shared
-//! between runs is in docs/explanation/architecture.md, under the context cache.
+//! between runs is in docs/architecture/context-cache.md.
 //!
 //! the plan's part is evaluated before the others' files are known, since the plan names them.
 

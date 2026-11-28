@@ -1,5 +1,5 @@
-//! the build trace, whose lines, their times and their readers docs/explanation/architecture.md
-//! describes under Contracts.
+//! the build trace, whose lines, their times and their readers
+//! docs/architecture/contracts.md describes.
 //!
 //! [`Line`] is the contract's one definition: the schema is generated from it, and a trace is
 //! read back, and checked, through it.
