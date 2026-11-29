@@ -721,6 +721,7 @@ fn compare_rustc(args: CompareArgs) -> Result<(), String> {
         shikumi,
         cargo: args.cargo,
         work_dir,
+        memory: memory(),
     };
     let shown = current_thread()?.block_on(shikumi_bench::compare::compare(&comparing))?;
     fs::write(&out, &shown).map_err(|e| format!("writing {}: {e}", out.display()))?;
@@ -1434,17 +1435,24 @@ fn backend(args: BackendArgs) -> Result<(), String> {
         iterations: args.iterations,
         work_dir,
         shikumi,
+        memory: memory(),
     };
     appending(&out, Record::to_json_line, |write| {
         current_thread()?.block_on(shikumi_bench::backend::measure(&backend, write))
     })
 }
 
+/// the memory filesystem the `shikumi` commands a job runs put the user's memory root on: the
+/// one place the harness names it, which every job is handed, so a test can hand it another.
+fn memory() -> PathBuf {
+    PathBuf::from(shikumi_state::memory::MOUNT)
+}
+
 fn bar(command: BarCommand) -> Result<(), String> {
     // a breakdown reads what a job kept, and measures nothing, so it needs none of a measured run's
     // conditions.
     if let BarCommand::Sessions { sessions } = command {
-        let reading = shikumi_bench::memory_fs::sessions_reading(&sessions)?;
+        let reading = shikumi_bench::memory_fs::sessions_reading(&memory(), &sessions)?;
         println!(
             "{}",
             serde_json::to_string(&reading).expect("a reading always serializes")
@@ -1586,6 +1594,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
         cargo_paths: args.cargo_paths.is_some(),
         rows: shikumi_bench::bar::rows_chosen(&args.rows)?,
         disk_stop: args.disk_stop,
+        memory: memory(),
     };
     drop(setup);
     let measure = |count: &mut dyn FnMut(&Counted) -> Result<(), String>,
@@ -1649,6 +1658,7 @@ fn overhead(args: OverheadArgs) -> Result<(), String> {
         socket: args.socket,
         work_dir: args.work_dir,
         slots: args.slots,
+        memory: memory(),
     };
     // one current-thread runtime, as the store transport is driven everywhere else.
     let runtime = tokio::runtime::Builder::new_current_thread()

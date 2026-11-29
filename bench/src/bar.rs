@@ -96,6 +96,9 @@ pub struct Bar {
     pub rows: Vec<Scenario>,
     /// the disk no round may fill to, if there is one.
     pub disk_stop: Option<DiskStop>,
+    /// the memory filesystem the builds' memory root is on, which the bar reads their sessions'
+    /// records from and each round's end sweeps.
+    pub memory: PathBuf,
 }
 
 /// the disk the bar stops on: no round starts that would take the filesystem `at` is on to
@@ -781,7 +784,7 @@ pub async fn measure(
                 let _write = part(RoundPart::Write);
                 write_round(bar, &sessions, &trees, &mut measuring, round).await?
             };
-            let mut ran = crate::store::Ran::default();
+            let mut ran = crate::store::Ran::sweeping(&bar.memory);
             let measured = async {
                 // a round's records go out together once it's measured whole, so a round that stops
                 // partway leaves none, rather than a cold row with no edits after it.
@@ -1457,7 +1460,7 @@ async fn measure_round(
                         .iter()
                         .any(|row| row.short_memory().is_some() && row.control() == Some(scenario))
                     {
-                        edited_sessions[at] = sessions_bytes(&shikumi_roots[at]).await;
+                        edited_sessions[at] = sessions_bytes(&bar.memory, &shikumi_roots[at]).await;
                     }
                     let [_, trace] =
                         backend::row_traces(&trees.dir.join(format!("trace-{at}-{name}.jsonl")));
@@ -1493,12 +1496,13 @@ async fn measure_round(
     Ok((rows, counts, paths))
 }
 
-/// what the worktree at `root`'s sessions took in the user's memory root when its owner last
-/// measured them, from the root's record of them; none where the root keeps no record of them.
-async fn sessions_bytes(root: &Path) -> Option<u64> {
-    let sessions = shikumi_rust::sessions_dir(root);
+/// what the worktree at `root`'s sessions took in the user's memory root on `memory` when its
+/// owner last measured them, from the root's record of them; none where the root keeps no
+/// record of them.
+async fn sessions_bytes(memory: &Path, root: &Path) -> Option<u64> {
+    let (memory, sessions) = (memory.to_owned(), shikumi_rust::sessions_dir(root));
     shikumi_parallel::blocking(move || {
-        let record = shikumi_state::memory::Root::find()?
+        let record = shikumi_state::memory::Root::find_at(&memory)?
             .sessions_record(&sessions)
             .ok()??;
         Some(record.size)

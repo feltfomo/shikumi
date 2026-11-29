@@ -56,6 +56,8 @@ pub struct Overhead {
     /// units run at once, and connections in each of the transport's pools.
     pub slots: NonZeroUsize,
     pub run: RunIdentity,
+    /// the memory filesystem the builds' memory root is on, which each iteration's end sweeps.
+    pub memory: PathBuf,
 }
 
 /// the fixture's units as a plan: each one's action makes its output, named after the unit and
@@ -582,7 +584,7 @@ pub async fn measure(
         let salt = salt(iteration);
         let plan = Arc::new(Units::new(&setup.graph, &salt, setup.busybox.clone()));
         let work = overhead.work_dir.join(&salt);
-        let mut job = crate::store::Ran::default();
+        let mut job = crate::store::Ran::sweeping(&overhead.memory);
         let measured = async {
             let ran = command(overhead, &setup, plan.clone(), &work, &mut job).await?;
             let built = ran.ran();
@@ -697,7 +699,7 @@ pub async fn again(
                 (edited, expected)
             }
         };
-        let mut job = crate::store::Ran::default();
+        let mut job = crate::store::Ran::sweeping(&overhead.memory);
         let measured = async {
             let untimed = command(overhead, &setup, Arc::new(first), &work, &mut job).await?;
             job.added

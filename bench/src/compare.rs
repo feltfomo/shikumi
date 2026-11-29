@@ -26,6 +26,8 @@ pub struct Comparing {
     pub shikumi: Shikumi,
     pub cargo: PathBuf,
     pub work_dir: PathBuf,
+    /// the memory filesystem the builds' memory root is on, which the comparison's end sweeps.
+    pub memory: PathBuf,
 }
 
 /// builds the workspace cold with each tool, makes the edit in both copies, follows the edit's
@@ -58,7 +60,7 @@ pub async fn compare(comparing: &Comparing) -> Result<String, String> {
     let mut ran = crate::store::Ran {
         worktrees: vec![shikumi_root.clone()],
         traces: vec![cold_trace.clone(), edit_trace.clone()],
-        ..crate::store::Ran::default()
+        ..crate::store::Ran::sweeping(&comparing.memory)
     };
     let compared = async {
         {

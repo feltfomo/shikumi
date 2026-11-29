@@ -135,10 +135,13 @@ impl Private {
 }
 
 /// the worktree's sessions at `sessions` as the command reading them sees them: what the link
-/// there points to, what the user's memory root records of the worktree, and the blocks the
-/// sessions take, at each path and at each file once. a command in a row's namespace calls this,
-/// so the root it finds is the one the row's builds and their owners used.
-pub fn sessions_reading(sessions: &Path) -> Result<crate::record::SessionsAfter, String> {
+/// there points to, what the user's memory root on `memory` records of the worktree, and the
+/// blocks the sessions take, at each path and at each file once. a command in a row's namespace
+/// calls this, so the root it finds is the one the row's builds and their owners used.
+pub fn sessions_reading(
+    memory: &Path,
+    sessions: &Path,
+) -> Result<crate::record::SessionsAfter, String> {
     use std::os::unix::fs::MetadataExt;
     let at = |e: std::io::Error| format!("reading {}: {e}", sessions.display());
     let link = match std::fs::read_link(sessions) {
@@ -156,7 +159,7 @@ pub fn sessions_reading(sessions: &Path) -> Result<crate::record::SessionsAfter,
         }
         Err(error) => return Err(at(error)),
     };
-    let record = match shikumi_state::memory::Root::find() {
+    let record = match shikumi_state::memory::Root::find_at(memory) {
         Some(root) => root.sessions_record(sessions).map_err(at)?,
         None => None,
     };

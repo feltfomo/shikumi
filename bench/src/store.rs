@@ -130,8 +130,18 @@ fn nix_store_delete(dir: &StoreDir, paths: &[StorePath]) -> Result<(), String> {
 /// build registers is a link at a path in the tree, and the daemon takes one whose link is gone
 /// from that path for stale, as it does a removed one. so the walk that removes the tree, which
 /// takes seconds for a round's targets, runs beside the delete rather than before it.
-async fn clean(tree: &Path, added: Vec<String>, added_to: AddedTo<'_>) -> Result<(), String> {
-    clean_by(tree, shikumi_tree::remove_tree, free(tree, added, added_to)).await
+async fn clean(
+    tree: &Path,
+    added: Vec<String>,
+    added_to: AddedTo<'_>,
+    memory: &Path,
+) -> Result<(), String> {
+    clean_by(
+        tree,
+        shikumi_tree::remove_tree,
+        free(tree, added, added_to, memory),
+    )
+    .await
 }
 
 /// where the store paths a job's builds added go once its tree has gone: deleted then, or into
@@ -308,11 +318,17 @@ async fn keep(tree: &Path, worktrees: &[PathBuf], states: &[PathBuf]) -> Result<
 }
 
 /// what [`clean`] does once `tree` has left where its builds worked: what they put in the
-/// memory root goes, and what they added to the store goes where `added_to` says.
-async fn free(tree: &Path, added: Vec<String>, added_to: AddedTo<'_>) -> Result<(), String> {
+/// memory root on `memory` goes, and what they added to the store goes where `added_to` says.
+async fn free(
+    tree: &Path,
+    added: Vec<String>,
+    added_to: AddedTo<'_>,
+    memory: &Path,
+) -> Result<(), String> {
     let sweeping = CleanPart::SweepMemory.mark();
-    let left = shikumi_parallel::blocking(|| {
-        shikumi_engine::sweep_memory(shikumi_state::memory::Root::find())
+    let memory = memory.to_owned();
+    let left = shikumi_parallel::blocking(move || {
+        shikumi_engine::sweep_memory(shikumi_state::memory::Root::find_at(&memory))
     })
     .await;
     drop(sweeping);
@@ -460,7 +476,7 @@ fn follow<M>(stderr: impl std::io::BufRead, mark: fn(DeletePart) -> M) -> String
 /// what a job has started so far, which it notes as it goes so that however it ends,
 /// [`end_job`] knows what to clean: the worktrees its Shikumi builds ran in, the traces those
 /// builds were told to write, and what it has gathered of what they added.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Ran {
     pub(crate) worktrees: Vec<PathBuf>,
     pub(crate) traces: Vec<PathBuf>,
@@ -468,6 +484,21 @@ pub(crate) struct Ran {
     /// set when the job failed on what a build did, such as a record its checks refused: its
     /// state directories, whose databases are copied out as [`end_job`] keeps the tree.
     pub(crate) kept: Option<Vec<PathBuf>>,
+    /// the memory filesystem whose root the end sweeps, as the job's configuration names it.
+    pub(crate) memory: PathBuf,
+}
+
+impl Ran {
+    /// a job that has started nothing yet, whose end sweeps the memory root on `memory`.
+    pub(crate) fn sweeping(memory: &Path) -> Self {
+        Self {
+            worktrees: Vec::new(),
+            traces: Vec::new(),
+            added: Vec::new(),
+            kept: None,
+            memory: memory.to_owned(),
+        }
+    }
 }
 
 /// ends a job whose builds worked in `tree`, however it went, as [`clean`] does. a job that
@@ -540,9 +571,11 @@ async fn end<T>(
     added_to: AddedTo<'_>,
     stop: Option<&crate::bar::DiskStop>,
 ) -> Result<T, String> {
+    let memory = std::mem::take(&mut ran.memory);
+    let memory = memory.as_path();
     let error = match outcome {
         Ok(value) => {
-            clean(tree, ran.added, added_to).await?;
+            clean(tree, ran.added, added_to, memory).await?;
             return Ok(value);
         }
         Err(error) => error,
@@ -554,7 +587,7 @@ async fn end<T>(
     let cleaned = match kept {
         Some(states) => match keep(tree, &worktrees, &states).await {
             Ok(at) => {
-                let freed = free(tree, added, added_to).await;
+                let freed = free(tree, added, added_to, memory).await;
                 match trim(&at, stop).await {
                     Ok(None) => error = format!("{error}; its round is kept at {}", at.display()),
                     Ok(Some(trimmed)) => {
@@ -567,10 +600,10 @@ async fn end<T>(
             }
             Err(problem) => {
                 problems.push(problem);
-                clean(tree, added, added_to).await
+                clean(tree, added, added_to, memory).await
             }
         },
-        None => clean(tree, added, added_to).await,
+        None => clean(tree, added, added_to, memory).await,
     };
     if let Err(problem) = cleaned {
         problems.push(problem);
@@ -595,6 +628,7 @@ async fn left_by(ran: Ran) -> (Vec<String>, Vec<String>) {
         traces,
         mut added,
         kept: _,
+        memory: _,
     } = ran;
     let mut problems = Vec::new();
     for worktree in &worktrees {
@@ -1344,7 +1378,7 @@ mod tests {
             worktrees: vec![worktree, directory.path().join("never-built")],
             traces: vec![trace, directory.path().join("never-started.jsonl")],
             added: vec![gathered.to_owned()],
-            kept: None,
+            ..Ran::sweeping(directory.path())
         }));
         assert!(
             done.load(std::sync::atomic::Ordering::SeqCst),
@@ -1400,8 +1434,7 @@ mod tests {
                 Ran {
                     worktrees: vec![worktree],
                     traces: vec![trace],
-                    added: Vec::new(),
-                    kept: None,
+                    ..Ran::sweeping(Path::new(shikumi_testing::MEMORY))
                 },
             ));
         assert_eq!(ended, Err("the round's record".to_owned()));
@@ -1464,8 +1497,8 @@ mod tests {
                 Ran {
                     worktrees: vec![worktree],
                     traces: vec![lead],
-                    added: Vec::new(),
                     kept: Some(vec![state]),
+                    ..Ran::sweeping(Path::new(shikumi_testing::MEMORY))
                 },
             ));
         let kept = directory.path().join("round-4-kept");
@@ -1544,10 +1577,8 @@ mod tests {
                     &round,
                     Err("the outputs differ".to_owned()),
                     Ran {
-                        worktrees: Vec::new(),
-                        traces: Vec::new(),
-                        added: Vec::new(),
                         kept: Some(Vec::new()),
+                        ..Ran::sweeping(Path::new(shikumi_testing::MEMORY))
                     },
                     AddedTo::Delete,
                     Some(&stop),
@@ -1890,7 +1921,7 @@ mod tests {
             planted.push(added.to_string_lossy().into_owned());
             let ran = Ran {
                 added: vec![planted[round].clone()],
-                ..Ran::default()
+                ..Ran::sweeping(Path::new(shikumi_testing::MEMORY))
             };
             block_on(end_round(&tree, Ok(()), ran, &mut gathered, None)).unwrap();
             assert!(!tree.exists(), "round {round}'s tree is still there");
@@ -1941,7 +1972,12 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(clean(&job, Vec::new(), AddedTo::Delete))
+            .block_on(clean(
+                &job,
+                Vec::new(),
+                AddedTo::Delete,
+                Path::new(shikumi_testing::MEMORY),
+            ))
             .unwrap();
         let beside: Vec<PathBuf> = std::fs::read_dir(directory.path())
             .unwrap()
@@ -1961,6 +1997,78 @@ mod tests {
             left,
             Vec::<String>::new(),
             "a cleaned job left its memory in the root"
+        );
+    }
+
+    // a round's end sweeps the memory root on the filesystem it's given and no other: handed
+    // one of the test's own, it empties the root there, and the filesystem over /dev/shm, which
+    // stands where the machine's is, stays as empty as it started. a sweep that found its root
+    // by /dev/shm itself would make one there, and outside a namespace that's the machine's.
+    #[test]
+    fn a_round_ends_sweeping_only_the_memory_it_was_given() {
+        shikumi_testing::passes_with_memory(
+            "store::tests::a_round_ends_sweeping_only_the_memory_it_was_given_inside",
+            64 << 20,
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a namespace of its own by a_round_ends_sweeping_only_the_memory_it_was_given"]
+    fn a_round_ends_sweeping_only_the_memory_it_was_given_inside() {
+        shikumi_testing::in_memory_of_its_own();
+        use shikumi_state::memory::{Root, Work, place};
+        let directory = tempfile::tempdir().unwrap();
+        let own = directory.path().join("memory");
+        std::fs::create_dir(&own).unwrap();
+        shikumi_testing::mount_memory(&own, 4 << 30).unwrap();
+        let root = Root::find_at(&own).expect("the test's own memory filesystem holds a root");
+        let round = directory.path().join("round-0");
+        let state = shikumi_state::StateDir::in_state_home(&round.join("state"));
+        std::fs::create_dir_all(state.root()).unwrap();
+        let sessions = round.join("ws/.shikumi/roots/sessions");
+        let placed = place(
+            (Some(&root), root.building().unwrap()),
+            &state,
+            &sessions,
+            |_| {},
+        )
+        .unwrap();
+        assert!(
+            matches!(placed.work, Work::InMemory { .. }),
+            "the round's worktree wasn't put in the test's own memory"
+        );
+        drop(placed);
+        let mut gathered = Gathered::default();
+        block_on(end_round(
+            &round,
+            Ok(()),
+            Ran::sweeping(&own),
+            &mut gathered,
+            None,
+        ))
+        .unwrap();
+        let directories = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .filter(|entry| entry.file_type().unwrap().is_dir())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            directories(root.dir()),
+            Vec::<String>::new(),
+            "the round left its memory in the root it was given"
+        );
+        let shm: Vec<PathBuf> = std::fs::read_dir(shikumi_testing::MEMORY)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(
+            shm,
+            Vec::<PathBuf>::new(),
+            "a round given its own memory root wrote under {}",
+            shikumi_testing::MEMORY
         );
     }
 }

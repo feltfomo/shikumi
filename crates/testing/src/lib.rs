@@ -221,6 +221,23 @@ pub fn in_namespace(command: &mut std::process::Command, memory: Option<u64>) {
     unsafe { command.pre_exec(hook) };
 }
 
+/// in a test [`rerun_with_memory`] runs, mounts a memory filesystem of `bytes` at `at`, an
+/// empty directory, beside the one over [`MEMORY`]: for a test that hands Shikumi a memory root
+/// other than the one at [`MEMORY`], and checks nothing reaches that one. the mount goes with the
+/// namespace.
+pub fn mount_memory(at: &std::path::Path, bytes: u64) -> std::io::Result<()> {
+    let size =
+        std::ffi::CString::new(format!("size={bytes},mode=0700")).expect("a size holds no NUL");
+    rustix::mount::mount(
+        "tmpfs",
+        at,
+        "tmpfs",
+        rustix::mount::MountFlags::empty(),
+        size.as_c_str(),
+    )
+    .map_err(std::io::Error::from)
+}
+
 /// in a test [`rerun_with_memory`] runs, the size of the memory filesystem its namespace mounted
 /// over [`MEMORY`], which [`in_memory_of_its_own`] checks for.
 const MEMORY_GIVEN: &str = "SHIKUMI_TESTING_MEMORY";

@@ -60,6 +60,8 @@ pub struct Backend {
     pub iterations: u32,
     pub work_dir: PathBuf,
     pub shikumi: Shikumi,
+    /// the memory filesystem the builds' memory root is on, which each job's end sweeps.
+    pub memory: PathBuf,
 }
 
 /// one `shikumi build` as it was timed.
@@ -567,7 +569,7 @@ pub async fn measure(
         let mut ran = crate::store::Ran {
             worktrees: vec![root.clone()],
             traces: row_traces(&trace).into(),
-            ..crate::store::Ran::default()
+            ..crate::store::Ran::sweeping(&backend.memory)
         };
         let measured = async {
             let row = row(

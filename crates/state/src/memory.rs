@@ -309,15 +309,22 @@ pub struct Record {
 }
 
 impl Root {
-    /// the user's memory root, made if it isn't there. none where [`MOUNT`] isn't a memory
-    /// filesystem, or where the root's name is someone else's or a link, since the memory
-    /// filesystem is writable by every user.
+    /// the user's memory root on the machine's memory filesystem, [`MOUNT`], as
+    /// [`Root::find_at`] finds it.
     pub fn find() -> Option<Self> {
-        if !filesystem(Path::new(MOUNT))?.memory {
+        Self::find_at(Path::new(MOUNT))
+    }
+
+    /// the user's memory root on the filesystem at `mount`, made if it isn't there: the one
+    /// place the root's mount comes from, so a test can name one that isn't the machine's. none
+    /// where `mount` isn't a memory filesystem, or where the root's name is someone else's or a
+    /// link, since the memory filesystem is writable by every user.
+    pub fn find_at(mount: &Path) -> Option<Self> {
+        if !filesystem(mount)?.memory {
             return None;
         }
         let uid = rustix::process::getuid().as_raw();
-        let dir = Path::new(MOUNT).join(format!("shikumi-{uid}"));
+        let dir = mount.join(format!("shikumi-{uid}"));
         make(&dir).ok()?;
         let meta = std::fs::symlink_metadata(&dir).ok()?;
         (meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0).then_some(Self { dir })
