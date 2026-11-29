@@ -7,8 +7,10 @@
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::{Args, Subcommand, ValueEnum};
+use shikumi_trace::Trace;
 
 use crate::contract::render_json;
 use crate::declarations;
@@ -100,6 +102,11 @@ struct Composition {
     root: PathBuf,
     #[arg(long, help = "Compose only this project and what it depends on")]
     focus: Option<String>,
+    #[arg(
+        long,
+        help = "Write the run's trace to this file, as `shikumi build --trace` writes a build's"
+    )]
+    trace: Option<PathBuf>,
 }
 
 impl Composition {
@@ -107,13 +114,46 @@ impl Composition {
         self.focus.as_deref().map(identifier).transpose()
     }
 
+    /// the producer, recording into a trace of its own when `--trace` asks for one, and the trace.
+    fn producer(&self) -> Result<(Producer, Option<Arc<Trace>>), ViewError> {
+        let producer = Producer::from_environment()?;
+        Ok(match &self.trace {
+            Some(_) => {
+                let trace = Arc::new(Trace::start());
+                (producer.with_trace(trace.clone()), Some(trace))
+            }
+            None => (producer, None),
+        })
+    }
+
+    /// writes `trace` where `--trace` names, however the run it recorded went.
+    fn write_trace(&self, trace: Option<Arc<Trace>>) -> Result<(), ViewError> {
+        let (Some(trace), Some(path)) = (trace, &self.trace) else {
+            return Ok(());
+        };
+        let finished = trace
+            .finish()
+            .map_err(|error| ViewError::Write(io::Error::other(error.to_string())))?;
+        let mut lines = Vec::new();
+        finished
+            .write(&mut lines)
+            .expect("writing to a Vec doesn't fail");
+        std::fs::write(path, lines).map_err(ViewError::Write)
+    }
+
     fn document(&self) -> Result<document::Document, ViewError> {
-        Ok(Producer::from_environment()?.document(&self.root, self.focus()?.as_ref())?)
+        let (producer, trace) = self.producer()?;
+        let document = producer.document(&self.root, self.focus()?.as_ref());
+        self.write_trace(trace)?;
+        Ok(document?)
     }
 
     /// the accepted registry, or every finding rendered to `err` and the refusal.
     fn produce(&self, err: &mut impl Write) -> Result<Registry, ViewError> {
-        match Producer::from_environment()?.produce(&self.root, self.focus()?.as_ref()) {
+        let (producer, trace) = self.producer()?;
+        let produced = producer.produce(&self.root, self.focus()?.as_ref());
+        self.write_trace(trace)?;
+        match produced {
             Err(ProduceError::Document(RegistryError::Refused(findings))) => {
                 Err(self.refuse(&findings, err))
             }
@@ -424,6 +464,7 @@ mod tests {
                 composition: Composition {
                     root: PathBuf::from("."),
                     focus: None,
+                    trace: None,
                 },
             },
         };

@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use shikumi_state::memory::{Direction, Kind, Locks, Record, Room, Root, Upkeeping};
 use shikumi_state::{CacheDir, Database};
 
-use crate::lane::{Halt, Lane, Quiet, Stop};
 use crate::warm;
+use shikumi_state::lane::{Halt, Lane, Quiet, Stop};
 
 /// what sees an upkeep's copy reach each file and its removals take each step; nothing does but a
 /// test.

@@ -39,6 +39,12 @@ use crate::toolchain::ToolchainContext;
 pub struct Producer {
     nix_instantiate: PathBuf,
     layer: PathBuf,
+    /// where a run records its steps when it's asked for a trace, as `shikumi build --trace`,
+    /// and the sequence they run in, each step waiting on the one before it.
+    trace: Option<(
+        std::sync::Arc<shikumi_trace::Trace>,
+        std::sync::Arc<std::sync::Mutex<shikumi_trace::Chain>>,
+    )>,
 }
 
 /// the declarations, and every location they were evaluated from, which a string can carry.
@@ -53,7 +59,29 @@ impl Producer {
         Self {
             nix_instantiate,
             layer,
+            trace: None,
         }
+    }
+
+    /// this producer, recording each step of its runs into `trace`.
+    pub fn with_trace(mut self, trace: std::sync::Arc<shikumi_trace::Trace>) -> Self {
+        let chain = std::sync::Mutex::new(shikumi_trace::Chain::start());
+        self.trace = Some((trace, std::sync::Arc::new(chain)));
+        self
+    }
+
+    /// runs `run` as one span of `step` in the trace, where there is one, the next step of the
+    /// run's one sequence: its steps run one after another, each on what the last one left.
+    pub(crate) fn timed<T>(&self, step: shikumi_trace::Step, run: impl FnOnce() -> T) -> T {
+        let Some((trace, chain)) = &self.trace else {
+            return run();
+        };
+        let start = trace.now();
+        let value = run();
+        let end = trace.now();
+        let mut chain = chain.lock().expect("no step panics holding the chain");
+        trace.step(&mut chain, step, None, start, end);
+        value
     }
 
     /// the producer an installed `shikumi` runs with. its package sets `SHIKUMI_NIX` to the
@@ -124,10 +152,16 @@ impl Producer {
         root: &Path,
         work: impl FnOnce(&mut Session<'_>, usize) -> Result<T, ProduceError>,
     ) -> Result<T, ProduceError> {
-        let mut session = Session::open(self, root)?;
+        // opening reads the lock and the cache's state, the run's own record of what it holds, as
+        // a build's state step is.
+        let mut session = self.timed(shikumi_trace::Step::State, || Session::open(self, root))?;
         let parallelism = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
         let result = work(&mut session, parallelism);
-        session.close();
+        // the run's result stands whatever the upkeep after it met; a collection that failed
+        // is the one thing it says of it, on stderr, as `shikumi` says everything it warns of.
+        for failed in session.close() {
+            eprintln!("shikumi: {failed}");
+        }
         result
     }
 }
@@ -295,5 +329,42 @@ mod tests {
             Err(ProduceError::NoManifest(_)) => {}
             other => panic!("expected the missing manifest, got {other:?}"),
         }
+    }
+
+    // a traced run's steps follow one another from the command's start, so the trace they make
+    // keeps the trace's rules and reads back with each step in the order it ran.
+    #[test]
+    fn a_traced_run_s_steps_make_a_trace_that_reads() {
+        use shikumi_trace::{Line, Step, Trace};
+        let trace = std::sync::Arc::new(Trace::start());
+        let producer = Producer::new(PathBuf::from("/bin/nix-instantiate"), PathBuf::from("/l"))
+            .with_trace(trace.clone());
+        for step in [
+            Step::KeyedStage,
+            Step::ValidityQuery,
+            Step::KeyedPlace,
+            Step::KeyedRegister,
+        ] {
+            producer.timed(step, || ());
+        }
+        let mut lines = Vec::new();
+        trace.finish().unwrap().write(&mut lines).unwrap();
+        let read = shikumi_trace::read(std::str::from_utf8(&lines).unwrap()).unwrap();
+        let steps: Vec<Step> = read
+            .iter()
+            .filter_map(|line| match line {
+                Line::Span(span) => Some(span.step()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                Step::KeyedStage,
+                Step::ValidityQuery,
+                Step::KeyedPlace,
+                Step::KeyedRegister
+            ]
+        );
     }
 }

@@ -199,10 +199,13 @@ impl IngestArgs {
 /// path, writes the generation the last build named, and says on `err` what it couldn't do. last,
 /// with the worktree's ingest lock let go, it removes what the worktree's builds set aside, which
 /// is all an owner started with `--set-aside-only` does.
+/// `more` is upkeep of other caches the command that started this owner composes in, run in the
+/// same lane after the owner's own, its lines said on `err`: the backend names none of them.
 pub fn ingest(
     args: IngestArgs,
     out: &mut impl Write,
     err: &mut impl Write,
+    more: &dyn Fn() -> Vec<String>,
 ) -> Result<(), RustError> {
     use shikumi_outputs::Generations;
     use shikumi_trace::{BuildLine, Chain, Trace};
@@ -225,6 +228,7 @@ pub fn ingest(
             .map_err(RustError::Engine)?;
         remove_set_aside(&set_aside, err)?;
         keep_memory(&args.worktree, memory, None, err)?;
+        say_upkeep(more, err)?;
         drop(running);
         return Ok(());
     }
@@ -315,6 +319,7 @@ pub fn ingest(
         evicting: &evicting,
     };
     let landed_bytes = keep_memory(&args.worktree, memory, Some(caching), err)?;
+    say_upkeep(more, err)?;
     // written while the owner still has the worktree's running lock, so a wait for its owners
     // reads it whole.
     if let Some(path) = &args.trace {
@@ -416,6 +421,14 @@ pub(crate) fn read_keeps(mut file: std::fs::File) -> io::Result<Vec<OsString>> {
         .split(|&byte| byte == 0)
         .map(|value| OsString::from_vec(value.to_vec()))
         .collect())
+}
+
+/// runs `more`, the composed upkeep, and says each line it gives on `err`; it fails nothing.
+fn say_upkeep(more: &dyn Fn() -> Vec<String>, err: &mut impl Write) -> Result<(), RustError> {
+    for line in more() {
+        writeln!(err, "{line}").map_err(RustError::Print)?;
+    }
+    Ok(())
 }
 
 /// keeps the user's memory root `memory` for the worktree at `worktree`, and lands and sweeps

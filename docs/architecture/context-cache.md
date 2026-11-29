@@ -97,10 +97,18 @@ private store is one per evaluator, since each implementation keeps its own stor
 | --- | --- |
 | entries | 512 MiB, least recently read first |
 | stat caches | 256, least recently read first |
-| a store's keyed copies | collected once more than 8 have gathered |
+| a store's keyed copies | collected by a build's upkeep once more than 8 have gathered, by a miss itself past 64 |
 
-Collecting a few at a time means no one run pays for many: a collection costs about a tenth of a
-second per thousand files the copies it deletes hold.
+A miss doesn't collect. The collection, and removing the dead copies of a store's twin, are work in
+the user's upkeep lane, which a build's ingest owner runs after its own: a step at a time, each after
+a look at the store's collection lock, stopping at the first that finds a run sharing it or waiting
+for it. A miss only moves the twin's dead copies aside, one rename each. A user who never builds has
+no lane, so past 64 keyed copies a miss collects the store itself and says so on stderr and in its
+trace: a collection at most once per 64 copies, never unbounded growth.
+
+On the 10,000-project fixture, a collection of 10 paths and 304.49 MiB took the collector 5.1 s and
+the twin's prune 6.6 s, each on one core
+([the record](../records/context-cache-collection.md)).
 
 ## How runs share the cache
 

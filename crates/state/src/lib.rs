@@ -16,6 +16,7 @@ mod commit;
 mod database;
 mod durability;
 mod error;
+pub mod lane;
 pub mod lock;
 pub mod memory;
 mod provenance;
@@ -28,7 +29,7 @@ mod warm;
 
 use std::path::{Path, PathBuf};
 
-pub use cache::{CacheDir, Cached, CachedCopy, CachedKind, CopyStats, Homed};
+pub use cache::{CacheDir, Cached, CachedCopy, CachedKind, CopyStats, Homed, cache_home};
 pub use database::{Contention, Database, Read, Write};
 pub use error::StateError;
 pub use provenance::{Confirmation, Facts, Home, OutputRecord, Redistribution};

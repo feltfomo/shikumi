@@ -1005,6 +1005,21 @@
           "const": "validity-query"
         },
         {
+          "description": "copying a declaration's keyed files into a staged tree and hashing its NAR, the copy\nan evaluation reads.",
+          "type": "string",
+          "const": "keyed-stage"
+        },
+        {
+          "description": "moving staged keyed trees into the private store, read-only at Nix's canonical time.",
+          "type": "string",
+          "const": "keyed-place"
+        },
+        {
+          "description": "registering placed keyed copies in the private store's database as valid paths.",
+          "type": "string",
+          "const": "keyed-register"
+        },
+        {
           "description": "holding paths from garbage collection and asking which are valid, where the answer decides\nwhat's reused, named or rooted.",
           "type": "string",
           "const": "hold"
@@ -1115,9 +1130,14 @@
           "const": "substitution"
         },
         {
-          "description": "the daemon's garbage collection.",
+          "description": "the daemon's garbage collection, or a private store's.",
           "type": "string",
           "const": "garbage-collection"
+        },
+        {
+          "description": "one step of keeping a cache in bounds beside its collection: evicting entries,\nsweeping what no run uses, pruning.",
+          "type": "string",
+          "const": "cache-upkeep"
         }
       ]
     },

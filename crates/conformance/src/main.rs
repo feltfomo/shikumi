@@ -638,7 +638,8 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
         let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
-        return match shikumi_rust::cli::ingest(ingest.args, &mut out, &mut err) {
+        // the harness evaluates no declarations, so its owner keeps no context cache.
+        return match shikumi_rust::cli::ingest(ingest.args, &mut out, &mut err, &Vec::new) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("shikumi-conformance: {error}");

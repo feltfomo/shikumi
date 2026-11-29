@@ -537,11 +537,15 @@ impl Activity {
     /// outputs to the daemon.
     fn of(step: Step, build: bool) -> Self {
         match step {
-            Step::Compile | Step::Link => Self::Program,
+            // `nix-store --load-db` is a program the registry runs, as a compile is a build's.
+            Step::Compile | Step::Link | Step::KeyedRegister => Self::Program,
             Step::ProcessStart | Step::SandboxSetup | Step::RunSetup => Self::Setup,
             Step::State
             | Step::ClientConfiguration
             | Step::SourceScan
+            | Step::KeyedStage
+            | Step::KeyedPlace
+            | Step::CacheUpkeep
             | Step::IncrementalState
             | Step::SetAside
             | Step::ProjectModel

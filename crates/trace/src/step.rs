@@ -26,6 +26,13 @@ shikumi_contract::closed_set! {
         SourceAdd = "source-add",
         /// asking the store which paths are already valid.
         ValidityQuery = "validity-query",
+        /// copying a declaration's keyed files into a staged tree and hashing its NAR, the copy
+        /// an evaluation reads.
+        KeyedStage = "keyed-stage",
+        /// moving staged keyed trees into the private store, read-only at Nix's canonical time.
+        KeyedPlace = "keyed-place",
+        /// registering placed keyed copies in the private store's database as valid paths.
+        KeyedRegister = "keyed-register",
         /// holding paths from garbage collection and asking which are valid, where the answer decides
         /// what's reused, named or rooted.
         Hold = "hold",
@@ -79,7 +86,10 @@ shikumi_contract::closed_set! {
         Install = "install",
         /// fetching paths from a binary cache into the store.
         Substitution = "substitution",
-        /// the daemon's garbage collection.
+        /// the daemon's garbage collection, or a private store's.
         GarbageCollection = "garbage-collection",
+        /// one step of keeping a cache in bounds beside its collection: evicting entries,
+        /// sweeping what no run uses, pruning.
+        CacheUpkeep = "cache-upkeep",
     }
 }

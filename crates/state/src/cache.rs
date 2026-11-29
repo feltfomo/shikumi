@@ -27,6 +27,28 @@ const LANDING: &str = "landing";
 /// [`LANDING`], and the sweep takes whole.
 const LANDING_LOCK: &str = "landing.lock";
 
+/// the user's cache home, which every cache of Shikumi's lives under: `XDG_CACHE_HOME`, or
+/// `.cache` in `HOME`. none where neither gives one.
+pub fn cache_home() -> Option<PathBuf> {
+    cache_home_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
+}
+
+/// a relative `XDG_CACHE_HOME` is ignored, as [`crate::StateDir`] ignores a relative state home.
+fn cache_home_from(
+    cache_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    match cache_home
+        .map(PathBuf::from)
+        .filter(|base| base.is_absolute())
+    {
+        Some(base) => Some(base),
+        None => home
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join(".cache")),
+    }
+}
+
 /// the user's cache directory for unit outputs: `$XDG_CACHE_HOME/shikumi/outputs-v1`, or
 /// `~/.cache/shikumi/outputs-v1` when that's unset, beside the context cache.
 #[derive(Debug, Clone)]
@@ -53,27 +75,9 @@ impl CacheDir {
         }
     }
 
-    /// the directory for this user, from the environment.
+    /// the directory for this user, under [`cache_home`].
     pub fn for_user() -> Result<Self, StateError> {
-        Self::from_environment(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
-    }
-
-    /// the directory `XDG_CACHE_HOME` and `HOME` give, a relative `XDG_CACHE_HOME` ignored as
-    /// [`crate::StateDir`] ignores a relative state home.
-    fn from_environment(
-        cache_home: Option<std::ffi::OsString>,
-        home: Option<std::ffi::OsString>,
-    ) -> Result<Self, StateError> {
-        let base = match cache_home
-            .map(PathBuf::from)
-            .filter(|base| base.is_absolute())
-        {
-            Some(base) => base,
-            None => home
-                .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(".cache"))
-                .ok_or(StateError::NoStateDirectory)?,
-        };
+        let base = cache_home().ok_or(StateError::NoStateDirectory)?;
         Ok(Self::new(base.join("shikumi").join(LAYOUT)))
     }
 
@@ -548,6 +552,21 @@ impl Write<'_> {
 mod tests {
     use super::*;
     use crate::Database;
+
+    // a relative cache home is ignored as an unset or empty one is, and the home comes from `HOME`.
+    #[test]
+    fn a_relative_cache_home_is_ignored() {
+        let base =
+            |cache: Option<&str>| cache_home_from(cache.map(Into::into), Some("/home/u".into()));
+        assert_eq!(base(Some("/c")), Some(PathBuf::from("/c")));
+        assert_eq!(
+            base(Some("work/cache")),
+            Some(PathBuf::from("/home/u/.cache"))
+        );
+        assert_eq!(base(Some("")), Some(PathBuf::from("/home/u/.cache")));
+        assert_eq!(base(None), Some(PathBuf::from("/home/u/.cache")));
+        assert_eq!(cache_home_from(None, None), None);
+    }
 
     fn path(name: &str) -> StorePath {
         StorePath::from_base_name(&format!("0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}")).unwrap()

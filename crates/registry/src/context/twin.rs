@@ -26,6 +26,9 @@ pub(crate) struct Twin {
     root: PathBuf,
     /// the locks a copy is mirrored under, beside the root so the store's listing holds none.
     mirroring: PathBuf,
+    /// the dead copies a miss moved out of the root, each one rename, for the upkeep lane to
+    /// remove a file at a time.
+    aside: PathBuf,
 }
 
 /// the twin's root under its directory, a level below it so the root's path differs in depth from
@@ -33,6 +36,7 @@ pub(crate) struct Twin {
 const LOCATED: &str = "located";
 
 const MIRRORING: &str = "mirroring";
+const ASIDE: &str = "aside";
 
 impl Twin {
     /// the twin kept in `directory`, which the cache names for the store it mirrors.
@@ -40,6 +44,7 @@ impl Twin {
         Self {
             root: directory.join(LOCATED),
             mirroring: directory.join(MIRRORING),
+            aside: directory.join(ASIDE),
         }
     }
 
@@ -91,24 +96,63 @@ impl Twin {
         super::striped(&self.mirroring, &[path])
     }
 
-    /// removes every mirrored copy whose original `store` doesn't hold, and what a run that died
-    /// left mirroring.
-    pub(crate) fn prune(&self, store: &Path) {
+    /// moves every mirrored copy whose original `store` doesn't hold out of the root, and what a
+    /// run that died left mirroring, one rename each, for [`Twin::remove_aside`]; a miss pays a
+    /// rename per copy where removing it is one per file. returns each move that failed.
+    pub(crate) fn set_aside(&self, store: &Path) -> Vec<super::UpkeepFailed> {
         let directory = store_directory(&self.root);
         super::sweep(&directory);
         let Ok(entries) = std::fs::read_dir(&directory) else {
-            return;
+            return Vec::new();
         };
+        let mut failed = Vec::new();
         for entry in entries.filter_map(Result::ok) {
             let name = entry.file_name();
             // a copy still being mirrored, under a live run's own name, isn't the store's.
             if name.to_str().and_then(super::owner).is_some() {
                 continue;
             }
-            if std::fs::symlink_metadata(store_directory(store).join(&name)).is_err() {
-                let _ = shikumi_tree::remove_tree(&entry.path());
+            if std::fs::symlink_metadata(store_directory(store).join(&name)).is_ok() {
+                continue;
+            }
+            // a name of this process's, so two misses setting the same name aside don't meet.
+            let moved = std::fs::create_dir_all(&self.aside).and_then(|()| {
+                std::fs::rename(entry.path(), self.aside.join(super::owned("copy")))
+            });
+            if let Err(error) = moved {
+                failed.push(super::UpkeepFailed::Prune {
+                    entry: entry.path(),
+                    error: error.to_string(),
+                });
             }
         }
+        failed
+    }
+
+    /// removes what misses set aside, a step at a time under `quiet`'s look, stopping at the first
+    /// look that finds a run sharing the store's collection lock or waiting for it. returns each
+    /// removal that failed.
+    pub(crate) fn remove_aside(
+        &self,
+        quiet: &shikumi_state::lane::Quiet,
+    ) -> Vec<super::UpkeepFailed> {
+        let Ok(entries) = std::fs::read_dir(&self.aside) else {
+            return Vec::new();
+        };
+        let mut failed = Vec::new();
+        for entry in entries.filter_map(Result::ok) {
+            match quiet.remove(&entry.path(), || {}) {
+                Ok(()) => {}
+                Err(shikumi_state::lane::Halt::Stopped(_)) => break,
+                Err(shikumi_state::lane::Halt::Failed(error)) => {
+                    failed.push(super::UpkeepFailed::Prune {
+                        entry: entry.path(),
+                        error: error.to_string(),
+                    });
+                }
+            }
+        }
+        failed
     }
 
     /// removes the whole twin, with the store it mirrors.
@@ -277,12 +321,68 @@ mod tests {
         let mirroring = store_directory(twin.root()).join(super::super::owned(".mirror"));
         std::fs::create_dir(&mirroring).unwrap();
         shikumi_tree::remove_tree(&lost_copy).unwrap();
-        twin.prune(&store);
+        assert_eq!(twin.set_aside(&store), []);
         let mut left: Vec<_> = std::fs::read_dir(store_directory(twin.root()))
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .collect();
         left.sort();
         assert_eq!(left, [mirroring, keyed(twin.root(), "bbbb").1]);
+        // the miss moved the lost copy aside whole; the lane removes it, with no run sharing the
+        // store's collection lock.
+        let aside = cache.path().join("twins/0123456789abcdef/aside");
+        assert_eq!(std::fs::read_dir(&aside).unwrap().count(), 1);
+        let lane = shikumi_state::lane::Lane::new(shikumi_state::turns::Turns::at(
+            &cache.path().join("gc.lock"),
+        ));
+        assert_eq!(twin.remove_aside(&lane.quiet().unwrap()), []);
+        assert_eq!(std::fs::read_dir(&aside).unwrap().count(), 0);
+    }
+
+    // the lane gives way to a run: with the store's collection lock shared, as a run holds it
+    // between collections, the lane removes nothing it set aside and leaves it for a later lane.
+    #[test]
+    fn the_lane_leaves_what_was_set_aside_while_a_run_shares_the_lock() {
+        let cache = tempfile::tempdir().unwrap();
+        let store = cache.path().join("stores/0123456789abcdef");
+        let (lost, lost_copy) = keyed(&store, "aaaa");
+        tree(&lost_copy);
+        let twin = Twin::at(cache.path().join("twins/0123456789abcdef"));
+        twin.mirror(&store, &[&lost]).unwrap();
+        shikumi_tree::remove_tree(&lost_copy).unwrap();
+        assert_eq!(twin.set_aside(&store), []);
+        let turns = shikumi_state::turns::Turns::at(&cache.path().join("gc.lock"));
+        let _run = turns.share().unwrap();
+        let lane = shikumi_state::lane::Lane::new(turns.clone());
+        assert_eq!(twin.remove_aside(&lane.quiet().unwrap()), []);
+        let aside = cache.path().join("twins/0123456789abcdef/aside");
+        assert_eq!(std::fs::read_dir(&aside).unwrap().count(), 1);
+    }
+
+    // a mirrored copy a miss can't set aside comes back naming it and why, and stays for a later
+    // run's upkeep: here the twin's store directory can't be written.
+    #[test]
+    fn a_copy_the_prune_cant_remove_is_said() {
+        use std::os::unix::fs::PermissionsExt;
+        let cache = tempfile::tempdir().unwrap();
+        let store = cache.path().join("stores/0123456789abcdef");
+        let (lost, lost_copy) = keyed(&store, "aaaa");
+        tree(&lost_copy);
+        let twin = Twin::at(cache.path().join("twins/0123456789abcdef"));
+        twin.mirror(&store, &[&lost]).unwrap();
+        shikumi_tree::remove_tree(&lost_copy).unwrap();
+        let directory = store_directory(twin.root());
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = twin.set_aside(&store);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let [super::super::UpkeepFailed::Prune { entry, .. }] = failed.as_slice() else {
+            panic!("one failed removal, not {failed:?}");
+        };
+        assert_eq!(*entry, keyed(twin.root(), "aaaa").1);
+        assert!(
+            failed[0]
+                .to_string()
+                .contains("stays until a later run's upkeep")
+        );
     }
 }

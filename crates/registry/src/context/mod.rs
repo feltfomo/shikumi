@@ -50,6 +50,15 @@ const STAT_CACHES: usize = 256;
 /// made them rather than stopping one run for all of it.
 const COPIES: usize = 8;
 
+/// how many keyed copies a private store gathers before a miss collects it itself, rather than
+/// leaving it to the upkeep lane: a user who never builds has no lane, and pays a collection at
+/// most once per this many copies, never unbounded growth.
+pub(crate) const HARD_COPIES: usize = 64;
+
+/// in a store's state directory, the collector the last run that kept the cache used, which the
+/// upkeep lane collects with.
+const COLLECTOR: &str = "collector";
+
 /// how long a pinned nixpkgs, or a private store, stays with no run using it.
 const UNUSED: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -195,17 +204,28 @@ fn digest_of(value: &impl Serialize) -> Sha256 {
     Sha256::digest(&serde_json::to_vec(value).expect("a key serializes"))
 }
 
+/// a digest in a key, written as its lowercase hex: the one form every key writes, unlike the SRI
+/// form `Sha256` writes in a file Shikumi keeps, so a key's bytes don't move with that.
+#[derive(Debug, Clone, Copy)]
+struct Hex<'a>(&'a Sha256);
+
+impl Serialize for Hex<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0.to_hex())
+    }
+}
+
 fn hex<S: Serializer>(digest: &&Sha256, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&digest.to_hex())
+    Hex(digest).serialize(serializer)
 }
 
 fn hexes<S: Serializer>(digests: &&[Sha256], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(digests.iter().map(Sha256::to_hex))
+    serializer.collect_seq(digests.iter().map(Hex))
 }
 
 fn files<S: Serializer>(files: &&[(String, Seen)], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_seq(files.iter().map(|(file, seen)| match seen {
-        Seen::File { digest, executable } => (file.as_str(), Some(digest.to_hex()), *executable),
+        Seen::File { digest, executable } => (file.as_str(), Some(Hex(digest)), *executable),
         Seen::Absent => (file.as_str(), None, false),
     }))
 }
@@ -231,16 +251,7 @@ pub(crate) struct Cache {
 impl Cache {
     /// opens the cache for `evaluator`, creating its directories.
     pub(crate) fn open(evaluator: &Identity) -> Result<Self, CacheError> {
-        let base = std::env::var_os("XDG_CACHE_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|value| !value.is_empty())
-                    .map(|home| PathBuf::from(home).join(".cache"))
-            })
-            .ok_or(CacheError::NoDirectory)?;
-        Self::open_in(&base, &std::env::temp_dir(), evaluator)
+        Self::open_in(&user_base()?, &std::env::temp_dir(), evaluator)
     }
 
     /// opens the cache under `base`, a user's cache directory, with `temporary` as the temporary
@@ -305,16 +316,14 @@ impl Cache {
 
     /// the private store, under its own database or, given `state`, under the one there.
     pub(crate) fn store_url(&self, state: Option<&Path>) -> OsString {
-        match state {
-            Some(state) => store_url(&self.store, Some(state)),
-            None if self.state == self.store.join(state::STATE) => store_url(&self.store, None),
-            None => {
-                let mut url = store_url(&self.store, None);
-                url.push("&state=");
-                url.push(&self.state);
-                url
-            }
-        }
+        store_url(
+            &self.store,
+            match state {
+                Some(run) => Database::Run(run),
+                None if self.state == self.store.join(state::STATE) => Database::Own,
+                None => Database::At(&self.state),
+            },
+        )
     }
 
     /// a command running `program` with the evaluator's whole environment: an empty configuration
@@ -349,7 +358,7 @@ impl Cache {
         registered: &[Registered],
     ) -> Result<(Scratch, OsString), CacheError> {
         let scratch = self.scratch("eval")?;
-        let url = store_url(root, Some(&scratch.0));
+        let url = store_url(root, Database::Run(&scratch.0));
         self.load(nix_store, &url, registered)?;
         Ok((scratch, url))
     }
@@ -476,9 +485,19 @@ impl Cache {
     /// 2.96.0 gc.cc:151 and 633-636), so a copy made under this hold proceeds, and only a
     /// collection waits for it.
     pub(crate) fn between_collections(&self) -> Result<HeldOff, CacheError> {
-        let lock = self.gc_lock()?;
-        flock(&lock, libc::LOCK_SH).map_err(io_at("locking", &self.state.join(GC_LOCK)))?;
-        Ok(HeldOff { _lock: lock })
+        // shared through the lock's queue, so the lane's upkeep sees a run that waits for it as
+        // well as one that holds it, and stops before its next step.
+        let shared = self
+            .turns()
+            .share()
+            .map_err(io_at("locking", &self.state.join(GC_LOCK)))?;
+        Ok(HeldOff { _shared: shared })
+    }
+
+    /// the private store's collection lock as the lane takes it: the one every implementation's
+    /// collector takes whole, with the queue a run shares it through beside it.
+    fn turns(&self) -> shikumi_state::turns::Turns {
+        shikumi_state::turns::Turns::at(&self.state.join(GC_LOCK))
     }
 
     /// the private store's collection lock, opened as every implementation opens it (cppnix 2.35.3
@@ -549,18 +568,38 @@ impl Cache {
     /// bounds everything the cache keeps, after a run that evaluated: entries and stat caches,
     /// what a process that died left, toolchain sources and stores no run uses, and, once enough
     /// have gathered, the store's keyed copies. every step is best effort: what one leaves, the
-    /// next run's maintenance takes.
-    pub(crate) fn maintain(&self, nix_store: &Path) {
-        evict(
-            &self.dir.join(ENTRIES),
-            |_, bytes| bytes > ENTRY_BYTES,
-            Path::to_owned,
-        );
-        evict(
-            &self.dir.join(STATS),
-            |count, _| count > STAT_CACHES,
-            stat::used,
-        );
+    /// next run's maintenance takes. a collection that fails is returned, so a cache that can't
+    /// collect says so rather than growing without a word.
+    #[cfg(test)]
+    pub(crate) fn maintain(&self, nix_store: &Path) -> Vec<UpkeepFailed> {
+        self.maintain_timed(nix_store, &|_, run| run())
+    }
+
+    /// [`Cache::maintain`], each step run through `time`, which a traced run gives a span, in
+    /// this order: the two evictions, the six sweeps, the temporary state's sweep, forgetting
+    /// what no run uses, the collection past the hard bound, setting the twin's dead copies aside.
+    /// below the bound the collection and the removal are the upkeep lane's, so a miss pays
+    /// neither.
+    pub(crate) fn maintain_timed(
+        &self,
+        nix_store: &Path,
+        time: &dyn Fn(shikumi_trace::Step, &mut dyn FnMut()),
+    ) -> Vec<UpkeepFailed> {
+        use shikumi_trace::Step::{CacheUpkeep, GarbageCollection};
+        time(CacheUpkeep, &mut || {
+            evict(
+                &self.dir.join(ENTRIES),
+                |_, bytes| bytes > ENTRY_BYTES,
+                Path::to_owned,
+            );
+        });
+        time(CacheUpkeep, &mut || {
+            evict(
+                &self.dir.join(STATS),
+                |count, _| count > STAT_CACHES,
+                stat::used,
+            );
+        });
         for directory in [
             self.dir.join(TEMPORARY),
             self.dir.join(ENTRIES),
@@ -569,20 +608,116 @@ impl Cache {
             self.state.join(PINS),
             self.store.clone(),
         ] {
-            sweep(&directory);
+            time(CacheUpkeep, &mut || sweep(&directory));
         }
-        state::sweep(&self.temporary);
-        self.forget_unused();
+        time(CacheUpkeep, &mut || state::sweep(&self.temporary));
+        time(CacheUpkeep, &mut || self.forget_unused());
+        // the lane collects with the collector this run used: no evaluator is at hand there.
+        let _ = std::fs::write(
+            self.state.join(COLLECTOR),
+            nix_store.as_os_str().as_encoded_bytes(),
+        );
+        let mut noted: Vec<UpkeepFailed> = Vec::new();
+        let copies = self.copies();
         // the lock is taken alone without waiting and let go before the collection takes it
         // itself, so a run whose shared hold comes in between makes the collection wait for that
         // run's copies, as the architecture's context-cache.md says.
-        if self.copies() > COPIES && self.uncontended() {
-            let mut command = self.command(nix_store);
-            command.arg("--store").arg(self.store_url(None)).arg("--gc");
-            // a collection that fails leaves the copies to the next one.
-            let _ = command.output();
+        if copies > HARD_COPIES && self.uncontended() {
+            time(GarbageCollection, &mut || {
+                noted.push(UpkeepFailed::CollectedInline {
+                    store: self.store.clone(),
+                    copies,
+                });
+                noted.extend(self.collect(nix_store));
+            });
         }
-        self.twin().prune(&self.store);
+        time(CacheUpkeep, &mut || {
+            noted.extend(self.twin().set_aside(&self.store))
+        });
+        noted
+    }
+
+    /// the upkeep lane's work on this cache: once more than [`COPIES`] keyed copies have
+    /// gathered, the collection, then removing what misses set aside from the twin. each is a step
+    /// a look at the collection lock comes before, so a run that shares the lock or waits for it
+    /// stops the work there, and a later lane takes the rest. returns each step that failed.
+    pub(crate) fn upkeep_in_lane(&self) -> Vec<UpkeepFailed> {
+        let lane = shikumi_state::lane::Lane::new(self.turns());
+        let quiet = match lane.quiet() {
+            Ok(quiet) => quiet,
+            Err(error) => {
+                return vec![UpkeepFailed::Collection {
+                    store: self.store.clone(),
+                    failure: format!("looking at its collection lock: {error}"),
+                }];
+            }
+        };
+        let mut failed = Vec::new();
+        let collector = std::fs::read(self.state.join(COLLECTOR))
+            .ok()
+            .map(|bytes| PathBuf::from(String::from_utf8_lossy(&bytes).into_owned()));
+        if let Some(collector) = collector
+            && self.copies() > COPIES
+        {
+            match quiet.step(|| Ok(self.collect(&collector))) {
+                Ok(collected) => failed.extend(collected),
+                Err(shikumi_state::lane::Halt::Stopped(_)) => return failed,
+                Err(shikumi_state::lane::Halt::Failed(error)) => {
+                    failed.push(UpkeepFailed::Collection {
+                        store: self.store.clone(),
+                        failure: error.to_string(),
+                    });
+                }
+            }
+        }
+        failed.extend(self.twin().remove_aside(&quiet));
+        failed
+    }
+
+    /// runs the private store's collection with `nix_store`, and returns how it failed if it did.
+    fn collect(&self, nix_store: &Path) -> Option<UpkeepFailed> {
+        let mut command = self.command(nix_store);
+        command.arg("--store").arg(self.store_url(None)).arg("--gc");
+        // a collection that fails leaves the copies to the next one, and says why.
+        let failure = match command.output() {
+            Ok(output) if output.status.success() => return None,
+            Ok(output) => format!(
+                "{} {}: {}",
+                nix_store.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .last()
+                    .unwrap_or("it said nothing")
+            ),
+            Err(error) => format!("{} didn't start: {error}", nix_store.display()),
+        };
+        Some(UpkeepFailed::Collection {
+            store: self.store.clone(),
+            failure,
+        })
+    }
+
+    /// every private store under `base`, a user's cache directory, as the upkeep lane opens them:
+    /// without an evaluator, and without marking any as used, which a run's opening does.
+    pub(crate) fn stores_in(base: &Path, temporary: &Path) -> Vec<Self> {
+        let dir = base.join(NAME).join(LAYOUT);
+        let Ok(entries) = std::fs::read_dir(dir.join(STORES)) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let store = entry.path();
+                let state = state::of(&store, temporary).ok()?;
+                Some(Self {
+                    dir: dir.clone(),
+                    store,
+                    state,
+                    temporary: temporary.to_owned(),
+                })
+            })
+            .collect()
     }
 
     /// whether no run holds collections off: the collection lock can be taken alone at once. one
@@ -636,15 +771,90 @@ impl Cache {
     }
 }
 
-/// the store at `root`, under its own database or, given `state`, under the one there.
-fn store_url(root: &Path, state: Option<&Path>) -> OsString {
+/// the user's cache home, as the output cache reads it.
+pub(crate) fn user_base() -> Result<PathBuf, CacheError> {
+    shikumi_state::cache_home().ok_or(CacheError::NoDirectory)
+}
+
+/// the upkeep lane's work on every private store of the user's context cache, as a build's owner
+/// runs it, after its own: what each step that failed said, a line each.
+pub fn upkeep() -> Vec<String> {
+    let Ok(base) = user_base() else {
+        return Vec::new();
+    };
+    Cache::stores_in(&base, &std::env::temp_dir())
+        .iter()
+        .flat_map(Cache::upkeep_in_lane)
+        .map(|failed| format!("shikumi: {failed}"))
+        .collect()
+}
+
+/// a step of the cache's upkeep that failed, which the run says rather than drops, since what it
+/// leaves gathers until one works.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpkeepFailed {
+    /// the collection of the private store at `store`, and how it ended.
+    Collection { store: PathBuf, failure: String },
+    /// removing a mirrored copy at `entry` from the Lix twin, or setting it aside, and why it
+    /// couldn't.
+    Prune { entry: PathBuf, error: String },
+    /// not a failure: a miss collected the store itself, since `copies` had passed
+    /// [`HARD_COPIES`] with no upkeep lane taking them.
+    CollectedInline { store: PathBuf, copies: usize },
+}
+
+impl fmt::Display for UpkeepFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Collection { store, failure } => write!(
+                f,
+                "collecting the context cache's store at {} failed, so its copies gather until a \
+                 collection works: {failure}",
+                store.display()
+            ),
+            Self::Prune { entry, error } => write!(
+                f,
+                "removing {} from the context cache's twin failed, so it stays until a later \
+                 run's upkeep removes it: {error}",
+                entry.display()
+            ),
+            Self::CollectedInline { store, copies } => write!(
+                f,
+                "collecting the context cache's store at {} in this run, since it holds {copies} \
+                 keyed copies, past the {HARD_COPIES} a run leaves to the upkeep a build runs",
+                store.display()
+            ),
+        }
+    }
+}
+
+/// which database a private store's URL opens it under.
+#[derive(Debug, Clone, Copy)]
+enum Database<'a> {
+    /// the one under the store's root.
+    Own,
+    /// the one in this directory.
+    At(&'a Path),
+    /// a run's own, with its log, under this directory.
+    Run(&'a Path),
+}
+
+/// the store at `root`, opened under `database`: the one place a private store's URL is made.
+fn store_url(root: &Path, database: Database<'_>) -> OsString {
     let mut url = OsString::from("local?root=");
     url.push(root);
-    if let Some(state) = state {
-        url.push("&state=");
-        url.push(state.join("state"));
-        url.push("&log=");
-        url.push(state.join("log"));
+    match database {
+        Database::Own => {}
+        Database::At(state) => {
+            url.push("&state=");
+            url.push(state);
+        }
+        Database::Run(run) => {
+            url.push("&state=");
+            url.push(run.join("state"));
+            url.push("&log=");
+            url.push(run.join("log"));
+        }
     }
     url
 }
@@ -747,7 +957,7 @@ impl Drop for Scratch {
 /// a hold that keeps collections from starting, released when it's dropped.
 #[derive(Debug)]
 pub(crate) struct HeldOff {
-    _lock: File,
+    _shared: shikumi_state::turns::Shared,
 }
 
 /// a run's root in the private store, removed when it's dropped.
@@ -1140,6 +1350,146 @@ mod tests {
         }
     }
 
+    // a relative `XDG_CACHE_HOME` names nothing once a run works from another directory, so the
+    // context cache ignores it as the output cache does, and both land under `HOME`'s `.cache`.
+    // the environment is the child's alone, so no other test sees it.
+    #[test]
+    fn a_relative_cache_home_puts_the_context_cache_beside_the_output_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let ran = shikumi_testing::rerun(
+            "context::tests::a_relative_cache_home_puts_the_context_cache_beside_the_output_cache_inside",
+        )
+        .env("XDG_CACHE_HOME", RELATIVE_CACHE_HOME)
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr),
+        );
+        assert!(
+            ran.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+    }
+
+    const RELATIVE_CACHE_HOME: &str = "relative/cache";
+
+    #[test]
+    #[ignore = "run with a relative cache home by a_relative_cache_home_puts_the_context_cache_beside_the_output_cache"]
+    fn a_relative_cache_home_puts_the_context_cache_beside_the_output_cache_inside() {
+        assert_eq!(
+            std::env::var_os("XDG_CACHE_HOME").as_deref(),
+            Some(std::ffi::OsStr::new(RELATIVE_CACHE_HOME)),
+            "run only by the test that sets its cache home"
+        );
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let base = user_base().unwrap();
+        assert_eq!(base, home.join(".cache"));
+        assert!(
+            shikumi_state::CacheDir::for_user()
+                .unwrap()
+                .root()
+                .starts_with(&base),
+            "the output cache isn't under the context cache's base {}",
+            base.display()
+        );
+    }
+
+    // a collection that fails comes back naming the store, the exit and what the collector said
+    // last, and its line says the copies gather until one works; one that works returns nothing.
+    #[test]
+    fn a_failed_collection_says_so() {
+        let base = tempfile::tempdir().unwrap();
+        let opened = cache(base.path());
+        gathered(&opened);
+        let program = base.path().join("nix-store");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\necho 'error: the store is locked' >&2\nexit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(opened.maintain(&program), []);
+        let failed = opened.upkeep_in_lane();
+        let [UpkeepFailed::Collection { store, .. }] = failed.as_slice() else {
+            panic!("one failed collection, not {failed:?}");
+        };
+        assert_eq!(store, &opened.store);
+        let line = failed[0].to_string();
+        assert!(
+            line.contains("exit status: 3")
+                && line.contains("the store is locked")
+                && line.contains("gather until a collection works"),
+            "{line}"
+        );
+        let working = cache(base.path());
+        assert_eq!(working.maintain(&recorder(base.path())), []);
+        assert_eq!(working.upkeep_in_lane(), []);
+    }
+
+    // the architecture page states both bounds as the constants hold them, so the page and the code
+    // can't drift apart.
+    #[test]
+    fn the_architecture_page_states_both_bounds() {
+        let page = include_str!("../../../../docs/architecture/context-cache.md");
+        for said in [
+            format!("once more than {COPIES} have gathered"),
+            format!("by a miss itself past {HARD_COPIES}"),
+            format!("past {HARD_COPIES} keyed copies"),
+            format!("once per {HARD_COPIES} copies"),
+        ] {
+            assert!(
+                page.contains(&said),
+                "context-cache.md doesn't say {said:?}"
+            );
+        }
+    }
+
+    // a miss past `COPIES` and under the hard bound runs no collector and removes no tree: both
+    // are the upkeep lane's, and the miss returns having noted nothing.
+    #[test]
+    fn a_miss_under_the_hard_bound_leaves_the_collection_to_the_lane() {
+        let base = tempfile::tempdir().unwrap();
+        let opened = cache(base.path());
+        gathered(&opened);
+        assert_eq!(opened.maintain(&recorder(base.path())), []);
+        assert!(
+            !base.path().join("collected").exists(),
+            "a miss under the hard bound collected"
+        );
+        assert!(opened.copies() > COPIES);
+    }
+
+    // past the hard bound, with no lane taking the copies, the miss collects itself and says
+    // why: the note names the store, the copies and the bound.
+    #[test]
+    fn a_miss_past_the_hard_bound_collects_and_says_why() {
+        let base = tempfile::tempdir().unwrap();
+        let opened = cache(base.path());
+        for index in 0..=HARD_COPIES {
+            std::fs::create_dir_all(
+                store_directory(opened.store()).join(format!("{index:032}-{}", STORE_NAMES.keyed)),
+            )
+            .unwrap();
+        }
+        let noted = opened.maintain(&recorder(base.path()));
+        let [UpkeepFailed::CollectedInline { copies, .. }] = noted.as_slice() else {
+            panic!("one inline collection, not {noted:?}");
+        };
+        assert_eq!(*copies, HARD_COPIES + 1);
+        assert!(noted[0].to_string().contains(&HARD_COPIES.to_string()));
+        let collected = std::fs::read_to_string(base.path().join("collected")).unwrap_or_default();
+        assert!(
+            collected.contains("--gc"),
+            "no inline collection: {collected:?}"
+        );
+    }
+
     // collection doesn't wait for every other run to finish, which with many worktrees or agents is
     // never, so copies can't gather without bound while others run: a run that only holds roots, its
     // copies landed, doesn't keep it from starting.
@@ -1150,6 +1500,7 @@ mod tests {
         gathered(&opened);
         let _rooted = cache(base.path()).root("/nix/store/x").unwrap();
         opened.maintain(&recorder(base.path()));
+        opened.upkeep_in_lane();
         let collected = std::fs::read_to_string(base.path().join("collected")).unwrap_or_default();
         assert!(collected.contains("--gc"), "no collection: {collected:?}");
     }
@@ -1163,13 +1514,14 @@ mod tests {
         gathered(&opened);
         let held = cache(base.path()).between_collections().unwrap();
         opened.maintain(&recorder(base.path()));
+        opened.upkeep_in_lane();
         let collected = std::fs::read_to_string(base.path().join("collected")).unwrap_or_default();
         assert!(
             !collected.contains("--gc"),
             "a collection started: {collected:?}"
         );
         drop(held);
-        opened.maintain(&recorder(base.path()));
+        opened.upkeep_in_lane();
         let collected = std::fs::read_to_string(base.path().join("collected")).unwrap_or_default();
         assert!(
             collected.contains("--gc"),
@@ -1387,5 +1739,56 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(pins, ["0123456789abcdfghijklmnpqrsvwxyz-source"]);
+    }
+
+    // every digest a key writes, the layer's, each file's and each of a document's parts, is in
+    // the one form `Hex` writes, never the SRI form `Sha256` writes elsewhere.
+    #[test]
+    fn every_digest_in_a_key_is_written_as_hex() {
+        let parts = parts();
+        let part_keys = [Sha256::digest(b"plan")];
+        let written = [
+            serde_json::to_value(Key {
+                evaluator: &parts.evaluator,
+                settings: &parts.settings,
+                layer: &parts.layer,
+                nixpkgs: &parts.nixpkgs,
+                files: &parts.files,
+                part: Part::Plan,
+            })
+            .unwrap(),
+            serde_json::to_value(DocumentKey {
+                checker: &parts.evaluator,
+                focus: None,
+                parts: &part_keys,
+            })
+            .unwrap(),
+        ];
+        let text = written.iter().map(ToString::to_string).collect::<String>();
+        for digest in [&parts.layer, &Sha256::digest(b"manifest"), &part_keys[0]] {
+            assert!(text.contains(&digest.to_hex()), "{text}");
+            assert!(!text.contains(&digest.to_sri()), "{text}");
+        }
+    }
+
+    // each database a private store opens under gives the URL Nix reads for it, from the one
+    // place that makes them: a run's own puts its log beside its state.
+    #[test]
+    fn every_database_gives_its_store_url() {
+        let root = Path::new("/r");
+        for (database, url) in [
+            (Database::Own, "local?root=/r"),
+            (Database::At(Path::new("/s")), "local?root=/r&state=/s"),
+            (
+                Database::Run(Path::new("/x")),
+                "local?root=/r&state=/x/state&log=/x/log",
+            ),
+        ] {
+            assert_eq!(
+                store_url(root, database),
+                OsString::from(url),
+                "{database:?}"
+            );
+        }
     }
 }

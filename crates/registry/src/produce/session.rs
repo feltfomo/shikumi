@@ -45,6 +45,48 @@ struct Kept<T> {
     value: T,
 }
 
+/// a keyed part staged for the private store: its tree, the copy it becomes, and the files in it,
+/// relative to the tree.
+struct Staged<'a> {
+    scratch: Scratch,
+    copied: Copied,
+    files: Vec<&'a str>,
+}
+
+/// makes everything below the staged tree at `top` read-only at Nix's canonical time, as a store
+/// path is, `top` itself left writable for its rename: `files` side by side on Rayon, then the
+/// directories that hold them, each depth once every deeper one is settled, since a read-only
+/// directory refuses changes to its entries. a part's files are known from staging, so no walk
+/// reads the tree back to find them.
+fn settle_within(top: &Path, files: &[&str]) -> io::Result<()> {
+    files
+        .par_iter()
+        .try_for_each(|file| shikumi_tree::canonical(&top.join(file)))?;
+    let mut directories: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for file in files {
+        let mut at = *file;
+        while let Some((parent, _)) = at.rsplit_once('/') {
+            if !directories.insert(parent) {
+                break;
+            }
+            at = parent;
+        }
+    }
+    let mut by_depth: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+    for directory in directories {
+        by_depth
+            .entry(directory.matches('/').count())
+            .or_default()
+            .push(directory);
+    }
+    for level in by_depth.values().rev() {
+        level
+            .par_iter()
+            .try_for_each(|directory| shikumi_tree::canonical(&top.join(directory)))?;
+    }
+    Ok(())
+}
+
 /// a set of keyed files, each as seen this run.
 type Files = Vec<(String, Seen)>;
 
@@ -183,7 +225,7 @@ impl<'p> Session<'p> {
 
     /// saves what was hashed afresh, releases what the run held and, after a miss, maintains the
     /// cache.
-    pub(super) fn close(self) {
+    pub(super) fn close(self) -> Vec<crate::context::UpkeepFailed> {
         let Self {
             tracked,
             cache,
@@ -192,13 +234,19 @@ impl<'p> Session<'p> {
             roots,
             missed,
             identity,
+            producer,
             ..
         } = self;
-        stat.save(|file| tracked.has(file), fresh);
+        producer.timed(shikumi_trace::Step::State, || {
+            stat.save(|file| tracked.has(file), fresh);
+        });
         drop(roots);
-        if missed {
-            cache.maintain(&identity.nix_store());
+        if !missed {
+            return Vec::new();
         }
+        cache.maintain_timed(&identity.nix_store(), &|step, run| {
+            producer.timed(step, run)
+        })
     }
 
     /// how each file is seen, statting and hashing only those not seen yet this run.
@@ -208,13 +256,15 @@ impl<'p> Session<'p> {
             .filter(|file| !self.seen.contains_key(*file))
             .cloned()
             .collect();
-        let (seen, fresh) =
-            self.stat
-                .see(&self.root, &new)
-                .map_err(|error| ProduceError::Read {
-                    path: self.root.clone(),
-                    error,
-                })?;
+        let (seen, fresh) = self
+            .producer
+            .timed(shikumi_trace::Step::SourceScan, || {
+                self.stat.see(&self.root, &new)
+            })
+            .map_err(|error| ProduceError::Read {
+                path: self.root.clone(),
+                error,
+            })?;
         self.seen.extend(new.into_iter().zip(seen));
         self.fresh.extend(fresh);
         Ok(files
@@ -255,7 +305,9 @@ impl<'p> Session<'p> {
         let evaluator = self.evaluator(copied)?;
         let kept = Kept {
             root: evaluator.inputs.root.path.clone(),
-            value: plan(&evaluator)?,
+            value: self
+                .producer
+                .timed(shikumi_trace::Step::Evaluation, || plan(&evaluator))?,
         };
         self.cache.put(&key, &kept);
         Ok((kept, key))
@@ -361,7 +413,12 @@ impl<'p> Session<'p> {
         }
         let produced = self.finish(prepared, parallelism)?;
         let roots: Vec<&str> = produced.roots.iter().map(String::as_str).collect();
-        let document = check::check(&produced.declarations, &roots).map_err(ProduceError::Check)?;
+        let document = self
+            .producer
+            .timed(shikumi_trace::Step::Results, || {
+                check::check(&produced.declarations, &roots)
+            })
+            .map_err(ProduceError::Check)?;
         if let Some(key) = key {
             self.cache.put(&key, &document);
         }
@@ -406,12 +463,13 @@ impl<'p> Session<'p> {
         let mut projects: Option<Kept<BTreeMap<String, Entry>>> =
             self.cache.get(&planned.projects_key);
         let mut catalogs: BTreeMap<String, Read> = BTreeMap::new();
-        let mut catalog_root = None;
+        // every catalog entry's root, each system's, kept whichever copy it was read from.
+        let mut catalog_roots = std::collections::BTreeSet::new();
         let mut missing = Vec::new();
         for (system, key) in planned.catalog.iter().flat_map(|catalog| &catalog.keys) {
             match self.cache.get::<Kept<Read>>(key) {
                 Some(kept) => {
-                    catalog_root = Some(kept.root);
+                    catalog_roots.insert(kept.root);
                     catalogs.insert(system.clone(), kept.value);
                 }
                 None => missing.push((system.clone(), *key)),
@@ -442,15 +500,17 @@ impl<'p> Session<'p> {
                 .map(|copied| self.evaluator(copied))
                 .transpose()?;
             let systems: Vec<String> = missing.iter().map(|(system, _)| system.clone()).collect();
-            let composed = evaluate_planned(
-                &planned.plan,
-                focus,
-                parallelism,
-                projects_evaluator.as_ref(),
-                catalog_evaluator
-                    .as_ref()
-                    .map(|evaluator| (evaluator, systems.as_slice())),
-            )?;
+            let composed = self.producer.timed(shikumi_trace::Step::Evaluation, || {
+                evaluate_planned(
+                    &planned.plan,
+                    focus,
+                    parallelism,
+                    projects_evaluator.as_ref(),
+                    catalog_evaluator
+                        .as_ref()
+                        .map(|evaluator| (evaluator, systems.as_slice())),
+                )
+            })?;
             if let Some(evaluator) = projects_evaluator {
                 let kept = Kept {
                     root: evaluator.inputs.root.path,
@@ -469,12 +529,12 @@ impl<'p> Session<'p> {
                     self.cache.put(key, &kept);
                     catalogs.insert(system.clone(), read);
                 }
-                catalog_root = Some(evaluator.inputs.root.path);
+                catalog_roots.insert(evaluator.inputs.root.path);
             }
         }
         let projects = projects.expect("the projects are cached or evaluated");
         let mut roots = vec![planned.plan_root, store, projects.root];
-        roots.extend(catalog_root);
+        roots.extend(catalog_roots);
         let catalog = planned.plan.catalog.map(|catalog| Catalog {
             file: catalog.file,
             systems: catalogs,
@@ -639,10 +699,23 @@ impl<'p> Session<'p> {
         for part in parts {
             let (scratch, nar) = self.stage(part)?;
             let copied = self.copied(STORE_NAMES.keyed, nar)?;
-            staged.push((scratch, copied));
+            // the files staging wrote, which placing settles without walking the tree for them.
+            let files: Vec<&str> = part
+                .iter()
+                .filter(|(_, seen)| matches!(seen, Seen::File { .. }))
+                .map(|(file, _)| file.as_str())
+                .chain([STORE_NAMES.root_marker])
+                .collect();
+            staged.push(Staged {
+                scratch,
+                copied,
+                files,
+            });
         }
         if let Some(stock) = &stock {
-            self.copy_into_store(&[&stock.layer, &stock.nixpkgs])?;
+            self.producer.timed(shikumi_trace::Step::Evaluation, || {
+                self.copy_into_store(&[&stock.layer, &stock.nixpkgs])
+            })?;
         }
         self.place(&staged)?;
         if let Some(Stock { layer, nixpkgs }) = stock {
@@ -651,7 +724,7 @@ impl<'p> Session<'p> {
                 nixpkgs: self.stocked_nixpkgs(nixpkgs.copied.path)?,
             });
         }
-        let copies: Vec<Copied> = staged.into_iter().map(|(_, copied)| copied).collect();
+        let copies: Vec<Copied> = staged.into_iter().map(|staged| staged.copied).collect();
         Ok(copies
             .try_into()
             .expect("staging makes one copy of each part"))
@@ -670,47 +743,58 @@ impl<'p> Session<'p> {
     /// holds. such a tree is deleted and the copy placed, as Nix's own add deletes it (cppnix
     /// 2.35.3 libstore/local-store.cc:1266-1278, determinate 3.24.2 1562-1577, lix 2.95.4
     /// 1302-1313, lix 2.96.0 1312-1323).
-    fn place(&self, staged: &[(Scratch, Copied)]) -> Result<(), ProduceError> {
+    fn place(&self, staged: &[Staged<'_>]) -> Result<(), ProduceError> {
         if staged.is_empty() {
             return Ok(());
         }
         let paths: Vec<&str> = staged
             .iter()
-            .map(|(_, copied)| copied.path.as_str())
+            .map(|staged| staged.copied.path.as_str())
             .collect();
         let _copying = self.cache.copying(&paths)?;
         let nix_store = self.identity.nix_store();
-        let invalid = self.cache.invalid(&nix_store, &paths)?;
-        let placing: Vec<&(Scratch, Copied)> = staged
+        let invalid = self
+            .producer
+            .timed(shikumi_trace::Step::ValidityQuery, || {
+                self.cache.invalid(&nix_store, &paths)
+            })?;
+        let placing: Vec<&Staged<'_>> = staged
             .iter()
-            .filter(|(_, copied)| invalid.contains(&copied.path))
+            .filter(|staged| invalid.contains(&staged.copied.path))
             .collect();
         let directory = store_directory(self.cache.store());
-        placing.par_iter().try_for_each(|(scratch, copied)| {
-            let name = Path::new(&copied.path)
-                .file_name()
-                .expect("a store path has a name");
-            let target = directory.join(name);
-            if std::fs::symlink_metadata(&target).is_ok() {
-                shikumi_tree::remove_tree(&target)
-                    .map_err(self.writing("deleting an unregistered", &target))?;
-            }
-            // a directory moves to another parent only while it's writable, since its `..`
-            // changes; so what it holds is made canonical first, and the directory itself once
-            // it's in place.
-            shikumi_tree::canonical_within(scratch.path())
-                .map_err(self.writing("placing", scratch.path()))?;
-            std::fs::rename(scratch.path(), &target).map_err(self.writing("placing", &target))?;
-            shikumi_tree::canonical(&target).map_err(self.writing("placing", &target))
-        })?;
+        let placed = || {
+            placing.iter().try_for_each(|staged| {
+                let (scratch, copied) = (staged.scratch.path(), &staged.copied);
+                let name = Path::new(&copied.path)
+                    .file_name()
+                    .expect("a store path has a name");
+                let target = directory.join(name);
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    shikumi_tree::remove_tree(&target)
+                        .map_err(self.writing("deleting an unregistered", &target))?;
+                }
+                // a directory moves to another parent only while it's writable, since its `..`
+                // changes; so what it holds is made canonical first, and the directory itself once
+                // it's in place.
+                settle_within(scratch, &staged.files).map_err(self.writing("placing", scratch))?;
+                std::fs::rename(scratch, &target).map_err(self.writing("placing", &target))?;
+                shikumi_tree::canonical(&target).map_err(self.writing("placing", &target))
+            })
+        };
+        self.producer
+            .timed(shikumi_trace::Step::KeyedPlace, placed)?;
         let registered: Vec<Registered> = placing
             .iter()
-            .map(|(_, copied)| Registered {
-                path: copied.path.clone(),
-                nar: copied.nar,
+            .map(|staged| Registered {
+                path: staged.copied.path.clone(),
+                nar: staged.copied.nar,
             })
             .collect();
-        self.cache.register(&nix_store, &registered)?;
+        self.producer
+            .timed(shikumi_trace::Step::KeyedRegister, || {
+                self.cache.register(&nix_store, &registered)
+            })?;
         Ok(())
     }
 
@@ -754,31 +838,38 @@ impl<'p> Session<'p> {
     /// ever whole in memory.
     fn stage(&self, part: &[(String, Seen)]) -> Result<(Scratch, Nar), ProduceError> {
         let scratch = self.cache.scratch("stage")?;
-        part.par_iter()
-            .filter_map(|(file, seen)| match seen {
-                Seen::File { digest, executable } => Some((file, digest, *executable)),
-                Seen::Absent => None,
-            })
-            .try_for_each(|(file, digest, executable)| {
-                let path = self.root.join(file);
-                let mut from = std::fs::File::open(&path).map_err(|error| ProduceError::Read {
-                    path: path.clone(),
-                    error,
+        let staging = || {
+            part.par_iter()
+                .filter_map(|(file, seen)| match seen {
+                    Seen::File { digest, executable } => Some((file, digest, *executable)),
+                    Seen::Absent => None,
+                })
+                .try_for_each(|(file, digest, executable)| {
+                    let path = self.root.join(file);
+                    let mut from =
+                        std::fs::File::open(&path).map_err(|error| ProduceError::Read {
+                            path: path.clone(),
+                            error,
+                        })?;
+                    let copied =
+                        self.write_staged(&scratch.path().join(file), executable, &mut from)?;
+                    if copied != *digest {
+                        return Err(ProduceError::Changed(file.clone()));
+                    }
+                    Ok(())
                 })?;
-                let copied =
-                    self.write_staged(&scratch.path().join(file), executable, &mut from)?;
-                if copied != *digest {
-                    return Err(ProduceError::Changed(file.clone()));
-                }
-                Ok(())
-            })?;
-        self.write_staged(
-            &scratch.path().join(STORE_NAMES.root_marker),
-            false,
-            &mut b"./.\n".as_slice(),
-        )?;
-        let nar =
-            tree::directory(scratch.path()).map_err(self.writing("staging", scratch.path()))?;
+            self.write_staged(
+                &scratch.path().join(STORE_NAMES.root_marker),
+                false,
+                &mut b"./.\n".as_slice(),
+            )
+            .map(drop)
+        };
+        self.producer
+            .timed(shikumi_trace::Step::KeyedStage, staging)?;
+        let nar = self.producer.timed(shikumi_trace::Step::SourceScan, || {
+            tree::directory(scratch.path()).map_err(self.writing("staging", scratch.path()))
+        })?;
         Ok((scratch, nar))
     }
 
@@ -1159,5 +1250,56 @@ mod tests {
     fn replacing_writes_every_occurrence() {
         assert_eq!(replaced(b"a/t/x a/t/y", b"a/t", b"s"), b"s/x s/y");
         assert_eq!(replaced(b"none", b"a/t", b"s"), b"none");
+    }
+
+    // settling a staged tree from its file list leaves every entry as the serial walk leaves it,
+    // the mode and the time of each file and directory, the top kept writable for its rename.
+    #[test]
+    fn settling_from_the_file_list_matches_the_walk() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let files = ["a/b/c.nix", "a/b/d.sh", "a/e.nix", "top.nix", "x/y/z/w.nix"];
+        let base = tempfile::tempdir().unwrap();
+        let make = |name: &str| {
+            let top = base.path().join(name);
+            for file in files {
+                let path = top.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, file).unwrap();
+                if file.ends_with(".sh") {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+            }
+            top
+        };
+        let (walked, listed) = (make("walked"), make("listed"));
+        shikumi_tree::canonical_within(&walked).unwrap();
+        settle_within(&listed, &files).unwrap();
+        let entries = |top: &Path| -> Vec<(PathBuf, u32, i64)> {
+            let mut seen = Vec::new();
+            let mut pending = vec![top.to_owned()];
+            while let Some(dir) = pending.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    let meta = std::fs::symlink_metadata(&path).unwrap();
+                    if meta.is_dir() {
+                        pending.push(path.clone());
+                    }
+                    let relative = path.strip_prefix(top).unwrap().to_owned();
+                    seen.push((relative, meta.mode(), meta.mtime()));
+                }
+            }
+            seen.sort();
+            seen
+        };
+        assert_eq!(entries(&listed), entries(&walked));
+        assert_eq!(
+            std::fs::metadata(&listed).unwrap().mode(),
+            std::fs::metadata(&walked).unwrap().mode(),
+            "the top was settled, or left otherwise than the walk leaves it"
+        );
+        for top in [&walked, &listed] {
+            shikumi_tree::remove_tree(top).unwrap();
+        }
     }
 }

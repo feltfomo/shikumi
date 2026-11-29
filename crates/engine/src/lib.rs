@@ -20,7 +20,6 @@ mod derive;
 mod ingest;
 mod inputs;
 mod jobserver;
-mod lane;
 mod owned;
 mod plan;
 mod queue;

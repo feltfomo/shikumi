@@ -135,7 +135,8 @@ builds every check in the flake's `checks` output for the current system:
 - `registry-cli`: the packaged `shikumi`, on one implementation, accepts the basic fixture with its
   tracked document and refuses the broken and failures fixtures with their tracked findings, each on the
   stream and with the exit code each view uses, a manifest that doesn't parse with one finding, and a
-  repository with no lock or a broken one before evaluating anything.
+  repository with no lock or a broken one before evaluating anything. On Linux it first holds the
+  space budgets' mechanism: a write past a budget of its own fails with ENOSPC, naming the budget.
 - `registry-worktrees`: the document from two Git worktrees of one commit at different paths, with
   different untracked files, is byte-identical, and neither worktree's files change. A planted
   declaration that writes its directory's name and a listing of the repository into the document
@@ -165,16 +166,17 @@ writes --scratch .runtime/scratch-home --watch . --watch /dev/shm --skip ./targe
 cargo nextest run`
 for the test run's writes. Outside the gate's sandbox, `/dev/shm` is the machine's, so that form
 also names what other programs wrote there while the tests ran.
-One conformance check builds on its own with `nix build .#checks.x86_64-linux.conformance-lix-2-95`; its
-reports are `report-cli.txt`, `report-socket.txt` and `report-ssh.txt` in the result, each beside the
+One conformance check builds on its own with `nix build --no-link --print-out-paths
+.#checks.x86_64-linux.conformance-lix-2-95`; its reports are `report-cli.txt`, `report-socket.txt` and
+`report-ssh.txt` at the path it prints, each beside the
 run's stderr, and the build log prints them too. A run's stderr has a line as each of its steps
 starts and as each store operation starts and ends or is dropped, numbered so they pair up, and an
 operation left unanswered for ten minutes fails the run, naming its step and operation: a run that
 hangs says where.
 
-The declaration checks build alone the same way, such as `nix build .#checks.x86_64-linux.declarations`.
-The `registry-no-builds-*`, `registry-cli` and `registry-worktrees` checks keep each run's output and
-stderr in their result. On Linux each runs on a tmpfs of its own, sized by the budget beside it in
+The declaration checks build alone the same way, such as `nix build --no-link --print-out-paths
+.#checks.x86_64-linux.declarations`. The `registry-no-builds-*`, `registry-cli` and `registry-worktrees`
+checks keep each run's output and stderr at the path the build prints. On Linux each runs on a tmpfs of its own, sized by the budget beside it in
 `nix/declarations-checks.nix`, so it needs a build sandbox that lets a build make a user namespace;
 one that outgrows its budget fails with ENOSPC and names the budget.
 

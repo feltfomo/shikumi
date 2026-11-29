@@ -51,8 +51,15 @@ fn run(command: Command) -> Result<(), String> {
                 .map_err(|error| error.to_string())
         }
         Command::Ingest(args) => {
-            shikumi_rust::cli::ingest(args, &mut std::io::stdout(), &mut std::io::stderr())
-                .map_err(|error| error.to_string())
+            // the build's owner runs the context cache's upkeep in its lane after its own, so a
+            // registry miss leaves its collection to it.
+            shikumi_rust::cli::ingest(
+                args,
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+                &shikumi_registry::upkeep,
+            )
+            .map_err(|error| error.to_string())
         }
     }
 }

@@ -14,9 +14,8 @@
 # `@outside@` in a case's `.nix` files stands for `$outside` too, so a declaration can name a path
 # there.
 #
-# a case can hold two files that shape its repository and are then removed from it: `links`, a
-# symlink per line as `path target`, with `@outside@` standing for `$outside`; and `untracked`, a path
-# per line that stays on disk but out of Git's index.
+# a case's `links` and `untracked`, which `tests/planted/entries.nix` defines, shape its repository
+# and are then removed from it.
 
 # usage: repository SOURCE DESTINATION
 repository() {

@@ -32,7 +32,7 @@ contract_version!(
     /// the trace contract's version.
     TraceVersion,
     13,
-    4,
+    5,
     reads_minors_from = 0
 );
 

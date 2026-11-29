@@ -33,33 +33,18 @@
 #
 # `planted`: every other directory under PLANTED is a repository whose declaration, or catalog,
 # reaches for something the producer refuses: a build or its output, a program, or a read pure
-# evaluation from the keyed copy doesn't allow. its `refusal` file holds the text a finding's
-# `error` line has to hold, so neither a frame of the trace nor a line of source the finding shows
-# can stand in for the refusal; its `request` file, where it has one, the evaluation the control
-# asks for in place of the `app` project's declaration, which REFERENCES' `planted-request.json`
-# asks for, held by the registry crate's tests to the producer's own request; its `control` file,
-# where it has one, more arguments for the control, a line each; its `warm` file, where it has one,
-# runs the control once before the run that counts; its `reached` file, where it has one, the lines
-# one of which the control's answer or error has to hold, a line for each way an implementation
-# reaches it; and its `outside-as` file, where it has one, how its `outside/` directory is put
-# outside every repository, at `$outside/<case>`: as a `directory`, or as a `git` repository
-# committed at a fixed date, so a locked reference to it names the same tree everywhere. the
+# evaluation from the keyed copy doesn't allow. the entries a case holds besides its repository's
+# files, such as its `refusal`, are defined in `tests/planted/entries.nix`. REFERENCES'
+# `planted-request.json` is the request a case without a `request` asks for, held by the registry
+# crate's tests to the producer's own request. the
 # producer has to refuse each one, and a control evaluation of the same request without the
 # producer's refusals, impure, on a store this build owns and through a copy of the layer that
 # withholds no builtin, has to reach what it planted, so the refusal is what stopped it and not
 # something else in the sandbox. the cases run side by side, each with its own control store.
 # `NIX_CONFIG` turns `builtins.exec` on for every run, as a caller's configuration could.
 #
-# a planted case with a `caches` file reads where the evaluator reads its copy instead: for each view
-# the file names, a line each, it's run under this check's cache directory and under a second one
-# of another length. the two runs have to print the same, or both be refused with the same text,
-# the document's refusal, where the case has a `refusal` file, a finding whose `error` line holds
-# its text. an evaluator that gives a declaration the copy where it lies under the cache directory
-# is the one that would print two.
-#
-# a planted case with a `context` file is the toolchain context's instead: the producer resolves its
-# catalog's package to a store path without building it, and a control build of the same entry
-# writes exactly that path.
+# a planted case with `caches` reads where the evaluator reads its copy: an evaluator that gives a
+# declaration the copy where it lies under the cache directory is the one that would print two.
 #
 # `window`, `placed` and `unregistered` hold the private store's copies, each in a cache of its own;
 # each says what it holds where it's defined.

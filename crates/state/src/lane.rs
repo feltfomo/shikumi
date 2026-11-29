@@ -4,24 +4,24 @@
 //! sharer at all holds no lock: a look before each of its steps finds whether one is in, and the
 //! work stops at the first that does, leaving the rest to a later worker. who works in which
 //! lane, and what a sharer waits for, is in docs/architecture/memory-root.md and
-//! cache.md. [`shikumi_state::turns`] is what keeps a sharer from waiting past
+//! cache.md. [`crate::turns`] is what keeps a sharer from waiting past
 //! the chunk in progress, and how a look reads the lock.
 
 use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use shikumi_state::turns::{Look, Turns};
+use crate::turns::{Look, Turns};
 
 /// a lock its worker takes a chunk at a time.
 #[derive(Debug, Clone)]
-pub(crate) struct Lane {
+pub struct Lane {
     turns: Turns,
 }
 
 /// why a worker's work in a lane ended before it was done, leaving the rest to a later worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Stop {
+pub enum Stop {
     /// a look before a step found a sharer in the lane or waiting for it.
     Shared,
     /// the lane's sharers left no gap to hold it whole in within the chunk's patience.
@@ -30,7 +30,7 @@ pub(crate) enum Stop {
 
 /// what ended a worker's work in a lane early: a stop, which fails nothing, or a failure.
 #[derive(Debug)]
-pub(crate) enum Halt {
+pub enum Halt {
     Stopped(Stop),
     Failed(io::Error),
 }
@@ -42,13 +42,13 @@ impl From<io::Error> for Halt {
 }
 
 impl Lane {
-    pub(crate) fn new(turns: Turns) -> Self {
+    pub fn new(turns: Turns) -> Self {
         Self { turns }
     }
 
     /// runs `work` as one chunk if no sharer holds the lane or waits for it at some look within
     /// `patience`; stops, `work` not run, past that.
-    pub(crate) fn chunk_within<R>(
+    pub fn chunk_within<R>(
         &self,
         patience: Duration,
         work: impl FnOnce() -> io::Result<R>,
@@ -60,7 +60,7 @@ impl Lane {
     }
 
     /// the lane's look, for work that runs only while no sharer is in it.
-    pub(crate) fn quiet(&self) -> io::Result<Quiet> {
+    pub fn quiet(&self) -> io::Result<Quiet> {
         self.turns.look().map(Quiet)
     }
 }
@@ -68,7 +68,7 @@ impl Lane {
 /// a lane looked at before each step of work that may not run beside its sharers: a sharer that
 /// comes meets the step in progress at most, and the work stops at the next look.
 #[derive(Debug)]
-pub(crate) struct Quiet(Look);
+pub struct Quiet(Look);
 
 impl Quiet {
     fn look(&self) -> Result<(), Halt> {
@@ -79,19 +79,19 @@ impl Quiet {
     }
 
     /// runs `work` as one step, if no sharer is in the lane.
-    pub(crate) fn step<R>(&self, work: impl FnOnce() -> io::Result<R>) -> Result<R, Halt> {
+    pub fn step<R>(&self, work: impl FnOnce() -> io::Result<R>) -> Result<R, Halt> {
         self.look()?;
         Ok(work()?)
     }
 
     /// `items`, each taken from them as one step: the item after a look finds a sharer is the
     /// stop instead.
-    pub(crate) fn steps<I: Iterator>(&self, items: I) -> Steps<'_, I> {
+    pub fn steps<I: Iterator>(&self, items: I) -> Steps<'_, I> {
         Steps { quiet: self, items }
     }
 
     /// removes the tree at `tree` a step at a time, `each` called before each step.
-    pub(crate) fn remove(&self, tree: &Path, mut each: impl FnMut()) -> Result<(), Halt> {
+    pub fn remove(&self, tree: &Path, mut each: impl FnMut()) -> Result<(), Halt> {
         let mut removal = shikumi_tree::Removal::new(tree);
         loop {
             self.look()?;
@@ -105,7 +105,7 @@ impl Quiet {
 
 /// [`Quiet::steps`].
 #[derive(Debug)]
-pub(crate) struct Steps<'a, I> {
+pub struct Steps<'a, I> {
     quiet: &'a Quiet,
     items: I,
 }

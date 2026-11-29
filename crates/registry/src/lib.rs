@@ -5,6 +5,7 @@
 
 pub mod check;
 mod context;
+pub use self::context::upkeep;
 mod contract;
 pub mod declarations;
 pub mod document;

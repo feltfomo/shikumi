@@ -33,14 +33,29 @@
 let
   inherit (pkgs) lib;
 
-  # every implementation the producer has to keep its refusals on, as the conformance checks name
-  # them. registry-cli and registry-worktrees run on CppNix's.
-  implementations = with pkgs; {
-    cppnix-2-35 = nixVersions.nix_2_35;
-    determinate-3-24 = import ./determinate.nix { inherit pkgs; };
-    lix-2-95 = lixPackageSets.lix_2_95.lix;
-    lix-2-96 = lixPackageSets.lix_2_96.lix;
-  };
+  # every implementation the producer has to keep its refusals on, the conformance checks' own.
+  # registry-cli and registry-worktrees run on CppNix's.
+  implementations = lib.mapAttrs (_: implementation: implementation.package) (
+    import ./implementations.nix { inherit pkgs; }
+  );
+
+  # the entries `tests/planted/entries.nix` defines that neither harness script reads, under the
+  # three names a script gives a case's directory, so an entry a script stops reading fails
+  # evaluation rather than being ignored.
+  unreadEntries =
+    let
+      scripts =
+        builtins.readFile ./declarations-no-builds.sh
+        + builtins.readFile ./declarations/tests/repository.sh;
+    in
+    builtins.filter (
+      entry:
+      !lib.any (directory: lib.hasInfix "${directory}/${entry}" scripts) [
+        "$planted/$case"
+        "$directory"
+        "$destination"
+      ]
+    ) (builtins.attrNames (import (planted + "/entries.nix")));
 
   # what every run needs: Nix and Shikumi keep their caches under the build's own directory, since
   # the sandbox has no home.
@@ -160,6 +175,21 @@ in
         ${prelude}
         ${repositories}
         mkdir -p $out
+        ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+          # a budget holds by its own mount, not by what else the build space holds: a write past
+          # a budget of 1 MiB fails with ENOSPC, and space.sh names the budget it outgrew.
+          status=0
+          bash ${./declarations/tests/space.sh} 1m 1k \
+            dd if=/dev/zero of=over bs=1M count=2 2> $out/over-budget.stderr || status=$?
+          if [ "$status" -eq 0 ] \
+            || ! grep -q 'No space left on device' $out/over-budget.stderr \
+            || ! grep -q 'outgrew the budget set in nix/declarations-checks.nix' $out/over-budget.stderr; then
+            echo "a write past its space budget didn't fail with ENOSPC naming the budget (exit $status):" >&2
+            cat $out/over-budget.stderr >&2
+            exit 1
+          fi
+          echo "space: a write past its budget fails with ENOSPC and names the budget"
+        ''}
         for fixture in basic broken failures; do
           repository ${fixtures}/$fixture repos/$fixture
         done
@@ -387,6 +417,8 @@ in
   name: implementation:
   # no builds during evaluation, on each implementation as its own check, so they build side by side
   # and a failure names its implementation. `declarations-no-builds.sh` holds what each one runs.
+  assert lib.assertMsg (unreadEntries == [ ])
+    "the planted cases' entries ${toString unreadEntries}, which tests/planted/entries.nix defines, are read by neither harness script";
   lib.nameValuePair "registry-no-builds-${name}" (
     bounded "registry-no-builds-${name}" space.registry-no-builds
       {

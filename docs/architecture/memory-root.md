@@ -42,8 +42,8 @@ since only the upkeep below takes it whole, a chunk at a time.
 
 The lock is taken in turns, so a build waits for the chunk in progress and never for the ones after
 it, however soon the upkeep asks again. Why a bare lock can't promise that, and how a queue lock
-beside it does, is in `shikumi-state`'s `turns` module. The engine's `lane` module is the one shape for
-work beside such a lock's sharers, which the upkeep and the ingest owner both use. That's a chunk at a
+beside it does, is in `shikumi-state`'s `turns` module. Its `lane` module beside it is the one shape for
+work beside such a lock's sharers, which the upkeep, the ingest owner and the context cache's upkeep use. That's a chunk at a
 time with the lock held whole, or, for work that may not run beside a sharer at all, a step at a time
 with a look at the lock before each.
 

@@ -26,7 +26,7 @@
     let
       inherit (nixpkgs) lib;
 
-      # every Linux, and macOS on Apple silicon. the pinned nixpkgs no longer builds for Intel macOS,
+      # every Linux, and macOS on Apple silicon. the pinned nixpkgs doesn't build for Intel macOS,
       # and Shikumi's Nix side depends on that nixpkgs alone.
       systems = [
         "aarch64-darwin"
@@ -40,13 +40,15 @@
       rustSource = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions [
+          # the registry's tests hold the page's bounds to the constants.
+          ./docs/architecture/context-cache.md
+          ./nix/declarations/tests/fixtures
           ./.config/nextest.toml
           ./Cargo.toml
           ./Cargo.lock
           ./crates
           ./bench
           ./tools
-          ./nix/declarations/tests/fixtures
         ];
       };
 

@@ -221,7 +221,7 @@ fn kind(error: &Error<'_>) -> (FailureKind, String) {
     if message.contains(INVALID_UTF8) {
         return (FailureKind::InvalidUtf8, message.to_owned());
     }
-    if IMPURE.iter().any(|said| message.contains(said)) || withheld(message) {
+    if IMPURE.iter().any(|said| message.contains(said)) || missing_builtin(message) {
         return (FailureKind::Impure, message.to_owned());
     }
     (FailureKind::Unrecognized, message.to_owned())
@@ -242,24 +242,25 @@ const NOT_FOUND: [&str; 2] = ["No such file or directory", "does not exist"];
 
 /// how each implementation refuses a read in pure or restricted mode, each the start of a phrase in
 /// its message: a path outside what it was given, a search-path lookup, `builtins.storePath`, a
-/// fetch without a hash, a URL, and the builtins pure mode takes away.
-const IMPURE: [&str; 8] = [
+/// fetch without a hash and a URL.
+const IMPURE: [&str; 6] = [
     "is forbidden in pure eval",
     "is forbidden in restricted mode",
     "in pure evaluation mode (use",
     "is not allowed in pure evaluation mode",
     "in pure evaluation mode, '",
-    "attribute 'currentSystem' missing",
-    "attribute 'currentTime' missing",
     "is not allowed in restricted mode",
 ];
 
-/// whether the message is an evaluator's on reaching a builtin the layer's scope withholds, which
-/// the scope leaves missing.
-fn withheld(message: &str) -> bool {
-    crate::layer::WITHHELD
-        .iter()
-        .map(|withheld| withheld.name)
+/// the builtins pure evaluation itself leaves out of `builtins`, on every implementation.
+const PURE_MISSING: [&str; 2] = ["currentSystem", "currentTime"];
+
+/// whether the message is an evaluator's on reaching a builtin that isn't there: one pure
+/// evaluation leaves out, or one the layer's scope withholds.
+fn missing_builtin(message: &str) -> bool {
+    PURE_MISSING
+        .into_iter()
+        .chain(crate::layer::WITHHELD.iter().map(|withheld| withheld.name))
         .any(|name| {
             message
                 .strip_prefix("attribute '")
@@ -818,6 +819,21 @@ mod tests {
         }
         let other = classify(&printed(&[], "attribute 'summary' missing", None), PLACES);
         assert_ne!(other.failure.kind, FailureKind::Impure);
+    }
+
+    // every builtin that isn't there, pure evaluation's own and the layer's withheld ones, is
+    // read as impure from the evaluator's words for a missing attribute, so a name added to
+    // either list is classified without a second list to keep beside it.
+    #[test]
+    fn every_missing_builtin_is_impure() {
+        for name in PURE_MISSING
+            .into_iter()
+            .chain(crate::layer::WITHHELD.iter().map(|withheld| withheld.name))
+        {
+            let message = format!("attribute '{name}' missing");
+            let read = classify(&printed(&[], &message, None), PLACES);
+            assert_eq!(read.failure.kind, FailureKind::Impure, "{message}");
+        }
     }
 
     #[test]
