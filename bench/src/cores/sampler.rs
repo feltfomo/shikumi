@@ -778,7 +778,8 @@ fn parse_stat(pid: u32, uid: u32, stat: &[u8]) -> Option<Process> {
     let ppid = number(fields.nth(1)?)?;
     let user_ticks = number(fields.nth(9)?)?;
     let system_ticks = number(fields.next()?)?;
-    let start_ticks = number(fields.nth(6)?)?;
+    let reaped_ticks = number(fields.next()?)? + number(fields.next()?)?;
+    let start_ticks = number(fields.nth(4)?)?;
     Some(Process {
         pid,
         start_ticks,
@@ -787,6 +788,7 @@ fn parse_stat(pid: u32, uid: u32, stat: &[u8]) -> Option<Process> {
         comm,
         user_ticks,
         system_ticks,
+        reaped_ticks: Some(reaped_ticks),
         // the sampler reads the cgroup only for a process it lists, and its I/O beside its stat.
         cgroup: Placement::Elsewhere,
         io: None,
@@ -1126,6 +1128,43 @@ mod tests {
         assert_eq!(got, [(0, 8_689_685_074_603), (3, 77)]);
     }
 
+    // a command whose CPU is all in children that start and end between two samples, as a
+    // registry run's evaluators and `nix-store` do: the command's row holds what the kernel says
+    // its tree used, at its own tick's rounding, and the by-program lines say it came from
+    // reaped children. a reader that counts only listed processes gets almost none of it.
+    #[test]
+    fn children_that_live_between_two_samples_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("record.jsonl");
+        let script = concat!(
+            "i=0; while [ $i -lt 40 ]; do ",
+            "sh -c 'j=0; while [ $j -lt 12000 ]; do j=$((j+1)); done'; i=$((i+1)); done"
+        );
+        let command = ["sh".to_owned(), "-c".to_owned(), script.to_owned()];
+        let spent = |usage: CpuTime| usage.user_ns + usage.system_ns;
+        let before = spent(crate::measure::rusage(libc::RUSAGE_CHILDREN).unwrap());
+        assert_eq!(record(&out, &command).unwrap().exit.code(), 0);
+        let used = spent(crate::measure::rusage(libc::RUSAGE_CHILDREN).unwrap()) - before;
+        let record = read(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let breakdown = breakdown(&record, SECOND);
+        let counted = breakdown.steps[0].usage.ns;
+        // each process's ticks round down on their own, so the row can fall short by a tick a
+        // child; it can't hold less than three quarters of a tree this size.
+        assert!(
+            counted * 4 >= used * 3,
+            "the command's tree used {used} ns and its row holds {counted} ns: {:?}",
+            breakdown.programs
+        );
+        assert!(
+            breakdown
+                .programs
+                .iter()
+                .any(|program| program.reaped_ns > 0),
+            "no program's reaped children were counted: {:?}",
+            breakdown.programs
+        );
+    }
+
     // a real run: a shell spins for about a second as the recorded command's child, and prints
     // one build activity's start and stop on its stderr. the record holds per-CPU lines in every
     // sample, the shell with CPU time, and both activity lines.
@@ -1270,9 +1309,10 @@ mod tests {
                 process.ppid,
                 process.user_ticks,
                 process.system_ticks,
+                process.reaped_ticks,
                 process.start_ticks
             ),
-            (7, 11, 12, 999)
+            (7, 11, 12, Some(13 + 14), 999)
         );
         let mut cpus = Vec::new();
         per_cpu(

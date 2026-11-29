@@ -399,7 +399,7 @@
         },
         "minor": {
           "type": "integer",
-          "maximum": 5,
+          "maximum": 6,
           "minimum": 0
         }
       },
@@ -615,6 +615,16 @@
         "ppid": {
           "type": "integer",
           "format": "uint32",
+          "minimum": 0
+        },
+        "reaped_ticks": {
+          "description": "the user and system ticks of every child it has waited for, and of what they waited for,\nproc(5)'s `cutime` and `cstime`: how a child that starts and ends between two samples is\ncounted. null in a record before 2.6, which is why it's additive.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
           "minimum": 0
         },
         "start_ticks": {

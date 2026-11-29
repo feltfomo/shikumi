@@ -99,6 +99,11 @@ pub struct Breakdown {
     /// the command's process tree first, its processes in the job's cgroup alone where the record
     /// has one, then each build that claimed its user, in the order the builds started.
     pub steps: Vec<Step>,
+    /// the command's tree's row by program, most CPU first, adding up to it.
+    pub programs: Vec<Program>,
+    /// each stretch between two samples, with the command's CPU and the machine's busy time in
+    /// it, which [`Breakdown::spans`] charges a trace's windows from.
+    stretches: Vec<Stretch>,
     /// the recorder's own process, sampled.
     pub recorder: Usage,
     pub job: Exact<JobTotal>,
@@ -249,7 +254,7 @@ impl JobStep {
 }
 
 /// one stretch between two samples: when it was and the nanoseconds it held, for the job steps.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Stretch {
     from: u64,
     to: u64,
@@ -281,9 +286,20 @@ struct Claim {
     step: usize,
 }
 
+/// one program's CPU in the command's tree, in its own processes and in the children they reaped
+/// that no sample listed, which the reaped ticks are all that counts of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    pub name: String,
+    pub own_ns: u64,
+    pub reaped_ns: u64,
+}
+
 #[derive(Clone, Copy)]
 struct Tracked {
     ticks: u64,
+    /// what it had reaped from its children at its last sample; none in a record before 2.6.
+    reaped: Option<u64>,
     ppid: u32,
 }
 
@@ -355,26 +371,75 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
     let mut waiting: Vec<&str> = Vec::new();
     let (mut closed_unread, mut unread_wall_ns) = (0usize, 0u64);
     let mut deltas = Vec::new();
+    let mut reaped_deltas = Vec::new();
+    let mut gone_children: HashMap<u32, u64> = HashMap::new();
+    let mut gone_parents: Vec<(u32, u32)> = Vec::new();
+    let mut programs: HashMap<&str, (u64, u64)> = HashMap::new();
     let mut stretches = Vec::with_capacity(record.samples.len());
     let mut followed = Followed::of(record, steps.len());
     buckets.widen(followed.rows());
     let mut previous: Option<&Sample> = None;
     for sample in &record.samples {
+        // what each parent's sampled children that went since the last sample were last seen
+        // using, which its reaped ticks hold too, so only the rest is charged to it below.
+        gone_children.clear();
+        gone_parents.clear();
         for gone in &sample.gone {
-            state.remove(gone);
+            if let Some(was) = state.remove(gone) {
+                *gone_children.entry(was.ppid).or_default() += was.ticks + was.reaped.unwrap_or(0);
+                gone_parents.push((gone.pid, was.ppid));
+            }
             if by_pid.get(&gone.pid) == Some(gone) {
                 by_pid.remove(&gone.pid);
             }
         }
+        // a gone process's own parent reaped its whole final total, which holds what it reaped
+        // from its gone children after its last sample, so their listed ticks carry up to that
+        // parent's subtraction too, however deep the gone chain.
+        let mut moved = true;
+        while moved {
+            moved = false;
+            for &(pid, ppid) in &gone_parents {
+                if let Some(carried) = gone_children.remove(&pid) {
+                    *gone_children.entry(ppid).or_default() += carried;
+                    moved = true;
+                }
+            }
+        }
         deltas.clear();
+        reaped_deltas.clear();
         for process in &sample.processes {
             let ticks = process.user_ticks + process.system_ticks;
             let was = state.get(&process.key()).copied();
-            deltas.push(was.map_or(0, |was| ticks.saturating_sub(was.ticks) * tick_ns));
+            // a child that started and ended between two samples was never listed: its CPU
+            // reaches the record only as the growth of its parent's reaped ticks.
+            // a process the first sample didn't list started during the run, since every sample
+            // lists every process, so all it has used is the run's; the first sample's are where
+            // the run began.
+            let born = was.is_none() && previous.is_some();
+            let reaped_before = match was {
+                Some(was) => was.reaped,
+                None if born => Some(0),
+                None => None,
+            };
+            let reaped = match (reaped_before, process.reaped_ticks) {
+                (Some(before), Some(now)) => now
+                    .saturating_sub(before)
+                    .saturating_sub(gone_children.get(&process.pid).copied().unwrap_or(0)),
+                _ => 0,
+            } * tick_ns;
+            let own = match was {
+                Some(was) => ticks.saturating_sub(was.ticks) * tick_ns,
+                None if born => ticks * tick_ns,
+                None => 0,
+            };
+            deltas.push(own + reaped);
+            reaped_deltas.push(reaped);
             state.insert(
                 process.key(),
                 Tracked {
                     ticks,
+                    reaped: process.reaped_ticks,
                     ppid: process.ppid,
                 },
             );
@@ -443,7 +508,7 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
         tick_sampled += ticked;
         buckets.machine(to, spent);
         let command_before = steps[0].usage.ns;
-        for (process, &ns) in sample.processes.iter().zip(&deltas) {
+        for ((process, &ns), &reaped) in sample.processes.iter().zip(&deltas).zip(&reaped_deltas) {
             if ns == 0 {
                 continue;
             }
@@ -476,6 +541,11 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
                 Owner::Step(step) => {
                     steps[step].usage.charge(ns, from, to);
                     buckets.step(to, step, ns);
+                    if step == 0 {
+                        let program = programs.entry(process.comm.as_str()).or_insert((0, 0));
+                        program.0 += ns - reaped;
+                        program.1 += reaped;
+                    }
                 }
                 Owner::Unattributed => unattributed.charge(ns, from, to),
                 Owner::Recorder => recorder.charge(ns, from, to),
@@ -553,12 +623,26 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
         Exact::NotRecorded(_) => built,
     };
     let beside = i128::from(job_side) + i128::from(daemon_side) + i128::from(moved_out.ns);
+    let mut programs: Vec<Program> = programs
+        .into_iter()
+        .map(|(name, (own_ns, reaped_ns))| Program {
+            name: name.to_owned(),
+            own_ns,
+            reaped_ns,
+        })
+        .collect();
+    programs.sort_by(|a, b| {
+        (b.own_ns + b.reaped_ns)
+            .cmp(&(a.own_ns + a.reaped_ns))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     Breakdown {
         wall_ns: previous.map_or(0, |last| last.at_ns - t0),
         machine,
         machine_source: source,
         tick_sampled,
         steps,
+        programs,
         recorder,
         job,
         cgroup_other,
@@ -573,6 +657,7 @@ pub fn breakdown(record: &Record, bucket_ns: NonZeroU64) -> Breakdown {
         recorder_cpu: record.end.recorder_cpu,
         run_wall_ns: record.end.at_ns.saturating_sub(header.started_at_ns),
         job_steps: job_steps(record, &stretches),
+        stretches,
         cgroup_steps,
         uncounted_steps: followed.uncounted,
         early_steps,
@@ -782,7 +867,14 @@ impl<'a> Followed<'a> {
 /// the record's step marks paired into steps, each with the ticks of the stretches inside it.
 fn job_steps(record: &Record, stretches: &[Stretch]) -> Vec<JobStep> {
     let mut steps = paired(record);
-    for step in &mut steps {
+    charge(&mut steps, stretches);
+    steps
+}
+
+/// gives each of `steps` the share of every stretch its window covers, a stretch's CPU spread
+/// evenly over its time, since a sample says no more of when inside it the CPU was spent.
+fn charge(steps: &mut [JobStep], stretches: &[Stretch]) {
+    for step in steps {
         let first = stretches.partition_point(|stretch| stretch.to <= step.from_ns);
         for stretch in stretches[first..]
             .iter()
@@ -794,7 +886,82 @@ fn job_steps(record: &Record, stretches: &[Stretch]) -> Vec<JobStep> {
             step.machine_ns += stretch.machine as f64 * share;
         }
     }
-    steps
+}
+
+/// a trace's build-wide spans, each a window named by its step on the machine's monotonic clock,
+/// in the order they started. a unit's spans are left out: they overlap, and the unit's process is
+/// the command's own.
+pub fn windows(lines: &[shikumi_trace::Line]) -> Vec<(String, u64, u64)> {
+    let mut origin = 0;
+    let mut windows = Vec::new();
+    for line in lines {
+        match line {
+            shikumi_trace::Line::Header(header) => origin = header.started_at_monotonic_ns,
+            shikumi_trace::Line::Span(span) if span.unit().is_none() => windows.push((
+                span.step().as_str().to_owned(),
+                origin + span.start_ns(),
+                origin + span.end_ns(),
+            )),
+            _ => {}
+        }
+    }
+    windows.sort_by_key(|&(_, from, _)| from);
+    windows
+}
+
+/// the trace's windows against the command's CPU, as [`Breakdown::spans`] reads them.
+pub fn render_spans(breakdown: &Breakdown, windows: &[(String, u64, u64)]) -> String {
+    let (steps, uncovered) = breakdown.spans(windows);
+    let mut text = String::from(
+        "\nthe trace's build-wide spans, each with the command's CPU inside it:\n    wall s        CPU s   cores  span\n",
+    );
+    for step in &steps {
+        let wall = step.to_ns - step.from_ns;
+        writeln!(
+            text,
+            "{:>10} {:>12} {:>7}  {}",
+            seconds(i128::from(wall)),
+            seconds(step.command_ns as i128),
+            cores_text(cores(step.command_ns, wall)),
+            step.name
+        )
+        .unwrap();
+    }
+    writeln!(
+        text,
+        "{:>10} {:>12} {:>7}  remainder: the command's CPU no span covers",
+        "",
+        seconds(uncovered as i128),
+        ""
+    )
+    .unwrap();
+    text
+}
+
+impl Breakdown {
+    /// the build-wide spans of a trace the recorded command wrote, each a window of `name` from
+    /// `from_ns` to `to_ns` on the machine's monotonic clock, with the command's CPU and the
+    /// machine's busy time inside it, and the command's CPU no window covers. the windows don't
+    /// overlap, as a registry's steps run one after another.
+    pub fn spans(&self, windows: &[(String, u64, u64)]) -> (Vec<JobStep>, f64) {
+        let mut steps: Vec<JobStep> = windows
+            .iter()
+            .map(|(name, from_ns, to_ns)| JobStep {
+                name: name.clone(),
+                from_ns: *from_ns,
+                to_ns: *to_ns,
+                ended: true,
+                depth: 0,
+                command_ns: 0.0,
+                machine_ns: 0.0,
+                writeback: None,
+            })
+            .collect();
+        charge(&mut steps, &self.stretches);
+        let covered: f64 = steps.iter().map(|step| step.command_ns).sum();
+        let command: u64 = self.stretches.iter().map(|stretch| stretch.command).sum();
+        (steps, command as f64 - covered)
+    }
 }
 
 /// the record's step marks paired into steps by start, each step's depth set, before any ticks
@@ -1219,6 +1386,23 @@ pub fn render(breakdown: &Breakdown) -> String {
         inner,
         &format!("{}: {tree}", command.name),
     );
+    for program in &breakdown.programs {
+        table.remainder(
+            i128::from(program.own_ns),
+            inner + 1,
+            &format!("{}: its own processes", program.name),
+        );
+        if program.reaped_ns > 0 {
+            table.remainder(
+                i128::from(program.reaped_ns),
+                inner + 1,
+                &format!(
+                    "{}'s children no sample listed, from its reaped ticks",
+                    program.name
+                ),
+            );
+        }
+    }
     table.usage("", &breakdown.recorder, inner, "the recorder, sampled");
     if let Exact::Read(total) = &breakdown.job {
         table.usage(
@@ -1497,8 +1681,8 @@ mod tests {
             if (6..=10).contains(&at) { 2 } else { 0 }
         });
         plan.process(process(500, 1, ME, 0), 0, None, 0, |at| u64::from(at == 10));
-        // build a on 30001: seen at 300 ms with 5 ticks spent before it was, then 10 a stretch
-        // to 1100 ms, gone at 1200 ms as its stop arrives.
+        // build a on 30001: seen at 300 ms with 5 ticks spent since the sample before, which are
+        // its own, then 10 a stretch to 1100 ms, gone at 1200 ms as its stop arrives.
         plan.process(process(200, 1, 30001, 0), 3, Some(12), 5, |at| {
             if at <= 11 { 10 } else { 0 }
         });
@@ -1537,8 +1721,8 @@ mod tests {
         assert_eq!(
             usage(1),
             Usage {
-                ns: 80 * TICK_NS,
-                from_ns: Some(300 * MS),
+                ns: 85 * TICK_NS,
+                from_ns: Some(200 * MS),
                 to_ns: 1100 * MS
             }
         );
@@ -1551,17 +1735,17 @@ mod tests {
             }
         );
         assert!((usage(0).cores().unwrap() - 0.15).abs() < 1e-12);
-        assert_eq!(usage(1).cores(), Some(1.0));
+        assert!((usage(1).cores().unwrap() - 85.0 / 90.0).abs() < 1e-12);
         assert_eq!(usage(2).cores(), Some(2.0));
         assert_eq!(breakdown.unattributed.ns / TICK_NS, 0);
         assert_eq!(breakdown.other.ns / TICK_NS, 1);
         assert_eq!(breakdown.unclaimed_builds, 0);
         assert_eq!(
             breakdown.remainder,
-            i128::from(25 * TICK_NS),
+            i128::from(20 * TICK_NS),
             "the unsampled ticks are the remainder"
         );
-        assert_eq!(breakdown.machine, (30 + 80 + 80 + 1 + 25) * TICK_NS);
+        assert_eq!(breakdown.machine, (30 + 85 + 80 + 1 + 20) * TICK_NS);
         assert_eq!(total(&breakdown), i128::from(breakdown.machine));
         assert_eq!(breakdown.wall_ns, 2000 * MS);
 
@@ -1579,20 +1763,20 @@ mod tests {
         }
         let machine: u64 = breakdown.buckets.iter().map(|bucket| bucket.machine).sum();
         assert_eq!(machine, breakdown.machine);
-        // the command's 9 ticks and its grandchild's 8 before the first second, and a's 60.
+        // the command's 9 ticks and its grandchild's 8 before the first second, and a's 65.
         assert_eq!(
             breakdown.buckets[0].steps,
-            [(0, 17 * TICK_NS), (1, 60 * TICK_NS)]
+            [(0, 17 * TICK_NS), (1, 65 * TICK_NS)]
         );
 
         let text = render(&breakdown);
         assert!(
-            text.contains("#2       0.80        0.800    1.00  /nix/store/aaaa-a.drv"),
+            text.contains("#2       0.90        0.850    0.94  /nix/store/aaaa-a.drv"),
             "{text}"
         );
         assert!(text.contains(UNATTRIBUTED) && text.contains(OTHER) && text.contains(REMAINDER));
         assert!(
-            text.contains("       0.250"),
+            text.contains("       0.200"),
             "the remainder renders exactly:\n{text}"
         );
         assert_eq!(render(&breakdown), text, "rendering is deterministic");
@@ -1702,19 +1886,67 @@ mod tests {
         assert_eq!(total(&breakdown), i128::from(breakdown.machine));
     }
 
-    // a process of the command's tree first seen mid-run with 50 ticks already spent: only what
-    // it spends after its first sample is the command's; the 50 are the remainder.
+    // a trace's windows get the command's CPU of the stretches they cover, a stretch they cover
+    // part of in proportion, and what no window covers comes back as its own remainder: 2 ticks a
+    // stretch, a window over two whole stretches and one over half of one.
     #[test]
-    fn a_process_first_seen_mid_run_counts_from_its_first_sample() {
+    fn a_trace_s_windows_get_the_command_s_cpu_inside_them() {
+        let mut plan = Plan::new(11);
+        plan.process(process(COMMAND, 1, ME, 0), 0, None, 0, |_| 2);
+        let breakdown = breakdown(&plan.record(), SECOND);
+        let windows = [
+            ("keyed-stage".to_owned(), 100 * MS, 300 * MS),
+            ("keyed-register".to_owned(), 500 * MS, 550 * MS),
+        ];
+        let (steps, uncovered) = breakdown.spans(&windows);
+        let ticks: Vec<u64> = steps
+            .iter()
+            .map(|step| (step.command_ns / TICK_NS as f64).round() as u64)
+            .collect();
+        assert_eq!(ticks, [4, 1]);
+        assert_eq!((uncovered / TICK_NS as f64).round() as u64, 20 - 4 - 1);
+        let text = render_spans(&breakdown, &windows);
+        assert!(
+            text.contains("keyed-stage") && text.contains("no span covers"),
+            "{text}"
+        );
+    }
+
+    // a listed child its parent reaps after the parent's last sample, both gone at once: the
+    // grandparent's reaped ticks grow by the parent's whole total, the child's included, so the
+    // child's listed ticks are taken off it beside the parent's, and counted once.
+    #[test]
+    fn a_child_reaped_after_its_parent_s_last_sample_is_counted_once() {
+        let mut plan = Plan::new(11);
+        plan.process(process(COMMAND, 1, ME, 0), 0, None, 0, |_| 1);
+        plan.process(process(150, COMMAND, ME, 0), 1, Some(6), 0, |_| 2);
+        plan.process(process(160, 150, ME, 0), 1, Some(6), 0, |_| 2);
+        let mut record = plan.record();
+        for sample in &mut record.samples[6..] {
+            for process in &mut sample.processes {
+                if process.pid == COMMAND {
+                    process.reaped_ticks = Some(8 + 8);
+                }
+            }
+        }
+        let breakdown = breakdown(&record, SECOND);
+        assert_eq!(breakdown.steps[0].usage.ns / TICK_NS, 10 + 8 + 8);
+    }
+
+    // a process of the command's tree first seen mid-run with 50 ticks already spent: every
+    // sample lists every process, so it started after the sample before, and the 50 are the
+    // command's, in the stretch that ends at its first sample, as everything it spends after.
+    #[test]
+    fn a_process_first_seen_mid_run_counts_from_the_sample_before() {
         let mut plan = Plan::new(11);
         plan.process(process(COMMAND, 1, ME, 0), 0, None, 0, |_| 0);
         plan.process(process(150, COMMAND, ME, 0), 5, None, 50, |at| {
             if at >= 6 { 3 } else { 0 }
         });
         let breakdown = breakdown(&plan.record(), SECOND);
-        assert_eq!(breakdown.steps[0].usage.ns / TICK_NS, 15);
-        assert_eq!(breakdown.steps[0].usage.from_ns, Some(500 * MS));
-        assert_eq!(breakdown.remainder, i128::from(50 * TICK_NS));
+        assert_eq!(breakdown.steps[0].usage.ns / TICK_NS, 65);
+        assert_eq!(breakdown.steps[0].usage.from_ns, Some(400 * MS));
+        assert_eq!(breakdown.remainder, 0);
         assert_eq!(breakdown.machine, 65 * TICK_NS);
         assert_eq!(total(&breakdown), i128::from(breakdown.machine));
     }

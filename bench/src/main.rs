@@ -223,6 +223,11 @@ enum CoresCommand {
             default_value = "1000"
         )]
         bucket_ms: NonZeroU64,
+        #[arg(
+            help = "A trace the recorded command wrote, whose build-wide spans are read against its CPU",
+            long
+        )]
+        trace: Option<PathBuf>,
     },
     #[command(
         about = concat!(
@@ -1154,7 +1159,11 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
                 )),
             }
         }
-        CoresCommand::Read { record, bucket_ms } => {
+        CoresCommand::Read {
+            record,
+            bucket_ms,
+            trace,
+        } => {
             let parsed = read_record(&record)?;
             let bucket_ns = bucket_ms
                 .checked_mul(NonZeroU64::new(1_000_000).expect("a million isn't zero"))
@@ -1167,6 +1176,13 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
                 cores::render_compaction(&cores::compaction(&parsed, &broken.job_steps))
             );
             print!("{}", cores::render_io(&cores::io(&parsed)));
+            if let Some(trace) = trace {
+                let text = fs::read_to_string(&trace)
+                    .map_err(|e| format!("reading {}: {e}", trace.display()))?;
+                let (_, lines) = shikumi_bench::traces::read(&text)
+                    .map_err(|e| format!("{}: {e}", trace.display()))?;
+                print!("{}", cores::render_spans(&broken, &cores::windows(&lines)));
+            }
             Ok(ExitCode::SUCCESS)
         }
         CoresCommand::Check { record } => {
