@@ -19,6 +19,8 @@
     outside = "../outside";
     extensions = "projects/extensions";
     no-factory = "projects/no-factory";
+    callable-file = "projects/callable-file";
+    callable-field = "projects/callable-field";
     split = "projects/split";
     cycle-a = "projects/cycle-a";
     cycle-b = "projects/cycle-b";

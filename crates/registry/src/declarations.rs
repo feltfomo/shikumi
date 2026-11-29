@@ -22,7 +22,8 @@ contract_version!(
     /// the serialized declarations' version.
     DeclarationsVersion,
     1,
-    0
+    1,
+    reads_minors_from = 0
 );
 
 /// the manifest and the declarations of every project the composition holds, as the declaration
@@ -263,6 +264,8 @@ pub enum Node {
         fields: BTreeMap<String, Field>,
     },
     Function {},
+    /// an attribute set with `__functor`, which Nix applies as a function; at 1.1.
+    CallableSet {},
     /// a derivation or anything else with an `outPath`, which stands for a store path.
     Derivation {},
     /// infinity or NaN, which JSON can't write.
@@ -288,6 +291,7 @@ impl Node {
             Self::List { .. } => "a list",
             Self::Attrs { .. } => "an attribute set",
             Self::Function {} => "a function",
+            Self::CallableSet {} => "a callable attribute set (`__functor`)",
             Self::Derivation {} => "a derivation or another value with an `outPath`",
             Self::NonFinite {} => "a number that isn't finite",
             Self::TooLarge { .. } => "a value too large to read",

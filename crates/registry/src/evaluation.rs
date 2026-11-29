@@ -19,7 +19,8 @@ contract_version!(
     /// an evaluation answer's version.
     EvaluationVersion,
     1,
-    0
+    1,
+    reads_minors_from = 0
 );
 
 /// one evaluation's answer.

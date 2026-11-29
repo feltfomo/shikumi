@@ -2,7 +2,7 @@
   "schema": "shikumi.declarations",
   "version": {
     "major": 1,
-    "minor": 0
+    "minor": 1
   },
   "focus": null,
   "manifest": {
@@ -13,7 +13,7 @@
         "catalog": {
           "at": {
             "file": "shikumi.nix",
-            "line": 46,
+            "line": 48,
             "column": 3
           },
           "value": {
@@ -22,7 +22,7 @@
               "directory": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 47,
+                  "line": 49,
                   "column": 5
                 },
                 "value": {
@@ -34,7 +34,7 @@
               "systems": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 48,
+                  "line": 50,
                   "column": 5
                 },
                 "value": {
@@ -59,7 +59,7 @@
         "extensions": {
           "at": {
             "file": "shikumi.nix",
-            "line": 33,
+            "line": 35,
             "column": 3
           },
           "value": {
@@ -68,7 +68,7 @@
               "broken": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 37,
+                  "line": 39,
                   "column": 5
                 },
                 "value": {
@@ -80,7 +80,7 @@
               "layout": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 36,
+                  "line": 38,
                   "column": 5
                 },
                 "value": {
@@ -102,7 +102,7 @@
                           "pages": {
                             "at": {
                               "file": "shikumi.nix",
-                              "line": 36,
+                              "line": 38,
                               "column": 29
                             },
                             "value": {
@@ -166,7 +166,7 @@
               "meta": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 35,
+                  "line": 37,
                   "column": 5
                 },
                 "value": {
@@ -186,7 +186,7 @@
               "sneaky": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 41,
+                  "line": 43,
                   "column": 5
                 },
                 "value": {
@@ -195,7 +195,7 @@
                     "_tag": {
                       "at": {
                         "file": "shikumi.nix",
-                        "line": 42,
+                        "line": 44,
                         "column": 7
                       },
                       "value": {
@@ -210,7 +210,7 @@
               "team": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 34,
+                  "line": 36,
                   "column": 5
                 },
                 "value": {
@@ -232,7 +232,7 @@
                           "owner": {
                             "at": {
                               "file": "shikumi.nix",
-                              "line": 34,
+                              "line": 36,
                               "column": 27
                             },
                             "value": {
@@ -276,7 +276,7 @@
         "owners": {
           "at": {
             "file": "shikumi.nix",
-            "line": 45,
+            "line": 47,
             "column": 3
           },
           "value": {
@@ -317,6 +317,30 @@
                   "context": false
                 }
               },
+              "callable-field": {
+                "at": {
+                  "file": "shikumi.nix",
+                  "line": 23,
+                  "column": 5
+                },
+                "value": {
+                  "kind": "string",
+                  "value": "projects/callable-field",
+                  "context": false
+                }
+              },
+              "callable-file": {
+                "at": {
+                  "file": "shikumi.nix",
+                  "line": 22,
+                  "column": 5
+                },
+                "value": {
+                  "kind": "string",
+                  "value": "projects/callable-file",
+                  "context": false
+                }
+              },
               "closed-enum": {
                 "at": {
                   "file": "shikumi.nix",
@@ -332,7 +356,7 @@
               "cycle-a": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 23,
+                  "line": 25,
                   "column": 5
                 },
                 "value": {
@@ -344,7 +368,7 @@
               "cycle-b": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 24,
+                  "line": 26,
                   "column": 5
                 },
                 "value": {
@@ -356,7 +380,7 @@
               "cycle-steps": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 25,
+                  "line": 27,
                   "column": 5
                 },
                 "value": {
@@ -428,7 +452,7 @@
               "jdk-again": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 28,
+                  "line": 30,
                   "column": 5
                 },
                 "value": {
@@ -440,7 +464,7 @@
               "jdk-owner": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 27,
+                  "line": 29,
                   "column": 5
                 },
                 "value": {
@@ -452,7 +476,7 @@
               "jvm-app": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 29,
+                  "line": 31,
                   "column": 5
                 },
                 "value": {
@@ -536,7 +560,7 @@
               "overlay": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 30,
+                  "line": 32,
                   "column": 5
                 },
                 "value": {
@@ -548,7 +572,7 @@
               "path-variable": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 31,
+                  "line": 33,
                   "column": 5
                 },
                 "value": {
@@ -560,7 +584,7 @@
               "picks": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 26,
+                  "line": 28,
                   "column": 5
                 },
                 "value": {
@@ -584,7 +608,7 @@
               "split": {
                 "at": {
                   "file": "shikumi.nix",
-                  "line": 22,
+                  "line": 24,
                   "column": 5
                 },
                 "value": {
@@ -987,6 +1011,59 @@
             }
           }
         }
+      }
+    },
+    "callable-field": {
+      "factory": true,
+      "value": {
+        "kind": "attrs",
+        "fields": {
+          "project": {
+            "at": {
+              "file": "projects/callable-field/project.nix",
+              "line": 3,
+              "column": 3
+            },
+            "value": {
+              "kind": "attrs",
+              "fields": {
+                "maintainers": {
+                  "at": {
+                    "file": "projects/callable-field/project.nix",
+                    "line": 8,
+                    "column": 5
+                  },
+                  "value": {
+                    "kind": "list",
+                    "items": [
+                      {
+                        "kind": "string",
+                        "value": "someone",
+                        "context": false
+                      }
+                    ]
+                  }
+                },
+                "summary": {
+                  "at": {
+                    "file": "projects/callable-field/project.nix",
+                    "line": 5,
+                    "column": 5
+                  },
+                  "value": {
+                    "kind": "callable-set"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "callable-file": {
+      "factory": false,
+      "value": {
+        "kind": "callable-set"
       }
     },
     "closed-enum": {

@@ -88,7 +88,7 @@ in
   schema = "shikumi.evaluation";
   version = {
     major = 1;
-    minor = 0;
+    minor = 1;
   };
   answer =
     if asked ? plan then

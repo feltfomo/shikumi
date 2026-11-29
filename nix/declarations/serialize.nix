@@ -133,7 +133,16 @@ let
       items = map node value;
     };
     lambda = _: { kind = "function"; };
-    set = value: if isOpaque value then { kind = "derivation"; } else fields node value;
+    # a set with `__functor` can be applied as a function, which is what it is to whoever wrote
+    # it, so it isn't entered as a record.
+    set =
+      value:
+      if value ? __functor then
+        { kind = "callable-set"; }
+      else if isOpaque value then
+        { kind = "derivation"; }
+      else
+        fields node value;
   };
 
   node =
@@ -172,5 +181,8 @@ in
     let
       value = forced written;
     in
-    if isAttrs value && !isOpaque value then fields bounded value else bounded value;
+    if isAttrs value && !isOpaque value && !(value ? __functor) then
+      fields bounded value
+    else
+      bounded value;
 }

@@ -1,19 +1,19 @@
 error[invalid]: `extensions.broken` must be a schema built from `shikumi.lib.types`
-  --> shikumi.nix:37:5
+  --> shikumi.nix:39:5
    |
-37 |     broken = "not a schema";
+39 |     broken = "not a schema";
    |     ^^^^^^
 
 error[invalid]: `extensions.sneaky` must be a schema built from `shikumi.lib.types`
-  --> shikumi.nix:41:5
+  --> shikumi.nix:43:5
    |
-41 |     sneaky = {
+43 |     sneaky = {
    |     ^^^^^^
 
 error[unknown-option]: `owners` is not an option here
-  --> shikumi.nix:45:3
+  --> shikumi.nix:47:3
    |
-45 |   owners = { };
+47 |   owners = { };
    |   ^^^^^^
 
 error[invalid]: `projects.outside` must be a normalized path relative to the repository root: no leading or trailing slash, no empty, `.` or `..` part
@@ -35,9 +35,9 @@ note: `dangling` is listed here
    |     ^^^^^^^^
 
 error[invalid]: `catalog.systems[1]` names `x86_64-nowhere`, which the pinned nixpkgs doesn't know as a system
-  --> shikumi.nix:48:5
+  --> shikumi.nix:50:5
    |
-48 |     systems = [
+50 |     systems = [
    |     ^^^^^^^
    = help: name systems as nixpkgs does, such as `x86_64-linux` or `aarch64-darwin`
 
@@ -92,6 +92,16 @@ error[invalid]: `steps.Build` is not an identifier: a lowercase letter, then low
   |
 8 |   steps.Build = {
   |         ^^^^^
+
+error[type]: `project.summary` must be text, not a callable attribute set (`__functor`)
+ --> projects/callable-field/project.nix:5:5
+  |
+5 |     summary = {
+  |     ^^^^^^^
+
+error[not-a-declaration]: returns a callable attribute set (`__functor`), not a `shikumi.project` result
+ --> projects/callable-file/project.nix
+  = help: a declaration file takes only `lib` and `shikumi`: `{ shikumi, ... }: shikumi.project { ... }`
 
 error[enum]: `services.worker.restart` must be one of `never`, `on-failure`, `always`
   --> projects/closed-enum/project.nix:10:5

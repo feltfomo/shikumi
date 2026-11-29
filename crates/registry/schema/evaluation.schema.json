@@ -175,7 +175,9 @@
           "const": 1
         },
         "minor": {
-          "const": 0
+          "type": "integer",
+          "maximum": 1,
+          "minimum": 0
         }
       },
       "additionalProperties": false,
@@ -381,6 +383,20 @@
             "kind": {
               "type": "string",
               "const": "function"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "an attribute set with `__functor`, which Nix applies as a function; at 1.1.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "callable-set"
             }
           },
           "additionalProperties": false,

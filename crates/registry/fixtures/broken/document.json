@@ -20,7 +20,7 @@
       "location": {
         "file": "shikumi.nix",
         "position": {
-          "line": 37,
+          "line": 39,
           "column": 5
         }
       },
@@ -39,7 +39,7 @@
       "location": {
         "file": "shikumi.nix",
         "position": {
-          "line": 41,
+          "line": 43,
           "column": 5
         }
       },
@@ -57,7 +57,7 @@
       "location": {
         "file": "shikumi.nix",
         "position": {
-          "line": 45,
+          "line": 47,
           "column": 3
         }
       },
@@ -126,7 +126,7 @@
       "location": {
         "file": "shikumi.nix",
         "position": {
-          "line": 48,
+          "line": 50,
           "column": 5
         }
       },
@@ -278,6 +278,38 @@
       },
       "message": "is not an identifier: a lowercase letter, then lowercase letters, digits and hyphens",
       "help": null,
+      "related": []
+    },
+    {
+      "severity": "error",
+      "code": "type",
+      "project": "callable-field",
+      "path": [
+        "project",
+        "summary"
+      ],
+      "location": {
+        "file": "projects/callable-field/project.nix",
+        "position": {
+          "line": 5,
+          "column": 5
+        }
+      },
+      "message": "must be text, not a callable attribute set (`__functor`)",
+      "help": null,
+      "related": []
+    },
+    {
+      "severity": "error",
+      "code": "not-a-declaration",
+      "project": "callable-file",
+      "path": [],
+      "location": {
+        "file": "projects/callable-file/project.nix",
+        "position": null
+      },
+      "message": "returns a callable attribute set (`__functor`), not a `shikumi.project` result",
+      "help": "a declaration file takes only `lib` and `shikumi`: `{ shikumi, ... }: shikumi.project { ... }`",
       "related": []
     },
     {

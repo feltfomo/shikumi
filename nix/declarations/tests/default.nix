@@ -92,6 +92,8 @@ let
       map (written root) value
     else if builtins.isFunction value then
       "<function>"
+    else if builtins.isAttrs value && value ? __functor then
+      "<callable-set>"
     else if lib.isDerivation value then
       "<derivation>"
     else if builtins.isAttrs value then
@@ -108,6 +110,8 @@ let
       map read node.items
     else if node.kind == "function" then
       "<function>"
+    else if node.kind == "callable-set" then
+      "<callable-set>"
     else if node.kind == "derivation" then
       "<derivation>"
     else if node.kind == "null" then
@@ -182,6 +186,9 @@ in
       inside = ./fixtures/basic/shikumi.nix;
       outside = /nowhere/at/all;
       function = x: x;
+      callable = {
+        __functor = _: x: x;
+      };
       package = derivation {
         name = "package";
         system = "x86_64-linux";
@@ -216,6 +223,7 @@ in
         value = null;
       };
       function.kind = "function";
+      callable.kind = "callable-set";
       package.kind = "derivation";
     };
   };

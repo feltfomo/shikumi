@@ -798,8 +798,10 @@ impl<'a> Checker<'a> {
             }
             Some(Evaluated::Value(declaration)) if !declaration.factory => {
                 let kind = declaration.value.kind();
-                // a function that comes back is one that asked for an argument it isn't given.
-                let help = if matches!(declaration.value, Node::Function {}) {
+                // a function that comes back is one that asked for an argument it isn't given; a
+                // callable set is a function to whoever wrote it, so it gets the same help.
+                let help = if matches!(declaration.value, Node::Function {} | Node::CallableSet {})
+                {
                     format!(
                         "a declaration file takes only {}: `{{ shikumi, ... }}: shikumi.project {{ ... }}`",
                         DECLARATION.called_with()
@@ -2168,17 +2170,17 @@ mod tests {
 
     refusals! {
         refuses_an_extension_schema_outside_the_vocabulary:
-            Invalid, None, "extensions.broken", "shikumi.nix", Some(37);
+            Invalid, None, "extensions.broken", "shikumi.nix", Some(39);
         refuses_an_extension_schema_built_from_an_internal_type:
-            Invalid, None, "extensions.sneaky", "shikumi.nix", Some(41);
+            Invalid, None, "extensions.sneaky", "shikumi.nix", Some(43);
         refuses_an_unknown_manifest_option:
-            UnknownOption, None, "owners", "shikumi.nix", Some(45);
+            UnknownOption, None, "owners", "shikumi.nix", Some(47);
         refuses_a_directory_outside_the_repository:
             Invalid, Some("outside"), "projects.outside", "shikumi.nix", Some(19);
         refuses_a_directory_inside_another_project:
             Overlap, Some("overlap"), "projects.overlap", "shikumi.nix", Some(15);
         refuses_a_system_nixpkgs_does_not_know:
-            Invalid, None, "catalog.systems[1]", "shikumi.nix", Some(48);
+            Invalid, None, "catalog.systems[1]", "shikumi.nix", Some(50);
         refuses_an_overlay_beside_the_catalogs_overrides:
             SecondOverlay, None, "overlays", "catalog/catalog.nix", Some(24);
         refuses_an_override_without_what_lets_it_go:
@@ -2193,6 +2195,10 @@ mod tests {
             Invalid, Some("bad-names"), "project.dependsOn[0]", "projects/bad-names/project.nix", Some(6);
         refuses_a_name_that_is_not_an_identifier:
             Invalid, Some("bad-names"), "steps.Build", "projects/bad-names/project.nix", Some(8);
+        refuses_a_callable_set_where_a_field_wants_text:
+            Type, Some("callable-field"), "project.summary", "projects/callable-field/project.nix", Some(5);
+        refuses_a_file_that_returns_a_callable_set:
+            NotADeclaration, Some("callable-file"), "", "projects/callable-file/project.nix", None;
         refuses_a_value_outside_a_closed_enumeration:
             Enum, Some("closed-enum"), "services.worker.restart", "projects/closed-enum/project.nix", Some(10);
         refuses_an_empty_required_list:
