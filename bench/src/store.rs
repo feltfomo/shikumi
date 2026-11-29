@@ -479,18 +479,58 @@ pub(crate) async fn end_job<T>(
     outcome: Result<T, String>,
     ran: Ran,
 ) -> Result<T, String> {
-    end(tree, outcome, ran, AddedTo::Delete).await
+    end(tree, outcome, ran, AddedTo::Delete, None).await
 }
 
 /// ends a bar's round as [`end_job`] ends a job, with what its builds added handed to
-/// `gathered` rather than deleted.
+/// `gathered` rather than deleted. a round it keeps is trimmed as [`trim`] says when the disk
+/// is at `stop` with it.
 pub(crate) async fn end_round<T>(
     tree: &Path,
     outcome: Result<T, String>,
     ran: Ran,
     gathered: &mut Gathered,
+    stop: Option<&crate::bar::DiskStop>,
 ) -> Result<T, String> {
-    end(tree, outcome, ran, AddedTo::Gathered(gathered)).await
+    end(tree, outcome, ran, AddedTo::Gathered(gathered), stop).await
+}
+
+/// removes the directories of `kept`, a round kept for reading, when the disk `stop` names is at
+/// it or past it with them: a kept round could otherwise leave the disk past a stop no round may
+/// reach. its files, the state copies and the traces, stay. returns what it removed, for the
+/// round's error.
+async fn trim(kept: &Path, stop: Option<&crate::bar::DiskStop>) -> Result<Option<String>, String> {
+    let Some(stop) = stop else {
+        return Ok(None);
+    };
+    let Some(used) = stop.passed()? else {
+        return Ok(None);
+    };
+    let kept = kept.to_owned();
+    shikumi_parallel::blocking(move || {
+        let entries = std::fs::read_dir(&kept)
+            .map_err(|e| format!("reading the kept round {}: {e}", kept.display()))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| format!("reading the kept round {}: {e}", kept.display()))?;
+            let path = entry.path();
+            let directory = entry
+                .file_type()
+                .map_err(|e| format!("reading {}: {e}", path.display()))?
+                .is_dir();
+            if directory {
+                shikumi_tree::remove_tree(&path)
+                    .map_err(|e| format!("removing {} from the kept round: {e}", path.display()))?;
+            }
+        }
+        Ok::<_, String>(())
+    })
+    .await?;
+    Ok(Some(format!(
+        "less its directories, since with them {} had {used} bytes in use, at or past the stop at {}",
+        stop.at.display(),
+        stop.used
+    )))
 }
 
 async fn end<T>(
@@ -498,6 +538,7 @@ async fn end<T>(
     outcome: Result<T, String>,
     mut ran: Ran,
     added_to: AddedTo<'_>,
+    stop: Option<&crate::bar::DiskStop>,
 ) -> Result<T, String> {
     let error = match outcome {
         Ok(value) => {
@@ -513,8 +554,16 @@ async fn end<T>(
     let cleaned = match kept {
         Some(states) => match keep(tree, &worktrees, &states).await {
             Ok(at) => {
-                error = format!("{error}; its round is kept at {}", at.display());
-                free(tree, added, added_to).await
+                let freed = free(tree, added, added_to).await;
+                match trim(&at, stop).await {
+                    Ok(None) => error = format!("{error}; its round is kept at {}", at.display()),
+                    Ok(Some(trimmed)) => {
+                        error =
+                            format!("{error}; its round is kept at {}, {trimmed}", at.display());
+                    }
+                    Err(problem) => problems.push(problem),
+                }
+                freed
             }
             Err(problem) => {
                 problems.push(problem);
@@ -1444,6 +1493,82 @@ mod tests {
         }
     }
 
+    // a round kept for reading can't leave the disk past the bar's stop, as one with a Cargo
+    // target and a state of 24 GB once did: with the disk at its stop, the kept round keeps its
+    // files, the state copies and the traces, and loses its directories, and its error says so.
+    // with the disk under its stop, it keeps everything.
+    #[test]
+    fn a_kept_round_leaves_the_disk_under_the_bar_s_stop() {
+        shikumi_testing::passes_with_memory(
+            "store::tests::a_kept_round_leaves_the_disk_under_the_bar_s_stop_inside",
+            4 << 30,
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a namespace of its own by a_kept_round_leaves_the_disk_under_the_bar_s_stop"]
+    fn a_kept_round_leaves_the_disk_under_the_bar_s_stop_inside() {
+        shikumi_testing::in_memory_of_its_own();
+        fn full(_: &Path) -> Result<crate::bar::Blocks, String> {
+            Ok(crate::bar::Blocks {
+                total: 100,
+                free: 0,
+                available: 0,
+                size: 1,
+            })
+        }
+        fn empty(_: &Path) -> Result<crate::bar::Blocks, String> {
+            Ok(crate::bar::Blocks {
+                total: 100,
+                free: 100,
+                available: 100,
+                size: 1,
+            })
+        }
+        for (read, trimmed) in [(full as fn(&Path) -> _, true), (empty, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let round = directory.path().join("round-0");
+            std::fs::create_dir_all(round.join("cargo/target")).unwrap();
+            std::fs::write(round.join("cargo/target/big"), "build output").unwrap();
+            std::fs::write(round.join("trace-0-cold.jsonl"), "{}").unwrap();
+            let stop = crate::bar::DiskStop {
+                at: directory.path().to_owned(),
+                used: 90,
+                read,
+            };
+            let ended = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(end::<()>(
+                    &round,
+                    Err("the outputs differ".to_owned()),
+                    Ran {
+                        worktrees: Vec::new(),
+                        traces: Vec::new(),
+                        added: Vec::new(),
+                        kept: Some(Vec::new()),
+                    },
+                    AddedTo::Delete,
+                    Some(&stop),
+                ))
+                .unwrap_err();
+            let kept = directory.path().join("round-0-kept");
+            assert!(
+                kept.join("trace-0-cold.jsonl").exists(),
+                "the kept trace went"
+            );
+            assert_eq!(
+                (
+                    kept.join("cargo").exists(),
+                    ended.contains("less its directories")
+                ),
+                (!trimmed, trimmed),
+                "{ended}"
+            );
+        }
+    }
+
     /// a round's tree under a fresh directory, with a file in it, for a planted clean.
     fn planted_tree() -> (tempfile::TempDir, PathBuf) {
         let directory = tempfile::tempdir().unwrap();
@@ -1767,7 +1892,7 @@ mod tests {
                 added: vec![planted[round].clone()],
                 ..Ran::default()
             };
-            block_on(end_round(&tree, Ok(()), ran, &mut gathered)).unwrap();
+            block_on(end_round(&tree, Ok(()), ran, &mut gathered, None)).unwrap();
             assert!(!tree.exists(), "round {round}'s tree is still there");
         }
         assert_eq!(gathered.added(), planted.as_slice());

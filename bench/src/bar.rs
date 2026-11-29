@@ -189,6 +189,12 @@ impl DiskStop {
         }))
     }
 
+    /// the disk's bytes in use, read now, if they're at the stop or past it.
+    pub(crate) fn passed(&self) -> Result<Option<u64>, String> {
+        let used = (self.read)(&self.at)?.in_use();
+        Ok(self.reached(used, 0).then_some(used))
+    }
+
     /// whether `used` bytes in use and `expected` more reach the stop.
     fn reached(&self, used: u64, expected: u64) -> bool {
         used.saturating_add(expected) >= self.used
@@ -823,7 +829,9 @@ pub async fn measure(
             // the round went: a bar ends with the store as it began, or fails having left it so.
             let clean = part(RoundPart::Clean);
             let before = gathered.added().len();
-            let ended = crate::store::end_round(&dir, measured, ran, &mut gathered).await;
+            let ended =
+                crate::store::end_round(&dir, measured, ran, &mut gathered, bar.disk_stop.as_ref())
+                    .await;
             let placement = bar.placement.clone();
             let placed = shikumi_parallel::blocking(move || placement.clean(round))
                 .await
