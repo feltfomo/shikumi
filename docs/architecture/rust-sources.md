@@ -31,8 +31,16 @@ roots the way rustc reads them.
 - The scan ignores `#[cfg]`, so it can name a module rustc skips, and keeps only files that exist. A
   file rustc can't reach, such as a scratch file beside a module's real place, stays out unless Git
   tracks it.
-- A symlink is held as itself, and what it points at only if something else puts it there, so a
-  tracked link to a file outside the package never brings the file.
+- A tracked symlink whose target is a path inside the workspace that its listing holds brings what
+  the listing holds there, less hidden entries, at the link's place. Each file is keyed by its
+  contents and read from where it's tracked, so the source key, its kept tree and its store copy
+  agree. A build script or an include that looks through the link finds the files as a checkout
+  does.
+- Any other symlink, one out of the workspace or to files the listing doesn't hold, is held as
+  itself, so a tracked link to a secret outside the package never brings the secret. A source that
+  reads through such a link, the link itself or a file under it, is refused naming the link, since
+  its store copy couldn't hold what it read. Links that lead back into themselves are refused
+  naming each link.
 
 A package Git doesn't know holds every file in its directory, under the same rule for what a package
 leaves out. Git failing for any other reason inside a repository, a checkout it won't read for its

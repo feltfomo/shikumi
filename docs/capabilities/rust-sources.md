@@ -30,7 +30,9 @@ the store, and a new module, included file or crate root is built before Git kno
 | --- | --- |
 | a module declared in a file only an `include!` pulls in | once Git tracks it |
 | a file only a macro or a proc macro names | once Git tracks it; before then the compile fails naming the file |
-| a symlink | as itself, never with what it points at |
+| a tracked symlink to a path Git tracks inside the workspace | as what Git tracks there, at the link's place, as a checkout shows it |
+| any other symlink, out of the workspace or to files Git doesn't track | as itself, never with what it points at; a module or include that reads through it is refused naming the link |
+| symlinks that lead back into themselves | never: the build is refused naming each link |
 
 A package outside a Git repository holds every file in its directory, less the same entries. Git
 failing inside a repository for any other reason stops the build with Git's message.

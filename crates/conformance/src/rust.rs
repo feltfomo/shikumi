@@ -101,7 +101,14 @@ pub(crate) async fn workspace(
     // beside `listed/` is a pair a NAR orders the other way from the files' paths as bytes, so
     // every unit has to give the same bytes under both executors only if both show the program a
     // directory that lists as the store path does.
-    let (listed, lister) = (scripted.clone(), root.join("macros/lister"));
+    // its package also links to a directory at the workspace's root, as jj v0.47.1's cli/docs
+    // does: its build script picks the path to include by whether the link reaches the file, and
+    // the include goes through the link only when the source holds what the link points at.
+    let (listed, lister, notes) = (
+        scripted.clone(),
+        root.join("macros/lister"),
+        root.join("notes"),
+    );
     shikumi_parallel::blocking(move || {
         for (path, contents) in [
             (
@@ -111,11 +118,14 @@ pub(crate) async fn workspace(
             (listed.join("listed/inside.txt"), "inside it\n"),
             (lister.join("Cargo.toml"), LISTER_MANIFEST),
             (lister.join("src/lib.rs"), LISTER),
+            (notes.join("guide.md"), "reached through a link\n"),
         ] {
             let parent = path.parent().expect("a file is in a directory");
             std::fs::create_dir_all(parent).map_err(io(parent))?;
             std::fs::write(&path, contents).map_err(io(&path))?;
         }
+        let link = listed.join("notes");
+        std::os::unix::fs::symlink("../../notes", &link).map_err(io(&link))?;
         Ok::<_, HarnessError>(())
     })
     .await?;
@@ -782,13 +792,17 @@ const BUILD_SCRIPT: &str = r#"fn main() {
     )
     .unwrap();
     println!("cargo::rustc-env=SHIKUMI_CONFORMANCE_VALUE=from the build script");
+    let notes = if std::path::Path::new("notes/guide.md").exists() { "notes/" } else { "../../notes/" };
+    println!("cargo::rustc-env=SHIKUMI_CONFORMANCE_NOTES={notes}");
     println!("cargo::rerun-if-changed=build.rs");
 }
 "#;
 
-/// what the build script's crate reads from it: the generated code and the variable.
+/// what the build script's crate reads from it: the generated code, the variable, and the file
+/// its link reaches, through the path the build script picked.
 const FROM_SCRIPT: &str = r#"include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 pub const FROM_SCRIPT: &str = env!("SHIKUMI_CONFORMANCE_VALUE");
+pub const NOTES: &str = include_str!(concat!("../", env!("SHIKUMI_CONFORMANCE_NOTES"), "guide.md"));
 "#;
 
 /// a proc macro outside the workspace's members, so the cases that pick a crate by name don't

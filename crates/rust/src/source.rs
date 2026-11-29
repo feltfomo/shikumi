@@ -295,14 +295,15 @@ pub(crate) async fn scan(
             StatCache::<Scanner>::load(caches.join("stat.json"), &root.to_string_lossy())
         })
     };
-    let listings = listings(&root, &on_disk).await?;
+    let listings = Arc::new(listings(&root, &on_disk).await?);
     let wanting = {
-        let root = root.clone();
+        let (root, listings) = (root.clone(), listings.clone());
         shikumi_parallel::run(move || wanted_of(&root, on_disk, &listings))
     };
     let (packages, cache) = (wanting.await?, loading.await);
     let (laid, fresh, cache) = shikumi_parallel::run(move || {
-        let (laid, fresh) = lay_out(&root, &cache, packages)?;
+        let tracked = &listings[&root].0;
+        let (laid, fresh) = lay_out(&root, tracked, &cache, packages)?;
         Ok::<_, RustError>((laid, fresh, cache))
     })
     .await?;
@@ -725,11 +726,13 @@ enum Reading {
 /// rustc reached it, and the files each includes, all seen through the stat cache, which hashes
 /// and scans only files whose stat changed. a file rustc can't reach, a scratch `src/tls.rs`
 /// beside the `src/net/tls.rs` that `src/net.rs` declares, say, stays out unless Git tracks it.
-/// a symlink is held as itself, and what it points at only if something else puts it there: a
-/// tracked link to a file outside the package, a secret say, never brings the file with it.
-/// returns what the cache should keep fresh.
+/// a tracked symlink whose target is a path Git tracks inside the workspace, `tracked` the
+/// workspace root's listing, brings what Git tracks under that path, as [`link_through`] places
+/// it; any other symlink is held as itself, so a link to a file outside the workspace, a secret
+/// say, never brings the file with it. returns what the cache should keep fresh.
 fn lay_out(
     root: &Path,
+    tracked: &[String],
     cache: &StatCache<Scanner>,
     wanted: Vec<Wanted>,
 ) -> Result<(Vec<Laid>, Fresh<crate::scan::Named>), RustError> {
@@ -782,6 +785,7 @@ fn lay_out(
         .par_iter()
         .map(|reached| reached.iter().cloned().collect())
         .collect();
+    let mut included: Vec<HashSet<String>> = vec![HashSet::new(); wanted.len()];
     while frontier.iter().any(|reached| !reached.is_empty()) {
         let named: Vec<Vec<(String, Reading)>> = wanted
             .par_iter()
@@ -802,10 +806,16 @@ fn lay_out(
             .par_iter_mut()
             .zip(&mut frontier)
             .zip(&mut followed)
+            .zip(&mut included)
             .zip(named)
-            .for_each(|(((member, next), followed), named)| {
+            .for_each(|((((member, next), followed), included), named)| {
                 next.clear();
                 for (key, reading) in named {
+                    // an include is read whether or not it's there, as a module's candidates
+                    // aren't: one behind a symlink is seen as absent, and refused by its link.
+                    if reading == Reading::Included {
+                        included.insert(key.clone());
+                    }
                     if entry(&seen[&key]).is_none() {
                         continue;
                     }
@@ -816,20 +826,32 @@ fn lay_out(
                 }
             });
     }
+    let named: Vec<BTreeSet<String>> = followed
+        .into_iter()
+        .zip(included)
+        .map(|(followed, included)| {
+            let mut named: BTreeSet<String> = included.into_iter().collect();
+            named.extend(followed.into_iter().map(|(key, _)| key));
+            named
+        })
+        .collect();
+    let placed = link_through(root, tracked, members, &named, &mut seen, &mut see)?;
     let laid = wanted
         .into_par_iter()
-        .zip(members)
-        .map(|(w, member)| {
-            let disk: Vec<(String, PathBuf, Entry)> = member
+        .zip(placed)
+        .map(|(w, placed)| {
+            // each file's place in the source, and the file on disk it's read from, which a link
+            // brought from elsewhere in the workspace.
+            let disk: Vec<(String, PathBuf, PathBuf, Entry)> = placed
                 .into_iter()
-                .map(|key| {
-                    let entry = entry(&seen[&key]).expect("a member is a file or a symlink");
-                    let disk = normalized(root.join(&key));
-                    (key, disk, entry)
+                .filter_map(|(place, key)| {
+                    let entry = entry(&seen[&key])?;
+                    let (at, disk) = (normalized(root.join(&place)), normalized(root.join(&key)));
+                    Some((key, at, disk, entry))
                 })
                 .collect();
             let mut base = w.base.clone();
-            for path in disk.iter().map(|(_, path, _)| path).chain([&w.package]) {
+            for path in disk.iter().map(|(_, at, _, _)| at).chain([&w.package]) {
                 while !path.starts_with(&base) {
                     base = base
                         .parent()
@@ -844,8 +866,8 @@ fn lay_out(
             }
             let mut files: Vec<Placed> = disk
                 .into_iter()
-                .map(|(key, disk, entry)| Placed {
-                    path: disk
+                .map(|(key, at, disk, entry)| Placed {
+                    path: at
                         .strip_prefix(&base)
                         .expect("every file is under the root")
                         .to_string_lossy()
@@ -871,6 +893,150 @@ fn lay_out(
         })
         .collect::<Result<Vec<_>, RustError>>()?;
     Ok((laid, fresh))
+}
+
+/// each package's `members` by their places in its source, each with the file it's read from, by
+/// their paths from the workspace's root. a member is at its own place, but a tracked symlink
+/// whose target resolves inside the workspace to a path in its listing, `tracked`, is replaced by
+/// every file listed under that path, less hidden ones, at the link's place, as a checkout shows
+/// them through the link; a file it brings that's a link too is followed the same way.
+///
+/// a link to a path outside the workspace, or to one the listing doesn't hold, is held as itself.
+/// it's refused, naming it, when one of `named`, the paths rustc reads, is the link or a file under
+/// it, since the source can't hold what it points at. a link whose target holds the link, or
+/// that's reached again through the links it led to, is a cycle, refused naming the links.
+fn link_through(
+    root: &Path,
+    tracked: &[String],
+    members: Vec<BTreeSet<String>>,
+    named: &[BTreeSet<String>],
+    seen: &mut HashMap<String, Seen<crate::scan::Named>>,
+    see: &mut impl FnMut(
+        Vec<String>,
+        &mut HashMap<String, Seen<crate::scan::Named>>,
+    ) -> Result<(), RustError>,
+) -> Result<Vec<BTreeMap<String, String>>, RustError> {
+    // each place's file, with the links that led to it.
+    let mut placed: Vec<BTreeMap<String, (String, Vec<String>)>> = members
+        .into_iter()
+        .map(|member| {
+            member
+                .into_iter()
+                .map(|key| (key.clone(), (key, Vec::new())))
+                .collect()
+        })
+        .collect();
+    // each package's links held as themselves, by place, with why.
+    let mut held: Vec<HashMap<String, String>> = vec![HashMap::new(); placed.len()];
+    loop {
+        let mut brought = Vec::new();
+        for (package, held) in placed.iter_mut().zip(&mut held) {
+            let links: Vec<(String, String, Vec<String>, String)> = package
+                .iter()
+                .filter(|(place, _)| !held.contains_key(*place))
+                .filter_map(|(place, (key, chain))| match seen.get(key) {
+                    Some(Seen::Symlink { target }) => {
+                        Some((place.clone(), key.clone(), chain.clone(), target.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (place, key, chain, target) in links {
+                let Some(into) = resolved(root, &key, &target) else {
+                    held.insert(place, format!("points at {target}, outside the workspace"));
+                    continue;
+                };
+                let under = tracked_under(tracked, &into);
+                if under.is_empty() {
+                    held.insert(
+                        place,
+                        format!("points at {target}, which the workspace's files don't hold"),
+                    );
+                    continue;
+                }
+                let holds = into.is_empty() || key == into || key.starts_with(&format!("{into}/"));
+                if holds || chain.contains(&key) {
+                    let mut links = chain;
+                    links.push(key);
+                    return Err(RustError::Workspace(format!(
+                        "the symlinks {} lead back into themselves, so no source can hold them",
+                        links.join(" -> ")
+                    )));
+                }
+                package.remove(&place);
+                let mut chain = chain;
+                chain.push(key);
+                for file in under {
+                    brought.push(file.to_owned());
+                    let at = format!("{place}{}", &file[into.len()..]);
+                    package.insert(at, (file.to_owned(), chain.clone()));
+                }
+            }
+        }
+        if brought.is_empty() {
+            break;
+        }
+        see(brought, seen)?;
+    }
+    for (held, named) in held.iter().zip(named) {
+        for key in named {
+            let through = std::iter::successors(Some(key.as_str()), |path| {
+                path.rsplit_once('/').map(|(parent, _)| parent)
+            })
+            .find_map(|path| held.get(path).map(|why| (path, why)));
+            if let Some((link, why)) = through {
+                return Err(RustError::Workspace(format!(
+                    "{key} is read through the symlink {link}, which {why}, so its source can't \
+                     hold what it reads"
+                )));
+            }
+        }
+    }
+    Ok(placed
+        .into_iter()
+        .map(|package| {
+            package
+                .into_iter()
+                .map(|(place, (key, _))| (place, key))
+                .collect()
+        })
+        .collect())
+}
+
+/// where the symlink at `key` points, `target` read from beside it, as a path from the
+/// workspace's root `root`: none for one that leads outside it. the empty path is the root.
+fn resolved(root: &Path, key: &str, target: &str) -> Option<String> {
+    let beside = root.join(key);
+    let beside = beside.parent().expect("a link is in a directory");
+    let at = normalized(beside.join(target));
+    let inside = at.strip_prefix(root).ok()?;
+    Some(inside.to_string_lossy().into_owned())
+}
+
+/// what `tracked`, sorted, holds at `path` or under it, hidden entries left out as a package's
+/// own are: the file itself, or a directory's files.
+fn tracked_under<'a>(tracked: &'a [String], path: &str) -> Vec<&'a str> {
+    if let Ok(at) = tracked.binary_search_by(|file| file.as_str().cmp(path)) {
+        return vec![tracked[at].as_str()];
+    }
+    let prefix = if path.is_empty() {
+        String::new()
+    } else {
+        format!("{path}/")
+    };
+    // a directory's files are the one range that starts with `prefix`, not with `path`: `docs-x`
+    // sorts between `docs` and `docs/a`.
+    let start = tracked.partition_point(|file| file.as_str() < prefix.as_str());
+    tracked[start..]
+        .iter()
+        .map(String::as_str)
+        .take_while(|file| file.starts_with(&prefix))
+        .filter(|file| {
+            file[prefix.len()..]
+                .split('/')
+                .all(|part| !part.starts_with('.'))
+        })
+        .collect()
 }
 
 /// what the file at `key`, read as `reading`, names, by their paths from the workspace's root,
@@ -1013,7 +1179,8 @@ pub fn source_bytes(package: &Path, workspace_root: &Path) -> Result<u64, RustEr
     // a cache that was never written: everything is hashed, and nothing is kept.
     let cache =
         StatCache::<Scanner>::load(nowhere(workspace_root), &workspace_root.to_string_lossy());
-    let (laid, _) = lay_out(workspace_root, &cache, wanted)?;
+    let tracked = &listings[workspace_root].0;
+    let (laid, _) = lay_out(workspace_root, tracked, &cache, wanted)?;
     Ok(laid[0].nar()?.size)
 }
 
@@ -1129,7 +1296,7 @@ mod tests {
         let caches = caches(root);
         std::fs::create_dir_all(&caches).unwrap();
         let cache = StatCache::<Scanner>::load(caches.join("stat.json"), &root.to_string_lossy());
-        let (mut laid, fresh) = lay_out(root, &cache, wanted)?;
+        let (mut laid, fresh) = lay_out(root, &listings[root].0, &cache, wanted)?;
         let hashed = fresh.len();
         cache.save(|_| true, fresh);
         Ok((laid.remove(0), hashed))
@@ -1251,12 +1418,12 @@ mod tests {
         );
     }
 
-    // a tracked symlink is held as itself and never brings what it points at: a link to a secret
-    // outside the package doesn't put the secret in the store, nor widen the source to hold it. a
-    // file Git tracks under a directory since replaced by a symlink, itself a symlink here, is no
-    // file of the package's at all.
+    // a tracked symlink out of the workspace is held as itself and never brings what it points
+    // at: a link to a secret outside the package doesn't put the secret in the store, nor widen
+    // the source to hold it. a file Git tracks under a directory since replaced by a symlink,
+    // itself a symlink out of the workspace here, is no file of the package's at all.
     #[test]
-    fn a_tracked_symlink_never_brings_its_target_into_the_source() {
+    fn a_tracked_symlink_out_of_the_workspace_never_brings_its_target_into_the_source() {
         let directory = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -1279,6 +1446,144 @@ mod tests {
         assert_eq!(laid.rel, "a", "a symlink's target widened the source");
         assert_eq!(paths(&laid), ["a/Cargo.toml", "a/config", "a/src/lib.rs"]);
         assert!(matches!(laid.files[1].entry, Entry::Symlink { .. }));
+    }
+
+    // a tracked link to a directory Git tracks elsewhere in the workspace brings that directory's
+    // tracked files, hidden ones aside, at the link's place, as jj v0.47.1's cli/docs does for its
+    // workspace's docs/: a build script that checks what the link reaches, and an include whose
+    // path it then sets, find the files where a checkout has them. a link to a directory Git
+    // doesn't track is held as itself.
+    #[test]
+    fn a_tracked_link_into_the_workspace_brings_what_git_tracks_there() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            root,
+            &[
+                ("a/Cargo.toml", "[package]\n"),
+                (
+                    "a/src/lib.rs",
+                    "pub const G: &str = include_str!(concat!(\"../\", env!(\"D\"), \"guide.md\"));\n",
+                ),
+                ("docs/guide.md", "# guide\n"),
+                ("docs/index.md", "# index\n"),
+                ("docs/.hidden", "x"),
+                ("scratch/notes.md", "untracked"),
+            ],
+        );
+        std::os::unix::fs::symlink("../docs", root.join("a/docs")).unwrap();
+        std::os::unix::fs::symlink("../scratch", root.join("a/scratch")).unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "a", "docs"]);
+        let (laid, _) = lay(root, &root.join("a"));
+        assert_eq!(
+            paths(&laid),
+            [
+                "a/Cargo.toml",
+                "a/docs/guide.md",
+                "a/docs/index.md",
+                "a/scratch",
+                "a/src/lib.rs"
+            ]
+        );
+        let guide = &laid.files[1];
+        assert_eq!(guide.key, "docs/guide.md", "read from where Git tracks it");
+        assert!(matches!(guide.entry, Entry::File { .. }));
+        assert!(matches!(laid.files[3].entry, Entry::Symlink { .. }));
+    }
+
+    // a source that reads through a link held as itself, one out of the workspace or to files Git
+    // doesn't track, would find nothing there in the store, or a secret brought in: it's refused,
+    // naming the link, whether it reads the link itself or a file under it.
+    #[test]
+    fn a_read_through_a_held_link_is_refused_naming_it() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "not for the store").unwrap();
+        for (link, target, include, why) in [
+            (
+                "a/config",
+                outside.path().join("secret").to_string_lossy().into_owned(),
+                "../config",
+                "outside the workspace",
+            ),
+            (
+                "a/sub",
+                outside.path().to_string_lossy().into_owned(),
+                "../sub/secret",
+                "outside the workspace",
+            ),
+            (
+                "a/scratch",
+                "../scratch".to_owned(),
+                "../scratch/notes.md",
+                "don't hold",
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            write(
+                root,
+                &[
+                    ("a/Cargo.toml", "[package]\n"),
+                    (
+                        "a/src/lib.rs",
+                        &format!("pub const S: &str = include_str!(\"{include}\");\n"),
+                    ),
+                    ("scratch/notes.md", "untracked"),
+                ],
+            );
+            std::os::unix::fs::symlink(&target, root.join(link)).unwrap();
+            git(root, &["init", "-q"]);
+            git(root, &["add", "a"]);
+            let refused = try_lay(root, &root.join("a")).unwrap_err().to_string();
+            assert!(
+                refused.contains(&format!("the symlink {link},")) && refused.contains(why),
+                "{link}: {refused}"
+            );
+        }
+    }
+
+    // a link whose target holds it, or links that lead back to one another, can't be laid out as
+    // files: the source is refused, naming the links.
+    #[test]
+    fn a_link_cycle_is_refused_naming_its_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            root,
+            &[
+                ("a/Cargo.toml", "[package]\n"),
+                ("a/src/lib.rs", "pub fn f() {}\n"),
+            ],
+        );
+        std::os::unix::fs::symlink(".", root.join("a/itself")).unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "."]);
+        let refused = try_lay(root, &root.join("a")).unwrap_err().to_string();
+        assert!(
+            refused.contains("a/itself") && refused.contains("lead back into themselves"),
+            "{refused}"
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(
+            root,
+            &[
+                ("a/Cargo.toml", "[package]\n"),
+                ("a/src/lib.rs", "pub fn f() {}\n"),
+                ("b/keep.md", "x"),
+            ],
+        );
+        std::os::unix::fs::symlink("../b", root.join("a/to-b")).unwrap();
+        std::os::unix::fs::symlink("../a/to-b", root.join("b/back")).unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "."]);
+        let refused = try_lay(root, &root.join("a")).unwrap_err().to_string();
+        assert!(
+            refused.contains("a/to-b -> b/back"),
+            "the chain of links: {refused}"
+        );
     }
 
     // one rule for what a package leaves out, whether Git lists its files or a walk does: a
