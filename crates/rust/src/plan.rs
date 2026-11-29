@@ -1888,6 +1888,13 @@ impl RustPlan {
             (debuginfo(&profile.debuginfo) != "0").to_string(),
         );
         env.insert("PROFILE".to_owned(), "debug".to_owned());
+        // the one build time, which the C compiler a script runs reads for `__DATE__` and
+        // `__TIME__`: under Cargo, those are the wall clock, and the script's output differs on
+        // every build.
+        env.insert(
+            shikumi_action::builder::BUILD_TIME_VARIABLE.to_owned(),
+            shikumi_action::builder::BUILD_TIME.to_string(),
+        );
         env.insert("RUSTC".to_owned(), self.toolchain.rustc_program(&self.dir));
         env.insert("CARGO_ENCODED_RUSTFLAGS".to_owned(), String::new());
         env.insert(

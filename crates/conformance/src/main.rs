@@ -18,6 +18,7 @@ mod push;
 mod report;
 mod roots;
 mod rust;
+mod stamp;
 mod watch;
 mod windows;
 
@@ -454,13 +455,10 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             watch::step("engine");
             engine::run(store.clone(), &context, report).await?;
             watch::step("rust");
-            rust::run(
-                store.clone(),
-                &context,
-                &rust_toolchain(&args, &dir)?,
-                report,
-            )
-            .await?;
+            let toolchain = rust_toolchain(&args, &dir)?;
+            rust::run(store.clone(), &context, &toolchain, report).await?;
+            watch::step("rust-build-time");
+            stamp::run(store.clone(), &context, &toolchain, report).await?;
             watch::step("windows");
             windows::run(store.clone(), &context, report).await?;
             watch::step("net-zero");
@@ -513,6 +511,8 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 watch::step("rust");
                 let toolchain = rust_toolchain(&args, &dir)?;
                 rust::run(engines.clone(), &context, &toolchain, report).await?;
+                watch::step("rust-build-time");
+                stamp::run(engines.clone(), &context, &toolchain, report).await?;
             }
             watch::step("windows");
             windows::run(engines.clone(), &context, report).await?;

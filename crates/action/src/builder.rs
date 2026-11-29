@@ -24,6 +24,17 @@ pub const UID: u32 = 1000;
 pub const GID: u32 = 100;
 pub const HOSTNAME: &str = "localhost";
 
+/// the one build time every program a unit runs is told, in seconds since the Unix epoch:
+/// 1980-01-01 00:00:00 UTC, the earliest a ZIP archive can hold. it's the same for every build
+/// and every commit, so a program that stamps the date gives the same bytes each time and a unit's
+/// environment never moves with the calendar. a daemon gives a builder no such time; Shikumi
+/// gives it.
+pub const BUILD_TIME: u64 = 315_532_800;
+
+/// the variable that tells a program [`BUILD_TIME`], which C compilers read for `__DATE__` and
+/// `__TIME__` (reproducible-builds.org's `SOURCE_DATE_EPOCH` specification).
+pub const BUILD_TIME_VARIABLE: &str = "SOURCE_DATE_EPOCH";
+
 /// the variable an action's derivation names its output family in.
 pub(crate) const FAMILY: &str = "shikumiFamily";
 /// the derivation attribute that keeps the daemon from asking a binary cache for the output.

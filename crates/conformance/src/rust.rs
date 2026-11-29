@@ -34,7 +34,7 @@ use crate::HarnessError;
 use crate::engine::{Context, engine_error};
 use crate::report::Report;
 
-fn io(path: &Path) -> impl FnOnce(std::io::Error) -> HarnessError + '_ {
+pub(crate) fn io(path: &Path) -> impl FnOnce(std::io::Error) -> HarnessError + '_ {
     move |error| HarnessError::Usage(format!("{}: {error}", path.display()))
 }
 
@@ -142,6 +142,12 @@ pub(crate) async fn workspace(
         std::fs::write(&runtime, AT_RUN_TIME).map_err(io(&runtime))
     })
     .await?;
+    lock(toolchain, root).await
+}
+
+/// writes the lock of the workspace at `root`, which Cargo writes offline since nothing in it
+/// comes from a registry, and a plan made `--locked` needs.
+pub(crate) async fn lock(toolchain: &Toolchain, root: &Path) -> Result<(), HarnessError> {
     let status = tokio::process::Command::new(&toolchain.cargo)
         .args(["generate-lockfile", "--offline"])
         .current_dir(root)
@@ -157,7 +163,7 @@ pub(crate) async fn workspace(
     Ok(())
 }
 
-async fn plan(
+pub(crate) async fn plan(
     context: &Context<'_>,
     toolchain: &Toolchain,
     root: &Path,
@@ -175,7 +181,7 @@ async fn plan(
     Ok(Arc::new(plan))
 }
 
-async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
+pub(crate) async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
     store: &Arc<T>,
     work: &Path,
     choice: Choice,
@@ -204,7 +210,7 @@ async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
 
 /// where each of `built`'s outputs is, in plan order: its stable name in the cache for an output
 /// an owned build made, whose engine worked under `work`, and the store otherwise.
-fn located<H>(
+pub(crate) fn located<H>(
     built: &shikumi_engine::Built<H>,
     work: &Path,
     context: &Context<'_>,
@@ -691,18 +697,7 @@ async fn lints<T: StoreTransport + Send + Sync + 'static>(
             .try_for_each(|(path, text)| std::fs::write(&path, text).map_err(io(&path)))
     })
     .await?;
-    let status = tokio::process::Command::new(&toolchain.cargo)
-        .args(["generate-lockfile", "--offline"])
-        .current_dir(&root)
-        .status()
-        .await
-        .map_err(io(&toolchain.cargo))?;
-    if !status.success() {
-        return Err(HarnessError::Usage(format!(
-            "cargo generate-lockfile in {} ended with {status}",
-            root.display()
-        )));
-    }
+    lock(toolchain, &root).await?;
     let owned = rust_engine(store, &work.join("lints-owned"), Choice::Edit, None).await?;
     let denied = owned
         .build(

@@ -37,6 +37,16 @@ the store, and a new module, included file or crate root is built before Git kno
 A package outside a Git repository holds every file in its directory, less the same entries. Git
 failing inside a repository for any other reason stops the build with Git's message.
 
+## The build date
+
+Every build script runs with `SOURCE_DATE_EPOCH` at one constant, 315532800 seconds after the Unix
+epoch, the earliest time a ZIP archive can hold, `shikumi_action::builder::BUILD_TIME`, and so does
+every compile it starts. A C compiler's
+`__DATE__` and `__TIME__` give that date on every build, so a script that compiles C, as
+libmimalloc-sys's does, gives the same bytes each time. That's the one difference from Cargo a
+program sees: its embedded build date is the constant, not the wall clock. A script that reads the
+system clock itself still sees the wall clock.
+
 ## Rebuilt for what it read
 
 A README or a file under `tests/` is in the package's source, and an edit to one rebuilds only the
