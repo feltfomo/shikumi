@@ -20,6 +20,7 @@ pub mod lock;
 pub mod memory;
 mod provenance;
 mod reads;
+mod reproducibility;
 mod schema;
 mod snapshots;
 pub mod turns;
@@ -32,6 +33,7 @@ pub use database::{Contention, Database, Read, Write};
 pub use error::StateError;
 pub use provenance::{Confirmation, Facts, Home, OutputRecord, Redistribution};
 pub use reads::{Recorded, SourceReads};
+pub use reproducibility::{Evidence, Reproducibility};
 pub use shikumi_contract::{Family, Provenance};
 pub use snapshots::{Shareable, Snapshot};
 

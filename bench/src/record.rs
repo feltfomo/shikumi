@@ -22,7 +22,7 @@ use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 use crate::steps::{Bucket, Step};
 
-contract_version!(RecordVersion, 17, 1);
+contract_version!(RecordVersion, 17, 2);
 
 shikumi_contract::closed_set! {
     /// a record's version the bench reads, named `major.minor` as its `schema_version` has it.
@@ -35,12 +35,13 @@ shikumi_contract::closed_set! {
         SixteenOne = "16.1": "as 16.0, with each step past the late bound saying its runtime thread's wait for a CPU across its lateness, which the late rule takes off it",
         Seventeen = "17.0": "each wait for a queued resource is charged from its own ask, or the grant before it, to its grant, a wait behind a hold its trace's queues name to what that holding step did, and each late step says its runtime thread's wait for a CPU, with no output room among a build's resources or steps",
         SeventeenOne = "17.1": "as 17.0, with the rows a build in a copy of its own times, and the machine's memory, swap and stalls at each build",
+        SeventeenTwo = "17.2": "as 17.1, with an identity saying how much of a build's actions it compared, when it leaves out derivations whose builds give different bytes",
     }
 }
 
 impl ReadRecord {
     /// the version the bench writes.
-    pub const CURRENT: Self = Self::SeventeenOne;
+    pub const CURRENT: Self = Self::SeventeenTwo;
 
     /// the version's major and minor numbers, read from its name in the set.
     pub fn numbers(self) -> (u32, u32) {
@@ -1587,12 +1588,46 @@ pub struct Warm {
 pub enum Identity {
     /// a digest over each unit's name and output NAR hash, in unit order, beside the digest a
     /// build of the same fixture state from an empty start gave, which it has to equal.
-    Compared { outputs: Sha256, reference: Sha256 },
+    Compared {
+        outputs: Sha256,
+        reference: Sha256,
+        /// which of the build's actions the digests hold, every one or fewer: null only in a
+        /// record before 17.2.
+        #[serde(default)]
+        coverage: Option<Coverage>,
+    },
     /// some built units started from an earlier build's session, so their outputs are asserted
     /// and differ from an empty start's by design: there's nothing they have to equal.
     Seeded,
     /// no other candidate produces these outputs, as with Cargo's.
     Unreferenced,
+}
+
+/// how much of a build's actions its outputs digest held to the reference's. the digests leave
+/// out each derivation both builds' state databases mark as giving different bytes from one
+/// build to the next, and everything built on one, which the two builds give different
+/// derivations of; every other action both ran is compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Coverage {
+    /// the actions the digests hold.
+    pub compared: u32,
+    /// every action the build ran.
+    pub actions: u32,
+    /// the derivations both state databases mark.
+    pub marked: u32,
+}
+
+impl Coverage {
+    /// digests that hold all of a build's `actions`, none of them marked.
+    pub fn whole(actions: usize) -> Self {
+        let actions = u32::try_from(actions).unwrap_or(u32::MAX);
+        Self {
+            compared: actions,
+            actions,
+            marked: 0,
+        }
+    }
 }
 
 impl Outcome {
@@ -1639,7 +1674,9 @@ impl Outcome {
                         "{built} built and {skipped} skipped don't make the fixture's {units} units"
                     ));
                 }
-                if let Identity::Compared { outputs, reference } = identity
+                if let Identity::Compared {
+                    outputs, reference, ..
+                } = identity
                     && outputs != reference
                 {
                     return fail(format!(
@@ -2347,7 +2384,7 @@ pub(crate) mod tests {
             "expected_built": 12,
             "source_bytes_sent": 0,
             "output_bytes_sent": 1_200,
-            "identity": { "kind": "compared", "outputs": "1".repeat(64), "reference": "1".repeat(64) },
+            "identity": { "kind": "compared", "outputs": "1".repeat(64), "reference": "1".repeat(64), "coverage": null },
             "warm": null,
             "late": null,
             "critical_path": null,
@@ -2973,7 +3010,7 @@ pub(crate) mod tests {
             "expected_built": 4,
             "source_bytes_sent": 100,
             "output_bytes_sent": 1_200,
-            "identity": { "kind": "compared", "outputs": "1".repeat(64), "reference": "1".repeat(64) },
+            "identity": { "kind": "compared", "outputs": "1".repeat(64), "reference": "1".repeat(64), "coverage": null },
             "warm": null,
             "late": null,
             "critical_path": null,

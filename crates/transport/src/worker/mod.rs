@@ -323,6 +323,103 @@ impl WorkerStore {
             log: Vec::new(),
         }
     }
+
+    /// sends one `BuildPathsWithResults` for `targets` in `mode`, and returns each target's key
+    /// with the result the daemon gave for it.
+    async fn build_results(
+        &self,
+        targets: &[BuildTarget],
+        told: Option<Told>,
+        mode: Mode,
+    ) -> Result<(Vec<String>, HashMap<String, BuildResult>), TransportError> {
+        let dir = self.dir();
+        // `<drv>!<output>,<output>`, the form `DerivedPath` takes on the wire from 1.30.
+        let keys: Vec<String> = targets
+            .iter()
+            .map(|target| {
+                let outputs: Vec<&str> = target.outputs.iter().map(OutputName::as_str).collect();
+                format!("{}!{}", dir.display(&target.derivation), outputs.join(","))
+            })
+            .collect();
+        let mut connection = self.operations.acquire().await?;
+        match told {
+            Some(told) => connection.build_with(told, keys.len() as u64).await?,
+            // a daemon keeps what a connection told it for as long as the connection lasts, so an
+            // untold build closes any told connection it's handed and takes another, a new one
+            // once the told ones are gone.
+            None => {
+                while connection.told.is_some() {
+                    drop(connection);
+                    connection = self.operations.acquire().await?;
+                }
+            }
+        }
+        connection
+            .writer
+            .message
+            .u64(op::BUILD_PATHS_WITH_RESULTS)
+            .strings(keys.iter().map(String::as_str))
+            .u64(mode as u64);
+        connection.writer.flush().await?;
+        connection.reader.finish_work("build").await?;
+        let minor = connection.minor;
+        let decoder = &mut connection.reader.decoder;
+        let mut results: HashMap<String, BuildResult> = HashMap::with_capacity(keys.len());
+        for _ in 0..decoder.count().await? {
+            let key = decoder.string().await?;
+            results.insert(key, decoder.build_result(dir, minor).await?);
+        }
+        connection.release();
+        Ok((keys, results))
+    }
+
+    /// each target's output paths from a build's `results`, or every failure among them.
+    fn built_outputs(
+        &self,
+        targets: &[BuildTarget],
+        keys: &[String],
+        results: &HashMap<String, BuildResult>,
+    ) -> Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError> {
+        let mut failures = Vec::new();
+        let mut built = Vec::with_capacity(targets.len());
+        for (target, key) in targets.iter().zip(keys) {
+            let Some(result) = results.get(key) else {
+                failures.push(format!("{key}: no result"));
+                built.push(BTreeMap::new());
+                continue;
+            };
+            if !result.status.succeeded() {
+                failures.push(result_line(key, result));
+            }
+            let mut outputs = BTreeMap::new();
+            for name in &target.outputs {
+                match result.outputs.get(name.as_str()) {
+                    Some(path) => {
+                        outputs.insert(name.clone(), path.clone());
+                    }
+                    None if result.status.succeeded() => {
+                        failures.push(format!("{key}: no path reported for output '{name}'"));
+                    }
+                    None => {}
+                }
+            }
+            built.push(outputs);
+        }
+        if failures.is_empty() {
+            Ok(built)
+        } else {
+            Err(self.failed("build", failures))
+        }
+    }
+}
+
+/// a build's mode as the worker protocol sends it. a check builds outputs that are already valid
+/// again and compares the bytes; the conformance checks hold every implementation to that. the
+/// mode between them, a repair, is one Shikumi never asks for.
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+    Normal = 0,
+    Check = 2,
 }
 
 impl StoreTransport for WorkerStore {
@@ -403,73 +500,42 @@ impl StoreTransport for WorkerStore {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        let dir = self.dir();
-        // `<drv>!<output>,<output>`, the form `DerivedPath` takes on the wire from 1.30.
-        let keys: Vec<String> = targets
+        let (keys, results) = self.build_results(targets, told, Mode::Normal).await?;
+        self.built_outputs(targets, &keys, &results)
+    }
+
+    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<bool>, TransportError> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        // each target is a request of its own: in one request, a daemon gives up on the targets
+        // left once one is found not to reproduce, and reports them as failures with no message,
+        // as Lix 2.95.4 did in the conformance checks.
+        let checks = targets
             .iter()
-            .map(|target| {
-                let outputs: Vec<&str> = target.outputs.iter().map(OutputName::as_str).collect();
-                format!("{}!{}", dir.display(&target.derivation), outputs.join(","))
-            })
-            .collect();
-        let mut connection = self.operations.acquire().await?;
-        match told {
-            Some(told) => connection.build_with(told, keys.len() as u64).await?,
-            // a daemon keeps what a connection told it for as long as the connection lasts, so an
-            // untold build closes any told connection it's handed and takes another, a new one
-            // once the told ones are gone.
-            None => {
-                while connection.told.is_some() {
-                    drop(connection);
-                    connection = self.operations.acquire().await?;
-                }
-            }
+            .map(|target| self.build_results(std::slice::from_ref(target), None, Mode::Check));
+        let mut keys = Vec::with_capacity(targets.len());
+        let mut results = HashMap::with_capacity(targets.len());
+        for (key, result) in join_all(checks.collect()).await? {
+            keys.extend(key);
+            results.extend(result);
         }
-        connection
-            .writer
-            .message
-            .u64(op::BUILD_PATHS_WITH_RESULTS)
-            .strings(keys.iter().map(String::as_str))
-            .u64(0);
-        connection.writer.flush().await?;
-        connection.reader.finish_work("build").await?;
-        let minor = connection.minor;
-        let decoder = &mut connection.reader.decoder;
-        let mut results: HashMap<String, BuildResult> = HashMap::with_capacity(keys.len());
-        for _ in 0..decoder.count().await? {
-            let key = decoder.string().await?;
-            results.insert(key, decoder.build_result(dir, minor).await?);
-        }
-        connection.release();
         let mut failures = Vec::new();
-        let mut built = Vec::with_capacity(targets.len());
-        for (target, key) in targets.iter().zip(&keys) {
-            let Some(result) = results.get(key) else {
-                failures.push(format!("{key}: no result"));
-                built.push(BTreeMap::new());
-                continue;
-            };
-            if !result.status.succeeded() {
-                failures.push(result_line(key, result));
-            }
-            let mut outputs = BTreeMap::new();
-            for name in &target.outputs {
-                match result.outputs.get(name.as_str()) {
-                    Some(path) => {
-                        outputs.insert(name.clone(), path.clone());
-                    }
-                    None if result.status.succeeded() => {
-                        failures.push(format!("{key}: no path reported for output '{name}'"));
-                    }
-                    None => {}
+        let mut same = Vec::with_capacity(keys.len());
+        for key in &keys {
+            match results.get(key) {
+                Some(result) if result.status == wire::BuildStatus::NotDeterministic => {
+                    same.push(false);
                 }
+                Some(result) if result.status.succeeded() => same.push(true),
+                Some(result) => failures.push(result_line(key, result)),
+                None => failures.push(format!("{key}: no result")),
             }
-            built.push(outputs);
         }
         if failures.is_empty() {
-            Ok(built)
+            Ok(same)
         } else {
-            Err(self.failed("build", failures))
+            Err(self.failed("check", failures))
         }
     }
 

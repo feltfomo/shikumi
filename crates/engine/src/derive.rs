@@ -233,7 +233,15 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                     infos,
                     hold,
                     move |write, addresses| {
-                        let built = record_built(write, output, nar_hash, family, &inputs, rests)?;
+                        let built = record_built(
+                            write,
+                            &derivation,
+                            output,
+                            nar_hash,
+                            family,
+                            &inputs,
+                            rests,
+                        )?;
                         let within = within(write, &built)?;
                         write.record_actions(&[(derivation, addresses[0].path().clone())])?;
                         Ok((built, within))
@@ -260,6 +268,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
 /// toolchain, was never Shikumi's to vouch for and doesn't make it asserted.
 fn record_built(
     write: &Write<'_>,
+    derivation: &StorePath,
     output: StorePath,
     nar_hash: shikumi_derivation::Sha256,
     family: shikumi_state::Family,
@@ -285,6 +294,16 @@ fn record_built(
             home: shikumi_state::Home::Store,
         },
     };
-    write.record_outputs(std::slice::from_ref(&record))?;
+    // the daemon built this derivation's output again, its earlier bytes collected, and got other
+    // bytes: the derivation gives different bytes from one build to the next, and the record of
+    // the collected bytes names nothing any more.
+    let earlier = write.outputs(std::slice::from_ref(&record.path))?;
+    match earlier.get(&record.path) {
+        Some(earlier) if earlier.facts.nar_hash != nar_hash => {
+            write.mark_irreproducible(derivation, shikumi_state::Evidence::Rebuilt)?;
+            write.record_rebuilt(&record)?;
+        }
+        Some(_) | None => write.record_outputs(std::slice::from_ref(&record))?,
+    }
     Ok(record)
 }

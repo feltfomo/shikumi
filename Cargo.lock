@@ -708,6 +708,7 @@ dependencies = [
  "shikumi-engine",
  "shikumi-outputs",
  "shikumi-parallel",
+ "shikumi-push",
  "shikumi-rust",
  "shikumi-sandbox",
  "shikumi-state",
@@ -840,6 +841,7 @@ dependencies = [
 name = "shikumi-push"
 version = "0.1.0"
 dependencies = [
+ "shikumi-action",
  "shikumi-derivation",
  "shikumi-outputs",
  "shikumi-state",

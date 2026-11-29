@@ -84,8 +84,11 @@ gate's `private-names` check holds the names it can match.
 An output in a shared cache was built by a sandboxed derivation from its declared inputs, and nothing
 else. Shikumi may produce or reuse an output some faster way on a developer's machine, but such an
 output is asserted, stays local and is never shared until a sandboxed build confirms its bytes. A
-cached unit's output is reproducible, and each backend proves it by building twice and comparing.
-[The architecture](architecture/provenance.md) has the mechanism.
+shared output is reproducible: before anything is pushed, every derivation it rests on is built twice
+and the bytes compared. A derivation whose builds give different bytes is marked, for good, and
+nothing that rests on it is shared, which holds until Shikumi's trust layer for outputs that differ
+per build can verify a dependent from the input it was built from. [The
+architecture](architecture/provenance.md) has the mechanism.
 
 ## Speed is measured, not claimed
 

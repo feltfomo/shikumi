@@ -11,16 +11,18 @@
 //! - for a public cache, a path marked not redistributable.
 //!
 //! a path in the closure without a record is one Shikumi didn't produce, such as a toolchain, and
-//! passes. every refusal is reported together, and nothing is uploaded when there's one. what makes
-//! an output asserted is in docs/architecture/provenance.md.
+//! passes. every refusal is reported together, and nothing is uploaded when there's one. a pushed
+//! path that rests on a derivation whose builds give different bytes, or on one never built twice
+//! that the store has lost, is left out with its closure, and named, while the rest uploads. what
+//! makes an output asserted or a derivation marked is in docs/architecture/provenance.md.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use shikumi_derivation::StorePath;
-use shikumi_state::{Database, Provenance, Redistribution, StateError};
+use shikumi_state::{Database, Evidence, Provenance, Redistribution, Reproducibility, StateError};
 use shikumi_transport::binary_cache::{CacheEntry, FileCache};
-use shikumi_transport::{PathInfo, StoreTransport, TransportError};
+use shikumi_transport::{BuildTarget, PathInfo, StoreTransport, TransportError};
 
 /// who can read the cache a push goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,14 +118,54 @@ impl From<TransportError> for PushError {
 }
 
 /// what a push did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pushed {
-    /// paths in the closure of what was pushed.
+    /// paths in the closure of what was pushed and shared.
     pub closure: usize,
     /// paths the cache didn't list, which were uploaded.
     pub uploaded: usize,
     /// NAR bytes uploaded.
     pub bytes: u64,
+    /// each pushed path left out, with what it rests on and why, in the order found.
+    pub skipped: Vec<Skipped>,
+}
+
+/// a pushed path the push left out, and its closure with it unless another pushed path needs it:
+/// it rests on what `derivation` gave, which nothing vouches for as reproducible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub path: StorePath,
+    pub derivation: StorePath,
+    pub why: Unshared,
+}
+
+/// why what a derivation gave isn't shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unshared {
+    /// two of its builds gave different bytes, found as the evidence says.
+    Irreproducible(Evidence),
+    /// it was never built twice, and the store no longer has it to build.
+    Unchecked,
+}
+
+impl fmt::Display for Skipped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.why {
+            Unshared::Irreproducible(evidence) => write!(
+                f,
+                "'{}' left out: it rests on '{}', which isn't reproducible: its output {}",
+                self.path.base_name(),
+                self.derivation.base_name(),
+                evidence.says()
+            ),
+            Unshared::Unchecked => write!(
+                f,
+                "'{}' left out: it rests on '{}', which was never built twice, and the store no longer has it to build",
+                self.path.base_name(),
+                self.derivation.base_name()
+            ),
+        }
+    }
 }
 
 /// pushes `paths` and their closure to `cache`, a local file binary cache, at most `limit` NARs at
@@ -208,13 +250,78 @@ pub async fn push<T: StoreTransport>(
     if !refusals.is_empty() {
         return Err(PushError::Refused(refusals));
     }
+    drop(inputs);
+    // each pushed path's own runtime closure, so one resting on a marked derivation is skipped
+    // without taking a path another pushed path needs with it.
+    let infos: HashMap<&StorePath, &PathInfo> = closure
+        .entries
+        .iter()
+        .map(|(info, _)| (&info.path, info))
+        .collect();
+    let owned: Vec<BTreeSet<StorePath>> = paths
+        .iter()
+        .map(|path| {
+            let mut reached = BTreeSet::from([path.clone()]);
+            let mut level = vec![path];
+            while let Some(next) = level.pop() {
+                for reference in infos
+                    .get(next)
+                    .map(|info| &info.references)
+                    .into_iter()
+                    .flatten()
+                {
+                    if reached.insert(reference.clone()) {
+                        level.push(reference);
+                    }
+                }
+            }
+            reached
+        })
+        .collect();
+    let reached: Vec<(StorePath, usize)> = owned
+        .iter()
+        .enumerate()
+        .flat_map(|(root, reached)| reached.iter().map(move |path| (path.clone(), root)))
+        .collect();
+    let cone = Cone::walk(store, database, reached).await?;
+    check(store, database, &cone).await?;
 
-    let size = closure.entries.len();
+    let derivations: BTreeSet<StorePath> = cone
+        .derivations
+        .iter()
+        .map(|(drv, _)| drv.clone())
+        .collect();
+    let known = database
+        .read_blocking(move |read| read.reproducibility(&derivations))
+        .await?;
+    let mut skipped = Vec::new();
+    let mut skips = vec![false; paths.len()];
+    for (derivation, root) in &cone.derivations {
+        let why = match known.get(derivation) {
+            Some(Reproducibility::Reproducible) => continue,
+            Some(Reproducibility::Irreproducible(evidence)) => Unshared::Irreproducible(*evidence),
+            None => Unshared::Unchecked,
+        };
+        skips[*root] = true;
+        skipped.push(Skipped {
+            path: paths[*root].clone(),
+            derivation: derivation.clone(),
+            why,
+        });
+    }
+    let shared: BTreeSet<&StorePath> = owned
+        .iter()
+        .zip(&skips)
+        .filter(|(_, skip)| !**skip)
+        .flat_map(|(reached, _)| reached.iter())
+        .collect();
+
+    let size = shared.len();
     let listed = cache.listed(walked).await?;
     let entries: Vec<CacheEntry> = closure
         .entries
         .into_iter()
-        .filter(|(info, _)| !listed.contains(&info.path))
+        .filter(|(info, _)| shared.contains(&info.path) && !listed.contains(&info.path))
         .map(|(info, _)| CacheEntry {
             nar: store.read_nar(&info),
             info,
@@ -230,7 +337,178 @@ pub async fn push<T: StoreTransport>(
         closure: size,
         uploaded,
         bytes,
+        skipped,
     })
+}
+
+/// the derivations in the action index that what's pushed rests on: each one that gave a path the
+/// push reached, then each one that gave an input of those, and so on, each with the index of the
+/// first pushed path that reached it. a derivation the store no longer has ends its branch, since
+/// its inputs can't be read.
+struct Cone {
+    derivations: Vec<(StorePath, usize)>,
+    /// those of them the store still has.
+    valid: BTreeSet<StorePath>,
+}
+
+impl Cone {
+    /// walks level by level: one action-index lookup per path reached, then one validity query
+    /// and one path-info query per level of derivations. a path the index doesn't hold, such as a
+    /// toolchain, ends its branch, so the walk grows with the derivations Shikumi recorded under
+    /// what's pushed, not with the toolchains' own build graphs.
+    async fn walk<T: StoreTransport>(
+        store: &T,
+        database: &Database,
+        reached: Vec<(StorePath, usize)>,
+    ) -> Result<Self, PushError> {
+        // a path is walked once for each pushed path that reaches it, so each pushed path's cone
+        // is its own.
+        let mut seen: HashSet<(StorePath, usize)> = reached.iter().cloned().collect();
+        let mut derivations = Vec::new();
+        let mut valid = BTreeSet::new();
+        let mut level = reached;
+        while !level.is_empty() {
+            let mut roots_of: HashMap<StorePath, Vec<usize>> = HashMap::new();
+            for (path, root) in level {
+                roots_of.entry(path).or_default().push(root);
+            }
+            let lookup: Vec<StorePath> = roots_of.keys().cloned().collect();
+            let found = database
+                .read_blocking(move |read| read.derivations_of(&lookup))
+                .await?;
+            let mut drv_roots: HashMap<StorePath, Vec<usize>> = HashMap::new();
+            for (output, derivation) in found {
+                for &root in &roots_of[&output] {
+                    if seen.insert((derivation.clone(), root)) {
+                        derivations.push((derivation.clone(), root));
+                        drv_roots.entry(derivation.clone()).or_default().push(root);
+                    }
+                }
+            }
+            let fresh: Vec<StorePath> = drv_roots.keys().cloned().collect();
+            let present: Vec<StorePath> = store.query_valid(&fresh).await?.into_iter().collect();
+            valid.extend(present.iter().cloned());
+            level = Vec::new();
+            for info in store.query_path_info(&present).await? {
+                for &root in &drv_roots[&info.path] {
+                    for input in &info.references {
+                        if seen.insert((input.clone(), root)) {
+                            level.push((input.clone(), root));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self { derivations, valid })
+    }
+}
+
+/// the build-twice check, for each derivation in `cone` the database has no reproducibility for,
+/// whose `.drv` the store still has. it's built again: when its output was gone that build is its
+/// second, compared with the output its action recorded; when the output was still there, the
+/// daemon's check builds it again and compares. its result is recorded either way, so it runs at
+/// most once per derivation per state database, never on a build a user waits for, and costs one
+/// or two builds of each derivation the push reaches for the first time: linear in what's pushed
+/// that no earlier push checked.
+/// the build-twice check of `derivations` alone, as a push runs it over what it rests on, with
+/// nothing walked and nothing uploaded, recording what it finds in `database`. returns the outputs
+/// its builds gave, which its caller names as added when they weren't there before.
+pub async fn check_reproducibility<T: StoreTransport>(
+    store: &T,
+    database: &Database,
+    derivations: &[StorePath],
+) -> Result<Vec<StorePath>, PushError> {
+    let valid = store.query_valid(derivations).await?;
+    let cone = Cone {
+        derivations: derivations.iter().map(|drv| (drv.clone(), 0)).collect(),
+        valid,
+    };
+    check(store, database, &cone).await
+}
+
+async fn check<T: StoreTransport>(
+    store: &T,
+    database: &Database,
+    cone: &Cone,
+) -> Result<Vec<StorePath>, PushError> {
+    let all: Vec<StorePath> = cone
+        .derivations
+        .iter()
+        .map(|(drv, _)| drv.clone())
+        .collect();
+    let (known, actions) = database
+        .read_blocking(move |read| Ok((read.reproducibility(&all)?, read.actions(&all)?)))
+        .await?;
+    // a derivation more than one pushed path rests on is checked once.
+    let unchecked: Vec<StorePath> = cone
+        .derivations
+        .iter()
+        .map(|(drv, _)| drv)
+        .filter(|drv| !known.contains_key(*drv) && cone.valid.contains(*drv))
+        .filter(|drv| actions.contains_key(*drv))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if unchecked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let recorded_outputs: Vec<StorePath> =
+        unchecked.iter().map(|drv| actions[drv].clone()).collect();
+    let records = database
+        .read_blocking(move |read| read.outputs(&recorded_outputs))
+        .await?;
+    let targets: Vec<BuildTarget> = unchecked
+        .iter()
+        .map(|drv| BuildTarget {
+            derivation: drv.clone(),
+            outputs: BTreeSet::from([shikumi_action::output().clone()]),
+        })
+        .collect();
+    let built = store.build(&targets, None).await?;
+    let outputs: Vec<StorePath> = built
+        .iter()
+        .map(|outputs| outputs[shikumi_action::output()].clone())
+        .collect();
+    let infos = store.query_path_info(&outputs).await?;
+    let hashes: HashMap<StorePath, shikumi_derivation::Sha256> = infos
+        .into_iter()
+        .map(|info| (info.path, info.nar_hash))
+        .collect();
+    let mut differed = Vec::new();
+    let mut again = Vec::new();
+    for ((drv, target), output) in unchecked.iter().zip(targets).zip(&outputs) {
+        let recorded = records
+            .get(&actions[drv])
+            .map(|record| record.facts.nar_hash);
+        if recorded.is_some_and(|recorded| hashes.get(output) != Some(&recorded)) {
+            differed.push(drv.clone());
+        } else {
+            again.push((drv.clone(), target));
+        }
+    }
+    let targets: Vec<BuildTarget> = again.iter().map(|(_, target)| target.clone()).collect();
+    let same = store.check(&targets).await?;
+    let mut reproducible = Vec::new();
+    for ((drv, _), same) in again.into_iter().zip(same) {
+        if same {
+            reproducible.push(drv);
+        } else {
+            differed.push(drv);
+        }
+    }
+    database
+        .write_blocking(move |write| {
+            for drv in &differed {
+                write.mark_irreproducible(drv, Evidence::Checked)?;
+            }
+            for drv in &reproducible {
+                write.record_reproducible(drv)?;
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(outputs)
 }
 
 /// the runtime closure of the paths pushed, in the order the walk reached them, each with the
@@ -406,6 +684,181 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    impl World {
+        /// a derivation with an `out`, reading `inputs`, added to the store.
+        fn derivation(
+            &self,
+            name: &str,
+            inputs: &[&StorePath],
+        ) -> shikumi_derivation::StoreDerivation {
+            let mut drv = shikumi_derivation::Derivation::new(
+                StoreName::new(name).unwrap(),
+                shikumi_derivation::Outputs::InputAddressed(BTreeSet::from([
+                    shikumi_action::output().clone(),
+                ])),
+                "x86_64-linux",
+                "/bin/sh",
+            );
+            for input in inputs {
+                drv.input_source((*input).clone());
+            }
+            let drv = StoreDir::default().synthesize(drv).unwrap();
+            self.runtime
+                .block_on(self.store.add_derivations(&[&drv]))
+                .unwrap();
+            drv
+        }
+
+        /// what a build of `drv` gave, as its action recorded it: a valid content-addressed path
+        /// whose bytes are the ones this store's builds give `drv`, recorded `provenance`.
+        fn built(
+            &self,
+            drv: &shikumi_derivation::StoreDerivation,
+            name: &str,
+            provenance: Provenance,
+        ) -> StorePath {
+            let output = self.output(name, drv.path().to_string().into_bytes(), provenance);
+            self.action(drv, &output);
+            output
+        }
+
+        fn output(&self, name: &str, bytes: Vec<u8>, provenance: Provenance) -> StorePath {
+            let nar = NarNode::regular(false, bytes).to_nar().unwrap();
+            let path = StoreDir::default()
+                .source_address(
+                    &StoreName::new(name).unwrap(),
+                    nar.hash,
+                    References::new(BTreeSet::new()),
+                )
+                .unwrap()
+                .path()
+                .clone();
+            self.store
+                .insert_built(path.clone(), BTreeSet::new(), None, nar.bytes);
+            self.record(&path, provenance, Redistribution::Allowed);
+            path
+        }
+
+        fn action(&self, drv: &shikumi_derivation::StoreDerivation, output: &StorePath) {
+            let entry = (drv.path().clone(), output.clone());
+            self.database
+                .write(move |write| write.record_actions(&[entry]))
+                .unwrap();
+        }
+
+        fn reproducibility(
+            &self,
+            drv: &shikumi_derivation::StoreDerivation,
+        ) -> Option<Reproducibility> {
+            let drv = drv.path().clone();
+            self.database
+                .read(move |read| read.reproducibility([&drv]))
+                .unwrap()
+                .into_values()
+                .next()
+        }
+    }
+
+    // a push of a unit resting on a derivation whose two builds gave different bytes, beside one
+    // that doesn't, uploads the other and leaves the first out, naming the derivation and why,
+    // and succeeds: a marked unit costs a shared cache only what rests on it.
+    #[test]
+    fn a_push_leaves_out_only_what_rests_on_a_derivation_that_rebuilt_differently() {
+        let world = World::new();
+        let clock = world.derivation("clock", &[]);
+        let first = world.built(&clock, "clock-first", Provenance::Built);
+        let second = world.output("clock-second", b"another run".to_vec(), Provenance::Built);
+        world.action(&clock, &second);
+        let reader = world.derivation("reader", &[&first]);
+        let read = world.built(&reader, "reader-out", Provenance::Built);
+        let library = world.derivation("library", &[]);
+        let lib = world.built(&library, "library-out", Provenance::Built);
+        let pushed = world.push(Audience::Private, &[&read, &lib]).unwrap();
+        assert_eq!(
+            pushed.skipped,
+            vec![Skipped {
+                path: read.clone(),
+                derivation: clock.path().clone(),
+                why: Unshared::Irreproducible(Evidence::Rebuilt),
+            }]
+        );
+        assert_eq!(
+            world.listed(),
+            BTreeSet::from([lib.hash_part().to_owned()]),
+            "the push didn't upload exactly the unit that rests on nothing marked"
+        );
+    }
+
+    // the push builds each derivation it rests on twice, once: one whose second build differs is
+    // marked and what rests on it is left out, and a push after builds nothing again and still
+    // leaves it out.
+    #[test]
+    fn the_check_marks_a_derivation_that_builds_differently_once_and_for_good() {
+        let world = World::new();
+        let clock = world.derivation("clock", &[]);
+        let first = world.built(&clock, "clock-out", Provenance::Built);
+        world.store.rebuilds_differently(clock.path());
+        let reader = world.derivation("reader", &[&first]);
+        let read = world.built(&reader, "reader-out", Provenance::Built);
+        let skipped = vec![Skipped {
+            path: read.clone(),
+            derivation: clock.path().clone(),
+            why: Unshared::Irreproducible(Evidence::Checked),
+        }];
+        let pushed = world.push(Audience::Private, &[&read]).unwrap();
+        assert_eq!((pushed.skipped, pushed.uploaded), (skipped.clone(), 0));
+        assert_eq!(
+            world.reproducibility(&reader),
+            Some(Reproducibility::Reproducible)
+        );
+        let builds = world.store.calls(shikumi_transport::Operation::Build);
+        let again = world.push(Audience::Private, &[&read]).unwrap();
+        assert_eq!(again.skipped, skipped);
+        assert_eq!(
+            world.store.calls(shikumi_transport::Operation::Build),
+            builds,
+            "a derivation already checked was built again"
+        );
+    }
+
+    // a push whose derivations all build the same bytes twice uploads, and the next push of it
+    // builds nothing.
+    #[test]
+    fn a_reproducible_push_goes_through_and_is_checked_once() {
+        let world = World::new();
+        let library = world.derivation("library", &[]);
+        let built = world.built(&library, "library-out", Provenance::Built);
+        let pushed = world.push(Audience::Private, &[&built]).unwrap();
+        assert_eq!(pushed.uploaded, 1);
+        assert_eq!(
+            world.reproducibility(&library),
+            Some(Reproducibility::Reproducible)
+        );
+        let builds = world.store.calls(shikumi_transport::Operation::Build);
+        world.push(Audience::Private, &[&built]).unwrap();
+        assert_eq!(
+            world.store.calls(shikumi_transport::Operation::Build),
+            builds
+        );
+    }
+
+    // a seeded unit's asserted output, which a confirmation found other bytes than its cold build
+    // gives, and that cold build's output after it, mark nothing: a seeded run differs by design.
+    // the cold build's output is pushed.
+    #[test]
+    fn a_seeded_unit_confirmed_with_other_bytes_is_not_marked() {
+        let world = World::new();
+        let unit = world.derivation("unit", &[]);
+        let seeded = world.output("unit-seeded", b"seeded".to_vec(), Provenance::Asserted);
+        world.action(&unit, &seeded);
+        let cold = world.built(&unit, "unit-cold", Provenance::Built);
+        world.push(Audience::Private, &[&cold]).unwrap();
+        assert_eq!(
+            world.reproducibility(&unit),
+            Some(Reproducibility::Reproducible)
+        );
     }
 
     fn refusals(result: Result<Pushed, PushError>) -> Vec<Refusal> {

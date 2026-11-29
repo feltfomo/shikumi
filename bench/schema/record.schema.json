@@ -475,6 +475,36 @@
         "swapped_out_pages"
       ]
     },
+    "Coverage": {
+      "description": "how much of a build's actions its outputs digest held to the reference's. the digests leave\nout each derivation both builds' state databases mark as giving different bytes from one\nbuild to the next, and everything built on one, which the two builds give different\nderivations of; every other action both ran is compared.",
+      "type": "object",
+      "properties": {
+        "actions": {
+          "description": "every action the build ran.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "compared": {
+          "description": "the actions the digests hold.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "marked": {
+          "description": "the derivations both state databases mark.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "compared",
+        "actions",
+        "marked"
+      ]
+    },
     "Cpu": {
       "description": "the CPU time a record counts over the build: the job's, which is its own cgroup's and the\ndaemon's together, so a build is charged for its work wherever it ran and for nothing else the\nmachine ran meanwhile. the whole machine's over the same window is in every record beside it,\nso the load the build ran under shows.",
       "oneOf": [
@@ -939,6 +969,18 @@
           "description": "a digest over each unit's name and output NAR hash, in unit order, beside the digest a\nbuild of the same fixture state from an empty start gave, which it has to equal.",
           "type": "object",
           "properties": {
+            "coverage": {
+              "description": "which of the build's actions the digests hold, every one or fewer: null only in a\nrecord before 17.2.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Coverage"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "kind": {
               "type": "string",
               "const": "compared"
@@ -1500,7 +1542,8 @@
         "13.0",
         "13.1",
         "13.2",
-        "13.3"
+        "13.3",
+        "13.4"
       ]
     },
     "RecordVersion": {
@@ -1510,7 +1553,7 @@
           "const": 17
         },
         "minor": {
-          "const": 1
+          "const": 2
         }
       },
       "additionalProperties": false,

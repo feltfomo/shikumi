@@ -11,9 +11,9 @@ shares, so its lines are described here.
 | Evaluation answer `shikumi.evaluation` | JSON with a schema, `evaluation.schema.json` version 1.0 | the declaration layer's `produce.nix`, for each evaluation | the producer, which assembles the serialized declarations from the answers | Current |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep | Current |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist | Current |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 13.3, which reads 13.0, each minor additive | core | benchmarks, profiling tools | Current |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 13.4, which reads 13.0, each minor additive | core | benchmarks, profiling tools | Current |
 | Cache manifest | JSON with a schema | core | core on other machines | Accepted target |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 17.1, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims | Current |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 17.2, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims | Current |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.2, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work | Current |
 | Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 6.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's | Current |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement | Current |
@@ -73,6 +73,11 @@ The same line holds each part of the unit's setup and of its program's work arou
 bounded resource the unit held, with when it was granted and given back. Its unmounts part also says
 how many of its slot's last entries it took down and the CPU its slot's process spent on them. Beside
 the part's wall time, that tells work from waiting, on the kernel's mount lock among others.
+
+A unit that ran and whose derivation is marked as giving different bytes from one build to the next
+says so on its line, with how that was found: a rebuild of it met an earlier build's other bytes, or
+the push's check built it twice and got other bytes. That's why it got no cutoff or cache hit though
+nothing it reads changed.
 
 ### Lock wait lines
 

@@ -102,6 +102,20 @@ const MIGRATIONS: &[&str] = &[
         roots TEXT PRIMARY KEY NOT NULL
     ) STRICT, WITHOUT ROWID;
     DROP TABLE pending;",
+    // what's known of each derivation's reproducibility: 0 the build-twice check found it
+    // reproducible, 1 a rebuild met another output in the action index, 2 the check found other
+    // bytes. nothing was recorded before, so no derivation has a row. `gave` is every output each
+    // derivation gave, which the action index forgets once a rebuild replaces it, so the push
+    // finds the derivation behind an older output a dependent was built on; outputs recorded
+    // before have none, as they have no mark to find.
+    "CREATE TABLE reproducibility (
+        derivation TEXT PRIMARY KEY NOT NULL,
+        state INTEGER NOT NULL CHECK (state IN (0, 1, 2))
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE gave (
+        output TEXT PRIMARY KEY NOT NULL,
+        derivation TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID;",
 ];
 
 /// the schema version this build of Shikumi writes.

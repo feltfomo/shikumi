@@ -116,6 +116,18 @@
             "$ref": "#/$defs/Hold"
           }
         },
+        "irreproducible": {
+          "description": "why the unit got no cutoff or cache hit though nothing it reads changed, null for a unit\nthat ran for what it reads: its derivation gave different bytes from one build to the\nnext. absent from every trace before 13.4.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Irreproducible"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "kind": {
           "type": "string",
           "const": "unit"
@@ -526,6 +538,14 @@
       "required": [
         "start_ns",
         "end_ns"
+      ]
+    },
+    "Irreproducible": {
+      "description": "how a unit's derivation was found to give different bytes from one build to the next.",
+      "type": "string",
+      "enum": [
+        "rebuilt",
+        "checked"
       ]
     },
     "Memory": {
@@ -1179,7 +1199,7 @@
         },
         "minor": {
           "type": "integer",
-          "maximum": 3,
+          "maximum": 4,
           "minimum": 0
         }
       },

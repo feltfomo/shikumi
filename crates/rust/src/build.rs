@@ -92,6 +92,10 @@ pub struct Report {
     /// what each unit's program printed when it ran and succeeded, such as rustc's warnings, by
     /// the unit's name, in plan order.
     pub printed: Vec<(String, String)>,
+    /// each unit that ran though nothing it reads changed, by its name, in plan order: its
+    /// derivation gives different bytes from one build to the next, so it gets no cutoff or cache
+    /// hit.
+    pub irreproducible: Vec<(String, shikumi_state::Evidence)>,
     /// the plan and what the engine made of it, which nothing reads once the build returns.
     pub spent: shikumi_engine::Spent,
 }
@@ -453,6 +457,11 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         .iter()
         .map(|(unit, text)| (plan.units()[*unit].name.clone(), text.clone()))
         .collect();
+    let irreproducible = built
+        .irreproducible
+        .iter()
+        .map(|(unit, evidence)| (plan.units()[*unit].name.clone(), *evidence))
+        .collect();
     let units = plan.units().len();
     let mut spent = std::mem::take(&mut built.spent);
     spent.keep(plan);
@@ -463,6 +472,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
             .filter(|row| row.front.is_some())
             .count(),
         printed,
+        irreproducible,
         seeding,
         warnings,
         unwatched: built.unwatched,

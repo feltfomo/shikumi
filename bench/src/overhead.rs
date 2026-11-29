@@ -636,6 +636,7 @@ pub async fn measure(
                     identity: Identity::Compared {
                         outputs: identity(&plan.names, &hashes),
                         reference: identity(&plan.names, &reference),
+                        coverage: Some(crate::record::Coverage::whole(plan.names.len())),
                     },
                     warm: None,
                     late: Some(

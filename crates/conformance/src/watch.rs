@@ -315,6 +315,10 @@ impl<T: StoreTransport + Sync> StoreTransport for Watched<T> {
         watched("build", self.0.build(targets, told)).await
     }
 
+    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<bool>, TransportError> {
+        watched("check", self.0.check(targets)).await
+    }
+
     async fn hold(
         &self,
         hold: &Self::Hold,

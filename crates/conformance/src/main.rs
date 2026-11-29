@@ -8,6 +8,7 @@
 //! check passes, 1 when one fails and 2 when the run itself can't finish.
 
 mod cases;
+mod clock;
 mod cutoff;
 mod engine;
 mod memory;
@@ -459,6 +460,8 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             rust::run(store.clone(), &context, &toolchain, report).await?;
             watch::step("rust-build-time");
             stamp::run(store.clone(), &context, &toolchain, report).await?;
+            watch::step("rust-clock");
+            clock::run(store.clone(), &context, &toolchain, report).await?;
             watch::step("windows");
             windows::run(store.clone(), &context, report).await?;
             watch::step("net-zero");
@@ -513,6 +516,8 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
                 rust::run(engines.clone(), &context, &toolchain, report).await?;
                 watch::step("rust-build-time");
                 stamp::run(engines.clone(), &context, &toolchain, report).await?;
+                watch::step("rust-clock");
+                clock::run(engines.clone(), &context, &toolchain, report).await?;
             }
             watch::step("windows");
             windows::run(engines.clone(), &context, report).await?;

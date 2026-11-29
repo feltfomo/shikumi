@@ -114,19 +114,20 @@ records on the pool beside the decode and refuses a capture whose two counts dif
 ## Versions it reads
 
 The bench names every released trace version, so a record can say which one it read, and reads the
-ones whose lines its types can take as that version meant them. That set is 13.0 to 13.3. Every older
+ones whose lines its types can take as that version meant them. That set is 13.0 to 13.4. Every older
 trace names the build's room for outputs, its adds and its adder, which 13.0's steps, resources and
 wake sources can't read as anything. So an older campaign's traces are read by the bench of the commit
-that measured them. The trace crate's own reader takes its own major's minors, 13.0 to 13.3.
+that measured them. The trace crate's own reader takes its own major's minors, 13.0 to 13.4.
 
 The bench's records are another matter, since the regression rule compares each row with the last
-campaign's. It reads every record version it can map, 14.0 to 17.1, which share one shape, and each
+campaign's. It reads every record version it can map, 14.0 to 17.2, which share one shape, and each
 record it reads keeps the version it was written at.
 
 - A record before 17.0 can name the steps and the resource 13.0 dropped, `output-wait`, `eviction` and
   `output-room`. The bench reads them as they were written and refuses them in a 17.0 record or later.
 - A record before 17.1 has no rows in copies of their own and says nothing of the machine around each
   build.
+- A record before 17.2 compares every action a build ran, and its identity says nothing of coverage.
 - What else differs between the versions is what a critical path's waits mean, so a verdict over an
   older record says which version it read and what that version charged a wait to.
 

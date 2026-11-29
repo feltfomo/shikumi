@@ -45,7 +45,7 @@ every compile it starts. A C compiler's
 `__DATE__` and `__TIME__` give that date on every build, so a script that compiles C, as
 libmimalloc-sys's does, gives the same bytes each time. That's the one difference from Cargo a
 program sees: its embedded build date is the constant, not the wall clock. A script that reads the
-system clock itself still sees the wall clock.
+system clock itself still sees the wall clock, and its unit is marked as not reproducible.
 
 ## Rebuilt for what it read
 

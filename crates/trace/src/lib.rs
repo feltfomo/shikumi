@@ -32,7 +32,7 @@ contract_version!(
     /// the trace contract's version.
     TraceVersion,
     13,
-    3,
+    4,
     reads_minors_from = 0
 );
 
@@ -663,6 +663,19 @@ pub struct UnitLine {
     /// which is why it's additive.
     #[serde(default)]
     pub session_ran_out: Option<RanOut>,
+    /// why the unit got no cutoff or cache hit though nothing it reads changed, null for a unit
+    /// that ran for what it reads: its derivation gave different bytes from one build to the
+    /// next. absent from every trace before 13.4.
+    #[serde(default)]
+    pub irreproducible: Option<Irreproducible>,
+}
+
+shikumi_contract::closed_set! {
+    /// how a unit's derivation was found to give different bytes from one build to the next.
+    Irreproducible {
+        Rebuilt = "rebuilt": "a build of it gave another output than an earlier build's",
+        Checked = "checked": "the push's check built it twice and got other bytes",
+    }
 }
 
 shikumi_contract::closed_set! {
@@ -1183,6 +1196,7 @@ struct Recorded {
     /// each unit that ran again with its run directory or its session on disk once the memory
     /// root filled, and what said so.
     ran_out: Vec<(UnitName, Room, RanOut)>,
+    irreproducible: Vec<(UnitName, Irreproducible)>,
     build: Option<BuildLine>,
     failed: bool,
     added: std::collections::BTreeSet<String>,
@@ -1564,6 +1578,12 @@ impl Trace {
 
     /// records that `unit` runs again with what `room` names on disk, for its unit's line, since
     /// its run failed for want of room for it in the memory root, as `why` says.
+    /// records on `unit`'s line that its derivation gives different bytes from one build to the
+    /// next, found as `why` says.
+    pub fn irreproducible(&self, unit: &UnitName, why: Irreproducible) {
+        self.recorded().irreproducible.push((unit.clone(), why));
+    }
+
     pub fn ran_out(&self, unit: &UnitName, room: Room, why: RanOut) {
         self.recorded().ran_out.push((unit.clone(), room, why));
     }
@@ -1663,6 +1683,11 @@ impl Trace {
             };
             out.insert(text(unit), why);
         }
+        let mut irreproducible: std::collections::HashMap<Text, Irreproducible> = recorded
+            .irreproducible
+            .into_iter()
+            .map(|(unit, why)| (text(unit), why))
+            .collect();
         Ok(Finished {
             header: Header {
                 schema_version: TraceVersion,
@@ -1681,6 +1706,7 @@ impl Trace {
                         holds: holds.remove(&unit).unwrap_or_default(),
                         ran_out: run_out.remove(&unit),
                         session_ran_out: session_out.remove(&unit),
+                        irreproducible: irreproducible.remove(&unit),
                         unit,
                         outcome,
                     }
@@ -1880,6 +1906,7 @@ mod tests {
             Line::Unit(UnitLine {
                 ran_out: None,
                 session_ran_out: None,
+                irreproducible: None,
                 unit,
                 outcome: Outcome::Reused,
                 tool: Some(Interval {

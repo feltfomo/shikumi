@@ -56,8 +56,12 @@ experimental, so Shikumi does early cutoff itself.
 3. Downstream units name that path. Identical bytes give an identical downstream `.drv`, whose output
    is already valid, so nothing rebuilds.
 
-Cutoff is only as good as the backends' reproducibility, so every backend has a determinism check that
-builds a unit twice in separate sandboxes and compares the bytes.
+Cutoff is only as good as the backends' reproducibility. A derivation two of whose built runs gave
+different bytes gets no cutoff, since its next build gives other bytes again, and it's marked as
+[provenance](provenance.md#reproducibility) says. Its unit's trace line and the build's result say
+why it got no cutoff or cache hit. A confirmation that finds other bytes compares a built run with an
+asserted one, which for a seeded output differs by design, so it leaves the output asserted rather
+than marking anything.
 
 **Current:** step 2 is `readdress` in the `shikumi-outputs` crate, in `crates/outputs/`, the one owner
 of re-addressing. It works over either transport: one path-info query and one validity query for a

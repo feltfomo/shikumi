@@ -48,14 +48,47 @@ action, which a derivation of that action records, needs no hit at all.
 - **Confirmation.** The engine builds the action that asserted an output as its derivation, in the
   action's own family, and compares the bytes with the record before re-adding them. The same bytes
   make the output built; other bytes leave it asserted and point the action index at the built output;
-  an action in another family is refused before anything is built.
+  an action in another family is refused before anything is built. Other bytes mark nothing: a
+  seeded output differs from a cold build by design, so the difference isn't evidence about the
+  derivation.
+
+## Reproducibility
+
+A derivation two of whose built runs gave different bytes is marked irreproducible, in the state
+database's `reproducibility` table, owned by `shikumi-state`. The mark goes one way: nothing clears
+it, not even a later build that matches, since one matching pair of builds says nothing about the
+next. Two sources set it:
+
+- a build of the derivation that gives other bytes than an earlier built one, met when its output's
+  record or its action index entry already holds the earlier bytes;
+- the push's check, which builds each derivation a push rests on a second time, once per state
+  database. A derivation whose output is gone is built once more and compared with the bytes its
+  action recorded; one whose output is still there is built again by the daemon's check mode, which
+  compares the bytes itself. The result is recorded either way, so a derivation proved reproducible
+  isn't built a third time.
+
+The check never runs on a build a user waits for. It costs one or two builds of each derivation a
+push reaches that no push has checked, so it grows with what's pushed for the first time. The state
+database also keeps which derivation gave each output, `gave`, since the action index forgets an
+output once a rebuild replaces it, and a dependent may have been built on the older one.
 
 ## The push path
 
 The push path, `shikumi-push` in `crates/push/`, is the one way to a shared cache. It walks the runtime
 closure of what it pushes and the direct inputs of the derivations that built it. It refuses,
 uploading nothing, when a pushed path has no record, when anything it reached is asserted, or when the
-cache is public and anything is marked.
+cache is public and anything is marked not redistributable.
+
+It then walks, for each pushed path, the derivations it rests on, through `gave` and each
+derivation's inputs. The walk stops at anything Shikumi didn't record, such as a toolchain. It checks
+each derivation not yet checked.
+
+A pushed path that rests on a marked derivation, or on one never checked that the store has lost, is
+left out, with its closure unless another pushed path needs it. Everything else uploads, and the push
+succeeds. What it left out is in its result, each path with the derivation it rests on and why, so the
+mark costs a shared cache only what rests on it, and what was left out keeps working locally. A
+dependent isn't verified on its own, since nothing records which of a marked derivation's outputs it
+was built from; [the capability page](../capabilities/provenance.md#reproducibility) has the limit.
 
 A path without a record that it only reached, such as a toolchain, passes. It uploads to a local file
 binary cache, through the same writer the CLI transport adds sources with; substitution and signing

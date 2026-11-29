@@ -1171,6 +1171,7 @@ mod tests {
         UnitLine {
             ran_out: None,
             session_ran_out: None,
+            irreproducible: None,
             unit: Text::new(name).unwrap(),
             outcome: crate::Outcome::Reused,
             tool,
@@ -1537,6 +1538,7 @@ mod tests {
         let hold = |name: &str, tool| UnitLine {
             ran_out: None,
             session_ran_out: None,
+            irreproducible: None,
             unit: Text::new(name).unwrap(),
             outcome: crate::Outcome::Reused,
             tool,

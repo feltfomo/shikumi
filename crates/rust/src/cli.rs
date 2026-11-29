@@ -731,6 +731,14 @@ fn say(report: &Report, out: &mut impl Write, err: &mut impl Write) -> io::Resul
         report.source_bytes,
         report.output_bytes,
     )?;
+    for (unit, evidence) in &report.irreproducible {
+        writeln!(
+            err,
+            "{unit} got no cutoff or cache hit: its output {}, so it isn't reproducible and \
+             stays local",
+            evidence.says()
+        )?;
+    }
     for built in &report.executables {
         writeln!(
             out,
@@ -990,7 +998,33 @@ mod tests {
             owner_keeps: 0,
             executables: Vec::new(),
             printed: Vec::new(),
+            irreproducible: Vec::new(),
             spent: shikumi_engine::Spent::default(),
+        }
+    }
+
+    // a unit whose derivation gives different bytes from one build to the next is named beside
+    // the build's result, with why it got no cutoff or cache hit; a build with none says nothing
+    // of it.
+    #[test]
+    fn a_unit_whose_output_differs_per_run_is_named_beside_the_result() {
+        let mut marked = report(None);
+        marked.irreproducible = vec![(
+            "clock-0.1.0-build-run".to_owned(),
+            shikumi_state::Evidence::Rebuilt,
+        )];
+        for (report, times) in [(marked, 1), (report(None), 0)] {
+            let mut err = Vec::new();
+            say(&report, &mut Vec::new(), &mut err).unwrap();
+            let said = String::from_utf8(err).unwrap();
+            let naming = said
+                .lines()
+                .filter(|line| {
+                    line.starts_with("clock-0.1.0-build-run got no cutoff or cache hit")
+                        && line.contains("differed from an earlier build's")
+                })
+                .count();
+            assert_eq!(naming, times, "{said}");
         }
     }
 

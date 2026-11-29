@@ -960,7 +960,7 @@ where
         leftovers: crate::warm::Leftovers::new(),
         counts: crate::warm::Counts::default(),
         plan,
-        names,
+        names: names.clone(),
         trace: trace.clone(),
         hold,
         staging: Staging::new(
@@ -1463,7 +1463,9 @@ where
     if let Some(span) = tidied.span {
         chain.wait_for(span);
     }
+    let irreproducible = irreproducible(core, trace, &names, &done).await?;
     Ok(Built {
+        irreproducible,
         units: done,
         snapshots,
         asked,
@@ -1662,6 +1664,7 @@ where
     let (units, walked, chain) = taken?;
     let warnings: Vec<String> = tidied.warning.into_iter().collect();
     Ok(Built {
+        irreproducible: Vec::new(),
         units,
         snapshots: BTreeSet::new(),
         asked: Asked::Guards,
@@ -3834,6 +3837,55 @@ where
             .interrupt
             .as_ref()
             .is_some_and(|interrupt| *interrupt.borrow())
+}
+
+/// says on the line of each unit that ran, and whose derivation is marked as giving different
+/// bytes from one build to the next, why it got no cutoff or cache hit. it's read once the
+/// build's records are written, so a mark this build's own rebuild set is among them: one lookup
+/// per unit that ran.
+async fn irreproducible<T: StoreTransport + Send + Sync + 'static>(
+    core: &Core<T>,
+    trace: &Trace,
+    names: &[UnitName],
+    done: &[Produced],
+) -> Result<Vec<(usize, shikumi_state::Evidence)>, EngineError> {
+    let ran: Vec<(usize, StorePath)> = done
+        .iter()
+        .enumerate()
+        .filter(|(_, produced)| matches!(produced.outcome, Outcome::Ran { .. }))
+        .map(|(unit, produced)| (unit, produced.output.clone()))
+        .collect();
+    if ran.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut marked = core
+        .database
+        .read_blocking(move |read| {
+            let gave = read.derivations_of(ran.iter().map(|(_, output)| output))?;
+            let known = read.reproducibility(gave.iter().map(|(_, drv)| drv))?;
+            let unit_of: std::collections::HashMap<&StorePath, usize> =
+                ran.iter().map(|(unit, output)| (output, *unit)).collect();
+            Ok(gave
+                .iter()
+                .filter_map(|(output, drv)| match known.get(drv) {
+                    Some(shikumi_state::Reproducibility::Irreproducible(evidence)) => {
+                        Some((unit_of[output], *evidence))
+                    }
+                    Some(shikumi_state::Reproducibility::Reproducible) | None => None,
+                })
+                .collect::<Vec<_>>())
+        })
+        .await?;
+    marked.sort_by_key(|(unit, _)| *unit);
+    for &(unit, evidence) in &marked {
+        // the state database doesn't know the trace's contract, so its evidence is named again.
+        let why = match evidence {
+            shikumi_state::Evidence::Rebuilt => shikumi_trace::Irreproducible::Rebuilt,
+            shikumi_state::Evidence::Checked => shikumi_trace::Irreproducible::Checked,
+        };
+        trace.irreproducible(&names[unit], why);
+    }
+    Ok(marked)
 }
 
 /// what an output is recorded with before anything reads it as the build's: its provenance, homed

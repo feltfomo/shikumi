@@ -65,7 +65,7 @@ Cargo command `shikumi build` plans that selection from.
 
 ## The result record
 
-The result record is one JSON line per measured build, in a published schema at version 17.1.
+The result record is one JSON line per measured build, in a published schema at version 17.2.
 
 ### What a row names
 
@@ -107,6 +107,16 @@ and what that version charged a critical path's waits to.
 An executor's outputs equal a reference built from an empty start, unless a seeded run made one of
 them, in the build or in an earlier one it kept it from. The record says so rather than compare,
 since a seeded output differs from an empty start's by design. Cargo's have no reference.
+
+Some derivations give other bytes on every build, such as a build script that writes the clock. The
+bench nominates each derivation both builds ran with different outputs to Shikumi's own build-twice
+check, against both builds' state databases, once the timed builds are done. The marks come from
+those records, and the two have to agree, or the row is refused.
+
+The comparison then leaves out each
+marked derivation and the derivations only one side ran because a marked input gave them other bytes.
+It holds every other action, and the record says how many it compared out of how many. A nominated
+derivation the check finds reproducible stays in the comparison, and fails it.
 
 A row whose units compile incrementally says what they started from: how many were seeded, how many
 of its outputs a seeded run made, the work products their sessions hold and how many of those rustc

@@ -153,6 +153,15 @@ pub trait StoreTransport {
         told: Option<Told>,
     ) -> impl Future<Output = Result<Vec<BTreeMap<OutputName, StorePath>>, TransportError>> + Send;
 
+    /// builds each target, whose outputs are all valid, again, and says whether its bytes are the
+    /// ones its valid outputs hold, in input order: the daemon's check mode, which keeps the valid
+    /// outputs whatever the rebuild gives. a target that fails to build fails the call, as
+    /// [`StoreTransport::build`] does.
+    fn check(
+        &self,
+        targets: &[BuildTarget],
+    ) -> impl Future<Output = Result<Vec<bool>, TransportError>> + Send;
+
     /// adds `paths` to `hold`, then says which of them are valid. the order is what makes the
     /// answer safe to act on: a collection already running sees the hold before the check, so a
     /// path found valid stays valid until the hold is dropped. a path that isn't valid yet is held

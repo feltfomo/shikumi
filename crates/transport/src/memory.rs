@@ -41,6 +41,10 @@ pub struct MemoryStore {
     hooks: Mutex<HashMap<Operation, Hook>>,
     /// the derivations added so far, which a build reads its outputs from.
     derivations: Mutex<BTreeMap<StorePath, StoreDerivation>>,
+    /// set by [`MemoryStore::rebuilds_differently`].
+    irreproducible: Mutex<BTreeSet<StorePath>>,
+    /// how many builds of those derivations ran, which each build's bytes name.
+    irreproducible_runs: AtomicU64,
     /// what each build was told, as a daemon would apply it.
     told: Mutex<BTreeSet<Option<Told>>>,
     /// set by [`MemoryStore::elsewhere`].
@@ -325,6 +329,15 @@ impl MemoryStore {
             .lock()
             .expect("the store's lock is never poisoned")
             .clone()
+    }
+
+    /// makes every build of `derivation` give other bytes, and a check of it find other bytes, as
+    /// a daemon does for a build that writes the clock.
+    pub fn rebuilds_differently(&self, derivation: &StorePath) {
+        self.irreproducible
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .insert(derivation.clone());
     }
 
     /// the paths of every derivation added so far.
@@ -687,7 +700,17 @@ impl StoreTransport for MemoryStore {
                     ))
                 })?;
                 if !self.holds(&path) {
-                    let nar = NarNode::regular(false, drv.path().to_string().into_bytes())
+                    let mut bytes = drv.path().to_string().into_bytes();
+                    if self
+                        .irreproducible
+                        .lock()
+                        .expect("the store's lock is never poisoned")
+                        .contains(drv.path())
+                    {
+                        let run = self.irreproducible_runs.fetch_add(1, Ordering::Relaxed);
+                        bytes.extend(format!("\nrun {run}").into_bytes());
+                    }
+                    let nar = NarNode::regular(false, bytes)
                         .to_nar()
                         .expect("a regular file serializes")
                         .bytes;
@@ -698,6 +721,40 @@ impl StoreTransport for MemoryStore {
             built.push(outputs);
         }
         Ok(built)
+    }
+
+    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<bool>, TransportError> {
+        self.called(Operation::Build).await;
+        let derivations = self
+            .derivations
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .clone();
+        let differ = self
+            .irreproducible
+            .lock()
+            .expect("the store's lock is never poisoned")
+            .clone();
+        targets
+            .iter()
+            .map(|target| {
+                // a daemon checks only outputs that are valid: there's nothing to compare with
+                // otherwise.
+                let valid = derivations.get(&target.derivation).is_some_and(|drv| {
+                    target.outputs.iter().all(|name| {
+                        drv.output(name.as_str())
+                            .is_some_and(|path| self.holds(path))
+                    })
+                });
+                if !valid {
+                    return Err(TransportError::Unsupported(format!(
+                        "some outputs of '{}' are not valid, so checking is not possible",
+                        self.dir.display(&target.derivation)
+                    )));
+                }
+                Ok(!differ.contains(&target.derivation))
+            })
+            .collect()
     }
 
     async fn hold(

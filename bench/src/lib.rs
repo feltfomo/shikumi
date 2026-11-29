@@ -303,6 +303,7 @@ mod tests {
                 holds: Vec::new(),
                 ran_out: None,
                 session_ran_out: None,
+                irreproducible: None,
             }),
         ];
         fn each<T: serde::Serialize>(values: &[T]) -> Vec<String> {

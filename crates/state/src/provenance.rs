@@ -435,7 +435,34 @@ impl Write<'_> {
         })
     }
 
-    /// forgets the records of `paths`, and every action row naming one, as eviction does with an
+    /// records `record` in place of the one its path has, whose bytes the store collected before
+    /// the derivation that gives the path built it again with other bytes. only that derivation's
+    /// build may: nothing holds the old bytes any more, so its record vouches for nothing. a mark
+    /// not to redistribute stays.
+    pub fn record_rebuilt(&self, record: &OutputRecord) -> Result<(), StateError> {
+        self.writing(crate::durability::Kind::Outputs, || {
+            let facts = &record.facts;
+            self.connection
+                .prepare_cached(
+                    "UPDATE outputs SET provenance = ?2, nar_hash = ?3, family = ?4, home = ?5,
+                         redistributable = min(redistributable, ?6)
+                     WHERE path = ?1",
+                )
+                .map_err(self.fail("prepare a rebuilt output's record"))?
+                .execute(rusqlite::params![
+                    record.path.base_name(),
+                    Column(facts.provenance),
+                    facts.nar_hash.as_bytes().as_slice(),
+                    facts.family.as_ref().map(Family::as_str),
+                    facts.home,
+                    facts.redistribution,
+                ])
+                .map_err(self.fail("record a rebuilt output"))?;
+            Ok(())
+        })
+    }
+
+    /// forgets the records of `paths`, every action row naming one and which derivation gave it, as eviction does with an
     /// output the cache let go of that the store doesn't hold: nothing has its bytes any more.
     pub fn forget_outputs(&self, paths: &[StorePath]) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::Evict, || {
@@ -447,6 +474,10 @@ impl Write<'_> {
                 .connection
                 .prepare_cached("DELETE FROM actions WHERE output = ?1")
                 .map_err(self.fail("prepare an action's removal"))?;
+            let mut gave = self
+                .connection
+                .prepare_cached("DELETE FROM gave WHERE output = ?1")
+                .map_err(self.fail("prepare an output's derivation's removal"))?;
             for path in paths {
                 records
                     .execute([path.base_name()])
@@ -454,6 +485,8 @@ impl Write<'_> {
                 actions
                     .execute([path.base_name()])
                     .map_err(self.fail("forget an output's actions"))?;
+                gave.execute([path.base_name()])
+                    .map_err(self.fail("forget an output's derivation"))?;
             }
             Ok(())
         })

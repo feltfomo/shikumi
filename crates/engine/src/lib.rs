@@ -468,6 +468,9 @@ pub struct Built<H> {
     /// warnings, by its place in the plan, in plan order; a unit whose program printed nothing,
     /// or that didn't run, has none.
     pub printed: Vec<(usize, String)>,
+    /// each unit that ran whose derivation gives different bytes from one build to the next, by
+    /// its place in the plan, in plan order, with how that was found.
+    pub irreproducible: Vec<(usize, shikumi_state::Evidence)>,
     /// what released the build's end, its last steps, which releases whatever the caller does
     /// with what it built.
     pub chain: Chain,

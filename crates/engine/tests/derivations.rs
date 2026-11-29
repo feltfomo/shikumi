@@ -553,6 +553,82 @@ fn a_path_the_store_already_held_isnt_named_as_added() {
 }
 
 /// a cache for an engine whose work directory is under `base`, beside it.
+// a derivation whose two builds give different bytes, its first output collected in between, is
+// marked by the second, and that build's trace says on the unit's line why it got no cutoff, as the
+// build's result does. the unit after it rebuilds, since what it reads changed.
+#[test]
+fn a_unit_whose_rebuild_gave_other_bytes_says_why_it_got_no_cutoff() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+    let store = Arc::new(MemoryStore::default());
+    store.insert(
+        StorePath::from_base_name(PROGRAM).unwrap(),
+        BTreeSet::new(),
+        b"program".to_vec(),
+    );
+    let plan = Arc::new(Chain::new(2));
+    let synthesized = plan
+        .action(0, &[])
+        .unwrap()
+        .derivation(&StoreDir::default())
+        .unwrap();
+    store.rebuilds_differently(synthesized.path());
+    let written = runtime().block_on(async {
+        let (engine, _) = Engine::new(
+            store.clone(),
+            database.clone(),
+            Config {
+                dir: StoreDir::default(),
+                work_dir: WorkPlace::on_disk(directory.path().join("work")),
+                slots: NonZeroUsize::new(4).unwrap(),
+                choice: Choice::Derivations,
+                cache: cache_beside(directory.path()),
+                sessions: None,
+            },
+        )
+        .await
+        .unwrap();
+        let first = engine
+            .build(
+                plan.clone(),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .unwrap();
+        let output = first.units[0].output.clone();
+        drop(first);
+        // the store collects the first output, and the derivation's own, so the next build runs it.
+        store.remove(&output);
+        for path in synthesized.outputs().values() {
+            store.remove(path);
+        }
+        let trace = Arc::new(Trace::start());
+        let second = engine
+            .build(plan.clone(), &trace, shikumi_trace::Chain::start())
+            .await
+            .unwrap();
+        assert_ne!(
+            second.units[0].output, output,
+            "the second build gave the first's bytes"
+        );
+        drop(second);
+        drop(engine);
+        let finished = Arc::try_unwrap(trace).unwrap().finish().unwrap();
+        let mut bytes = Vec::new();
+        finished.write(&mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    });
+    let lines: Vec<&str> = written
+        .lines()
+        .filter(|line| line.contains(r#""kind":"unit""#) && line.contains(r#""unit":"u0""#))
+        .collect();
+    assert!(
+        lines.len() == 1 && lines[0].contains(r#""irreproducible":"rebuilt""#),
+        "u0's line doesn't say its output differs from an earlier build's: {lines:?}"
+    );
+}
+
 fn cache_beside(base: &std::path::Path) -> shikumi_engine::Cache {
     shikumi_engine::Cache {
         dir: shikumi_state::CacheDir::new(base.join("cache")),

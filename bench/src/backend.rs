@@ -222,8 +222,8 @@ pub(crate) struct Pending {
     /// the record's parts, an outcome of a build among them, whose identity [`Pending::finish`]
     /// fills.
     parts: RecordParts,
-    /// the outputs' digest, held to a reference; none when a seeded run made one of them.
-    outputs: Option<Sha256>,
+    /// the build's action index, held to a reference; none when a seeded run made one of them.
+    outputs: Option<Side>,
     /// the executor the timed build ran under: its reference is the other's.
     executor: Executor,
 }
@@ -231,7 +231,7 @@ pub(crate) struct Pending {
 impl Pending {
     pub(crate) fn new(
         parts: RecordParts,
-        outputs: Option<Sha256>,
+        outputs: Option<Side>,
         executor: Executor,
     ) -> Result<Self, RowError> {
         if !matches!(parts.outcome, Outcome::Build { .. }) {
@@ -239,12 +239,25 @@ impl Pending {
                 "a row's record is of a build, so its outcome is a build's".to_owned(),
             ));
         }
+        // its own digest stands in for the reference's until that's built, so a record refused
+        // for anything else stops its job now.
+        let identity = match &outputs {
+            Some(side) => {
+                let own = identity(&side.entries);
+                Identity::Compared {
+                    outputs: own,
+                    reference: own,
+                    coverage: Some(crate::record::Coverage::whole(side.entries.len())),
+                }
+            }
+            None => Identity::Seeded,
+        };
         let pending = Self {
             parts,
             outputs,
             executor,
         };
-        pending.record(outputs)?;
+        pending.record(identity)?;
         Ok(pending)
     }
 
@@ -269,26 +282,38 @@ impl Pending {
         }
     }
 
-    /// the record, its outputs held to `reference`, the digest a reference build of the state
-    /// it built gave, which a record that needs none has none of.
-    pub(crate) fn finish(self, reference: Option<Sha256>) -> Result<Record, RowError> {
-        match (self.outputs.is_some(), reference.is_some()) {
-            (true, true) | (false, false) => self.record(reference),
-            (true, false) => Err(RowError::Failed(
-                "a record held to a reference was finished with none".to_owned(),
-            )),
-            (false, true) => Err(RowError::Failed(
-                "a record whose outputs a seeded run made was given a reference".to_owned(),
-            )),
-        }
+    /// the timed build's action index, which its reference's is compared with.
+    pub(crate) fn side(&self) -> Option<&Side> {
+        self.outputs.as_ref()
     }
 
-    /// the record with its identity: its outputs held to `reference`, or seeded with none.
-    fn record(&self, reference: Option<Sha256>) -> Result<Record, RowError> {
-        let identity = match (self.outputs, reference) {
-            (Some(outputs), Some(reference)) => Identity::Compared { outputs, reference },
-            _ => Identity::Seeded,
+    /// the record, its outputs held to `reference`, the action index a reference build of the
+    /// state it built gave, which a record that needs none has none of, beside what `marked` says
+    /// each side's state database marks.
+    pub(crate) fn finish(
+        self,
+        reference: Option<&Side>,
+        marked: &Marked,
+    ) -> Result<Record, RowError> {
+        let identity = match (&self.outputs, reference) {
+            (Some(outputs), Some(reference)) => compare(outputs, reference, marked)?,
+            (None, None) => Identity::Seeded,
+            (Some(_), None) => {
+                return Err(RowError::Failed(
+                    "a record held to a reference was finished with none".to_owned(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(RowError::Failed(
+                    "a record whose outputs a seeded run made was given a reference".to_owned(),
+                ));
+            }
         };
+        self.record(identity)
+    }
+
+    /// the record with `identity`.
+    fn record(&self, identity: Identity) -> Result<Record, RowError> {
         let mut parts = self.parts.clone();
         if let Outcome::Build { identity: held, .. } = &mut parts.outcome {
             *held = identity;
@@ -434,7 +459,10 @@ pub(crate) async fn row(
         owner_reused,
     )?;
     let seeded = warm.is_some_and(|warm| warm.seeded_outputs > 0);
-    let digest = (!seeded).then(|| identity(&entries));
+    let digest = (!seeded).then(|| Side {
+        entries,
+        state: job.state.to_owned(),
+    });
     parts.next(Part::Record);
     let model = job.fixture.model().map_err(|e| e.to_string())?;
     let units = model.graph.units;
@@ -503,22 +531,27 @@ pub(crate) async fn row(
 
 /// a reference build: the workspace at `root` built by `executor`, untimed, from an empty start,
 /// with its state under `state`, which holds no action index yet, and its trace at `trace`. it
-/// gives the digest of the outputs it recorded, and every store path it added.
+/// gives the action index it recorded, and every store path it added.
 pub(crate) async fn reference(
     shikumi: &Shikumi,
     root: &Path,
     executor: Executor,
     state: &Path,
     trace: &Path,
-) -> Result<(Sha256, Vec<String>), String> {
+) -> Result<(Side, Vec<String>), String> {
     build(shikumi, root, executor, state, Some(trace), false, None).await?;
     let added = added_by(trace).await?;
-    let state = state.to_owned();
-    let digest = shikumi_parallel::start_blocking(move || state_copy(&state, outputs))
+    let read = state.to_owned();
+    let entries = shikumi_parallel::start_blocking(move || state_copy(&read, outputs))
         .await
-        .expect("reading a state database doesn't panic")
-        .map(|entries| identity(&entries))?;
-    Ok((digest, added))
+        .expect("reading a state database doesn't panic")?;
+    Ok((
+        Side {
+            entries,
+            state: state.to_owned(),
+        },
+        added,
+    ))
 }
 
 /// one cold record per iteration, each of a workspace new to the store, held to a build of the
@@ -582,19 +615,28 @@ pub async fn measure(
             .await?;
             ran.added = row.added;
             // one job is one row, so its reference builds as soon as it's timed.
-            let digest = match row.record.needs_reference() {
-                true => {
+            let (side, marked) = match (row.record.needs_reference(), row.record.side()) {
+                (true, Some(candidate)) => {
                     let [_, traced] = row_traces(&trace);
                     let executor = row.record.reference_executor();
-                    let (digest, added) =
+                    let (side, added) =
                         reference(&backend.shikumi, &root, executor, &reference_state, &traced)
                             .await?;
                     ran.added.extend(added);
-                    Some(digest)
+                    let nominated = nominated(candidate, &side);
+                    let marked = if nominated.is_empty() {
+                        Marked::default()
+                    } else {
+                        let (marked, built) =
+                            marked(&backend.shikumi.socket, [candidate, &side], &nominated).await?;
+                        ran.added.extend(built);
+                        marked
+                    };
+                    (Some(side), marked)
                 }
-                false => None,
+                _ => (None, Marked::default()),
             };
-            write(&row.record.finish(digest)?)
+            write(&row.record.finish(side.as_ref(), &marked)?)
         }
         .await;
         // the workspace's roots keep what its builds added live; the trace and the state stay.
@@ -1460,6 +1502,144 @@ fn outputs(
     Ok(entries)
 }
 
+/// one build's action index, as its state database at `state` recorded it, which Shikumi's check
+/// of the derivations two builds differ on reads and writes.
+#[derive(Debug, Clone)]
+pub(crate) struct Side {
+    pub(crate) entries: Vec<(shikumi_derivation::StorePath, shikumi_derivation::StorePath)>,
+    pub(crate) state: PathBuf,
+}
+
+/// the derivations each of a timed build's and its reference's state databases marks as giving
+/// different bytes from one build to the next, among those nominated to Shikumi's check.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Marked {
+    pub(crate) candidate: std::collections::BTreeSet<shikumi_derivation::StorePath>,
+    pub(crate) reference: std::collections::BTreeSet<shikumi_derivation::StorePath>,
+}
+
+/// the derivations both builds ran that gave different outputs: what the bench nominates to
+/// Shikumi's check. a derivation only one ran was given another input, and isn't nominated.
+pub(crate) fn nominated(candidate: &Side, reference: &Side) -> Vec<shikumi_derivation::StorePath> {
+    let theirs: std::collections::HashMap<_, _> = reference.entries.iter().cloned().collect();
+    candidate
+        .entries
+        .iter()
+        .filter(|(drv, output)| theirs.get(drv).is_some_and(|their| their != output))
+        .map(|(drv, _)| drv.clone())
+        .collect()
+}
+
+/// a timed build's outputs held to its reference's. the marked sets come from each side's state
+/// database and have to be the same: a mismatch refuses the row. with none marked, every action is
+/// compared. with some, the digests leave out each marked derivation and every derivation only
+/// one side ran, which a marked input gave other bytes to, since every other action both ran is
+/// held to the same output; a nominated derivation the check found reproducible stays in, and
+/// refuses the row.
+pub(crate) fn compare(
+    candidate: &Side,
+    reference: &Side,
+    marked: &Marked,
+) -> Result<Identity, RowError> {
+    if marked.candidate != marked.reference {
+        let names = |set: &std::collections::BTreeSet<shikumi_derivation::StorePath>| {
+            set.iter()
+                .map(|drv| drv.base_name().to_owned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        return Err(RowError::Refused(format!(
+            "the build's state database marks [{}] as giving different bytes from one build to the next, and its reference's marks [{}]",
+            names(&marked.candidate),
+            names(&marked.reference)
+        )));
+    }
+    if marked.candidate.is_empty() {
+        return Ok(Identity::Compared {
+            outputs: identity(&candidate.entries),
+            reference: identity(&reference.entries),
+            coverage: Some(crate::record::Coverage::whole(candidate.entries.len())),
+        });
+    }
+    let ran = |side: &Side| -> std::collections::HashSet<shikumi_derivation::StorePath> {
+        side.entries.iter().map(|(drv, _)| drv.clone()).collect()
+    };
+    let (ours, theirs) = (ran(candidate), ran(reference));
+    // TODO: hold every action both sides ran to the same output again once Shikumi's trust layer
+    // for outputs that differ per build lands. until then nothing records the input a marked
+    // derivation's dependents were built from, so they can't be verified, and only Shikumi's own
+    // marks are left out, with the coverage saying how much was compared.
+    let kept = |side: &Side, other: &std::collections::HashSet<_>| {
+        side.entries
+            .iter()
+            .filter(|(drv, _)| !marked.candidate.contains(drv) && other.contains(drv))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let (compared, held) = (kept(candidate, &theirs), kept(reference, &ours));
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    Ok(Identity::Compared {
+        outputs: identity(&compared),
+        reference: identity(&held),
+        coverage: Some(crate::record::Coverage {
+            compared: count(compared.len()),
+            actions: count(candidate.entries.len()),
+            marked: count(marked.candidate.len()),
+        }),
+    })
+}
+
+/// runs Shikumi's build-twice check of `nominated` against each side's state database, through
+/// the daemon at `socket`, and reads back which of them each marks. returns the outputs the
+/// check's builds gave, every one of a derivation the round's builds made, for the round to delete
+/// with the rest of what it added.
+pub(crate) async fn marked(
+    socket: &Path,
+    sides: [&Side; 2],
+    nominated: &[shikumi_derivation::StorePath],
+) -> Result<(Marked, Vec<String>), String> {
+    let dir = StoreDir::default();
+    let store = WorkerStore::connect(
+        Endpoint::Socket(socket.to_owned()),
+        dir.clone(),
+        NonZeroUsize::MIN,
+    )
+    .await
+    .map_err(|e| format!("connecting to {}: {e}", socket.display()))?;
+    let mut marks = Vec::with_capacity(2);
+    let mut added = Vec::new();
+    for side in sides {
+        let database = Database::open(&StateDir::in_state_home(&side.state).database())
+            .map_err(|e| e.to_string())?;
+        let built = shikumi_push::check_reproducibility(&store, &database, nominated)
+            .await
+            .map_err(|e| format!("Shikumi's check of the derivations the builds differ on: {e}"))?;
+        added.extend(built.iter().map(|path| dir.display(path)));
+        let wanted = nominated.to_vec();
+        let found = database
+            .read(move |read| read.reproducibility(&wanted))
+            .map_err(|e| e.to_string())?;
+        marks.push(
+            found
+                .into_iter()
+                .filter(|(_, state)| {
+                    matches!(state, shikumi_state::Reproducibility::Irreproducible(_))
+                })
+                .map(|(drv, _)| drv)
+                .collect(),
+        );
+    }
+    let reference = marks.pop().unwrap_or_default();
+    let candidate = marks.pop().unwrap_or_default();
+    Ok((
+        Marked {
+            candidate,
+            reference,
+        },
+        added,
+    ))
+}
+
 /// one digest of a build's actions and the outputs they gave. outputs are content-addressed, so
 /// two builds agree on it exactly when every unit gave the same bytes.
 fn identity(entries: &[(shikumi_derivation::StorePath, shikumi_derivation::StorePath)]) -> Sha256 {
@@ -1484,6 +1664,108 @@ fn shifted(release: &shikumi_trace::Release, shift: u64) -> shikumi_trace::Relea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn path(name: &str) -> shikumi_derivation::StorePath {
+        shikumi_derivation::StorePath::from_base_name(&format!(
+            "0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{name}"
+        ))
+        .unwrap()
+    }
+
+    /// an action index of `(derivation, output)` names.
+    fn side(entries: &[(&str, &str)]) -> Side {
+        Side {
+            entries: entries
+                .iter()
+                .map(|(drv, output)| (path(drv), path(output)))
+                .collect(),
+            state: PathBuf::new(),
+        }
+    }
+
+    fn marked(names: &[&str]) -> Marked {
+        let set: std::collections::BTreeSet<_> = names.iter().map(|name| path(name)).collect();
+        Marked {
+            candidate: set.clone(),
+            reference: set,
+        }
+    }
+
+    fn digests(identity: Identity) -> (Sha256, Sha256, Option<crate::record::Coverage>) {
+        match identity {
+            Identity::Compared {
+                outputs,
+                reference,
+                coverage,
+            } => (outputs, reference, coverage),
+            other => panic!("{other:?} isn't a comparison"),
+        }
+    }
+
+    // a derivation both state databases mark, the clock's script run here, gives each side other
+    // bytes, and each side builds what reads it as a derivation of its own: the comparison leaves
+    // both out, holds every other action, and says how much it compared. the bench nominates only
+    // what both sides ran with different outputs.
+    #[test]
+    fn a_marked_derivation_and_what_it_gave_other_inputs_are_left_out() {
+        let ours = side(&[
+            ("lib.drv", "lib"),
+            ("run.drv", "run-1"),
+            ("reader-1.drv", "reader-1"),
+        ]);
+        let theirs = side(&[
+            ("lib.drv", "lib"),
+            ("run.drv", "run-2"),
+            ("reader-2.drv", "reader-2"),
+        ]);
+        assert_eq!(nominated(&ours, &theirs), vec![path("run.drv")]);
+        let (outputs, reference, coverage) =
+            digests(compare(&ours, &theirs, &marked(&["run.drv"])).unwrap());
+        assert_eq!(outputs, reference);
+        assert_eq!(
+            coverage,
+            Some(crate::record::Coverage {
+                compared: 1,
+                actions: 3,
+                marked: 1,
+            })
+        );
+    }
+
+    // a wrong output outside the marked cone is still compared, and differs; a nominated
+    // derivation the check found reproducible isn't marked, so it stays in, and differs.
+    #[test]
+    fn a_wrong_output_outside_the_cone_and_a_reproducible_nominee_still_differ() {
+        let ours = side(&[("lib.drv", "lib-planted-wrong"), ("run.drv", "run-1")]);
+        let theirs = side(&[("lib.drv", "lib"), ("run.drv", "run-2")]);
+        let (outputs, reference, _) =
+            digests(compare(&ours, &theirs, &marked(&["run.drv"])).unwrap());
+        assert_ne!(outputs, reference, "a planted wrong output was left out");
+        let ours = side(&[("lib.drv", "lib-1")]);
+        let theirs = side(&[("lib.drv", "lib-2")]);
+        assert_eq!(nominated(&ours, &theirs), vec![path("lib.drv")]);
+        let (outputs, reference, coverage) =
+            digests(compare(&ours, &theirs, &Marked::default()).unwrap());
+        assert_ne!(outputs, reference, "a reproducible nominee was left out");
+        // with nothing marked, the record still says it compared every action.
+        assert_eq!(coverage, Some(crate::record::Coverage::whole(1)));
+    }
+
+    // the marked set is Shikumi's on both sides: two state databases that mark different
+    // derivations refuse the row, naming both sets.
+    #[test]
+    fn marked_sets_that_differ_between_the_sides_refuse_the_row() {
+        let ours = side(&[("run.drv", "run-1")]);
+        let theirs = side(&[("run.drv", "run-2")]);
+        let differ = Marked {
+            candidate: [path("run.drv")].into(),
+            reference: std::collections::BTreeSet::new(),
+        };
+        match compare(&ours, &theirs, &differ) {
+            Err(RowError::Refused(why)) => assert!(why.contains("run.drv"), "{why}"),
+            other => panic!("the row wasn't refused: {other:?}"),
+        }
+    }
     use crate::record::CpuTime;
 
     /// a trace's header line at the trace crate's own version.
@@ -1858,6 +2140,7 @@ mod tests {
                 holds: Vec::new(),
                 ran_out: None,
                 session_ran_out: None,
+                irreproducible: None,
             })
         };
         let incremental = [family("rust-dev"), family("rust-dev-incremental")];
@@ -1955,6 +2238,7 @@ mod tests {
                 holds: Vec::new(),
                 ran_out: None,
                 session_ran_out: None,
+                irreproducible: None,
             })
         };
         let ran = |seeded| UnitOutcome::Ran {

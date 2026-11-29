@@ -47,6 +47,37 @@ impl Read<'_> {
         Ok(found)
     }
 
+    /// the derivation that gave each of `outputs`, for those recorded, whether or not the index
+    /// still names the output.
+    pub fn derivations_of<'p>(
+        &self,
+        outputs: impl IntoIterator<Item = &'p StorePath>,
+    ) -> Result<Vec<(StorePath, StorePath)>, StateError> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT derivation FROM gave WHERE output = ?1")
+            .map_err(self.fail("prepare a derivation lookup"))?;
+        let mut found = Vec::new();
+        for output in outputs {
+            let rows = statement
+                .query_map([output.base_name()], |row| row.get::<_, String>(0))
+                .map_err(self.fail("look up an output's derivations"))?;
+            for row in rows {
+                let name = row.map_err(self.fail("read an output's derivation"))?;
+                let derivation =
+                    StorePath::from_base_name(&name).map_err(|error| StateError::Row {
+                        path: self.path.to_owned(),
+                        detail: format!(
+                            "the action '{name}' for '{}': {error}",
+                            output.base_name()
+                        ),
+                    })?;
+                found.push((output.clone(), derivation));
+            }
+        }
+        Ok(found)
+    }
+
     /// every derivation in the index with the output it gave, in derivation order.
     pub fn action_entries(&self) -> Result<Vec<(StorePath, StorePath)>, StateError> {
         let mut statement = self
@@ -78,8 +109,30 @@ impl Write<'_> {
     /// keeps the index on bytes a sandbox built: an output recorded as asserted, such as a seeded
     /// run's, never replaces one recorded as built. an output with no record yet replaces as any
     /// other does, since a derivation records its own address in the same transaction after this.
+    ///
+    /// a derivation whose built output meets another output that isn't asserted is marked
+    /// irreproducible: two of its builds gave different bytes. an asserted output differing from
+    /// a built one says nothing of the derivation, since a seeded run differs from a cold build by
+    /// design.
     pub fn record_actions(&self, entries: &[(StorePath, StorePath)]) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::Actions, || {
+            let mut rebuilt = self
+                .connection
+                .prepare_cached(
+                    "SELECT 1 FROM actions JOIN outputs ON outputs.path = actions.output
+                     WHERE actions.derivation = ?1 AND actions.output != ?2
+                         AND outputs.provenance = ?3
+                         AND NOT EXISTS (SELECT 1 FROM outputs
+                             WHERE outputs.path = ?2 AND outputs.provenance = ?4)",
+                )
+                .map_err(self.fail("prepare a rebuilt action lookup"))?;
+            let mut gave = self
+                .connection
+                .prepare_cached(
+                    "INSERT INTO gave (output, derivation) VALUES (?2, ?1)
+                     ON CONFLICT (output) DO NOTHING",
+                )
+                .map_err(self.fail("prepare an output's derivation"))?;
             let mut statement = self
                 .connection
                 .prepare_cached(
@@ -95,14 +148,19 @@ impl Write<'_> {
                 .map_err(self.fail("prepare an action entry"))?;
             let (built, asserted) = (Column(Provenance::Built), Column(Provenance::Asserted));
             for (derivation, output) in entries {
+                let params =
+                    rusqlite::params![derivation.base_name(), output.base_name(), built, asserted];
+                if rebuilt
+                    .exists(params)
+                    .map_err(self.fail("look up a rebuilt action"))?
+                {
+                    self.mark_irreproducible(derivation, crate::Evidence::Rebuilt)?;
+                }
                 statement
-                    .execute(rusqlite::params![
-                        derivation.base_name(),
-                        output.base_name(),
-                        built,
-                        asserted
-                    ])
+                    .execute(params)
                     .map_err(self.fail("record an action"))?;
+                gave.execute([derivation.base_name(), output.base_name()])
+                    .map_err(self.fail("record an output's derivation"))?;
             }
             Ok(())
         })
@@ -181,6 +239,67 @@ mod tests {
             found,
             HashMap::from([(drv, path("built")), (other, path("seeded"))]),
             "a seeded output took a built one's place in the action index"
+        );
+    }
+
+    // a derivation whose built output meets another built output in the index gave two builds
+    // different bytes, and is marked, the new output recorded with no record yet as a derivation's
+    // build does; a later build that gives the first bytes again leaves the mark. an asserted
+    // output meeting a built one, as a seeded run's does and as a confirmation that found other
+    // bytes then replaces, marks nothing: a seeded run differs from a cold build by design.
+    #[test]
+    fn two_built_outputs_of_one_derivation_mark_it_and_an_asserted_one_never_does() {
+        use crate::{Evidence, Facts, OutputRecord, Provenance, Redistribution, Reproducibility};
+        use shikumi_derivation::Sha256;
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let (clock, seeded) = (path("clock.drv"), path("seeded.drv"));
+        let record = |name: &str, provenance| OutputRecord {
+            path: path(name),
+            facts: Facts {
+                provenance,
+                nar_hash: Sha256::from_bytes([1; 32]),
+                redistribution: Redistribution::Allowed,
+                family: None,
+                home: crate::Home::Store,
+            },
+        };
+        let records = vec![
+            record("clock-1", Provenance::Built),
+            record("seeded-asserted", Provenance::Asserted),
+        ];
+        let (c, s) = (clock.clone(), seeded.clone());
+        database
+            .write(move |write| {
+                write.record_outputs(&records)?;
+                write.record_actions(&[(c, path("clock-1")), (s, path("seeded-asserted"))])
+            })
+            .unwrap();
+        let (c, s) = (clock.clone(), seeded.clone());
+        database
+            .write(move |write| {
+                write.record_actions(&[(c, path("clock-2")), (s, path("seeded-built"))])?;
+                write.record_outputs(&[
+                    record("clock-2", Provenance::Built),
+                    record("seeded-built", Provenance::Built),
+                ])
+            })
+            .unwrap();
+        let c = clock.clone();
+        database
+            .write(move |write| {
+                write.record_outputs(&[record("clock-1", Provenance::Built)])?;
+                write.record_actions(&[(c, path("clock-1"))])
+            })
+            .unwrap();
+        let (c, s) = (clock.clone(), seeded.clone());
+        let found = database
+            .read(move |read| read.reproducibility([&c, &s]))
+            .unwrap();
+        assert_eq!(
+            found,
+            HashMap::from([(clock, Reproducibility::Irreproducible(Evidence::Rebuilt))]),
+            "the clock's two builds aren't marked, or the seeded unit is"
         );
     }
 

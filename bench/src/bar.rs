@@ -2103,7 +2103,9 @@ async fn finish_rows(
         .await;
     ran.added.extend(added);
     built?;
-    match rows.records() {
+    let (marks, checked) = rows.marks(&shikumi[0].socket).await?;
+    ran.added.extend(checked);
+    match rows.records(&marks) {
         Ok(records) => Ok(records),
         Err(RowError::Refused(why)) => Err(kept(ran, trees, why)),
         Err(other) => Err(other.into()),
@@ -2160,7 +2162,8 @@ struct Planned {
     root: PathBuf,
     executor: Executor,
     place: Place,
-    digest: Option<shikumi_contract::Sha256>,
+    /// the action index the reference recorded, once it's built.
+    side: Option<backend::Side>,
 }
 
 /// where a planned reference keeps its state and its trace, and the copy of its state, if an edit
@@ -2213,7 +2216,7 @@ impl Rows {
                     root: live.root.clone(),
                     executor: pending.reference_executor(),
                     place,
-                    digest: None,
+                    side: None,
                 });
                 self.planned.len() - 1
             })
@@ -2230,7 +2233,7 @@ impl Rows {
                 root,
                 executor: pending.reference_executor(),
                 place,
-                digest: None,
+                side: None,
             });
             self.planned.len() - 1
         });
@@ -2250,7 +2253,7 @@ impl Rows {
             return Ok(None);
         };
         let planned = &mut self.planned[id];
-        if planned.digest.is_some() {
+        if planned.side.is_some() {
             return Ok(None);
         }
         let _copying = mark();
@@ -2274,7 +2277,7 @@ impl Rows {
     fn unbuilt(&self) -> usize {
         self.planned
             .iter()
-            .filter(|planned| planned.digest.is_none())
+            .filter(|planned| planned.side.is_none())
             .count()
     }
 
@@ -2288,14 +2291,12 @@ impl Rows {
     ) -> (Vec<String>, Result<(), String>)
     where
         F: Fn(&Planned) -> B,
-        B: Future<Output = Result<(shikumi_contract::Sha256, Vec<String>), String>>
-            + Send
-            + 'static,
+        B: Future<Output = Result<(backend::Side, Vec<String>), String>> + Send + 'static,
     {
         let permits = Arc::new(tokio::sync::Semaphore::new(limit.get()));
         let mut running = tokio::task::JoinSet::new();
         for (id, planned) in self.planned.iter().enumerate() {
-            if planned.digest.is_some() {
+            if planned.side.is_some() {
                 continue;
             }
             let (job, permits) = (build(planned), permits.clone());
@@ -2313,8 +2314,8 @@ impl Rows {
             let (id, result) =
                 ended.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
             match result {
-                Ok((digest, paths)) => {
-                    self.planned[id].digest = Some(digest);
+                Ok((side, paths)) => {
+                    self.planned[id].side = Some(side);
                     added.extend(paths);
                 }
                 Err(error) => {
@@ -2327,17 +2328,51 @@ impl Rows {
         (added, first.map_or(Ok(()), |(_, error)| Err(error)))
     }
 
-    /// every row's record in the order they were timed, each held to its reference's digest and
-    /// checked; the first a check refuses is the error.
-    fn records(self) -> Result<Vec<Record>, RowError> {
+    /// for each waiting row, the derivations its build and its reference both ran that gave
+    /// different outputs, nominated to Shikumi's check against both builds' state databases
+    /// through the daemon at `socket`, and what each marks of them. the check runs between the
+    /// timed builds and the records, so nothing it builds is timed. returns, by row, what each
+    /// side marks, and the outputs the check's builds gave.
+    async fn marks(&self, socket: &Path) -> Result<(Vec<backend::Marked>, Vec<String>), String> {
+        let mut marks = Vec::with_capacity(self.rows.len());
+        let mut added = Vec::new();
+        for row in &self.rows {
+            let sides = match row {
+                Row::Waiting(pending, Some(id)) => {
+                    pending.side().zip(self.planned[*id].side.as_ref())
+                }
+                Row::Waiting(_, None) | Row::Done(_) => None,
+            };
+            let Some((candidate, reference)) = sides else {
+                marks.push(backend::Marked::default());
+                continue;
+            };
+            let nominated = backend::nominated(candidate, reference);
+            if nominated.is_empty() {
+                marks.push(backend::Marked::default());
+                continue;
+            }
+            let (marked, built) =
+                backend::marked(socket, [candidate, reference], &nominated).await?;
+            marks.push(marked);
+            added.extend(built);
+        }
+        Ok((marks, added))
+    }
+
+    /// every row's record in the order they were timed, each held to its reference's action index
+    /// with what `marks` says each side marks, and checked; the first a check refuses is the
+    /// error.
+    fn records(self, marks: &[backend::Marked]) -> Result<Vec<Record>, RowError> {
         let Self { planned, rows, .. } = self;
         rows.into_iter()
-            .map(|row| match row {
+            .zip(marks)
+            .map(|(row, marked)| match row {
                 Row::Done(record) => Ok(record),
                 Row::Waiting(pending, reference) => {
-                    let digest = reference
+                    let side = reference
                         .map(|id| {
-                            planned[id].digest.ok_or_else(|| {
+                            planned[id].side.as_ref().ok_or_else(|| {
                                 RowError::Failed(format!(
                                     "the reference of {:?} was never built",
                                     pending.scenario()
@@ -2345,7 +2380,7 @@ impl Rows {
                             })
                         })
                         .transpose()?;
-                    pending.finish(digest)
+                    pending.finish(side, marked)
                 }
             })
             .collect()
@@ -3645,11 +3680,11 @@ mod tests {
                 let wrong = planting
                     .wrong
                     .is_some_and(|wrong| id.ends_with(format!("state-{wrong}")));
-                let digest = match wrong {
-                    true => shikumi_contract::Sha256::of(b"planted wrong"),
-                    false => shikumi_contract::Sha256::of(&read),
+                let side = match wrong {
+                    true => one_action(b"planted wrong"),
+                    false => one_action(&read),
                 };
-                Ok((digest, Vec::new()))
+                Ok((side, Vec::new()))
             }
         };
         let mut planned = 0;
@@ -3680,9 +3715,7 @@ mod tests {
                             &format!("{scenario:?} lead\n{scenario:?} timed\n"),
                         );
                     }
-                    let outputs = shikumi_contract::Sha256::of(
-                        &std::fs::read(trees[at].join("lib.rs")).unwrap(),
-                    );
+                    let outputs = one_action(&std::fs::read(trees[at].join("lib.rs")).unwrap());
                     let pending = Pending::new(
                         planted_parts(iteration),
                         Some(outputs),
@@ -3708,7 +3741,24 @@ mod tests {
         }
         let (_, built) = rows.build(planting.limit, build).await;
         built?;
-        rows.records().map_err(String::from)
+        let marks = vec![crate::backend::Marked::default(); rows.rows.len()];
+        rows.records(&marks).map_err(String::from)
+    }
+
+    /// an action index of one action whose output is named for `bytes`, so other bytes give
+    /// another output.
+    fn one_action(bytes: &[u8]) -> crate::backend::Side {
+        let name = |what: &str| {
+            shikumi_derivation::StorePath::from_base_name(&format!(
+                "0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-{what}"
+            ))
+            .unwrap()
+        };
+        let digest = shikumi_contract::Sha256::of(bytes).to_string();
+        crate::backend::Side {
+            entries: vec![(name("unit.drv"), name(&digest[..16]))],
+            state: PathBuf::new(),
+        }
     }
 
     fn planting() -> Planting {

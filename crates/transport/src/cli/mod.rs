@@ -300,6 +300,36 @@ impl StoreTransport for CliStore {
         Ok(built)
     }
 
+    async fn check(&self, targets: &[BuildTarget]) -> Result<Vec<bool>, TransportError> {
+        let jobs = targets
+            .iter()
+            .map(|target| {
+                let args: Vec<String> = std::iter::once("--realise".to_owned())
+                    .chain(["--check".to_owned()])
+                    .chain(target.outputs.iter().map(|output| {
+                        format!("{}!{output}", self.store_dir.display(&target.derivation))
+                    }))
+                    .collect();
+                async move {
+                    match run("nix-store", &args, None).await {
+                        Ok(_) => Ok(true),
+                        // a check whose bytes differ fails the command, with 104 or, as Lix 2.95.4
+                        // does in the conformance checks, with 1 and its message, which the
+                        // conformance checks hold every implementation to.
+                        Err(TransportError::Failed { status, stderr, .. })
+                            if status.code() == Some(104)
+                                || stderr.contains("may not be deterministic") =>
+                        {
+                            Ok(false)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            })
+            .collect();
+        run_all(self.parallelism, jobs).await
+    }
+
     /// holds through a store server of the hold's own, which takes a temporary root on each path,
     /// valid or not yet, and keeps it until the hold goes. see [`hold`].
     async fn hold(

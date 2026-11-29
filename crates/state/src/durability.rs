@@ -42,6 +42,9 @@ kinds! {
     Confirm => Synchronous,
     /// the action index's entries.
     Actions => Lossy,
+    /// a derivation's reproducibility: lost, a mark would let what it gave reach a shared cache,
+    /// so it waits for the disk.
+    Reproducibility => Synchronous,
     /// action index entries whose output the store lost.
     ForgetActions => Lossy,
     /// a run's source reads.
@@ -127,6 +130,9 @@ mod tests {
                 .confirm(&family(), &[(path("out"), Sha256::from_bytes([1; 32]))])
                 .map(drop),
             Kind::Actions => write.record_actions(&[(path("drv"), path("out"))]),
+            Kind::Reproducibility => {
+                write.mark_irreproducible(&path("drv"), crate::Evidence::Rebuilt)
+            }
             Kind::ForgetActions => write.forget_actions(&[(path("drv"), path("out"))]),
             Kind::SourceReads => write.record_source_reads(&[(key, reads)], 1),
             Kind::RefreshSourceReads => write.refresh_source_reads(&[(key, path("out"))], 2),

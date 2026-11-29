@@ -143,6 +143,13 @@ impl<T: StoreTransport + Send + Sync + 'static> StoreTransport for Collecting<T>
         Ok(built)
     }
 
+    fn check(
+        &self,
+        targets: &[BuildTarget],
+    ) -> impl Future<Output = Result<Vec<bool>, TransportError>> + Send {
+        self.inner.check(targets)
+    }
+
     fn hold(
         &self,
         hold: &Self::Hold,
