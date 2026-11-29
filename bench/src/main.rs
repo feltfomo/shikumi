@@ -319,6 +319,37 @@ enum StoreCommand {
         )]
         one_path: bool,
     },
+    #[command(
+        about = "Time adding one fresh NAR of each size through the worker store at one frame size, a tab-separated line per add on stdout"
+    )]
+    Frames {
+        #[arg(long, default_value = shikumi_transport::LOCAL_SOCKET, help = "The daemon's socket")]
+        socket: PathBuf,
+        #[arg(help = "The bytes of a NAR in each frame", long)]
+        frame: NonZeroUsize,
+        #[arg(
+            help = "Each NAR's file size in bytes, comma-separated",
+            long,
+            value_delimiter = ','
+        )]
+        sizes: Vec<u64>,
+        #[arg(long, default_value = "5")]
+        rounds: u32,
+        #[arg(
+            help = "The daemon's cgroup directory, whose cpu.stat is read around each add",
+            long
+        )]
+        daemon_cgroup: Option<PathBuf>,
+        #[arg(help = "Put in every NAR, so no add finds its path valid", long)]
+        salt: String,
+    },
+    #[command(
+        about = "Read what `store frames` wrote: each NAR size at each frame size, its rounds' medians, a line each"
+    )]
+    FramesRead {
+        #[arg(help = "The files `store frames` wrote", required = true)]
+        files: Vec<PathBuf>,
+    },
 }
 
 /// what every record of a run carries about the run: the code it measured with and its place in
@@ -1394,6 +1425,48 @@ fn store_command(command: StoreCommand) -> Result<(), String> {
                 }
             };
             measure_cell(&runtime, cell, false, freeing)
+        }
+        StoreCommand::Frames {
+            socket,
+            frame,
+            sizes,
+            rounds,
+            daemon_cgroup,
+            salt,
+        } => {
+            let frames = shikumi_bench::frames::Frames {
+                socket,
+                frame,
+                sizes,
+                rounds,
+                daemon_cgroup,
+                salt,
+                loadavg: PathBuf::from(shikumi_bench::frames::LOADAVG),
+            };
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "{}", shikumi_bench::frames::HEADER)
+                .map_err(|e| format!("writing a sample: {e}"))?;
+            runtime.block_on(shikumi_bench::frames::measure(&frames, &mut |sample| {
+                writeln!(stdout, "{}", sample.line())
+                    .and_then(|()| stdout.flush())
+                    .map_err(|e| format!("writing a sample: {e}"))
+            }))
+        }
+        StoreCommand::FramesRead { files } => {
+            let mut samples = Vec::new();
+            for file in &files {
+                let text = fs::read_to_string(file)
+                    .map_err(|e| format!("reading {}: {e}", file.display()))?;
+                samples.extend(
+                    shikumi_bench::frames::read(&text)
+                        .map_err(|e| format!("{}: {e}", file.display()))?,
+                );
+            }
+            print!(
+                "{}",
+                shikumi_bench::frames::render(&shikumi_bench::frames::summarize(&samples))
+            );
+            Ok(())
         }
     }
 }

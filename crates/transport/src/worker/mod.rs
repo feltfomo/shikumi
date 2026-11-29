@@ -39,7 +39,8 @@ const CHUNK: usize = 256;
 /// Lix a fresh daemon process, which is far more than the daemon spends answering an edit's few
 /// hundred paths, so a batch spreads over new connections only when it's this large.
 const FRESH: usize = 4096;
-/// how much of a NAR goes into one frame.
+/// how much of a NAR goes into one frame. an add is bound by the daemon hashing the NAR, and 16 to
+/// 256 KiB frames add at the same speed, which 64 KiB sits inside (docs/records/frame-size.md).
 const FRAME: usize = 64 * 1024;
 
 #[derive(Debug)]
@@ -55,6 +56,8 @@ pub struct WorkerStore {
     opened: tokio::sync::OnceCell<()>,
     /// which await each add in flight is at, for [`WorkerStore::watching`].
     stages: Arc<AddStages>,
+    /// how much of a NAR goes into one frame: [`FRAME`] unless [`WorkerStore::with_frame`] set it.
+    frame: usize,
 }
 
 /// how many of a store's adds are at each await: waiting for an operations slot, sending their
@@ -149,7 +152,15 @@ impl WorkerStore {
             hello,
             opened: tokio::sync::OnceCell::new(),
             stages: Arc::default(),
+            frame: FRAME,
         }
+    }
+
+    /// this store with `bytes` of a NAR in each frame its adds send, for a measurement that sets
+    /// the size; every other caller keeps [`FRAME`].
+    pub fn with_frame(mut self, bytes: NonZeroUsize) -> Self {
+        self.frame = bytes.get();
+        self
     }
 
     /// what the store's adds are waiting on, as a run that hangs reports it.
@@ -265,10 +276,10 @@ impl WorkerStore {
             let mut header = Encoder::default();
             header.u64(queue.len() as u64);
             writer.frame(&header.bytes).await?;
-            let mut buffer = vec![0; FRAME];
+            let mut buffer = vec![0; self.frame];
             while let Some(current) = queue.pop_front() {
                 let send = send(writer, dir, &mut header, &mut buffer, current, &self.stages);
-                let ahead = prime(queue.iter_mut().take(AHEAD));
+                let ahead = prime(queue.iter_mut().take(AHEAD), self.frame);
                 tokio::pin!(send, ahead);
                 let mut primed = false;
                 loop {
@@ -784,9 +795,11 @@ struct Queued<'a> {
 /// how many sources past the one streaming have their NARs opened early.
 const AHEAD: usize = 2;
 
-/// opens the NARs of the sources about to be sent by reading their first bytes, all at once.
+/// opens the NARs of the sources about to be sent by reading their first bytes, at most a
+/// `frame` each, all at once.
 async fn prime<'q, 'a: 'q>(
     ahead: impl Iterator<Item = &'q mut Queued<'a>>,
+    frame: usize,
 ) -> Result<(), TransportError> {
     let opening = ahead
         .filter(|queued| queued.head.is_none())
@@ -795,7 +808,7 @@ async fn prime<'q, 'a: 'q>(
             Added::Derivation(_) => None,
         })
         .map(|(source, head)| async move {
-            let want = usize::try_from(source.nar_size.min(FRAME as u64)).expect("at most FRAME");
+            let want = usize::try_from(source.nar_size.min(frame as u64)).expect("at most a frame");
             let mut first = vec![0; want];
             let read = source
                 .nar
@@ -1105,6 +1118,65 @@ mod tests {
             nar_size: nar.bytes.len() as u64,
             nar: Box::new(Lazy::new(opening)),
         }
+    }
+
+    // a store given a frame size sends no NAR frame larger, and fills every frame but a NAR's
+    // last: a 20 KiB source at 4 KiB goes as full frames of 4 KiB.
+    #[test]
+    fn the_frame_size_a_store_is_given_bounds_every_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let listener = UnixListener::bind(&socket).unwrap();
+            let daemon = tokio::spawn(async move {
+                let (mut stream, op, _others) = first_operation(&listener).await;
+                assert_eq!(op, op::ADD_MULTIPLE_TO_STORE);
+                let mut flags = [0; 16];
+                stream.read_exact(&mut flags).await.unwrap();
+                let mut lengths = Vec::new();
+                loop {
+                    let mut word = [0; 8];
+                    stream.read_exact(&mut word).await.unwrap();
+                    let len = u64::from_le_bytes(word);
+                    if len == 0 {
+                        break;
+                    }
+                    let mut frame = vec![0; usize::try_from(len).unwrap()];
+                    stream.read_exact(&mut frame).await.unwrap();
+                    lengths.push(len);
+                }
+                let mut reply = Encoder::default();
+                reply.u64(STDERR_LAST);
+                stream.write_all(&reply.bytes).await.unwrap();
+                lengths
+            });
+            let store = WorkerStore::connect(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::MIN,
+            )
+            .await
+            .unwrap()
+            .with_frame(NonZeroUsize::new(4096).unwrap());
+            let contents = vec![7u8; 20 << 10];
+            let bytes = NarNode::regular(false, contents.clone())
+                .to_nar()
+                .unwrap()
+                .bytes;
+            let sources = vec![source(
+                "big",
+                &contents,
+                Box::pin(async move { Ok(Box::new(io::Cursor::new(bytes)) as NarReader) }),
+            )];
+            store.add_sources(sources).await.unwrap();
+            let lengths = daemon.await.unwrap();
+            // the batch's count and each path's info are frames too, all far under 4 KiB.
+            assert!(lengths.iter().all(|&len| len <= 4096), "{lengths:?}");
+            assert!(
+                lengths.iter().filter(|&&len| len == 4096).count() >= 5,
+                "{lengths:?}"
+            );
+        });
     }
 
     // a source's NAR opens on its first read, which for a NAR read from a daemon is a round trip.

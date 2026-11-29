@@ -9,6 +9,7 @@ pub mod compare;
 pub mod cores;
 pub mod counts;
 pub mod fixture;
+pub mod frames;
 pub mod identity;
 pub mod late;
 pub mod measure;
