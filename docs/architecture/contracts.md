@@ -11,7 +11,7 @@ shares, so its lines are described here.
 | Evaluation answer `shikumi.evaluation` | JSON with a schema, `evaluation.schema.json` version 1.0 | the declaration layer's `produce.nix`, for each evaluation | the producer, which assembles the serialized declarations from the answers | Current |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep | Current |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist | Current |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 13.2, which reads 13.0, each minor additive | core | benchmarks, profiling tools | Current |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 13.3, which reads 13.0, each minor additive | core | benchmarks, profiling tools | Current |
 | Cache manifest | JSON with a schema | core | core on other machines | Accepted target |
 | Benchmark record | JSON lines with a schema, `record.schema.json` version 17.1, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims | Current |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.2, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work | Current |
@@ -51,6 +51,11 @@ A queue behind one of the build's own steps also names that step and when it hel
 `held-by`, as a write queued for the state database's write lock names the write that held it. So a
 reading says whose hold the queue waited on, and the critical path counts the wait as that step's
 work. A step it names was written before it and ended by its start, which reading a trace checks.
+
+A run that stopped before its program's exit was read, as a failed build stops the units still
+running, still has its step's span. The span runs from just before its program started to the moment
+it stopped, and says it stopped. So a release part way through a pair's process that was then stopped
+has a span to name, and a failed build's trace reads like any other.
 
 A span timed on the build's runtime thread also gives that thread's time on a CPU and its run delay,
 the time it sat runnable waiting for a CPU, read from its schedstat beside the span's start and end. A

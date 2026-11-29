@@ -1892,6 +1892,72 @@ fn a_line_read_with_its_programs_exit_falls_inside_its_compile() {
     compile_window(&lines, "code");
 }
 
+// a build that fails while a pair's process runs past its line stops that process, whose output
+// was already released part way through it. its compile is still in the trace, ended where it was
+// stopped and marked so, so the release into it has a span to name, the trace validates, and its
+// failed line names every path the build added.
+#[test]
+fn a_failed_build_s_trace_keeps_a_pair_stopped_after_its_line() {
+    let world = World::new();
+    let plan = Arc::new(
+        world
+            .shells(&[
+                (
+                    "meta",
+                    &[],
+                    "{bb} mkdir $out; echo interface > $out/lib.rmeta",
+                ),
+                (
+                    "code",
+                    &[],
+                    &format!(
+                        "{{bb}} mkdir $out; echo interface > $out/lib.rmeta; echo '{RELEASED}'; \
+                         {{bb}} sleep 60; echo code > $out/lib.rlib"
+                    ),
+                ),
+                ("reader", &[0], "{bb} cat {input}/lib.rmeta > $out; exit 1"),
+            ])
+            .paired(0, 1),
+    );
+    let store = world.store.shared();
+    let before = store.len();
+    let lines = runtime().block_on(async {
+        let engine = world.engine().await;
+        let trace = Arc::new(Trace::start());
+        let failed = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await;
+        assert!(
+            failed.is_err(),
+            "the reader's failure didn't fail the build"
+        );
+        trace.failed();
+        drop(engine);
+        lines(trace)
+    });
+    let code = spans(&lines, Step::Compile, "code");
+    assert!(
+        code.len() == 1 && code[0].stopped(),
+        "the stopped process isn't one stopped compile: {code:?}"
+    );
+    let added = lines
+        .iter()
+        .find_map(|line| match line {
+            Line::Failed(failed) => Some(failed.added.clone()),
+            _ => None,
+        })
+        .expect("a failed build's trace ends with its failed line");
+    for path in &added {
+        let path = store.dir().parse(path).unwrap();
+        assert!(store.holds(&path), "{path} is named added but isn't held");
+    }
+    assert_eq!(
+        store.len() - before,
+        added.len(),
+        "the store gained paths its trace doesn't name: {added:?}"
+    );
+}
+
 // the pair's process takes one slot, its codegen unit's, from the moment the pair starts until
 // the process exits: with one slot, the pair still runs, and the reader of its metadata waits for
 // the slot until the process has ended.

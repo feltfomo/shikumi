@@ -32,7 +32,7 @@ contract_version!(
     /// the trace contract's version.
     TraceVersion,
     13,
-    2,
+    3,
     reads_minors_from = 0
 );
 
@@ -445,6 +445,7 @@ pub struct Span {
     end_ns: u64,
     released: Vec<Release>,
     runtime_thread: Option<Scheduling>,
+    stopped: bool,
 }
 
 impl Span {
@@ -462,7 +463,19 @@ impl Span {
             end_ns,
             released,
             runtime_thread: None,
+            stopped: false,
         })
+    }
+
+    /// the span, marked as a run stopped part way or not.
+    pub fn with_stopped(self, stopped: bool) -> Self {
+        Self { stopped, ..self }
+    }
+
+    /// whether the run was stopped before its program's exit was read, as a failed build stops
+    /// the units still running, so its end is when it stopped rather than when its step finished.
+    pub fn stopped(&self) -> bool {
+        self.stopped
     }
 
     /// the span, with the build's runtime thread's counters at its start and end.
@@ -531,6 +544,11 @@ struct RawSpan {
     /// before spans said leaves it out.
     #[serde(default)]
     runtime_thread: Option<Scheduling>,
+    /// whether the run was stopped before its program's exit was read, as a failed build stops
+    /// the units still running, its end then the moment it stopped. a trace from before 13.3
+    /// leaves it out.
+    #[serde(default)]
+    stopped: bool,
 }
 
 impl TryFrom<RawSpan> for Span {
@@ -595,6 +613,7 @@ impl TryFrom<RawSpan> for Span {
             end_ns: raw.end_ns,
             released: raw.released,
             runtime_thread: raw.runtime_thread,
+            stopped: raw.stopped,
         })
     }
 }
@@ -608,6 +627,7 @@ impl From<Span> for RawSpan {
             end_ns: span.end_ns,
             released: span.released,
             runtime_thread: span.runtime_thread,
+            stopped: span.stopped,
         }
     }
 }
@@ -1189,6 +1209,7 @@ struct Recording {
     end_ns: u64,
     released: Vec<Release>,
     runtime_thread: Option<Scheduling>,
+    stopped: bool,
 }
 
 /// a unit's name as a trace records it: checked once, when the unit's handle is made, and shared
@@ -1312,7 +1333,31 @@ impl Trace {
         start: impl Into<Moment>,
         end: impl Into<Moment>,
     ) -> SpanId {
-        let (start, end) = (start.into(), end.into());
+        self.push(step, unit, released, start.into(), end.into(), false)
+    }
+
+    /// records a run of `step` that was stopped before its program's exit was read, as
+    /// [`Trace::record`] does, its end the moment it stopped.
+    pub fn record_stopped(
+        &self,
+        step: Step,
+        unit: Option<&UnitName>,
+        released: &[Release],
+        start: impl Into<Moment>,
+        end: impl Into<Moment>,
+    ) -> SpanId {
+        self.push(step, unit, released, start.into(), end.into(), true)
+    }
+
+    fn push(
+        &self,
+        step: Step,
+        unit: Option<&UnitName>,
+        released: &[Release],
+        start: Moment,
+        end: Moment,
+        stopped: bool,
+    ) -> SpanId {
         let (start_ns, end_ns) = (start.ns(), end.ns());
         let runtime_thread = Moment::scheduling(start, end);
         // made before the trace's lock is taken, which every step of the build shares.
@@ -1335,6 +1380,7 @@ impl Trace {
             end_ns: end_ns.max(start_ns) - self.start_ns,
             released,
             runtime_thread,
+            stopped,
         });
         id
     }
@@ -1583,7 +1629,8 @@ impl Trace {
                 recording.released,
             )
             .map_err(TraceError::Span)?
-            .with_runtime_thread(recording.runtime_thread);
+            .with_runtime_thread(recording.runtime_thread)
+            .with_stopped(recording.stopped);
             follows(&spans, &span).map_err(TraceError::Span)?;
             spans.push(span);
         }
@@ -2749,6 +2796,37 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(refused.contains("which one thread's never do"), "{refused}");
+    }
+
+    // a run stopped before its exit was read is recorded as stopped and reads back so, and a span
+    // from 13.2, which can't say, reads as a run that wasn't.
+    #[test]
+    fn a_stopped_run_s_span_says_so_and_an_older_span_was_not_stopped() {
+        let trace = Trace::start();
+        let start = monotonic_ns();
+        trace.record_stopped(Step::Compile, None, &[Release::Start], start, start + 1);
+        trace.record(Step::Compile, None, &[Release::Start], start, start + 1);
+        let mut bytes = Vec::new();
+        trace.finish().unwrap().write(&mut bytes).unwrap();
+        let stopped: Vec<bool> = read(std::str::from_utf8(&bytes).unwrap())
+            .unwrap()
+            .iter()
+            .filter_map(|line| match line {
+                Line::Span(span) => Some(span.stopped()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stopped, [true, false]);
+        let older = header().replace(
+            &format!(r#""minor":{}"#, TraceVersion::MINOR),
+            r#""minor":2"#,
+        );
+        let lines = read(&format!(
+            r#"{older}
+{{"kind":"span","step":"state","unit":null,"start_ns":1,"end_ns":2,"released":[{{"kind":"start"}}]}}"#
+        ))
+        .unwrap();
+        assert!(matches!(&lines[1], Line::Span(span) if !span.stopped()));
     }
 
     // a queue says the runtime thread's counters at its ask and its grant; one that says nothing

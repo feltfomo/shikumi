@@ -245,6 +245,12 @@ pub enum RustError {
         error: Box<RustError>,
         limit: shikumi_descriptors::RanOut,
     },
+    /// the build failed, and its trace couldn't be written either, so nothing names what it
+    /// added.
+    Untraced {
+        error: Box<RustError>,
+        trace: Box<RustError>,
+    },
 }
 
 impl fmt::Display for RustError {
@@ -265,6 +271,10 @@ impl fmt::Display for RustError {
             Self::Interrupted => f.write_str("interrupted"),
             Self::Print(error) => write!(f, "printing the build's executables: {error}"),
             Self::RanOut { error, limit } => write!(f, "{error}\n{limit}"),
+            Self::Untraced { error, trace } => write!(
+                f,
+                "{error}\nits trace wasn't written, so nothing names what it added: {trace}"
+            ),
         }
     }
 }
@@ -277,7 +287,7 @@ impl RustError {
             Self::Io { source, .. } | Self::Print(source) => source.raw_os_error(),
             Self::Engine(error) => error.os_error(),
             Self::Transport(error) => error.raw_os_error(),
-            Self::RanOut { error, .. } => error.os_error(),
+            Self::RanOut { error, .. } | Self::Untraced { error, .. } => error.os_error(),
             Self::Tool { .. }
             | Self::Lock(_)
             | Self::Workspace(_)

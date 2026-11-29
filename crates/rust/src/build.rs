@@ -176,7 +176,11 @@ async fn traced<T>(
     let written = write_trace(trace, path).await;
     match (built, written) {
         (Ok(built), Ok(())) => Ok(built),
-        (Ok(_), Err(error)) | (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) | (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(trace)) => Err(RustError::Untraced {
+            error: Box::new(error),
+            trace: Box::new(trace),
+        }),
     }
 }
 
@@ -1723,6 +1727,41 @@ mod tests {
             added: vec!["/nix/store/00000000000000000000000000000000-a".to_owned()],
         });
         assert_eq!(lines.last(), Some(&ended));
+    }
+
+    // a failed build whose trace can't be finished says so beside its own error, since nothing
+    // then names what it added: the trace's error is kept, not dropped for the build's.
+    #[test]
+    fn a_failed_build_whose_trace_can_t_be_written_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let trace = Arc::new(Trace::start());
+        trace.added(["/nix/store/00000000000000000000000000000000-a".to_owned()]);
+        trace.record(
+            shikumi_trace::Step::Planning,
+            None,
+            &[shikumi_trace::Release::Start],
+            0u64,
+            1u64,
+        );
+        let failed = RustError::Tool {
+            tool: "rustc".to_owned(),
+            detail: "refused".to_owned(),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let built = runtime.block_on(traced::<()>(&trace, Some(&path), Err(failed)));
+        let said = built.unwrap_err().to_string();
+        assert!(
+            said.contains("rustc: refused"),
+            "the build's own error: {said}"
+        );
+        assert!(
+            said.contains("its trace wasn't written") && said.contains("the build's trace"),
+            "the trace's error: {said}"
+        );
+        assert!(!path.exists(), "a trace that can't finish isn't written");
     }
 
     /// an owner program for a test: a script `script` run by busybox's shell, whatever arguments

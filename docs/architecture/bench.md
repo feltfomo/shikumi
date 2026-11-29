@@ -114,10 +114,10 @@ records on the pool beside the decode and refuses a capture whose two counts dif
 ## Versions it reads
 
 The bench names every released trace version, so a record can say which one it read, and reads the
-ones whose lines its types can take as that version meant them. That set is 13.0 to 13.2. Every older
+ones whose lines its types can take as that version meant them. That set is 13.0 to 13.3. Every older
 trace names the build's room for outputs, its adds and its adder, which 13.0's steps, resources and
 wake sources can't read as anything. So an older campaign's traces are read by the bench of the commit
-that measured them. The trace crate's own reader takes its own major's minors, 13.0 to 13.2.
+that measured them. The trace crate's own reader takes its own major's minors, 13.0 to 13.3.
 
 The bench's records are another matter, since the regression rule compares each row with the last
 campaign's. It reads every record version it can map, 14.0 to 17.1, which share one shape, and each

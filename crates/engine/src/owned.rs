@@ -70,6 +70,29 @@ fn program_parts(trace: &Trace, unit: &UnitName, run: &crate::ToolRun, exec: u64
     trace.part(unit, SetupPart::ProgramExit, from, exit);
 }
 
+/// a run's step, recorded as stopped at the moment it's dropped unless the run's own span was
+/// recorded first: a failed build drops the units still running, and a run whose sandbox fails
+/// never reads its program's exit. an output released part way through a run names a span of that
+/// run's step, which the trace refuses to be without.
+struct Stopping<'a> {
+    trace: &'a Trace,
+    step: Step,
+    unit: &'a UnitName,
+    released: Vec<shikumi_trace::Release>,
+    start: Moment,
+    recorded: bool,
+}
+
+impl Drop for Stopping<'_> {
+    fn drop(&mut self) {
+        if !self.recorded {
+            let (step, unit, end) = (self.step, Some(self.unit), self.trace.now());
+            self.trace
+                .record_stopped(step, unit, &self.released, self.start, end);
+        }
+    }
+}
+
 /// the device nodes a builder gets.
 const DEVICES: [&str; 5] = ["null", "zero", "full", "random", "urandom"];
 
@@ -1232,6 +1255,14 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             Some(holder.held(token, Resource::Core, granted.ns()))
         };
         let mut handed_span = None;
+        let mut stopping = Stopping {
+            trace,
+            step: action.work().step(),
+            unit,
+            released: chain.released().to_vec(),
+            start: trace.now(),
+            recorded: false,
+        };
         // the line a pair's program says to release its metadata unit, and the one it says its
         // tool ran in, are the engine's, not something it printed for the user: they leave the
         // log as soon as the run ends, before anything shows it, and the tool's run goes to the
@@ -1408,6 +1439,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                     let setup = (t.setup_start_ns, t.setup_end_ns);
                     trace.step(chain, Step::SandboxSetup, of, setup.0, setup.1);
                     trace.step(chain, action.work().step(), of, t.setup_end_ns, t.exit_ns);
+                    stopping.recorded = true;
                     if let Some(span) = handed_span {
                         chain.wait_for(span);
                     }
