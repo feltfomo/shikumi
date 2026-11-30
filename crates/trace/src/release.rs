@@ -545,6 +545,7 @@ impl Activity {
             | Step::SourceScan
             | Step::KeyedStage
             | Step::KeyedPlace
+            | Step::Unpack
             | Step::CacheUpkeep
             | Step::IncrementalState
             | Step::SetAside

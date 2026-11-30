@@ -34,12 +34,13 @@ shikumi_contract::closed_set! {
         ThirteenThree = "13.3": "as 13.2, with a span saying whether its run was stopped part way",
         ThirteenFour = "13.4": "as 13.3, with a unit's line saying when its derivation gives different bytes from one build to the next",
         ThirteenFive = "13.5": "as 13.4, with the registry's keyed-copy steps, its staging, placing and registering of keyed copies, and its cache's upkeep",
+        ThirteenSix = "13.6": "as 13.5, with a registry crate's unpack timed as a step of its own rather than as a compile",
     }
 }
 
 impl ReadVersion {
     /// the trace crate's own version.
-    pub const CURRENT: Self = Self::ThirteenFive;
+    pub const CURRENT: Self = Self::ThirteenSix;
 
     /// the version's major and minor numbers, as a header writes them, read from its name in the
     /// set.
@@ -84,7 +85,8 @@ impl ReadVersion {
             | Self::ThirteenTwo
             | Self::ThirteenThree
             | Self::ThirteenFour
-            | Self::ThirteenFive => true,
+            | Self::ThirteenFive
+            | Self::ThirteenSix => true,
         }
     }
 
@@ -109,7 +111,8 @@ impl ReadVersion {
             | Self::ThirteenTwo
             | Self::ThirteenThree
             | Self::ThirteenFour
-            | Self::ThirteenFive => true,
+            | Self::ThirteenFive
+            | Self::ThirteenSix => true,
         }
     }
 
@@ -134,7 +137,8 @@ impl ReadVersion {
             | Self::ThirteenTwo
             | Self::ThirteenThree
             | Self::ThirteenFour
-            | Self::ThirteenFive => true,
+            | Self::ThirteenFive
+            | Self::ThirteenSix => true,
         }
     }
 
@@ -156,7 +160,8 @@ impl ReadVersion {
             | Self::ThirteenTwo
             | Self::ThirteenThree
             | Self::ThirteenFour
-            | Self::ThirteenFive => Unmounts::Measured,
+            | Self::ThirteenFive
+            | Self::ThirteenSix => Unmounts::Measured,
         }
     }
 }

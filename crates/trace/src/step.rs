@@ -67,6 +67,9 @@ shikumi_contract::closed_set! {
         Compile = "compile",
         /// running a linker, from exec to exit.
         Link = "link",
+        /// unpacking a registry crate's archive into a unit's output, from exec to exit: Shikumi's
+        /// own work, which runs no tool of the build's and so is no part of a build's floor.
+        Unpack = "unpack",
         /// a unit's warm incremental state outside the compile: seeding the session it starts from
         /// and checking it, then keeping or publishing the one it leaves.
         IncrementalState = "incremental-state",

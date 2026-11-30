@@ -1359,7 +1359,7 @@ fn unpack(
     let mut action = Action::new(
         name,
         family,
-        Work::Compile,
+        Work::Unpack,
         Writes::Directory,
         toolchain.system.clone(),
         builder(toolchain),
@@ -2077,6 +2077,19 @@ mod tests {
         reader.read_to_string(&mut said).unwrap();
         let open = started.elapsed();
         (said, open, child.wait().unwrap())
+    }
+
+    // an unpack runs no tool of the build's, so its trace times it as an unpack, Shikumi's own
+    // work, and never as a compile, whose span the critical path splits into a tool's run and the
+    // work around it and, with no tool said, can't read at all.
+    #[test]
+    fn an_unpack_is_timed_as_an_unpack() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, toolchain, file) = unpack_store(root.path(), "exit 0");
+        let name = StoreName::new("a-0.1.0-src").unwrap();
+        let family = Family::new(RustFamily::Dev.as_str()).unwrap();
+        let action = unpack(&toolchain, &dir, name, family, &file).unwrap();
+        assert_eq!(action.work().step(), shikumi_trace::Step::Unpack);
     }
 
     // a daemon takes EOF on a builder's log for its end and kills it, and GNU tar closes its

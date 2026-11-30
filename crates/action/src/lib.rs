@@ -81,6 +81,7 @@ pub enum Writes {
 pub enum Work {
     Compile,
     Link,
+    Unpack,
 }
 
 impl Work {
@@ -88,6 +89,7 @@ impl Work {
         match self {
             Self::Compile => Step::Compile,
             Self::Link => Step::Link,
+            Self::Unpack => Step::Unpack,
         }
     }
 }
@@ -341,6 +343,7 @@ impl Action {
             match work {
                 Work::Compile => "compile",
                 Work::Link => "link",
+                Work::Unpack => "unpack",
             },
         );
         key.field(

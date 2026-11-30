@@ -2233,6 +2233,25 @@ pub(crate) mod tests {
 
     use super::*;
 
+    // every step the trace has is one a record's bucket reads back as that step and its schema
+    // lists, so a step the trace adds, `unpack` among them, can't go missing from a record.
+    #[test]
+    fn every_trace_step_is_a_bucket_a_record_names() {
+        let schema = serde_json::to_string(&record_schema()).unwrap();
+        for step in Step::ALL {
+            let bucket: Bucket = serde_json::from_value(json!({
+                "step": step.as_str(), "count": 1, "total_ns": 1, "first_start_ns": 0, "last_end_ns": 1
+            }))
+            .unwrap();
+            assert_eq!(bucket.step.current(), Some(*step));
+            assert!(
+                schema.contains(&format!("\"{}\"", step.as_str())),
+                "the record's schema doesn't list the step {}",
+                step.as_str()
+            );
+        }
+    }
+
     fn params() -> Value {
         json!({
             "crates": 4,

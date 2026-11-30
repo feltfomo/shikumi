@@ -1155,6 +1155,11 @@
           "const": "link"
         },
         {
+          "description": "unpacking a registry crate's archive into a unit's output, from exec to exit: Shikumi's\nown work, which runs no tool of the build's and so is no part of a build's floor.",
+          "type": "string",
+          "const": "unpack"
+        },
+        {
           "description": "a unit's warm incremental state outside the compile: seeding the session it starts from\nand checking it, then keeping or publishing the one it leaves.",
           "type": "string",
           "const": "incremental-state"
@@ -1219,7 +1224,7 @@
         },
         "minor": {
           "type": "integer",
-          "maximum": 5,
+          "maximum": 6,
           "minimum": 0
         }
       },
