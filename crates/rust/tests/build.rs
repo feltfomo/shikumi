@@ -866,6 +866,39 @@ fn a_build_in_the_environment_its_parent_set() {
     );
 }
 
+// an integration test reads its binary at the binary's store path, which a rebuild of the binary
+// moves, since the test runs it after the build; a session that read the path through `env!`
+// still suits the next compile, which rustc redoes the reads of, so a rebuilt binary seeds its
+// tests' sessions.
+#[test]
+fn a_session_that_read_its_binary_s_path_suits_the_binary_s_rebuild() {
+    let world = World::new();
+    let plan = runtime().block_on(world.plan());
+    let test = unit(&plan, "app-0.1.0-test-run");
+    let env = |inputs: Vec<StorePath>| {
+        plan.action(test, &inputs)
+            .unwrap()
+            .environment(&StoreDir::default(), "/out", 1)
+    };
+    let before = env(built(&plan, test));
+    let after = env(rebuilt(&plan, test));
+    let binary = &before["CARGO_BIN_EXE_app"];
+    assert!(
+        binary.starts_with(StoreDir::default().as_str()),
+        "CARGO_BIN_EXE_app is {binary}, not the binary's store path"
+    );
+    assert_ne!(
+        after["CARGO_BIN_EXE_app"], *binary,
+        "the rebuild didn't move the binary"
+    );
+    let reads = format!("CARGO_BIN_EXE_app={binary}\n");
+    assert_eq!(
+        plan.suits(&after, &reads),
+        Ok(()),
+        "a session that read CARGO_BIN_EXE_app wasn't seeded after the binary was rebuilt"
+    );
+}
+
 // a compile's `CARGO_MANIFEST_DIR` is its package's source in the store, which holds the package's
 // tracked files, so a test that reads a file of its package at run time through it finds it, as
 // it does under Cargo; and a session that read it through `env!` suits the next edit's compile,

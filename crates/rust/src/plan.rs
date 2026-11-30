@@ -58,8 +58,9 @@ pub struct RustPlan {
     /// whether units read their sources through a link at a fixed path and may keep incremental
     /// state: on Linux, where both executors run a unit in `/build`.
     fixed_paths: bool,
-    /// the names of the sources added by content, whose store paths a value can carry.
-    source_names: HashSet<String>,
+    /// the names of the store paths a compile's value can carry that a rebuild moves: each source
+    /// added by content, and each binary a test reads at its store path.
+    path_names: HashSet<String>,
 }
 
 /// a variable a build script declared with `rerun-if-env-changed` that the caller's environment
@@ -991,13 +992,20 @@ impl RustPlan {
             crates,
             ..
         } = making;
-        let source_names = packages
-            .iter()
-            .filter_map(|pkg| match &pkg.source {
-                PkgSource::Store { path, .. } => Some(path.store_name().as_str().to_owned()),
-                PkgSource::Unit(_) => None,
-            })
-            .collect();
+        let sources = packages.iter().filter_map(|pkg| match &pkg.source {
+            PkgSource::Store { path, .. } => Some(path.store_name().as_str().to_owned()),
+            PkgSource::Unit(_) => None,
+        });
+        // a binary a test runs keeps its store path in `CARGO_BIN_EXE_<name>`, since the test
+        // runs it after the build, where no named path is bound; its session compares it by name.
+        let binaries = units.iter().zip(&recipes).flat_map(|(unit, recipe)| {
+            unit.inputs
+                .iter()
+                .zip(&recipe.roles)
+                .filter(|(_, role)| matches!(role, Role::Bin(_)))
+                .map(|(input, _)| units[*input].name.clone())
+        });
+        let path_names = sources.chain(binaries).collect();
         let inputs = shown_from_store(inputs, &listing(&units, &recipes, &packages));
         Ok(Self {
             units,
@@ -1011,7 +1019,7 @@ impl RustPlan {
             root: metadata.workspace_root.clone(),
             inputs,
             fixed_paths,
-            source_names,
+            path_names,
         })
     }
 
@@ -1218,14 +1226,15 @@ impl Plan for RustPlan {
     }
 
     // a session's reads name the source's store path when the crate read CARGO_MANIFEST_DIR, and
-    // an edit moves that path; the value names the package's source either way, and rustc expands
-    // `env!` afresh in every session, so the two are compared with each source's path as its name.
+    // a binary's when a test read CARGO_BIN_EXE_<name>, and an edit moves either; the value names
+    // the same source or binary either way, and rustc expands `env!` afresh in every session, so
+    // the two are compared with each such path as its name.
     fn suits(&self, env: &BTreeMap<String, String>, reads: &str) -> Result<(), String> {
         let env: BTreeMap<&str, String> = env
             .iter()
-            .map(|(name, value)| (name.as_str(), self.sourceless(value)))
+            .map(|(name, value)| (name.as_str(), self.hashless(value)))
             .collect();
-        let reads = self.sourceless(reads);
+        let reads = self.hashless(reads);
         match shikumi_rust_builder::unsuited(&reads, |name| env.get(name).map(String::as_str)) {
             None => Ok(()),
             Some(name) => Err(format!("`{name}` isn't what the session's compile read")),
@@ -1511,11 +1520,12 @@ impl RustPlan {
         self.rewrite_paths(text, |hash, _| names.get(hash).cloned())
     }
 
-    /// `text` with every source's store path written as its name alone, whatever its hash: one
-    /// package's source before and after an edit reads the same.
-    fn sourceless(&self, text: &str) -> String {
+    /// `text` with every source's and test-run binary's store path written as its name alone,
+    /// whatever its hash: one package's source, or one binary, before and after an edit reads the
+    /// same.
+    fn hashless(&self, text: &str) -> String {
         self.rewrite_paths(text, |_, name| {
-            self.source_names
+            self.path_names
                 .contains(name)
                 .then(|| format!("{}/{name}", self.dir.as_str()))
         })

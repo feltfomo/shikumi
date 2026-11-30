@@ -182,6 +182,13 @@ of a crate that links, through `used_crate_source`, and canonicalizes a crate's 
 library rebuilt at a new store path, or a link to it, would have every binary and test harness
 downstream compile every codegen unit again.
 
+A binary an integration test runs is the exception, and keeps its store path in
+`CARGO_BIN_EXE_<name>`. The test runs it after the build, from `.shikumi/bin/` or the `test` verb,
+where no named path is bound, and a store path names it wherever the test runs. A rebuilt binary
+moves that path, so a test's session compares it by the binary's name, as it does its package's
+source in `CARGO_MANIFEST_DIR`. rustc redoes what read the value and keeps the rest, and a rebuilt
+binary seeds its tests' sessions.
+
 The owned sandbox binds the library there read-only, an entry of the store view like its inputs, which
 [the owned sandbox](sandbox.md#its-invariant) describes. A daemon's sandbox can't bind, so under a
 derivation the builder links each library its action and its nodes name there. It links them in the

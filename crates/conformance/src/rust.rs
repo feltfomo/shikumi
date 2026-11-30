@@ -136,10 +136,21 @@ pub(crate) async fn workspace(
     .await?;
     append(&scripted.join("src/lib.rs"), format!("\n{LISTED}")).await?;
     let runtime = scripted.join("tests/runtime.rs");
+    // the same crate has a binary and a test that runs it, which the edit below rebuilds, so the
+    // test's seeded compile reads a binary at a new store path.
+    let shouting = scripted.clone();
     shikumi_parallel::blocking(move || {
-        let parent = runtime.parent().expect("a file is in a directory");
-        std::fs::create_dir_all(parent).map_err(io(parent))?;
-        std::fs::write(&runtime, AT_RUN_TIME).map_err(io(&runtime))
+        for (path, contents) in [
+            (runtime, AT_RUN_TIME),
+            (shouting.join("src/bin/shout.rs"), SHOUT),
+            (shouting.join("tests/shout.rs"), SHOUTS),
+            (shouting.join("shout.txt"), "first\n"),
+        ] {
+            let parent = path.parent().expect("a file is in a directory");
+            std::fs::create_dir_all(parent).map_err(io(parent))?;
+            std::fs::write(&path, contents).map_err(io(&path))?;
+        }
+        Ok::<_, HarnessError>(())
     })
     .await?;
     lock(toolchain, root).await
@@ -501,6 +512,10 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     std::fs::write(&lib, format!("{text}\npub mod added;\n")).map_err(io(&lib))?;
     let added = scripted.join("src/added.rs");
     std::fs::write(&added, "pub fn added() -> u64 { 8 }\n").map_err(io(&added))?;
+    // the binary's output changes, so it's rebuilt at a new store path, and its test, compiled
+    // again from its seeded session, has to run that binary and see the change.
+    let shout = scripted.join("shout.txt");
+    std::fs::write(&shout, "second\n").map_err(io(&shout))?;
     drop(plan);
     let edited = self::plan(context, toolchain, &root).await?;
     let seeded = owned
@@ -827,6 +842,19 @@ const AT_RUN_TIME: &str = r#"#[test]
 fn reads_its_package_at_run_time() {
     let salt = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/salt")).unwrap();
     assert!(!salt.is_empty());
+}
+"#;
+
+/// a binary that prints what its package's `shout.txt` held when it was compiled.
+const SHOUT: &str = "fn main() {\n    print!(\"{}\", include_str!(\"../../shout.txt\"));\n}\n";
+
+/// an integration test that runs its package's binary at the path `CARGO_BIN_EXE_shout` gives,
+/// the binary's store path, and expects what `shout.txt` held when the test was compiled: a test
+/// whose seeded compile kept an older binary's path runs that binary and fails.
+const SHOUTS: &str = r#"#[test]
+fn runs_the_binary_built_beside_it() {
+    let ran = std::process::Command::new(env!("CARGO_BIN_EXE_shout")).output().unwrap();
+    assert_eq!(String::from_utf8(ran.stdout).unwrap(), include_str!("../shout.txt"));
 }
 "#;
 
