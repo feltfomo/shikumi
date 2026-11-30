@@ -96,7 +96,10 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, String> {
             let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
             self::compile(&compile, &output_dir()?, &cwd, &path, &program_args)
         }
-        Builder::RunBuildScript(script) => run_build_script(&script, &path, &program_args),
+        Builder::RunBuildScript(script) => {
+            let mut steps = Steps::default();
+            run_build_script(&script, &output_dir()?, &path, &program_args, &mut steps)
+        }
         Builder::Wait => wait(&path, &program_args),
     }
 }
@@ -137,9 +140,9 @@ fn applies(compile: &Compile, target: &LinkTarget) -> bool {
     }
 }
 
-/// rustc's run and the builder's own steps around it, each by when it ended, told on one
-/// [`TOOL_RAN`] line as `compile` returns, however it returns. only a compile that started rustc
-/// tells one.
+/// the tool's run, rustc's or a build script's, and the builder's own steps around it, each by
+/// when it ended, told on one [`TOOL_RAN`] line as `compile` or `run-build-script` returns,
+/// however it returns. only a run that started its tool tells one.
 #[derive(Debug, Default)]
 struct Steps {
     ran: Option<(u64, u64)>,
@@ -150,20 +153,25 @@ impl Steps {
     fn end(&mut self, step: BuilderStep) {
         self.ends.push((step, monotonic_ns()));
     }
-}
 
-impl Drop for Steps {
-    fn drop(&mut self) {
-        let Some((started, ended)) = self.ran else {
-            return;
-        };
+    /// the [`TOOL_RAN`] line, once a tool ran.
+    fn line(&self) -> Option<String> {
+        let (started, ended) = self.ran?;
         let mut line = format!("{TOOL_RAN} {started} {ended}");
         for (step, at) in &self.ends {
             line.push_str(&format!(" {}={at}", step.name()));
         }
         line.push('\n');
-        // one write, so nothing else the builder prints lands inside the line.
-        let _ = io::stderr().write_all(line.as_bytes());
+        Some(line)
+    }
+}
+
+impl Drop for Steps {
+    fn drop(&mut self) {
+        if let Some(line) = self.line() {
+            // one write, so nothing else the builder prints lands inside the line.
+            let _ = io::stderr().write_all(line.as_bytes());
+        }
     }
 }
 
@@ -549,10 +557,11 @@ fn exit_code(status: std::process::ExitStatus) -> ExitCode {
 
 fn run_build_script(
     script: &RunBuildScript,
+    out: &Path,
     program: &Path,
     args: &[OsString],
+    steps: &mut Steps,
 ) -> Result<ExitCode, String> {
-    let out = output_dir()?;
     let out_dir = out.join(OUT_DIR);
     fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let mut command = Command::new(program);
@@ -573,9 +582,14 @@ fn run_build_script(
         .stderr(Stdio::inherit());
     jobserver(&mut command)?;
     let token = token(std::env::var_os("CARGO_MAKEFLAGS"))?;
+    // the script is the tool this run starts, as rustc is a compile's: its own work, a C compile
+    // among it, is what Cargo's run of it costs too, so its exec to its exit is the floor the
+    // path holds the run to, and only the builder's work around it is Shikumi's.
+    let started = monotonic_ns();
     let output = command
         .output()
         .map_err(|e| format!("running {}: {e}", program.display()))?;
+    steps.ran = Some((started, monotonic_ns()));
     drop(token);
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
@@ -1077,5 +1091,46 @@ while :; do :; done
         assert!(token(None).unwrap().is_none());
         let fds = OsString::from("-j --jobserver-fds=3,4 --jobserver-auth=3,4");
         assert!(token(Some(fds)).unwrap().is_none());
+    }
+
+    // a build script's run tells when the script ran, from its exec to its exit, on the line a
+    // compile tells rustc's on, so the path can tell the script's own work from the builder's.
+    #[test]
+    fn a_build_script_s_run_tells_when_the_script_ran() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("build_script_build");
+        fs::write(
+            &script,
+            "#!/bin/sh\nsleep 0.05\necho cargo:rustc-cfg=planted\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = directory.path().join("store").join("0000-run");
+        fs::create_dir_all(&out).unwrap();
+        let mut steps = Steps::default();
+        let before = monotonic_ns();
+        let code = run_build_script(
+            &RunBuildScript { deps: Vec::new() },
+            &out,
+            &script,
+            &[],
+            &mut steps,
+        )
+        .unwrap();
+        let after = monotonic_ns();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let line = steps.line().expect("the script's run told no tool line");
+        let read = shikumi_rust_builder::tool_ran(line.trim_end()).expect("the line reads back");
+        assert!(
+            before <= read.start_ns
+                && read.start_ns + 50_000_000 <= read.end_ns
+                && read.end_ns <= after,
+            "the script ran {}..{}, outside {before}..{after} or shorter than its sleep",
+            read.start_ns,
+            read.end_ns
+        );
+        // the line is told here rather than on drop, so the test's own stderr stays as it was.
+        steps.ran = None;
     }
 }

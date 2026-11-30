@@ -142,8 +142,8 @@ margin: a spread of differences is answered with more rounds.
 
 ### The floor and the critical path
 
-Each row also sets the floor beside both wall times: rustc's and the linker's own runs along its
-median round's critical path, which each Shikumi record carries from its trace. Beside it is the
+Each row also sets the floor beside both wall times: rustc's, the linker's and the build scripts'
+own runs along its median round's critical path, which each Shikumi record carries from its trace. Beside it is the
 builder's share of the compile and link steps on that path.
 
 The rest of the path is broken down by what it was spent on. A wait for a full resource is split by

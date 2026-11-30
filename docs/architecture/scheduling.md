@@ -170,9 +170,10 @@ record](../records/descriptor-table.md) has the counts. The soft limit caps it.
 ## The critical path
 
 The same releases give a build's critical path: from the step that ended last, back through whatever
-released each step last. The compiler's and the linker's own runs along it, inside each compile or
-link step from the tool's start to its exit, are the floor a build's wall time is held to, since
-nothing Shikumi does around them makes them shorter. The rest of each such step is the program's own
+released each step last. The tools' own runs along it, inside each compile or link step from the
+tool's start to its exit, are the floor a build's wall time is held to, since nothing Shikumi does
+around them makes them shorter: the compiler's and the linker's, and a build script's, whose run
+Cargo pays as well. The rest of each such step is the program's own
 work around its tool. The rest of the path is what Shikumi adds, each stretch a step, a full resource
 or a wait no trace says, and the benchmark harness names it.
 

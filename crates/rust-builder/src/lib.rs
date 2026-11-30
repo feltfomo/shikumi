@@ -33,12 +33,13 @@ pub const AS_RUSTC: &str = "SHIKUMI_RUST_BUILDER_RUSTC";
 /// the whole line the builder writes, on its own, once a full compile's `.rmeta` is in its output.
 pub const RELEASED: &str = "shikumi-rust-builder: metadata released";
 
-/// what starts the line the builder writes as a compile ends, followed by rustc's start and exit
-/// as two decimal readings of the monotonic clock in nanoseconds, separated by spaces: the clock
-/// every process on the machine shares, which the engine's trace reads too. after them come the
-/// builder's own steps around rustc, each `name=<end>` on the same clock, which a measurement
-/// reads and the trace doesn't.
-pub const TOOL_RAN: &str = "shikumi-rust-builder: rustc ran";
+/// what starts the line the builder writes as a run of its tool ends, rustc for a compile and the
+/// script for a build script's run, followed by the tool's start and exit as two decimal readings
+/// of the monotonic clock in nanoseconds, separated by spaces: the clock every process on the
+/// machine shares, which the engine's trace reads too. after them come the builder's own steps
+/// around the tool, each `name=<end>` on the same clock, which a measurement reads and the trace
+/// doesn't.
+pub const TOOL_RAN: &str = "shikumi-rust-builder: tool ran";
 
 /// the monotonic clock's reading in nanoseconds, as [`TOOL_RAN`] carries it.
 pub fn monotonic_ns() -> u64 {
@@ -91,7 +92,7 @@ builder_steps! {
     NamedLink = "named-link",
 }
 
-/// a [`TOOL_RAN`] line read back: rustc's start and exit, and when each of the builder's steps
+/// a [`TOOL_RAN`] line read back: the tool's start and exit, and when each of the builder's steps
 /// ended, in the order it took them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolLine {
@@ -100,7 +101,7 @@ pub struct ToolLine {
     pub steps: Vec<(BuilderStep, u64)>,
 }
 
-/// the line `line` says, if it's a [`TOOL_RAN`] line as the builder writes it as a compile ends.
+/// the line `line` says, if it's a [`TOOL_RAN`] line as the builder writes it as its tool's run ends.
 pub fn tool_ran(line: &str) -> Option<ToolLine> {
     let mut readings = line.strip_prefix(TOOL_RAN)?.split_ascii_whitespace();
     let (start_ns, end_ns) = (

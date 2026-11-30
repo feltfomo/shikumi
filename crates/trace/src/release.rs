@@ -635,9 +635,9 @@ pub struct Tail {
 }
 
 impl Critical {
-    /// whether the time is the compiler's or the linker's own, which nothing Shikumi does
-    /// around them can make shorter: the floor a build's wall time is held to. a compile's span
-    /// counts only for the part its tool ran.
+    /// whether the time is a tool's own, the compiler's, the linker's or a build script's, which
+    /// nothing Shikumi does around them can make shorter: the floor a build's wall time is held
+    /// to. a compile's span counts only for the part its tool ran.
     pub fn floor(self) -> bool {
         matches!(self, Self::Tool { .. })
     }
