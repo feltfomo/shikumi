@@ -155,6 +155,44 @@ impl Thread {
         }
     }
 
+    /// the thread's stretches on its CPU from its own cpu-clock capture alone, for a build no
+    /// switch capture covered. a cpu-clock sample is taken only while its thread runs, so samples
+    /// no further apart than a few of the capture's own intervals are one stretch on its CPU; the
+    /// time between is left to no stretch, since nothing says why the thread was off it.
+    pub fn of_samples(samples: &[Switch], start_ns: u64) -> Self {
+        let mut at: Vec<u64> = samples
+            .iter()
+            .map(|sample| sample.at_ns.saturating_sub(start_ns))
+            .collect();
+        at.sort_unstable();
+        let mut gaps: Vec<u64> = at.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        gaps.sort_unstable();
+        // the capture's interval while its thread runs is its typical gap, so a gap several times
+        // longer is time the thread spent off its CPU.
+        let apart = gaps.get(gaps.len() / 2).map_or(0, |interval| interval * 4);
+        let mut stretches = Vec::new();
+        let mut run: Option<(u64, u64)> = None;
+        for &ns in &at {
+            run = match run {
+                Some((from, last)) if ns - last <= apart => Some((from, ns)),
+                Some((from, last)) => {
+                    stretches.push((from, last, State::On { out: last }));
+                    Some((ns, ns))
+                }
+                None => Some((ns, ns)),
+            };
+        }
+        if let Some((from, last)) = run {
+            stretches.push((from, last, State::On { out: last }));
+        }
+        Self {
+            from: at.first().copied().unwrap_or(0),
+            to: at.last().copied().unwrap_or(0),
+            stretches,
+            ..Self::default()
+        }
+    }
+
     /// the thread `tid`'s wakeups from `wakes` over its build, which ran from `start_ns` to
     /// `end_ns` on the capture's clock, so a stretch it spent off its CPU is named by what woke
     /// it, and split where that wakeup came.

@@ -173,19 +173,25 @@ fn observed_of(build: &Traced, capture: Option<&Capture>) -> Observed {
             };
         }
     };
-    let tid = runtime_thread(
-        capture,
-        switches,
-        build.start_ns,
-        build.start_ns + build.end_ns,
-    );
+    // with no system-wide capture, a per-thread cpu-clock capture of the build's main thread says
+    // which thread it sampled, and its samples say when that thread ran.
+    let alone = capture.system.is_none() && switches.is_empty();
+    let (start, end) = (build.start_ns, build.start_ns + build.end_ns);
+    let tid = runtime_thread(capture, switches, start, end).or_else(|| {
+        alone
+            .then(|| sampled_thread(&capture.ran.kept, start, end))
+            .flatten()
+    });
     let none = crate::perf_data::Losses::default();
     let losses = capture
         .system
         .as_ref()
         .map_or(&none, |system| &system.read.losses);
     let thread = tid.map(|tid| {
-        let mut thread = Thread::of_within(switches, tid, build.start_ns, &capture.decoded, losses);
+        let mut thread = match (alone, capture.ran.kept.get(&tid)) {
+            (true, Some(ran)) => Thread::of_samples(ran, build.start_ns),
+            _ => Thread::of_within(switches, tid, build.start_ns, &capture.decoded, losses),
+        };
         thread.unread_stacks = !capture.stacks.unread.is_empty();
         let thread = match capture.stacks.kept.get(&tid) {
             Some(stacks) => thread.with_stacks(stacks, build.start_ns),
@@ -214,6 +220,22 @@ fn observed_of(build: &Traced, capture: Option<&Capture>) -> Observed {
         locks,
         counts,
     }
+}
+
+/// the thread a per-thread cpu-clock capture sampled most inside the build spanning `start_ns` to
+/// `end_ns` on the monotonic clock, for a build no switch capture covered.
+fn sampled_thread(ran: &BTreeMap<i64, Vec<Switch>>, start_ns: u64, end_ns: u64) -> Option<i64> {
+    ran.iter()
+        .map(|(tid, samples)| {
+            let inside = samples
+                .iter()
+                .filter(|sample| (start_ns..=end_ns).contains(&sample.at_ns))
+                .count();
+            (inside, *tid)
+        })
+        .filter(|(inside, _)| *inside > 0)
+        .max()
+        .map(|(_, tid)| tid)
 }
 
 /// the runtime thread of the build whose trace spans `start_ns` to `end_ns` on the monotonic clock:
@@ -300,6 +322,61 @@ mod tests {
             ]
         );
         assert_eq!(broken.remainder_ns, 0);
+    }
+
+    // a build no switch capture covered, with a per-thread cpu-clock capture of its main thread,
+    // has that thread taken as its runtime thread and its samples' times as the stretches it ran:
+    // a late step over them breaks down into what they ran, and the time no sample covers is
+    // named no running part.
+    #[test]
+    fn a_cpu_capture_alone_names_what_a_late_step_ran() {
+        let files = CaptureFiles {
+            perf: PathBuf::from("/nonexistent/perf"),
+            switches: None,
+            stacks: Vec::new(),
+            cpu: Vec::new(),
+            threads: Vec::new(),
+            wakes: None,
+        };
+        let mut capture = read_capture(&files, &[(0, 200 * MS)]);
+        let gatherer = "<shikumi_engine::schedule::Gatherer>::run";
+        let rehash = "<hashbrown::raw::RawTable<u64>>::reserve_rehash";
+        let sample = |at_ms: u64, frame: &str| Switch {
+            user: vec![frame.to_owned()],
+            cpu: None,
+            ..switch(7, 0, at_ms, &[])
+        };
+        let samples: Vec<Switch> = (20..=60)
+            .map(|ms| sample(ms, gatherer))
+            .chain((80..=100).map(|ms| sample(ms, rehash)))
+            .collect();
+        capture.ran.kept.insert(7, samples);
+        let build = Traced {
+            row: "cold".to_owned(),
+            candidate: "c".to_owned(),
+            round: 0,
+            counted: false,
+            lines: Vec::new(),
+            start_ns: 0,
+            end_ns: 200 * MS,
+            late: vec![late(20, 100)],
+        };
+        let broken = &break_down(&build.late, &observed_of(&build, Some(&capture)))[0];
+        let running: Vec<(Part, u64)> = broken
+            .parts
+            .clone()
+            .into_iter()
+            .filter(|(part, _)| matches!(part, Part::Running(_)))
+            .collect();
+        assert_eq!(
+            running,
+            [
+                (Part::Running(Frame::Ran(gatherer.to_owned())), 40 * MS),
+                (Part::Running(Frame::RanOutside(rehash.to_owned())), 20 * MS),
+            ],
+            "{:?}",
+            broken.parts
+        );
     }
 
     // a stack capture perf couldn't read is that capture's not-observed part: a thread left with

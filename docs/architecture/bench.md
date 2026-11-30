@@ -102,6 +102,10 @@ its build is read to its ends.
 The per-thread stack captures, which need perf's unwinding, go through `perf script` on the same pool
 alongside, and so do the per-thread cpu-clock captures. A switch-out's stack says only where a running
 stretch ended, so where cpu-clock samples of the thread are given, they name what the stretch ran.
+Given a per-thread cpu-clock capture and no switch capture, the reader takes the thread it sampled as
+the build's runtime thread, and its samples as the stretches it ran: a sample is taken only while
+the thread runs, so samples a few intervals apart are one stretch, and the time between is left
+unnamed, since nothing says why the thread was off its CPU.
 
 ### A thread's whole window
 
