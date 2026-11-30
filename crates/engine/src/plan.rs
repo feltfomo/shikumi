@@ -254,6 +254,13 @@ pub trait Plan: Send + Sync + 'static {
         false
     }
 
+    /// the inputs of `unit` whose outputs it runs at their store paths when it's run itself, such
+    /// as the binaries an integration test starts: [`crate::ready_to_run`] makes them valid in the
+    /// store first. by their places in the plan.
+    fn runs(&self, _unit: usize) -> Vec<usize> {
+        Vec::new()
+    }
+
     /// whether a warm directory whose run read `reads` suits work given `env`, and if not, why:
     /// the variable whose value changed, for the warning that says it.
     fn suits(&self, _env: &BTreeMap<String, String>, _reads: &str) -> Result<(), String> {

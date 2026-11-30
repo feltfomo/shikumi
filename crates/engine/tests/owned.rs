@@ -45,6 +45,8 @@ struct Shells {
     inputs: Vec<Input>,
     /// the units whose actions write a file as their output, as written.
     files: BTreeSet<usize>,
+    /// each unit's inputs whose outputs it runs when it's run, as a test runs its binaries.
+    runs: Vec<(usize, usize)>,
 }
 
 /// a fault a backend could make in a node, about the node's first input.
@@ -82,7 +84,14 @@ impl Shells {
             planted: Vec::new(),
             inputs: Vec::new(),
             files: BTreeSet::new(),
+            runs: Vec::new(),
         }
+    }
+
+    /// the same units, with `unit` running `input`'s output when it's run.
+    fn running(mut self, unit: usize, input: usize) -> Self {
+        self.runs.push((unit, input));
+        self
     }
 
     /// the same units, with `unit`'s action writing a file as its output, its script as it is.
@@ -187,6 +196,14 @@ impl Plan for Shells {
 
     fn pairs(&self) -> &[Pair] {
         &self.pairs
+    }
+
+    fn runs(&self, unit: usize) -> Vec<usize> {
+        self.runs
+            .iter()
+            .filter(|(of, _)| *of == unit)
+            .map(|(_, input)| *input)
+            .collect()
     }
 
     fn inputs(&self) -> &[Input] {
@@ -436,6 +453,74 @@ fn spans<'a>(lines: &'a [Line], step: Step, unit: &str) -> Vec<&'a shikumi_trace
             _ => None,
         })
         .collect()
+}
+
+// an owned build homes a fresh output in the cache, never at its store path, so a unit that runs
+// another's output at that path, as a test runs its binary, finds nothing there until it's made
+// ready: that publishes the binary from its copy, once, and leaves one the store already holds as
+// it is.
+#[test]
+fn readying_a_run_publishes_its_binary_once() {
+    use shikumi_transport::StoreTransport;
+    let world = World::new();
+    let plan = Arc::new(
+        world
+            .shells(&[
+                ("app-bin", &[], "echo binary > $out"),
+                ("app-test", &[0], "echo test > $out"),
+            ])
+            .running(1, 0),
+    );
+    runtime().block_on(async {
+        let engine = world.engine().await;
+        let built = engine
+            .build(
+                plan.clone(),
+                &Arc::new(Trace::start()),
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .unwrap();
+        let outputs: Vec<StorePath> = built.units.iter().map(|unit| unit.output.clone()).collect();
+        let binary = outputs[0].clone();
+        let store = world.store.shared();
+        assert!(
+            store
+                .query_valid(std::slice::from_ref(&binary))
+                .await
+                .unwrap()
+                .is_empty(),
+            "the owned build put its binary in the store, so there's nothing to ready"
+        );
+        let hold = Default::default();
+        let first = shikumi_engine::ready_to_run(&engine, &*plan, 1, &outputs, &hold)
+            .await
+            .unwrap();
+        assert_eq!(first, std::slice::from_ref(&binary));
+        assert_eq!(
+            store
+                .query_valid(std::slice::from_ref(&binary))
+                .await
+                .unwrap(),
+            BTreeSet::from([binary.clone()])
+        );
+        let again = shikumi_engine::ready_to_run(&engine, &*plan, 1, &outputs, &hold)
+            .await
+            .unwrap();
+        assert_eq!(
+            again,
+            Vec::<StorePath>::new(),
+            "a binary the store has was added again"
+        );
+        let none = shikumi_engine::ready_to_run(&engine, &*plan, 0, &outputs, &hold)
+            .await
+            .unwrap();
+        assert_eq!(
+            none,
+            Vec::<StorePath>::new(),
+            "a unit that runs nothing readied something"
+        );
+    });
 }
 
 // the line a program prints to say when its tool ran is the engine's: it goes into the unit's line

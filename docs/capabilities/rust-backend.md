@@ -42,7 +42,10 @@ It selects targets as Cargo does:
 | `--all-targets` | `cargo build --all-targets`: every target, tests and benches as harnesses | Current |
 
 Running the tests it built belongs to the `test` verb, under
-[steps, verbs and tasks](environment.md#steps-verbs-and-tasks).
+[steps, verbs and tasks](environment.md#steps-verbs-and-tasks). An integration test that runs its
+package's binary finds it at the binary's store path, which Shikumi makes valid before it runs the
+test. A test started from `.shikumi/bin/` by hand gets no such guarantee, and can find nothing
+there, so run tests through Shikumi.
 
 | Capability | Status |
 | --- | --- |

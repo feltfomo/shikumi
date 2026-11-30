@@ -15,7 +15,7 @@ use shikumi_derivation::{Hashing, StorePath};
 use shikumi_parallel::rayon::prelude::*;
 use shikumi_state::{CacheDir, Cached, CachedKind, CopyStats, Database, lock};
 
-use crate::EngineError;
+use crate::{EngineError, Plan};
 
 /// a lease on the cache's copies, held from before its holder reads where they are until it's done
 /// with them: one file named for no path, listing the paths, so a build leasing thousands holds one
@@ -621,6 +621,41 @@ pub(crate) async fn publish<T: shikumi_transport::StoreTransport>(
     }
     drop(leasing);
     Ok((added, missing))
+}
+
+/// makes valid in the store each binary `unit`'s output runs at its store path, as an
+/// integration test starts the binary `CARGO_BIN_EXE_<name>` names, before it runs: an owned
+/// build homes a fresh output in Shikumi's cache, never at its store path, so the path names
+/// nothing until it's published from its copy. `outputs` are the build's, by unit; `hold` keeps
+/// what's published while the caller runs the unit. a binary the store has is left as it is, so
+/// this is a test run's cost, once per binary's bytes, never a build's. returns what it added.
+pub async fn ready_to_run<T: shikumi_transport::StoreTransport + Send + Sync + 'static, P: Plan>(
+    engine: &crate::Engine<T>,
+    plan: &P,
+    unit: usize,
+    outputs: &[StorePath],
+    hold: &T::Hold,
+) -> Result<Vec<StorePath>, EngineError> {
+    let wanted = plan
+        .runs(unit)
+        .into_iter()
+        .map(|input| outputs[input].clone())
+        .collect();
+    let core = &engine.core;
+    let (added, missing) = publish(
+        &*core.store,
+        (&core.database, &core.cache.dir, &core.dir),
+        hold,
+        wanted,
+    )
+    .await?;
+    if !missing.is_empty() {
+        return Err(EngineError::Unrunnable {
+            unit: plan.units()[unit].name.clone(),
+            missing,
+        });
+    }
+    Ok(added)
 }
 
 /// `row`'s copy in `cache` as what the store adds: the address it's cached under, and its NAR,

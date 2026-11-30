@@ -401,27 +401,65 @@ async fn withheld<T: StoreTransport + Send + Sync + 'static>(
     Ok(())
 }
 
-/// runs every test harness the plan linked, from its package's directory as Cargo runs it, and
-/// reports its exit.
-async fn run_tests(
+/// runs every test harness `engine` built of the plan, from its package's directory as Cargo
+/// runs it, once the binaries it starts are valid in the store, and reports its exit. `located`
+/// is where each output is.
+async fn run_tests<T: StoreTransport + Send + Sync + 'static, H>(
+    (engine, built): (&shikumi_engine::Engine<T>, &shikumi_engine::Built<H>),
     plan: &RustPlan,
-    outputs: &[PathBuf],
+    located: &[PathBuf],
     case: &str,
     report: &mut Report,
 ) -> Result<(), HarnessError> {
+    let outputs: Vec<StorePath> = built.units.iter().map(|unit| unit.output.clone()).collect();
     for executable in plan.executables().filter(|executable| executable.test) {
-        let program = outputs[executable.unit].join(executable.file);
-        let status = tokio::process::Command::new(&program)
-            .current_dir(executable.directory)
-            .stdout(std::process::Stdio::null())
-            .status()
+        let hold = T::Hold::default();
+        shikumi_engine::ready_to_run(engine, plan, executable.unit, &outputs, &hold)
             .await
-            .map_err(io(&program))?;
-        report.push(
+            .map_err(engine_error)?;
+        let program = located[executable.unit].join(executable.file);
+        run_harness(
+            executable.target,
+            &program,
+            executable.directory,
             case,
-            format!("{}'s test harness runs", executable.target),
-            "exit status: 0",
-            status.to_string(),
+            report,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// runs the test harness `program` of `target` from `directory` and reports how it exited, and,
+/// when it failed, what it printed, so the report says why.
+async fn run_harness(
+    target: &str,
+    program: &Path,
+    directory: &Path,
+    case: &str,
+    report: &mut Report,
+) -> Result<(), HarnessError> {
+    let ran = tokio::process::Command::new(program)
+        .current_dir(directory)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(io(program))?;
+    report.push(
+        case,
+        format!("{target}'s test harness runs"),
+        "exit status: 0",
+        ran.status.to_string(),
+    );
+    if !ran.status.success() {
+        report.note(
+            case,
+            format!("{target}'s test harness printed"),
+            format!(
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&ran.stdout),
+                String::from_utf8_lossy(&ran.stderr)
+            ),
         );
     }
     Ok(())
@@ -476,6 +514,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
     }
     let outputs: Vec<_> = built.units.iter().map(|unit| unit.output.clone()).collect();
     run_tests(
+        (&derivations, &built),
         &plan,
         &located(&built, &work, context)?,
         "rust-linked-runs",
@@ -594,6 +633,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         );
     }
     run_tests(
+        (&owned, &seeded),
         &edited,
         &located(&seeded, &work.join("owned"), context)?,
         "rust-seeded-runs",
@@ -623,6 +663,7 @@ pub(crate) async fn run<T: StoreTransport + Send + Sync + 'static>(
         ran(&unread, &again, |name| !name.ends_with("-test-runtime")),
     );
     run_tests(
+        (&owned, &again),
         &unread,
         &located(&again, &work.join("owned"), context)?,
         "rust-reads-runs",
@@ -898,4 +939,44 @@ pub(crate) fn plan_sources(root: &Path) -> Result<Vec<std::path::PathBuf>, Harne
     }
     found.sort();
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // a harness that fails says why in the report, beside its failed line: what it printed to its
+    // stdout and its stderr, so a run that fails a harness can be read without running it again.
+    #[test]
+    fn a_failing_harness_s_output_is_in_the_report() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let harness = directory.path().join("harness");
+        std::fs::write(
+            &harness,
+            "#!/bin/sh\necho 'left: \"first\"'\necho 'panicked at tests/shout.rs' >&2\nexit 101\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut report = Report::default();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_harness(
+                "shout",
+                &harness,
+                directory.path(),
+                "planted",
+                &mut report,
+            ))
+            .unwrap();
+        let rendered = report.render();
+        assert!(!report.passed(), "{rendered}");
+        assert!(
+            rendered.contains("left: \\\"first\\\"")
+                && rendered.contains("panicked at tests/shout.rs"),
+            "the failing harness's output isn't in the report:\n{rendered}"
+        );
+    }
 }

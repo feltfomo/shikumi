@@ -187,7 +187,9 @@ A binary an integration test runs is the exception, and keeps its store path in
 where no named path is bound, and a store path names it wherever the test runs. A rebuilt binary
 moves that path, so a test's session compares it by the binary's name, as it does its package's
 source in `CARGO_MANIFEST_DIR`. rustc redoes what read the value and keeps the rest, and a rebuilt
-binary seeds its tests' sessions.
+binary seeds its tests' sessions. An owned build homes the binary in the cache, so the path names it
+only once the test's run has made it valid in the store, as
+[execution](execution.md#executables) describes.
 
 The owned sandbox binds the library there read-only, an entry of the store view like its inputs, which
 [the owned sandbox](sandbox.md#its-invariant) describes. A daemon's sandbox can't bind, so under a

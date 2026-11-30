@@ -46,7 +46,7 @@ use shikumi_trace::{Chain, Outcome, Trace};
 use shikumi_transport::{StoreTransport, TransportError};
 
 pub use aside::{has_set_aside, remove_set_aside};
-pub use cache::{Evicted, Evicting, Leasing, name as name_in_cache, plan_eviction};
+pub use cache::{Evicted, Evicting, Leasing, name as name_in_cache, plan_eviction, ready_to_run};
 pub use ingest::{
     Ingested, KeptRuns, Owner, Running, adopt, running, running_lock, wait as wait_for_owner,
 };
@@ -147,6 +147,11 @@ pub enum EngineError {
         unit: String,
         missing: Vec<StorePath>,
     },
+    /// a unit about to run whose output runs binaries neither the store nor the cache holds.
+    Unrunnable {
+        unit: String,
+        missing: Vec<StorePath>,
+    },
     /// what a build handed the owner it started isn't what the owner was told it is.
     Handed(String),
     /// a build asked to stop, which stopped its compilers and saved what it had finished.
@@ -193,6 +198,16 @@ impl fmt::Display for EngineError {
                      none of these; building again, or a build of derivations such as push's, \
                      adds every one",
                 )
+            }
+            Self::Unrunnable { unit, missing } => {
+                write!(
+                    f,
+                    "{unit} runs binaries neither the store nor Shikumi's cache holds:"
+                )?;
+                for path in missing {
+                    write!(f, " {path}")?;
+                }
+                f.write_str("; building again makes them")
             }
             Self::Handed(what) => write!(f, "what the build handed its owner: {what}"),
             Self::Registration(why) => write!(
@@ -276,6 +291,7 @@ impl EngineError {
             | Self::Readdress(_)
             | Self::Unit { .. }
             | Self::Unadded { .. }
+            | Self::Unrunnable { .. }
             | Self::Handed(_)
             | Self::Registration(_)
             | Self::Interrupted => None,

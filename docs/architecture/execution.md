@@ -216,6 +216,13 @@ A copy keeps a record beside it of the stable name it came from and how the plac
 copied. A stable name is its output's content address, so a place that still stats so holds that
 output.
 
+An executable that runs another, as an integration test runs its package's binary, names that
+binary by its store path, which an owned build doesn't make: the binary's output is homed in the
+cache. So whatever runs a test first calls the engine's `ready_to_run`, which publishes each binary
+the test names in the store from its cached copy, through the untrusted content-addressed add
+publishing uses, and leaves one the store already holds as it is. That's the test run's cost, once
+per binary's bytes, never the build's.
+
 It places only what the place doesn't already name, by its link or by that record, and removes
 nothing else, so a package's executables an earlier build placed stay. The links and copies go side by
 side on the blocking pool, as many at once as the build's limit on its cores allows. One that can't be

@@ -1225,6 +1225,17 @@ impl Plan for RustPlan {
         true
     }
 
+    // an integration test starts each binary `CARGO_BIN_EXE_<name>` names, at its store path.
+    fn runs(&self, unit: usize) -> Vec<usize> {
+        self.units[unit]
+            .inputs
+            .iter()
+            .zip(&self.recipes[unit].roles)
+            .filter(|(_, role)| matches!(role, Role::Bin(_)))
+            .map(|(input, _)| *input)
+            .collect()
+    }
+
     // a session's reads name the source's store path when the crate read CARGO_MANIFEST_DIR, and
     // a binary's when a test read CARGO_BIN_EXE_<name>, and an edit moves either; the value names
     // the same source or binary either way, and rustc expands `env!` afresh in every session, so
