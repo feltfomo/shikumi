@@ -386,6 +386,11 @@
             meta.description = "Every check in `checks`, with build slots and cores sized from the machine";
           };
 
+          # what the gate keeps after a green run, as `.#gate-dependencies` names it.
+          legacyPackages.gate-dependencies = lib.mapAttrs (
+            _: started: started.dependencies
+          ) startedFromDependencies;
+
           formatter = pkgs.nixfmt;
         };
 
@@ -396,6 +401,7 @@
       packages = outputOf "packages";
       devShells = outputOf "devShells";
       checks = outputOf "checks";
+      legacyPackages = outputOf "legacyPackages";
       apps = outputOf "apps";
       formatter = outputOf "formatter";
     };

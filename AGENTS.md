@@ -169,6 +169,18 @@ crates. The gate's entry is built from the same stubbed workspace, with its own 
 A dependency build runs with only the tools its own command needs, never the check's environment or
 a tool built from the workspace, or every edit would move it.
 
+A green gate leaves its dependency builds in the store on purpose, so the next gate under the same
+`Cargo.lock` starts from them. This is the one exception to the standing rule that a run's store
+paths are freed when it ends. The gate roots each output under the main checkout's
+`.runtime/gate/kept/<lock>/`, and `.runtime/gate/kept/record` names every kept path with its size,
+its lock's Git blob hash and the branch that kept it. The gate prints the record's total each time,
+and keeps nothing that would take it past 2 GB. Once no local branch has a lock, the gate lets that
+lock's set go and prints each path; `nix run .#gate released` lists what's been let go, and the run
+that let it go frees it with the store-delete tool, in the same call as its own paths. `nix run
+.#gate release` lets every kept set go and lists every path, so freeing them all is
+`nix run .#gate release | <store-delete> -`, where `<store-delete>` is the tool the standing
+instructions name.
+
 The checks, and the gate's entry, see only what Git tracks, so a new file needs
 `git add --intent-to-add` before the gate sees it. For quick passes while working, run the same tools
 inside `nix develop`: `cargo nextest run`, `cargo clippy --all-targets`, and

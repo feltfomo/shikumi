@@ -1,8 +1,9 @@
 //! the repository's gate: `nix flake check` over every check the flake defines, with its build slots
-//! and each build's cores sized from the machine this process runs on, and its time against the
-//! last green gate's. the gate's entry is built from no crate outside this repository, as
-//! `flake.nix` says.
+//! and each build's cores sized from the machine this process runs on, its time against the last
+//! green gate's, and the dependency builds a green gate keeps for the next. the gate's entry is
+//! built from no crate outside this repository, as `flake.nix` says.
 
+mod keep;
 mod signals;
 mod times;
 
@@ -32,8 +33,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    eprintln!("gate: --max-jobs {cores} --cores {cores}, from the cores this process may use");
     let forwarded: Vec<OsString> = env::args_os().skip(1).collect();
+    let tools = keep::Tools::from_path();
+    if let Some(what) = forwarded.first().and_then(|arg| keep::Release::named(arg)) {
+        return released(&tools, what);
+    }
+    eprintln!("gate: --max-jobs {cores} --cores {cores}, from the cores this process may use");
     let shown = if sets_log_format(&forwarded) {
         Shown::AsNixWrote
     } else {
@@ -51,10 +56,40 @@ fn main() -> ExitCode {
         }
     };
     match env::current_dir().ok().as_deref().and_then(checkout) {
-        Some(root) => compare(&times, status.success(), &root.join(KEPT)),
+        Some(root) => {
+            compare(&times, status.success(), &root.join(KEPT));
+            if status.success() {
+                // the gate's result is Nix's: a keep that fails leaves the builds to the run's
+                // own cleanup, as if none were kept.
+                match keep::after_green(&tools, &root) {
+                    Ok(lines) => lines.iter().for_each(|line| eprintln!("{line}")),
+                    Err(error) => eprintln!("gate: keeping the dependency builds: {error}"),
+                }
+            }
+        }
         None => eprintln!("gate: no Git checkout holds this directory, so no green gate is kept"),
     }
     exit_code(status)
+}
+
+/// `gate release` and `gate released`: the paths let go on stdout, for the store-delete tool.
+fn released(tools: &keep::Tools, what: keep::Release) -> ExitCode {
+    let listed = env::current_dir()
+        .map_err(|error| error.to_string())
+        .and_then(|dir| {
+            let root = checkout(&dir).ok_or("no Git checkout holds this directory")?;
+            keep::release(tools, &root, what).map_err(|error| error.to_string())
+        });
+    match listed {
+        Ok(paths) => {
+            print!("{paths}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("gate: {error}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 /// the budget goes on the command line because the host's Nix configuration sets `max-jobs` and

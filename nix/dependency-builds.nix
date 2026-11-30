@@ -57,7 +57,7 @@ let
   #   outputs for the members'.
   # a unit Cargo builds rewrites its fingerprint's files, so after the build a fingerprint file
   # newer than the copy's time whose package isn't a member's is a dependency built again. the
-  # dependency build rides along as `dependencies`.
+  # dependency build rides along as `dependencies`, which the gate keeps.
   fromDependencies = dependencies: previous: {
     passthru = (previous.passthru or { }) // {
       inherit dependencies;
@@ -167,7 +167,8 @@ in
 {
   inherit cargoDeps named;
 
-  # every build that starts from a dependency build, by name: the checks take theirs from here.
+  # every build that starts from a dependency build, by name: the checks take theirs from here,
+  # and the gate keeps each one's `dependencies` between runs.
   startedFromDependencies = {
     shikumi-binaries = binaries;
     clippy = cargoCheck {
