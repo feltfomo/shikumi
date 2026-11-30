@@ -156,6 +156,14 @@ builds every check in the flake's `checks` output for the current system:
 - `rust-builder-lock`: nix-unit cases in `nix/rust-builder/tests.nix` that edit the parsed
   `Cargo.lock` and check the Rust builder's derivation moves when libc's entry moves and stays when
   any other entry does.
+- `dependency-source`: nix-unit cases in `nix/stubbed-tests/tests.nix` that check the workspace
+  `nix/stubbed.nix` stubs. Its source is the manifests and the lock alone, an edit to a member's
+  source leaves it as it was, and an edit to the lock moves it.
+
+`clippy`, `nextest` and the binaries the other checks run each start from a dependency build of
+their own: the same command over the workspace with every member stubbed, built once for each
+`Cargo.lock` and reused by every tree after, so a tree's edit compiles only the workspace's own
+crates. The gate's entry is built from the same stubbed workspace, with its own two crates whole.
 
 The checks, and the gate's entry, see only what Git tracks, so a new file needs
 `git add --intent-to-add` before the gate sees it. For quick passes while working, run the same tools

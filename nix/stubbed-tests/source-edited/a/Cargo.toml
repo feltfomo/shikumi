@@ -1,0 +1,14 @@
+[package]
+name = "a"
+version = "0.1.0"
+edition = "2024"
+
+[[test]]
+name = "counted"
+
+[[test]]
+name = "bare"
+harness = false
+
+[lints]
+workspace = true
