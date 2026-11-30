@@ -228,6 +228,17 @@ enum CoresCommand {
             long
         )]
         trace: Option<PathBuf>,
+        #[arg(
+            help = "A cargo `--timings` report of a build the recorded command ran, whose chain of units is read against its CPU",
+            long,
+            requires = "timings_from"
+        )]
+        timings: Option<PathBuf>,
+        #[arg(
+            help = "The job step the record marks as that build's start, which the report's times count from",
+            long
+        )]
+        timings_from: Option<String>,
     },
     #[command(
         about = concat!(
@@ -1226,6 +1237,8 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
             record,
             bucket_ms,
             trace,
+            timings,
+            timings_from,
         } => {
             let parsed = read_record(&record)?;
             let bucket_ns = bucket_ms
@@ -1245,6 +1258,16 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
                 let (_, lines) = shikumi_bench::traces::read(&text)
                     .map_err(|e| format!("{}: {e}", trace.display()))?;
                 print!("{}", cores::render_spans(&broken, &cores::windows(&lines)));
+            }
+            if let (Some(report), Some(step)) = (timings, timings_from) {
+                let text = fs::read_to_string(&report)
+                    .map_err(|e| format!("reading {}: {e}", report.display()))?;
+                let windows = cores::chain_in(&parsed, &text, &step)
+                    .map_err(|e| format!("{}: {e}", report.display()))?;
+                print!(
+                    "{}",
+                    cores::render_chain(&broken, &windows, parsed.header.cpus)
+                );
             }
             Ok(ExitCode::SUCCESS)
         }

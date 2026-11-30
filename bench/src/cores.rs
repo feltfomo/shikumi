@@ -12,6 +12,7 @@ mod io;
 mod sampler;
 mod split;
 mod step;
+mod timings;
 
 pub use self::breakdown::*;
 pub use self::compaction::*;
@@ -21,3 +22,4 @@ pub use self::io::*;
 pub use self::sampler::*;
 pub use self::split::*;
 pub use self::step::*;
+pub use self::timings::*;

@@ -137,6 +137,16 @@ The reading then gives each row's wall, CPU time and cores busy, then cores busy
 in `--bucket-ms` buckets. Then come the marked steps, nested and outside the sum, each with its wall,
 the command's CPU and the machine's inside it.
 
+`--timings <report> --timings-from <step>` reads a cargo build the command ran against its CPU. The
+report is cargo's `--timings` page, and its times count from where the record's step `<step>` starts,
+which the job marks just before it runs cargo. The reading follows the build's chain back from the
+unit that ended last, each step to the unit that released it latest. A library's metadata releases at
+its frontend's end, and a whole build at its end.
+
+It gives each chain unit's window, from its release
+to the next one's, with the command's CPU, cores and idle core-seconds of the record's CPUs. The
+windows cover the build's wall once, and the command's CPU outside them is a remainder of its own.
+
 A build claims the build user whose span of live processes starts near the build's start and ends
 within two samples of its stop, so builds that start together are told apart by when each ends. A
 build with two such spans or none, or a span two builds could claim, is a tie, and the tie's CPU

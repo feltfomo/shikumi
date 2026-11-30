@@ -61,7 +61,7 @@ impl Usage {
     }
 }
 
-fn cores(cpu_ns: f64, wall_ns: u64) -> Option<f64> {
+pub(super) fn cores(cpu_ns: f64, wall_ns: u64) -> Option<f64> {
     (wall_ns > 0).then(|| cpu_ns / wall_ns as f64)
 }
 
@@ -1268,7 +1268,7 @@ impl Buckets {
 
 /// `ns` as seconds to the millisecond, rounded half away from zero. the rows' sum is exact in
 /// nanoseconds; this rounding is the text's alone.
-fn seconds(ns: i128) -> String {
+pub(super) fn seconds(ns: i128) -> String {
     let sign = if ns < 0 { "-" } else { "" };
     let ms = (ns.abs() + 500_000) / 1_000_000;
     format!("{sign}{}.{:03}", ms / 1000, ms % 1000)
@@ -1278,7 +1278,7 @@ fn wall(ns: u64) -> String {
     format!("{:.2}", ns as f64 / 1e9)
 }
 
-fn cores_text(cores: Option<f64>) -> String {
+pub(super) fn cores_text(cores: Option<f64>) -> String {
     cores.map_or_else(|| "-".to_owned(), |cores| format!("{cores:.2}"))
 }
 
