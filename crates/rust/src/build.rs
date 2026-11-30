@@ -1404,13 +1404,15 @@ mod tests {
             let store = worker_store(socket);
             let trace = Arc::new(Trace::start());
             let _opening = Opening::start(store.clone(), trace.clone());
+            // the store's two operations slots, the build's hold and its NAR reads.
+            let opens = 4;
             let planned = tokio::time::timeout(Duration::from_secs(1), async {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             })
             .await;
             assert!(planned.is_ok(), "planning waited on the greet");
             assert!(
-                reaches(&taken, 3).await,
+                reaches(&taken, opens).await,
                 "the build didn't open its connections beside its planning"
             );
             let asked = tokio::time::timeout(Duration::from_millis(100), store.open()).await;
@@ -1421,7 +1423,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert_eq!(
                 taken.load(Ordering::SeqCst),
-                3,
+                opens,
                 "the step that asked opened connections of its own"
             );
         });

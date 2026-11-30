@@ -441,18 +441,18 @@ impl StoreTransport for WorkerStore {
         Ok(self.hello().trust)
     }
 
-    /// opens two connections for operations and one for NAR reads, side by side, and keeps them
-    /// for the first of each. a connection opened only when first needed puts a handshake, and on
-    /// a socket-activated daemon a process's start, on the path of whatever needed it: of the
-    /// first re-add for NAR reads, and for operations of a build's first add, since the build's
-    /// hold takes an operations connection for good (see [`StoreTransport::hold`]). opened side by
-    /// side they cost far less than one after another.
+    /// opens a connection for each operations slot and one more, and one for NAR reads, side by
+    /// side, and keeps them for the first of each. a connection opened only when first needed puts
+    /// a handshake, and on a socket-activated daemon a process's start, on the path of whatever
+    /// needed it: of the first re-add for NAR reads, and for operations of the units a build
+    /// issues together, as many at once as there are slots, after the build's hold has taken one
+    /// for good (see [`StoreTransport::hold`]). opened side by side they cost far less than one
+    /// after another.
     async fn open(&self) -> Result<(), TransportError> {
         self.opened
             .get_or_try_init(|| async {
                 tokio::try_join!(
-                    self.operations.greet(),
-                    self.operations.greet(),
+                    self.operations.fill(self.operations.limit() + 1),
                     self.nars.greet()
                 )
                 .map(|_| ())
@@ -1032,7 +1032,8 @@ mod tests {
         u64::from_le_bytes(word)
     }
 
-    /// how many connections a store opens as it connects: two for operations, one for NARs.
+    /// how many connections a store of one slot opens as it connects: one for its operations slot,
+    /// one for a hold, one for NARs.
     const CONNECTED: usize = 3;
 
     /// accepts and greets the connections a store opens as it connects, and returns the one the
@@ -1476,25 +1477,29 @@ mod tests {
     // opened or used, and opening it makes the three a build's first operations take, which a
     // hold and the queries after it reuse.
     #[test]
-    fn a_store_opens_no_connection_until_it_s_opened_and_then_three() {
+    fn a_store_opens_no_connection_until_it_s_opened_and_then_its_pools() {
+        let slots = NonZeroUsize::new(4).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("socket");
         runtime().block_on(async {
             let (seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
-            let store = WorkerStore::new(
-                Endpoint::Socket(socket.clone()),
-                StoreDir::default(),
-                NonZeroUsize::new(4).unwrap(),
-            );
+            let store =
+                WorkerStore::new(Endpoint::Socket(socket.clone()), StoreDir::default(), slots);
             tokio::task::yield_now().await;
             assert_eq!(seen.lock().unwrap().len(), 0, "a new store connected");
             store.open().await.unwrap();
             store.open().await.unwrap();
-            assert_eq!(seen.lock().unwrap().len(), 3);
+            // a connection for each operations slot, one for the build's hold, one for NARs.
+            let pools = slots.get() + 2;
+            assert_eq!(seen.lock().unwrap().len(), pools);
             let hold = WorkerHold::default();
             store.hold(&hold, &paths(3)).await.unwrap();
             store.query_valid(&paths(3)).await.unwrap();
-            assert_eq!(seen.lock().unwrap().len(), 3, "an operation opened its own");
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                pools,
+                "an operation opened its own"
+            );
         });
     }
 
@@ -1624,6 +1629,41 @@ mod tests {
             assert_eq!(
                 opened, 0,
                 "a hold and an operation opened {opened} connections the store didn't have open"
+            );
+        });
+    }
+
+    // a build's units become ready together and their first operations run at once, as many as
+    // the pool has slots, on the runtime thread that issues them. a connection opened for one of
+    // them puts a connect and a handshake there, ahead of every unit asked after it: the store
+    // has one open for each slot once the build's hold has taken its own.
+    #[test]
+    fn operations_that_run_at_once_after_a_hold_find_their_connections_open() {
+        let slots = NonZeroUsize::new(4).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+            let store = Arc::new(
+                WorkerStore::connect(Endpoint::Socket(socket.clone()), StoreDir::default(), slots)
+                    .await
+                    .unwrap(),
+            );
+            let hold = WorkerHold::default();
+            store.hold(&hold, &paths(3)).await.unwrap();
+            let before = seen.lock().unwrap().len();
+            let mut operations = tokio::task::JoinSet::new();
+            for path in paths(slots.get()) {
+                let store = store.clone();
+                operations.spawn(async move { store.query_valid(&[path]).await.unwrap() });
+            }
+            while operations.join_next().await.is_some() {}
+            let opened = seen.lock().unwrap().len() - before;
+            assert_eq!(
+                opened,
+                0,
+                "{} operations at once opened {opened} connections of their own",
+                slots.get()
             );
         });
     }

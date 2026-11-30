@@ -572,6 +572,20 @@ impl Pool {
         Ok(())
     }
 
+    /// opens `count` connections side by side outside any slot and keeps them idle, so the
+    /// operations that run together first find them open.
+    pub(crate) async fn fill(self: &Arc<Self>, count: usize) -> Result<(), TransportError> {
+        let mut opening = tokio::task::JoinSet::new();
+        for _ in 0..count {
+            let pool = Arc::clone(self);
+            opening.spawn(async move { pool.greet().await });
+        }
+        while let Some(opened) = opening.join_next().await {
+            opened.expect("a greeting is never aborted and doesn't panic")?;
+        }
+        Ok(())
+    }
+
     /// closes every idle connection and waits for each daemon to hang up.
     pub(crate) async fn close_idle(&self) -> Result<(), TransportError> {
         let idle = std::mem::take(&mut *self.idle.lock().expect("no panic holds the pool's lock"));
