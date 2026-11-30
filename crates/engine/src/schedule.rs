@@ -2684,7 +2684,7 @@ where
         let (action, drv) = match recipe {
             Recipe::Run(ran) => (Arc::new(ran.action), ran.drv),
             Recipe::Write(written) => {
-                return self.written(unit, written, rests, adds, chain).await;
+                return Box::pin(self.written(unit, written, rests, adds, chain)).await;
             }
         };
         if let Some(found) = found {
@@ -2786,9 +2786,9 @@ where
                             drv: &drv,
                             key,
                         };
-                        let adopted = self
-                            .adopt(made, (number, dir), admitted, adds, &mut chain)
-                            .await;
+                        let adopted =
+                            Box::pin(self.adopt(made, (number, dir), admitted, adds, &mut chain))
+                                .await;
                         if adopted.is_err() {
                             self.trace.unit(
                                 name,
@@ -2860,16 +2860,19 @@ where
             key,
         };
         let to = Queuing::placed(adds, &mut place);
-        let ran = self
-            .execute(
-                made,
-                &inputs,
-                rests,
-                (to, &mut admitted),
-                release,
-                &mut chain,
-            )
-            .await;
+        // boxed, as the written and adopted paths are, so the future a ready unit's task is
+        // issued with holds only its decision and its ask: a ready set's futures are moved into
+        // fresh memory on the runtime thread one after another before the last of them asks, and
+        // the state of the steps past the ask is allocated as each unit reaches them.
+        let ran = Box::pin(self.execute(
+            made,
+            &inputs,
+            rests,
+            (to, &mut admitted),
+            release,
+            &mut chain,
+        ))
+        .await;
         if ran.is_err() {
             self.trace.unit(
                 name,
