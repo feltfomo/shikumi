@@ -723,8 +723,10 @@ enum Found {
     /// a session that checks out, with what its run read, if it recorded that, and its files,
     /// for a session worked in where it's kept rather than copied.
     Session(Option<String>, Seeded),
-    /// none for the key, or none to be had while another run holds it.
+    /// none for the key.
     None,
+    /// whatever the key has, held by another run, which leaves this one without it.
+    Held,
     /// one that changed since it was kept, or couldn't be read, and is set aside now.
     Unusable(String),
 }
@@ -808,7 +810,7 @@ fn sessions_in(session: &Path) -> io::Result<Vec<(String, bool)>> {
 /// checked as it's copied, so the copy is of a session nothing wrote since it was kept.
 fn copy_slot(sessions: &Path, key: &str, run: &Path, reads: &Path) -> io::Result<Found> {
     let Some(lock) = try_lock(sessions, key)? else {
-        return Ok(Found::None);
+        return Ok(Found::Held);
     };
     let slot = sessions.join(key);
     if fs::symlink_metadata(slot.join(SEED)).is_ok() {
@@ -919,7 +921,7 @@ fn place(
         return Ok((Place::Own { dir: own }, Some(found)));
     }
     let Some(lock) = try_lock(sessions, key)? else {
-        return Ok((Place::Own { dir: own }, Some(Ok(Found::None))));
+        return Ok((Place::Own { dir: own }, Some(Ok(Found::Held))));
     };
     let slot = sessions.join(key);
     let found = take(sessions, &slot, reads);
@@ -995,7 +997,20 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                     }
                 }
             }
-            Some(Ok(Found::Session(None, _))) => self.clear(&dir, context).await,
+            Some(Ok(Found::Session(None, _))) => {
+                context.warn(
+                    "its session wasn't seeded: its run recorded nothing of what its compile \
+                     read, so it can't be checked against this build's"
+                        .to_owned(),
+                );
+                self.clear(&dir, context).await;
+            }
+            Some(Ok(Found::Held)) => {
+                context.warn(
+                    "the worktree's session wasn't seeded: another run of its key holds it"
+                        .to_owned(),
+                );
+            }
             Some(Ok(Found::Unusable(why))) => {
                 context.warn(format!("the worktree's session wasn't seeded: {why}"));
             }
@@ -2171,9 +2186,9 @@ mod tests {
         let (placed, found) =
             place((&Some(sessions.clone()), own.clone()), &key, reads, true).unwrap();
         assert!(matches!(placed, Place::Own { .. }));
-        assert!(matches!(found, Some(Ok(Found::None))));
+        assert!(matches!(found, Some(Ok(Found::Held))));
         let copied = copy_slot(&sessions, &key, &own, reads).unwrap();
-        assert!(matches!(copied, Found::None) && !own.exists());
+        assert!(matches!(copied, Found::Held) && !own.exists());
         assert_eq!(
             bound(&sessions, SystemTime::now(), Duration::ZERO, 0).unwrap(),
             0

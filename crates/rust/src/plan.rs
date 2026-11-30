@@ -1189,7 +1189,7 @@ impl Plan for RustPlan {
         env: &BTreeMap<String, String>,
         on_disk: &dyn Fn(&StorePath) -> PathBuf,
     ) -> Option<Warm> {
-        let key = self.session_key(unit, inputs, action)?.digest();
+        let key = self.session_key(unit, inputs, action, on_disk)?.digest();
         // rustc's environment is the sandbox's and what the builder adds from the package's build
         // script run, through the one function the builder uses to add it.
         let mut env = env.clone();
@@ -1284,6 +1284,26 @@ fn directives(output: &Path) -> Option<Vec<Directive>> {
     shikumi_rust_builder::recorded_from(output, output).ok()
 }
 
+/// the directives of the build script run at `output` on disk that the builder gives rustc as
+/// flags, in the order it recorded them, with the run's path written as one name.
+fn run_flags(output: &Path) -> Option<String> {
+    let flags: Vec<Directive> = shikumi_rust_builder::recorded_from(output, Path::new("<run>"))
+        .ok()?
+        .into_iter()
+        .filter(|directive| {
+            matches!(
+                directive,
+                Directive::Cfg(_)
+                    | Directive::CheckCfg(_)
+                    | Directive::LinkLib(_)
+                    | Directive::LinkSearch(_)
+                    | Directive::LinkArg(..)
+            )
+        })
+        .collect();
+    Some(shikumi_rust_builder::render(&flags))
+}
+
 /// what makes one incremental session unusable for another compile: rustc 1.99.0 drops a session
 /// from another compiler or with other tracked options (`rustc_incremental/src/persist/load.rs`),
 /// and a seed it drops costs more than none, so a different value for any field is a miss. the
@@ -1302,8 +1322,9 @@ pub(crate) struct SessionKey {
     pub(crate) flags: Vec<String>,
     /// the features the crate is built with, as Cargo resolved them.
     pub(crate) features: Vec<String>,
-    /// the package's build script run, whose recorded cfgs and variables the compile is given, by
-    /// its output's path: a run that recorded others has another.
+    /// the flags the package's build script run gives rustc, its cfgs and link directives, with
+    /// the run's path written as one name: a run that gives others has another key, and a rerun
+    /// that gives the same ones keeps it.
     pub(crate) cfgs: Option<String>,
     /// the compile's environment, with each input's store path named by its unit.
     pub(crate) env: Vec<(String, String)>,
@@ -1429,6 +1450,7 @@ impl RustPlan {
         unit: usize,
         inputs: &[StorePath],
         action: &Action,
+        on_disk: &dyn Fn(&StorePath) -> PathBuf,
     ) -> Option<SessionKey> {
         let recipe = &self.recipes[unit];
         let family = self.family(recipe);
@@ -1436,16 +1458,15 @@ impl RustPlan {
             return None;
         };
         // each input by its unit's name, and the package's source as one name, so a new output or
-        // an edit leaves the key as it was. the build script run is the exception: its path is
-        // what its recorded cfgs come with.
+        // an edit leaves the key as it was. a build script's run is keyed by the flags it gives
+        // rustc, its path written as one name, so a rerun that gives the same ones keeps the
+        // session, as Cargo's does; the variables it sets are `suits`' to compare.
         let mut names: HashMap<&str, String> = HashMap::new();
         let mut cfgs = None;
         for (role, input) in recipe.roles.iter().zip(inputs) {
-            match role {
-                Role::OwnRun => cfgs = Some(self.display(input)),
-                _ => {
-                    names.insert(input.hash_part(), format!("<{}>", input.store_name()));
-                }
+            names.insert(input.hash_part(), format!("<{}>", input.store_name()));
+            if matches!(role, Role::OwnRun) {
+                cfgs = Some(run_flags(&on_disk(input))?);
             }
         }
         if let PkgSource::Store { path, .. } = &self.packages[recipe.pkg].source {

@@ -649,6 +649,78 @@ fn ran_with(directives: &str) -> tempfile::TempDir {
     output
 }
 
+// a build script that runs again and gives its crate what it gave before, at another store path,
+// leaves the crate's session key as it was, so the session the last build kept is found, as
+// Cargo's incremental session outlives a script's rerun; a run that gives another cfg keys
+// another session.
+#[test]
+fn a_session_key_holds_across_a_build_script_s_rerun_with_the_same_result() {
+    let world = World::new();
+    let plan = runtime().block_on(world.plan());
+    let run_name = "core-lib-0.1.0-build-run";
+    let (same, other) = (
+        ran_with("cfg\tgenerated\n"),
+        ran_with("cfg\tgenerated\ncfg\tmore\n"),
+    );
+    let moved = |inputs: &[StorePath]| -> Vec<StorePath> {
+        inputs
+            .iter()
+            .map(|input| match input.store_name().as_str() == run_name {
+                true => {
+                    StorePath::from_base_name(&format!("{}-{run_name}", "z".repeat(32))).unwrap()
+                }
+                false => input.clone(),
+            })
+            .collect()
+    };
+    let mut keyed = 0;
+    for unit in (0..plan.units().len()).filter(|&unit| runs(&plan, unit)) {
+        let inputs = built(&plan, unit);
+        if !inputs
+            .iter()
+            .any(|input| input.store_name().as_str() == run_name)
+        {
+            continue;
+        }
+        let key = |inputs: &[StorePath], gave: &Path| {
+            let action = plan.action(unit, inputs).unwrap();
+            plan.warm(
+                unit,
+                inputs,
+                &action,
+                &Default::default(),
+                &|path| match path.store_name().as_str() == run_name {
+                    true => gave.to_owned(),
+                    false => PathBuf::from(StoreDir::default().display(path)),
+                },
+            )
+            .map(|warm| warm.key)
+        };
+        let first = key(&inputs, same.path());
+        let Some(first) = first else { continue };
+        let name = &plan.units()[unit].name;
+        assert_eq!(
+            Some(first),
+            key(&moved(&inputs), same.path()),
+            "{name}'s key moved with its build script run's path"
+        );
+        // a run's cfgs are its own package's: a dependent's compile reaches the run for its
+        // links, and its key holds whatever cfg the run gives.
+        if name.starts_with("core-lib-0.1.0-") {
+            assert_ne!(
+                Some(first),
+                key(&moved(&inputs), other.path()),
+                "{name}'s key held though its build script gave another cfg"
+            );
+            keyed += 1;
+        }
+    }
+    assert!(
+        keyed > 0,
+        "no compile of a package with a build script keeps a session"
+    );
+}
+
 // a build script that declares its inputs reruns on them and on nothing else, and one that
 // declares nothing reruns on any file of its package, as Cargo runs them (Cargo 0.100.0,
 // `custom_build.rs`). the script's run is a prost-shaped one: it reads a proto file it declares.

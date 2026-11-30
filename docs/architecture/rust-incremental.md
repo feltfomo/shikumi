@@ -45,10 +45,18 @@ built outputs.
 ## Finding a session
 
 A session is keyed by the crate's identity plus the toolchain's store path, the target, the output
-family's flags, the resolved features and cfgs, and the environment variables the crate's dep-info
-says it read. A different value for any of them is a miss. The key names each input by its unit rather
-than its store path, so an edit doesn't move it. The environment reads are recorded with a session and
-checked against the build's own before it's seeded.
+family's flags, the resolved features, and the flags its build script's run gives rustc: its cfgs and
+link directives, with the run's own path written as one name. A different value for any of them is a
+miss. The key names each input by its unit rather than its store path, so an edit doesn't move it, and
+a build script that runs again and gives the same flags keeps the crate's session, as Cargo's
+incremental session outlives a script's rerun. The variables a script sets, and the others the
+crate's dep-info says it read, are recorded with a session and checked against the build's own
+before it's seeded.
+
+A compile that doesn't use a session it could have is told why, once, in the build's output: a key
+another run holds, a session that changed since it was kept, one whose recorded reads don't suit
+this build's, or one that recorded none. A compile with no session for its key, as on a first build,
+says nothing.
 
 ## Lifecycle
 
