@@ -249,9 +249,9 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
-    /// opens the cache for `evaluator`, creating its directories.
-    pub(crate) fn open(evaluator: &Identity) -> Result<Self, CacheError> {
-        Self::open_in(&user_base()?, &std::env::temp_dir(), evaluator)
+    /// opens the cache for `evaluator` in `homes`, creating its directories.
+    pub(crate) fn open(homes: &Homes, evaluator: &Identity) -> Result<Self, CacheError> {
+        Self::open_in(&homes.cache, &homes.temporary, evaluator)
     }
 
     /// opens the cache under `base`, a user's cache directory, with `temporary` as the temporary
@@ -771,18 +771,32 @@ impl Cache {
     }
 }
 
-/// the user's cache home, as the output cache reads it.
-pub(crate) fn user_base() -> Result<PathBuf, CacheError> {
-    shikumi_state::cache_home().ok_or(CacheError::NoDirectory)
+/// where the context cache lives: the user's cache home, and the temporary directory a store's
+/// state moves to when its own path is too long for its socket.
+#[derive(Debug, Clone)]
+pub(crate) struct Homes {
+    pub(crate) cache: PathBuf,
+    pub(crate) temporary: PathBuf,
+}
+
+impl Homes {
+    /// the user's: the cache home as the output cache reads it, and std's temporary directory,
+    /// `TMPDIR` or `/tmp`. the one place the context cache reads either from the machine.
+    pub(crate) fn of_user() -> Result<Self, CacheError> {
+        Ok(Self {
+            cache: shikumi_state::cache_home().ok_or(CacheError::NoDirectory)?,
+            temporary: std::env::temp_dir(),
+        })
+    }
 }
 
 /// the upkeep lane's work on every private store of the user's context cache, as a build's owner
 /// runs it, after its own: what each step that failed said, a line each.
 pub fn upkeep() -> Vec<String> {
-    let Ok(base) = user_base() else {
+    let Ok(homes) = Homes::of_user() else {
         return Vec::new();
     };
-    Cache::stores_in(&base, &std::env::temp_dir())
+    Cache::stores_in(&homes.cache, &homes.temporary)
         .iter()
         .flat_map(Cache::upkeep_in_lane)
         .map(|failed| format!("shikumi: {failed}"))
@@ -1384,7 +1398,7 @@ mod tests {
             "run only by the test that sets its cache home"
         );
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let base = user_base().unwrap();
+        let base = Homes::of_user().unwrap().cache;
         assert_eq!(base, home.join(".cache"));
         assert!(
             shikumi_state::CacheDir::for_user()
@@ -1393,6 +1407,64 @@ mod tests {
                 .starts_with(&base),
             "the output cache isn't under the context cache's base {}",
             base.display()
+        );
+    }
+
+    // a cache handed a temporary directory of its own moves a long store's state there, and
+    // writes nothing to the process's, which the child's `TMPDIR` names: the machine's
+    // temporary directory reaches the cache only through `Homes`.
+    #[test]
+    fn a_cache_keeps_its_moved_state_in_the_temporary_directory_it_is_handed() {
+        let process = tempfile::tempdir().unwrap();
+        let own = tempfile::tempdir().unwrap();
+        let ran = shikumi_testing::rerun(
+            "context::tests::a_cache_keeps_its_moved_state_in_the_temporary_directory_it_is_handed_inside",
+        )
+        .env("TMPDIR", process.path())
+        .env(OWN_DIRECTORY, own.path())
+        .output()
+        .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr),
+        );
+        assert!(
+            ran.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+        let written: Vec<PathBuf> = std::fs::read_dir(process.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(
+            written,
+            Vec::<PathBuf>::new(),
+            "the cache wrote to the process's temporary directory"
+        );
+    }
+
+    const OWN_DIRECTORY: &str = "SHIKUMI_TEST_OWN_DIRECTORY";
+
+    #[test]
+    #[ignore = "run with a temporary directory of its own by a_cache_keeps_its_moved_state_in_the_temporary_directory_it_is_handed"]
+    fn a_cache_keeps_its_moved_state_in_the_temporary_directory_it_is_handed_inside() {
+        let own =
+            PathBuf::from(std::env::var_os(OWN_DIRECTORY).expect("run only by its parent test"));
+        // long enough that the store's socket can't sit under it, so its state moves.
+        let cache = own.join("c".repeat(120));
+        let temporary = own.join("tmp");
+        std::fs::create_dir(&temporary).unwrap();
+        let homes = Homes {
+            cache,
+            temporary: temporary.clone(),
+        };
+        let identity = Identity::of(Path::new("/proc/self/exe")).unwrap();
+        let opened = Cache::open(&homes, &identity).unwrap();
+        assert!(
+            opened.state().starts_with(&temporary),
+            "the state is at {}, not in {}",
+            opened.state().display(),
+            temporary.display()
         );
     }
 

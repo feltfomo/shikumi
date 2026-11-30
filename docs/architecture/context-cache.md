@@ -89,9 +89,10 @@ files and their depth.
 
 ## Where it lives
 
-The cache is under `$XDG_CACHE_HOME/shikumi`, or `~/.cache/shikumi`, never in the checkout. Entries
-are keyed by content, so worktrees of one commit share them. A stat cache is one per checkout, and a
-private store is one per evaluator, since each implementation keeps its own store database.
+The cache is under `$XDG_CACHE_HOME/shikumi`, or `~/.cache/shikumi` when that's unset or relative, as
+the output cache reads it, never in the checkout. Entries are keyed by content, so worktrees of one
+commit share them. A stat cache is one per checkout, and a private store is one per evaluator, since
+each implementation keeps its own store database.
 
 | Bound | Value |
 | --- | --- |
@@ -167,7 +168,8 @@ the socket a copy hands its temporary root to past 104 bytes. That's the most a 
 on macOS (108 on Linux). Lix 2.95 reaches a longer one through a helper whose failure it doesn't
 retry, so a copy that starts while a collection gets ready would fail; Lix 2.96 retries it.
 
-Then the state lives in a real directory of its own in the temporary directory, which only this user
+Then the state lives in a real directory of its own in the temporary directory, `$TMPDIR` or `/tmp`,
+which the producer reads once with the cache home and hands the cache, and which only this user
 can write, recorded in the store and made again when the record names no such directory. When the
 temporary directory is cleaned, the next run starts on an empty database and copies again what it
 needs.

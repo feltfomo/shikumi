@@ -200,7 +200,7 @@ impl<'p> Session<'p> {
                 program: producer.nix_instantiate().to_owned(),
                 error,
             })?;
-        let cache = Cache::open(&identity)?;
+        let cache = Cache::open(producer.homes(), &identity)?;
         let stat = cache.stat(&root_text);
         let layer = tree::directory(producer.layer()).map_err(|error| ProduceError::Read {
             path: producer.layer().to_owned(),

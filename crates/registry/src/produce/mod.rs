@@ -26,8 +26,8 @@ pub(crate) use self::command::SETTINGS;
 pub(crate) use self::command::Setting;
 use self::session::Session;
 use crate::check;
-use crate::context::CacheError;
 use crate::context::keyed::TrackedError;
+use crate::context::{CacheError, Homes};
 use crate::declarations::{Declarations, Failure};
 use crate::document::{Document, Identifier, Registry, RegistryError};
 use crate::layer::MANIFEST;
@@ -39,6 +39,8 @@ use crate::toolchain::ToolchainContext;
 pub struct Producer {
     nix_instantiate: PathBuf,
     layer: PathBuf,
+    /// where its context cache lives.
+    homes: Homes,
     /// where a run records its steps when it's asked for a trace, as `shikumi build --trace`,
     /// and the sequence they run in, each step waiting on the one before it.
     trace: Option<(
@@ -55,10 +57,11 @@ pub struct Produced {
 }
 
 impl Producer {
-    pub fn new(nix_instantiate: PathBuf, layer: PathBuf) -> Self {
+    pub(crate) fn new(nix_instantiate: PathBuf, layer: PathBuf, homes: Homes) -> Self {
         Self {
             nix_instantiate,
             layer,
+            homes,
             trace: None,
         }
     }
@@ -85,8 +88,9 @@ impl Producer {
     }
 
     /// the producer an installed `shikumi` runs with. its package sets `SHIKUMI_NIX` to the
-    /// declaration layer it ships, and `nix-instantiate` comes from the caller's `PATH`, since the
-    /// host's evaluator is the one that reads a repository's Nix.
+    /// declaration layer it ships, `nix-instantiate` comes from the caller's `PATH`, since the
+    /// host's evaluator is the one that reads a repository's Nix, and the context cache is the
+    /// user's.
     pub fn from_environment() -> Result<Self, ProduceError> {
         let layer = std::env::var_os("SHIKUMI_NIX")
             .filter(|value| !value.is_empty())
@@ -95,11 +99,15 @@ impl Producer {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let nix_instantiate =
             find_program("nix-instantiate", &path).ok_or(ProduceError::NoEvaluator)?;
-        Ok(Self::new(nix_instantiate, layer))
+        Ok(Self::new(nix_instantiate, layer, Homes::of_user()?))
     }
 
     pub(crate) fn nix_instantiate(&self) -> &Path {
         &self.nix_instantiate
+    }
+
+    pub(crate) fn homes(&self) -> &Homes {
+        &self.homes
     }
 
     pub(crate) fn layer(&self) -> &Path {
@@ -318,12 +326,21 @@ impl std::error::Error for ProduceError {}
 mod tests {
     use super::*;
 
+    // homes for a test that never opens the cache, so nothing is made at them.
+    fn unused_homes() -> Homes {
+        Homes {
+            cache: PathBuf::from("/nonexistent/cache"),
+            temporary: PathBuf::from("/nonexistent/tmp"),
+        }
+    }
+
     #[test]
     fn a_root_without_a_manifest_is_refused_before_evaluating() {
         let root = tempfile::tempdir().unwrap();
         let producer = Producer::new(
             PathBuf::from("/bin/nix-instantiate"),
             PathBuf::from("/layer"),
+            unused_homes(),
         );
         match producer.produce(root.path(), None) {
             Err(ProduceError::NoManifest(_)) => {}
@@ -337,8 +354,12 @@ mod tests {
     fn a_traced_run_s_steps_make_a_trace_that_reads() {
         use shikumi_trace::{Line, Step, Trace};
         let trace = std::sync::Arc::new(Trace::start());
-        let producer = Producer::new(PathBuf::from("/bin/nix-instantiate"), PathBuf::from("/l"))
-            .with_trace(trace.clone());
+        let producer = Producer::new(
+            PathBuf::from("/bin/nix-instantiate"),
+            PathBuf::from("/l"),
+            unused_homes(),
+        )
+        .with_trace(trace.clone());
         for step in [
             Step::KeyedStage,
             Step::ValidityQuery,
