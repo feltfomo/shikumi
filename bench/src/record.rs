@@ -1305,6 +1305,12 @@ impl Scenario {
         }
     }
 
+    /// whether the scenario's timed build starts from nothing built, so every unit it runs is one
+    /// it has to.
+    pub fn from_nothing(self) -> bool {
+        matches!(self.change(), Some(Change::Cold))
+    }
+
     /// what the scenario's timed build follows, for a build of the Rust fixture.
     fn change(self) -> Option<Change> {
         match self.kind() {

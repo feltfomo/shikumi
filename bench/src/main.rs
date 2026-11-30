@@ -672,6 +672,38 @@ enum BarCommand {
     },
     #[command(
         about = concat!(
+            "Name what each of a job's builds built: per row and round, Cargo's and each Shikumi ",
+            "build's built, skipped and expected units against Cargo's count, and the units each ",
+            "Shikumi build ran outside a build from nothing, from the job's records and kept traces"
+        )
+    )]
+    Built {
+        #[arg(help = "The job's records file, as the bar wrote it", long)]
+        records: PathBuf,
+        #[arg(
+            help = "The directory the job kept its builds' traces in, its --traces",
+            long
+        )]
+        traces: PathBuf,
+    },
+    #[command(
+        about = concat!(
+            "Break the end of each of a job's Shikumi builds down, from its last tool's exit to its ",
+            "last span's end, by the steps inside it, with what no span covers as the remainder, ",
+            "from the job's records and kept traces"
+        )
+    )]
+    Tail {
+        #[arg(help = "The job's records file, as the bar wrote it", long)]
+        records: PathBuf,
+        #[arg(
+            help = "The directory the job kept its builds' traces in, its --traces",
+            long
+        )]
+        traces: PathBuf,
+    },
+    #[command(
+        about = concat!(
             "Check each of a job's Shikumi builds kept its outputs off the store, from the job's ",
             "records and kept traces: no output bytes sent, no cached output added, and no ",
             "executable copied where the memory root runs programs; fails when one is broken"
@@ -1573,6 +1605,18 @@ fn bar(command: BarCommand) -> Result<(), String> {
         print!("{}", shikumi_bench::units::render(&builds));
         return Ok(());
     }
+    if let BarCommand::Built { records, traces } = command {
+        let records = read_records(&records)?;
+        let builds = shikumi_bench::built::read_job(&records, &traces)?;
+        print!("{}", shikumi_bench::built::render(&builds));
+        return Ok(());
+    }
+    if let BarCommand::Tail { records, traces } = command {
+        let records = read_records(&records)?;
+        let builds = shikumi_bench::tail::read_job(&records, &traces)?;
+        print!("{}", shikumi_bench::tail::render(&builds));
+        return Ok(());
+    }
     if let BarCommand::Late {
         records,
         traces,
@@ -1658,7 +1702,9 @@ fn bar(command: BarCommand) -> Result<(), String> {
         | BarCommand::Sessions { .. }
         | BarCommand::Owner { .. }
         | BarCommand::Structure { .. }
-        | BarCommand::Units { .. } => {
+        | BarCommand::Units { .. }
+        | BarCommand::Built { .. }
+        | BarCommand::Tail { .. } => {
             unreachable!("a breakdown returns before the measured path")
         }
     };

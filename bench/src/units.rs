@@ -237,12 +237,13 @@ pub fn render(builds: &[Build]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const S: u64 = 1_000_000_000;
+    pub(crate) const S: u64 = 1_000_000_000;
 
-    fn unit(name: &str, run: Option<(bool, bool)>, tool: Option<(u64, u64)>) -> Line {
+    // the unit lines the trace readers' tests plant, shared so each reader is fed the same lines.
+    pub(crate) fn unit(name: &str, run: Option<(bool, bool)>, tool: Option<(u64, u64)>) -> Line {
         let outcome = match run {
             Some((fused, seeded)) => serde_json::json!({
                 "kind": "ran",
@@ -259,7 +260,7 @@ mod tests {
         .unwrap()
     }
 
-    fn derived(name: &str, tool: (u64, u64)) -> Line {
+    pub(crate) fn derived(name: &str, tool: (u64, u64)) -> Line {
         serde_json::from_value(serde_json::json!({
             "kind": "unit", "unit": name,
             "outcome": {"kind": "ran", "run": {"executor": "derivation"}, "provenance": "asserted"},
@@ -269,7 +270,7 @@ mod tests {
         .unwrap()
     }
 
-    fn reused(name: &str) -> Line {
+    pub(crate) fn reused(name: &str) -> Line {
         serde_json::from_value(serde_json::json!({
             "kind": "unit", "unit": name, "outcome": {"kind": "reused"},
             "tool": null, "parts": [], "holds": [], "ran_out": null

@@ -4,6 +4,7 @@
 pub mod backend;
 pub mod bar;
 pub mod baseline;
+pub mod built;
 pub mod cargo_path;
 pub mod compare;
 pub mod cores;
@@ -23,6 +24,7 @@ pub mod retired;
 pub mod steps;
 pub mod store;
 pub mod structure;
+pub mod tail;
 pub mod traces;
 pub mod units;
 pub mod verdict;
