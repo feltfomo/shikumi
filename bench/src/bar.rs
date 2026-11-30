@@ -30,10 +30,10 @@ use crate::baseline::{self, BACK_TO_BACK, Isolation, Measured, SEQUENCE};
 use crate::cargo_path::CargoPath;
 use crate::counts::Counted;
 use crate::fixture::checkout::{self, Checkout, EditFile, Graph, Snapshot};
-use crate::fixture::rust_workspace::{Edit, Edits, RustWorkspace, RustWorkspaceParams};
 use crate::record::{
     Candidate, CheckoutEdit, Fixture, Mechanism, OwnShape, Record, Scenario, ShortStart,
 };
+use shikumi_fixtures::rust_workspace::{Edit, Edits, RustWorkspace, RustWorkspaceParams};
 
 /// the rows that each build a copy of the round's fixture of their own, with a state of their
 /// own, in the order a round times them, after the rest.

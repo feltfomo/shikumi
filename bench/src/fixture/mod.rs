@@ -1,7 +1,5 @@
 pub mod checkout;
 pub mod overhead;
-pub mod rust_workspace;
-pub mod tree;
 
 /// the items a salt appends to a crate root, which change the crate's outputs and its dependents'
 /// and nothing a binary links. an unnamed const changes the crate's metadata and makes no code. a
@@ -20,7 +18,9 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use super::rust_workspace::{LargeCrateParams, Percent, RustWorkspace, RustWorkspaceParams};
+    use shikumi_fixtures::rust_workspace::{
+        LargeCrateParams, Percent, RustWorkspace, RustWorkspaceParams,
+    };
 
     /// every test binary and library Cargo builds of the workspace at `root`, by its target's name
     /// and whether it's the test binary, with its bytes.

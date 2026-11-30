@@ -132,6 +132,11 @@ pub(crate) const SPAWNS: Confinement = Confinement {
             "bench/",
             "a harness that runs builds as a user does, and never raises its own limit",
         ),
+        (
+            "crates/cleanup/",
+            "the harnesses' store delete, which runs Nix as a user does, and never raises its \
+                     own limit",
+        ),
         ("crates/testing/", "what tests share"),
         ("tools/", "the repository's own checks"),
     ],

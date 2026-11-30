@@ -1,0 +1,19 @@
+[package]
+name = "shikumi-cleanup"
+version = "0.1.0"
+description = "How Shikumi's harnesses give back the store paths a job added: one delete, and the wait for the daemon's workers before it"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+shikumi-parallel.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[lints]
+workspace = true

@@ -703,9 +703,11 @@ dependencies = [
  "serde_json",
  "sha2",
  "shikumi-action",
+ "shikumi-cleanup",
  "shikumi-contract",
  "shikumi-derivation",
  "shikumi-engine",
+ "shikumi-fixtures",
  "shikumi-outputs",
  "shikumi-parallel",
  "shikumi-push",
@@ -722,6 +724,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "shikumi-cleanup"
+version = "0.1.0"
+dependencies = [
+ "shikumi-parallel",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "shikumi-conformance"
 version = "0.1.0"
 dependencies = [
@@ -730,9 +741,10 @@ dependencies = [
  "serde",
  "serde_json",
  "shikumi-action",
- "shikumi-bench",
+ "shikumi-cleanup",
  "shikumi-derivation",
  "shikumi-engine",
+ "shikumi-fixtures",
  "shikumi-outputs",
  "shikumi-parallel",
  "shikumi-push",
@@ -796,6 +808,17 @@ dependencies = [
  "shikumi-tree",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "shikumi-fixtures"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "sha2",
+ "shikumi-contract",
+ "tempfile",
 ]
 
 [[package]]

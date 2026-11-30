@@ -1655,7 +1655,7 @@ mod tests {
     // lines up with the last one, and two shapes don't share a row.
     #[test]
     fn a_fixture_names_its_row_by_its_shape_not_its_seed() {
-        use crate::fixture::rust_workspace::{Percent, RustWorkspaceParams};
+        use shikumi_fixtures::rust_workspace::{Percent, RustWorkspaceParams};
         let nz = |n| std::num::NonZeroU32::new(n).unwrap();
         let params = |crates| RustWorkspaceParams {
             crates: nz(crates),

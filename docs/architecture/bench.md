@@ -1,8 +1,10 @@
 # The benchmark harness
 
 The benchmark harness is a maintained component, the `shikumi-bench` crate in `bench/`, and it's
-current. It owns the fixture generators, the native-tool baselines and the benchmark contracts in
-[the contracts table](contracts.md). Every speed claim in Shikumi is measured through it.
+current. It owns the native-tool baselines and the benchmark contracts in
+[the contracts table](contracts.md). The workspaces it builds come from
+[the fixture generators](harnesses.md#the-fixture-generators), which it shares with the conformance
+harness. Every speed claim in Shikumi is measured through it.
 
 What it gives you: [the benchmark harness](../bench/README.md).
 

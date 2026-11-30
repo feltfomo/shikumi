@@ -19,8 +19,8 @@ pub use shikumi_rust::Selection;
 
 use crate::fixture::checkout::Checkouts;
 use crate::fixture::overhead::{self, Shape, UnitGraph};
-use crate::fixture::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 use crate::steps::{Bucket, Step};
+use shikumi_fixtures::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 
 contract_version!(RecordVersion, 17, 2);
 

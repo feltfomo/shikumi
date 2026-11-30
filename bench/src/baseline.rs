@@ -13,13 +13,13 @@ use shikumi_contract::Text;
 use shikumi_sandbox::count::Counts;
 use shikumi_trace::Trace;
 
-use crate::fixture::rust_workspace::{Edits, RustWorkspace};
 use crate::measure::{Measurement, run_measured};
 use crate::record::{
     Candidate, Cpu, Fixture, Identity, Machine, Outcome, Record, RecordParts, RunIdentity,
     Scenario, Selection, unmet,
 };
 use crate::steps::{self, Step};
+use shikumi_fixtures::rust_workspace::{Edits, RustWorkspace};
 
 #[derive(Debug, Clone)]
 pub struct BaselineConfig {
@@ -585,8 +585,8 @@ pub(crate) fn cargo_version(cargo: &Path) -> Result<Text, BaselineError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture::rust_workspace::{LargeCrateParams, Percent, RustWorkspaceParams};
     use crate::measure::machine;
+    use shikumi_fixtures::rust_workspace::{LargeCrateParams, Percent, RustWorkspaceParams};
     use std::num::NonZeroU32;
 
     // runs real Cargo builds of a tiny workspace, so it proves the scenario order, the edit

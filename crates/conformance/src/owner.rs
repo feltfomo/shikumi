@@ -53,7 +53,8 @@ pub(crate) fn held_back(worktree: &Path) -> Result<(), HarnessError> {
 /// the store paths the hold of the build whose trace is at `trace` named.
 fn held_by(trace: &Path) -> Result<Vec<String>, HarnessError> {
     let text = std::fs::read_to_string(trace).map_err(io(trace))?;
-    let (_, lines) = shikumi_bench::traces::read(&text)
+    // a trace the run just wrote is the trace crate's own version, which its own reader takes.
+    let lines = shikumi_trace::read(&text)
         .map_err(|error| HarnessError::Usage(format!("{}: {error}", trace.display())))?;
     Ok(lines
         .into_iter()

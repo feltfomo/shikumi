@@ -29,8 +29,8 @@ use serde::Deserialize;
 use sha2::Digest;
 use shikumi_contract::{Identifier, Sha256};
 
-use super::rust_workspace::Edit;
 use crate::record::Commit;
+use shikumi_fixtures::rust_workspace::Edit;
 
 /// why a checkout fixture couldn't be read, written or planned.
 #[derive(Debug, Clone, PartialEq, Eq)]

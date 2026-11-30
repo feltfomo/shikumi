@@ -70,5 +70,6 @@ daemon, runs the host's evaluator, and drives unmodified compilers.
 | [Environment features](environment.md) | the task engine, services, hooks, formatting, shells and queries |
 | [Contracts](contracts.md) | every machine contract, and the build trace's lines |
 | [The benchmark harness](bench.md) | how the harness measures and reads what it measured |
+| [What the harnesses share](harnesses.md) | the fixture generators, and giving back what a job added to the store |
 | [Scale](scale.md) | what each path costs at the largest repository Shikumi is designed for |
 | [Invariants](invariants.md) | the rules this design's mechanisms hold, and the checks that prove them |

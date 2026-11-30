@@ -26,6 +26,8 @@ members = [
     "crates/stat",
     "crates/tree",
     "crates/descriptors",
+    "crates/fixtures",
+    "crates/cleanup",
 ]
 
 [workspace.package]
@@ -53,9 +55,11 @@ sha1 = "0.11"
 sha2 = "0.11"
 shikumi-action = { path = "crates/action" }
 shikumi-bench = { path = "bench" }
+shikumi-cleanup = { path = "crates/cleanup" }
 shikumi-contract = { path = "crates/contract" }
 shikumi-derivation = { path = "crates/derivation" }
 shikumi-descriptors = { path = "crates/descriptors" }
+shikumi-fixtures = { path = "crates/fixtures" }
 shikumi-engine = { path = "crates/engine" }
 shikumi-lock = { path = "crates/lock" }
 shikumi-outputs = { path = "crates/outputs" }

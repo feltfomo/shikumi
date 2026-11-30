@@ -14,8 +14,8 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use shikumi_contract::ContractError;
 
-use super::tree::Tree;
 use crate::rng::SplitMix64;
+use crate::tree::Tree;
 
 /// the shape of a generated workspace. the types hold each count above zero; [`Self::validate`]
 /// holds the rules between counts, and a record checks them when it's read.

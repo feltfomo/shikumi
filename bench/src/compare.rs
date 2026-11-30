@@ -13,8 +13,8 @@ use shikumi_sandbox::count::{Followed, Operation};
 
 use crate::backend::{self, Session, Shikumi};
 use crate::baseline::{self, Isolation};
-use crate::fixture::rust_workspace::{Edit, Edits, RustWorkspace};
 use crate::record::Scenario;
+use shikumi_fixtures::rust_workspace::{Edit, Edits, RustWorkspace};
 
 /// what to compare: the workspace, the edit made before the followed builds, and the crate whose
 /// rustc is followed, by the name rustc is given in `--crate-name`.

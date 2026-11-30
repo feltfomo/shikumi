@@ -12,12 +12,12 @@ use shikumi_bench::cargo_path::CargoPath;
 use shikumi_bench::counts::Counted;
 use shikumi_bench::fixture::checkout::{Checkout, Checkouts};
 use shikumi_bench::fixture::overhead::{Action, Shape, UnitGraph};
-use shikumi_bench::fixture::rust_workspace::{
-    Edit, LargeCrateParams, Percent, RustWorkspace, RustWorkspaceParams,
-};
 use shikumi_bench::record::{Record, Scenario, Selection};
 use shikumi_bench::{measure, store};
 use shikumi_contract::{Identifier, Text};
+use shikumi_fixtures::rust_workspace::{
+    Edit, LargeCrateParams, Percent, RustWorkspace, RustWorkspaceParams,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "shikumi-bench", version, about = "Shikumi's benchmark harness")]

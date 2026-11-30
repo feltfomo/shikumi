@@ -29,8 +29,6 @@ pub mod traces;
 pub mod units;
 pub mod verdict;
 
-mod rng;
-
 /// the benchmark contracts' schemas, by the path each is tracked under from the repository's
 /// root.
 pub fn schemas() -> [(&'static str, schemars::Schema); 5] {

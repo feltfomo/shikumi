@@ -22,9 +22,9 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use shikumi_bench::fixture::rust_workspace::{Percent, RustWorkspace, RustWorkspaceParams};
 use shikumi_derivation::StorePath;
 use shikumi_engine::{Choice, Config, Engine, Plan};
+use shikumi_fixtures::rust_workspace::{Percent, RustWorkspace, RustWorkspaceParams};
 use shikumi_rust::{RustPlan, Selection, Toolchain};
 use shikumi_state::Database;
 use shikumi_trace::Trace;

@@ -22,7 +22,6 @@ use shikumi_trace::{Executor, Line, Outcome as UnitOutcome, Run, Trace, monotoni
 use shikumi_transport::{CliStore, Endpoint, StoreTransport, WorkerStore};
 
 use crate::bar::{Part, Parts};
-use crate::fixture::rust_workspace::{RustWorkspace, RustWorkspaceParams};
 use crate::measure::CpuReading;
 use crate::record::{
     Candidate, Cpu, Fixture, Identity, LateStep, Machine, Mechanism, NixEnvironment,
@@ -30,6 +29,7 @@ use crate::record::{
     Warm,
 };
 use crate::steps;
+use shikumi_fixtures::rust_workspace::{RustWorkspace, RustWorkspaceParams};
 
 /// how `shikumi build` is run and what its records say of where it ran.
 #[derive(Debug, Clone)]
@@ -1276,7 +1276,7 @@ async fn delete_failed(trace: &Path) -> Result<(), String> {
             trace.display()
         ));
     };
-    crate::store::delete_added(failed.added.clone()).await
+    shikumi_cleanup::delete_added(failed.added.clone()).await
 }
 
 /// the command's trace placed on the timer's clock, and the units an executor ran. the trace

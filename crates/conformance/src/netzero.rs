@@ -104,7 +104,7 @@ where
     let mut named = added(&store, context, Choice::Derivations, "derivations").await?;
     named.extend(added(&store, context, Choice::Edit, "owned").await?);
     close(store).await?;
-    shikumi_parallel::blocking(shikumi_bench::store::settle)
+    shikumi_parallel::blocking(|| shikumi_cleanup::settle(&shikumi_cleanup::Workers::of_machine()))
         .await
         .map_err(HarnessError::Usage)?;
     let named: BTreeSet<String> = named.into_iter().collect();
@@ -131,7 +131,7 @@ where
         "named, not added",
         named.difference(&gained).collect(),
     );
-    shikumi_bench::store::delete_added(named.into_iter().collect())
+    shikumi_cleanup::delete_added(named.into_iter().collect())
         .await
         .map_err(HarnessError::Usage)?;
     let after = valid().await?;
