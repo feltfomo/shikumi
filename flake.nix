@@ -63,13 +63,6 @@
         ];
       };
 
-      # the workspace's dependencies alone, so they build once for each lockfile and not once for
-      # each tree: every member is stubbed, and only the manifests and the lock are read.
-      dependencySource = import ./nix/stubbed.nix {
-        inherit lib;
-        root = ./.;
-      };
-
       nixSource = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
@@ -94,8 +87,6 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-
-          cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
 
           # a static busybox, whose closure is its own store path, for tests that run a program in
           # Shikumi's own sandbox and have to bind everything it needs. tests find it through
@@ -156,132 +147,19 @@
             SHIKUMI_RUST_TOOLCHAIN = "${rustToolchain}";
           };
 
-          # a build's dependencies, built by `derivation` over the stubbed workspace with the
-          # build's own command, flags and environment, its target directory the output: what Cargo
-          # reuses when a build over the real workspace starts from it. the dependency-info files
-          # name the build's directory, so the output skips fixup and its audit.
-          dependenciesOf =
-            derivation:
-            derivation.overrideAttrs (
-              previous:
-              # a package Nix names by `pname` and `version`, as buildRustPackage's are, is renamed
-              # through its `pname`.
-              (
-                if previous ? pname then
-                  { pname = "${previous.pname}-dependencies"; }
-                else
-                  { name = "${previous.name}-dependencies"; }
-              )
-              // {
-                src = dependencySource.source;
-                inherit (dependencySource) postPatch;
-                dontFixup = true;
-                installPhase = ''
-                  mkdir $out
-                  cp -r target $out/target
-                '';
-              }
-            );
+          # the binaries, clippy and nextest, each started from a build of its dependencies alone.
+          inherit
+            (import ./nix/dependency-builds.nix {
+              inherit pkgs lib testEnv;
+              stubbed = ./nix/stubbed.nix;
+              root = ./.;
+              source = rustSource;
+            })
+            cargoDeps
+            named
+            startedFromDependencies
+            ;
 
-          # a build that starts from `dependencies`' target directory, and fails if it compiled any
-          # of them again. Cargo takes an output as current while nothing it was built from is
-          # newer than it, so the times are set in three bands:
-          # - the vendored sources, copied in as the build unpacks, carry that moment;
-          # - every output of the copy then gets one time, a whole second after it. the store gives
-          #   an output's files the same old time, older than those sources, and `cp`'s own times,
-          #   in whatever order it takes the files, make a unit look older than its build script;
-          # - every file of the real workspace a second later still, or Cargo would take the
-          #   stubs' outputs for the members'.
-          # a unit Cargo builds rewrites its fingerprint's files, so after the build a fingerprint
-          # file newer than the copy's time whose package isn't a member's is a dependency built
-          # again.
-          fromDependencies = dependencies: {
-            preBuild = ''
-              cp -r --preserve=mode ${dependencies}/target target
-              chmod -R u+w target
-              copied=$(( $(date +%s) + 1 ))
-              find target -exec touch -h -d "@$copied" {} +
-              find . -path ./target -prune -o -type f -exec touch -d "@$(( copied + 1 ))" {} +
-            '';
-            postBuild = ''
-              rebuilt=$(find target -maxdepth 5 -path '*/.fingerprint/*' -type f -newermt "@$copied" \
-                -printf '%h\n' | sed 's|.*/||; s/-[0-9a-f]*$//' | sort -u \
-                | grep -vxF ${
-                  lib.concatMapStringsSep " " (name: "-e ${lib.escapeShellArg name}") dependencySource.packages
-                } || true)
-              if [ -n "$rebuilt" ]; then
-                echo "built again from its dependency build:" $rebuilt >&2
-                exit 1
-              fi
-            '';
-          };
-
-          # runs Cargo over the workspace with the vendored dependencies and records success. `env`
-          # becomes the build's environment, for what the command's tests read. `dependencies` is
-          # the command that builds its dependencies alone, the same build with no member's code.
-          cargoCheck =
-            {
-              name,
-              tools,
-              command,
-              dependencies,
-              env ? { },
-            }:
-            let
-              check =
-                command:
-                pkgs.stdenv.mkDerivation {
-                  inherit name cargoDeps env;
-                  src = rustSource;
-                  nativeBuildInputs =
-                    (with pkgs; [
-                      rustPlatform.cargoSetupHook
-                      cargo
-                      rustc
-                    ])
-                    ++ tools;
-                  buildPhase = ''
-                    runHook preBuild
-                    ${command}
-                    runHook postBuild
-                  '';
-                  installPhase = "touch $out";
-                };
-            in
-            (check command).overrideAttrs (fromDependencies (dependenciesOf (check dependencies)));
-
-          # every binary in the workspace, from one build: separate packages over the same source
-          # and dependencies would each compile the shared dependency graph again.
-          binariesBuild = pkgs.rustPlatform.buildRustPackage {
-            pname = "shikumi-binaries";
-            version = "0.1.0";
-            src = rustSource;
-            inherit cargoDeps;
-            cargoBuildFlags = [
-              "--package"
-              "repo-check"
-              "--package"
-              "shikumi-conformance"
-              "--package"
-              "shikumi-bench"
-              "--package"
-              "shikumi"
-            ];
-            # nextest owns the workspace tests; building them again here would only add time.
-            doCheck = false;
-          };
-          binaries = binariesBuild.overrideAttrs (fromDependencies (dependenciesOf binariesBuild));
-
-          # the same derivation under each binary's name, so `lib.getExe` finds the right one. meta
-          # is set by update rather than `overrideAttrs`, which would make a second derivation.
-          named =
-            mainProgram:
-            binaries
-            // {
-              meta = binaries.meta // {
-                inherit mainProgram;
-              };
-            };
           # the gate's entry, built apart from the binaries above: `nix run .#gate` builds it at the
           # host's own budget, before the gate states its own, so it's two small crates with no
           # crate from outside the repository, and the binaries' compile happens inside the gate at
@@ -426,34 +304,7 @@
                     deadnix --fail ${nixSource}
                     touch $out
                   '';
-              clippy = cargoCheck {
-                name = "clippy";
-                tools = [ pkgs.clippy ];
-                command = "cargo clippy --offline --workspace --all-targets -- --deny warnings";
-                dependencies = "cargo clippy --offline --workspace --all-targets";
-              };
-              nextest = cargoCheck {
-                name = "nextest";
-                # the Rust backend's sources are what Git tracks, which its tests make repositories
-                # to show.
-                tools = [
-                  pkgs.cargo-nextest
-                  pkgs.git
-                  repoCheck
-                ];
-                # the tests get cache, state and config directories of their own, and fail the
-                # check, named, by writing in the source tree or the memory filesystem: what's
-                # writable here that isn't theirs. watching the run the check already makes costs
-                # the walks, where a check of its own would build every test again.
-                command = ''
-                  repo-check writes --scratch "$NIX_BUILD_TOP/scratch-home" \
-                    --watch "$PWD" --watch /dev/shm --skip "$PWD/target" \
-                    -- cargo nextest run --offline --workspace --no-tests fail
-                '';
-                # the build nextest runs before its tests, with no tests to run over the stubs.
-                dependencies = "cargo test --offline --workspace --no-run";
-                env = testEnv;
-              };
+              inherit (startedFromDependencies) clippy nextest;
               links = repoCheckRun {
                 name = "links";
                 subcommand = "links";
@@ -501,7 +352,8 @@
               # the toolchain as the bench builds it: the builder is compiled here by rustc alone,
               # not by Cargo, so a builder Cargo builds can still fail here.
               rust-toolchain = rustToolchain;
-              # the dependency builds' source is the manifests and the lock alone. its cases copy
+              # the dependency builds' source is the manifests and the lock alone, and nothing their
+              # consumers are given that's built from the workspace reaches them. its cases copy
               # fixture workspaces into a store, so nix-unit gets one of its own.
               dependency-source =
                 pkgs.runCommand "dependency-source" { nativeBuildInputs = [ nix-unit.packages.${system}.default ]; }
@@ -509,7 +361,8 @@
                     export XDG_CACHE_HOME="$TMPDIR/cache"
                     nix-unit --eval-store "$TMPDIR/store" --option store "$TMPDIR/store" \
                       ${sourceOf ./nix/stubbed-tests}/tests.nix --argstr nixpkgs ${nixpkgs} \
-                      --argstr system ${system} --argstr stubbed ${./nix/stubbed.nix}
+                      --argstr system ${system} --argstr stubbed ${./nix/stubbed.nix} \
+                      --argstr builds ${./nix/dependency-builds.nix}
                     touch $out
                   '';
               # the builder's identity follows libc's entry in the lock and nothing else in it. the
