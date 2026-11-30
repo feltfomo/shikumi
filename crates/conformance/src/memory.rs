@@ -33,7 +33,8 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> HarnessError + '_ {
 /// says, on stderr, what the memory filesystem at `path` and the machine have free, as `whose`,
 /// beside the reserve and the bound a root there would compute.
 fn say_room(whose: &str, path: &Path) {
-    let Some(room) = shikumi_state::memory::room_at(path) else {
+    let machine = shikumi_state::memory::Machine::host();
+    let Some(room) = shikumi_state::memory::room_at(path, &machine) else {
         eprintln!("memory: {whose} can't be read");
         return;
     };
@@ -108,7 +109,7 @@ fn resize(free: u64) -> Result<(), HarnessError> {
 
 /// the bytes in use on the filesystem `path` is on.
 fn used(path: &Path) -> Result<u64, HarnessError> {
-    let room = shikumi_state::memory::room_at(path)
+    let room = shikumi_state::memory::space_at(path)
         .ok_or_else(|| HarnessError::Usage(format!("{} can't be read", path.display())))?;
     Ok(room.size.saturating_sub(room.free))
 }

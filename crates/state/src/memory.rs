@@ -58,6 +58,39 @@ const RECORD_FORMAT: &str = "shikumi-memory 1";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Root {
     dir: PathBuf,
+    machine: Machine,
+}
+
+/// where the machine's memory is read from: the one input `MemAvailable` and `MemTotal` reach
+/// Shikumi through, so a test can name a file of its own rather than the machine's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Machine {
+    meminfo: PathBuf,
+}
+
+impl Machine {
+    /// the machine this process runs on, as the kernel's `/proc/meminfo` gives it.
+    pub fn host() -> Self {
+        Self::at(Path::new("/proc/meminfo"))
+    }
+
+    /// the machine a file written as `/proc/meminfo` is describes.
+    pub fn at(meminfo: &Path) -> Self {
+        Self {
+            meminfo: meminfo.to_owned(),
+        }
+    }
+
+    /// `MemAvailable` and `MemTotal`, in bytes, none where the source can't be read.
+    fn memory(&self) -> Option<(u64, u64)> {
+        let text = std::fs::read_to_string(&self.meminfo).ok()?;
+        let field = |name: &str| -> Option<u64> {
+            let line = text.lines().find_map(|line| line.strip_prefix(name))?;
+            let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+            Some(kib << 10)
+        };
+        Some((field("MemAvailable:")?, field("MemTotal:")?))
+    }
 }
 
 /// what the memory filesystem and the machine had free when they were read.
@@ -309,17 +342,18 @@ pub struct Record {
 }
 
 impl Root {
-    /// the user's memory root on the machine's memory filesystem, [`MOUNT`], as
-    /// [`Root::find_at`] finds it.
+    /// the user's memory root on the machine's memory filesystem, [`MOUNT`], its room read from
+    /// the machine's memory, as [`Root::find_at`] finds it.
     pub fn find() -> Option<Self> {
-        Self::find_at(Path::new(MOUNT))
+        Self::find_at(Path::new(MOUNT), Machine::host())
     }
 
-    /// the user's memory root on the filesystem at `mount`, made if it isn't there: the one
-    /// place the root's mount comes from, so a test can name one that isn't the machine's. none
-    /// where `mount` isn't a memory filesystem, or where the root's name is someone else's or a
-    /// link, since the memory filesystem is writable by every user.
-    pub fn find_at(mount: &Path) -> Option<Self> {
+    /// the user's memory root on the filesystem at `mount`, made if it isn't there, its room read
+    /// from `machine`: the one place the root's mount and machine come from, so a test can name
+    /// ones that aren't the machine's. none where `mount` isn't a memory filesystem, or where the
+    /// root's name is someone else's or a link, since the memory filesystem is writable by every
+    /// user.
+    pub fn find_at(mount: &Path, machine: Machine) -> Option<Self> {
         if !filesystem(mount)?.memory {
             return None;
         }
@@ -327,7 +361,8 @@ impl Root {
         let dir = mount.join(format!("shikumi-{uid}"));
         make(&dir).ok()?;
         let meta = std::fs::symlink_metadata(&dir).ok()?;
-        (meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0).then_some(Self { dir })
+        (meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0)
+            .then_some(Self { dir, machine })
     }
 
     pub fn dir(&self) -> &Path {
@@ -345,7 +380,7 @@ impl Root {
 
     /// what's free now. none where the filesystem or the machine can't be read.
     pub fn room(&self) -> Option<Room> {
-        room_at(&self.dir)
+        room_at(&self.dir, &self.machine)
     }
 
     /// the root's lock, `on_wait` called on a wait as [`crate::lock::take`] calls it.
@@ -895,11 +930,11 @@ pub fn space_at(path: &Path) -> Option<Space> {
     })
 }
 
-/// what the filesystem `path` is on and the machine have free, as a root reads its own; none where
+/// what the filesystem `path` is on and `machine` have free, as a root reads its own; none where
 /// either can't be read.
-pub fn room_at(path: &Path) -> Option<Room> {
+pub fn room_at(path: &Path, machine: &Machine) -> Option<Room> {
     let fs = filesystem(path)?;
-    let (available, total) = machine_memory()?;
+    let (available, total) = machine.memory()?;
     Some(Room {
         free: fs.free,
         size: fs.size,
@@ -933,17 +968,6 @@ pub fn free_on(path: &Path) -> Option<u64> {
     filesystem(path).map(|fs| fs.free)
 }
 
-/// `MemAvailable` and `MemTotal` in `/proc/meminfo`, in bytes.
-fn machine_memory() -> Option<(u64, u64)> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let field = |name: &str| -> Option<u64> {
-        let line = text.lines().find_map(|line| line.strip_prefix(name))?;
-        let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
-        Some(kib << 10)
-    };
-    Some((field("MemAvailable:")?, field("MemTotal:")?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,6 +976,23 @@ mod tests {
 
     /// what [`a_noexec_tmpfs_reads_as_one_that_runs_nothing`] runs as a process of its own.
     const NOEXEC: &str = "SHIKUMI_STATE_NOEXEC";
+
+    // a room's machine half comes from the machine it's handed, never from the one the test runs
+    // on: a planted meminfo gives its own numbers, and one that can't be read gives no room.
+    #[test]
+    fn a_room_reads_the_machine_it_is_handed() {
+        let directory = tempfile::tempdir().unwrap();
+        let meminfo = directory.path().join("meminfo");
+        std::fs::write(
+            &meminfo,
+            "MemTotal:        8388608 kB\nMemFree:         1048576 kB\nMemAvailable:    3145728 kB\n",
+        )
+        .unwrap();
+        let room = room_at(directory.path(), &Machine::at(&meminfo)).unwrap();
+        assert_eq!((room.available, room.total), (3 * GIB, 8 * GIB));
+        let missing = Machine::at(&directory.path().join("missing"));
+        assert_eq!(room_at(directory.path(), &missing), None);
+    }
 
     // the flag alone decides: a mount that forbids execution places executables by copy, and
     // one that doesn't by a link, whatever else it says.
@@ -1070,11 +1111,13 @@ mod tests {
         remove_retired(Some(&root), &state).unwrap();
     }
 
-    /// a root in a directory of the test's own, which needn't be a memory filesystem, a state
-    /// directory, and a worktree's sessions directory, none of them made.
+    /// a root in a directory of the test's own, which needn't be a memory filesystem, its machine
+    /// a meminfo there that no test writes, a state directory, and a worktree's sessions
+    /// directory, none of them made.
     fn setup(directory: &Path) -> (Root, StateDir, PathBuf) {
         let root = Root {
             dir: directory.join("root"),
+            machine: Machine::at(&directory.join("meminfo")),
         };
         make(&root.dir).unwrap();
         let state = StateDir::new(directory.join("state"));

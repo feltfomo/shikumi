@@ -1502,7 +1502,8 @@ async fn measure_round(
 async fn sessions_bytes(memory: &Path, root: &Path) -> Option<u64> {
     let (memory, sessions) = (memory.to_owned(), shikumi_rust::sessions_dir(root));
     shikumi_parallel::blocking(move || {
-        let record = shikumi_state::memory::Root::find_at(&memory)?
+        let machine = shikumi_state::memory::Machine::host();
+        let record = shikumi_state::memory::Root::find_at(&memory, machine)?
             .sessions_record(&sessions)
             .ok()??;
         Some(record.size)

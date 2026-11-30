@@ -638,7 +638,7 @@ const RUN_ROOM_SHARE: u64 = 2;
 /// whether the memory filesystem the work directory `work` is on has less free than a run's
 /// room, none where it can't be read.
 fn short_of_room(work: &Path) -> Option<bool> {
-    let room = shikumi_state::memory::room_at(work)?;
+    let room = shikumi_state::memory::space_at(work)?;
     Some(room.free < RUN_ROOM.min(room.size / RUN_ROOM_SHARE))
 }
 

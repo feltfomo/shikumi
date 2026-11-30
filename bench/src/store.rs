@@ -328,7 +328,8 @@ async fn free(
     let sweeping = CleanPart::SweepMemory.mark();
     let memory = memory.to_owned();
     let left = shikumi_parallel::blocking(move || {
-        shikumi_engine::sweep_memory(shikumi_state::memory::Root::find_at(&memory))
+        let machine = shikumi_state::memory::Machine::host();
+        shikumi_engine::sweep_memory(shikumi_state::memory::Root::find_at(&memory, machine))
     })
     .await;
     drop(sweeping);
@@ -2021,7 +2022,8 @@ mod tests {
         let own = directory.path().join("memory");
         std::fs::create_dir(&own).unwrap();
         shikumi_testing::mount_memory(&own, 4 << 30).unwrap();
-        let root = Root::find_at(&own).expect("the test's own memory filesystem holds a root");
+        let root = Root::find_at(&own, shikumi_state::memory::Machine::host())
+            .expect("the test's own memory filesystem holds a root");
         let round = directory.path().join("round-0");
         let state = shikumi_state::StateDir::in_state_home(&round.join("state"));
         std::fs::create_dir_all(state.root()).unwrap();

@@ -48,8 +48,10 @@ time with the lock held whole, or, for work that may not run beside a sharer at 
 with a look at the lock before each.
 
 The build then reads what's free. The reserve is 2 GiB, free on the memory filesystem and in the
-machine's `MemAvailable` both. A worktree's first build puts its sessions in memory if the reserve
-holds, and on disk otherwise.
+machine's `MemAvailable` both. The machine's memory reaches the root through one source, the
+kernel's `/proc/meminfo` for a root `Root::find` finds, and a file of a test's own for one it plants.
+A worktree's first build puts its sessions in memory if the reserve holds, and on disk otherwise. A
+run's placement reads only the memory filesystem's room.
 
 A worktree in memory whose build starts under the reserve keeps its sessions there, within the bound
 below, and the build works on disk from its first run. Its run directories, and so the outputs it

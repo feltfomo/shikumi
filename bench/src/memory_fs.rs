@@ -80,7 +80,10 @@ impl Private {
     /// what the namespace's memory filesystem and the machine have free now, read through the
     /// holder's view of it.
     pub fn room(&self) -> Option<Room> {
-        shikumi_state::memory::room_at(&self.view().of(Path::new(MOUNT)))
+        shikumi_state::memory::room_at(
+            &self.view().of(Path::new(MOUNT)),
+            &shikumi_state::memory::Machine::host(),
+        )
     }
 
     /// fills `bytes` of the namespace's memory filesystem with a file of the bench's own, its pages
@@ -159,7 +162,8 @@ pub fn sessions_reading(
         }
         Err(error) => return Err(at(error)),
     };
-    let record = match shikumi_state::memory::Root::find_at(memory) {
+    let machine = shikumi_state::memory::Machine::host();
+    let record = match shikumi_state::memory::Root::find_at(memory, machine) {
         Some(root) => root.sessions_record(sessions).map_err(at)?,
         None => None,
     };
