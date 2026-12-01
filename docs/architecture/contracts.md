@@ -1,8 +1,11 @@
 # Contracts
 
 Every machine contract is JSON with a published schema, and changes only through a reviewed design
-change, by a version bump its schema records. The build trace is the contract a build's every reader
-shares, so its lines are described here.
+change, by a version bump its schema records. A version is fixed once it's published, by reaching
+the main branch or a release: from then on, a change that makes its validator refuse a document it
+accepted before bumps the version. Before that, while the branch that introduced it is the only
+place it's read, the version may still change as that work settles. The build trace is the
+contract a build's every reader shares, so its lines are described here.
 
 | Contract | Format | Owner | Readers | Status |
 | --- | --- | --- | --- | --- |
