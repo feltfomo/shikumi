@@ -137,6 +137,10 @@ through [shikumi-parallel](../../crates/parallel/src/lib.rs), which names the ca
 job in the trace's wake lines, and the gate's `lint-blocking` check fails a `spawn_blocking` or a
 `tokio::fs` call anywhere else, since Tokio runs those on the same pool without a site.
 
+A wait made on purpose goes through `shikumi_parallel::sleep` on the runtime or `pause` on a blocking thread,
+which tell the build's trace where it was made and how long it took, and `lint-sleeps` fails a bare
+std or Tokio sleep in product code.
+
 ## Algorithms
 
 When [contributing](contributing.md#dependencies) says to write an algorithm yourself rather than

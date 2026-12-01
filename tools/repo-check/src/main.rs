@@ -47,6 +47,8 @@ enum Command {
     Spawns,
     /// blocking jobs started outside shikumi-parallel, by Tokio's spawner or `tokio::fs`.
     Blocking,
+    /// sleeps made outside shikumi-parallel's traced ones.
+    Sleeps,
     /// crate manifests that don't take the workspace's lints.
     Manifests,
     /// prints the digest line for a name to add to the private-name list.
@@ -83,7 +85,7 @@ impl Command {
     /// every command, in the order the help lists them. the help and the parsing both read this, so
     /// a command can't be parsed without being listed, and a variant left out of it is never
     /// constructed, which the gate's Clippy refuses.
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Links,
         Self::Names,
         Self::History,
@@ -94,6 +96,7 @@ impl Command {
         Self::Removal,
         Self::Spawns,
         Self::Blocking,
+        Self::Sleeps,
         Self::Manifests,
         Self::Digest,
         Self::Writes,
@@ -111,6 +114,7 @@ impl Command {
             Self::Removal => "removal",
             Self::Spawns => "spawns",
             Self::Blocking => "blocking",
+            Self::Sleeps => "sleeps",
             Self::Manifests => "manifests",
             Self::Digest => "digest",
             Self::Writes => "writes",
@@ -129,6 +133,7 @@ impl Command {
             | Self::Removal
             | Self::Spawns
             | Self::Blocking
+            | Self::Sleeps
             | Self::Manifests => Input::TrackedPaths,
             Self::Digest => Input::Name,
             Self::Writes => Input::Command,
@@ -275,6 +280,7 @@ fn main() -> ExitCode {
         Command::Removal => tracked_paths().and_then(|paths| confine(&paths, confined::REMOVAL)),
         Command::Spawns => tracked_paths().and_then(|paths| confine(&paths, confined::SPAWNS)),
         Command::Blocking => tracked_paths().and_then(|paths| confine(&paths, confined::BLOCKING)),
+        Command::Sleeps => tracked_paths().and_then(|paths| confine(&paths, confined::SLEEPS)),
         Command::Manifests => tracked_paths()
             .and_then(|paths| check_each(&paths, manifests::applies, manifests::check)),
         Command::Pipes => {
@@ -498,6 +504,7 @@ mod tests {
         assert_eq!(parse(&["removal"]), Some((Command::Removal, 0)));
         assert_eq!(parse(&["spawns"]), Some((Command::Spawns, 0)));
         assert_eq!(parse(&["blocking"]), Some((Command::Blocking, 0)));
+        assert_eq!(parse(&["sleeps"]), Some((Command::Sleeps, 0)));
         assert_eq!(parse(&["manifests"]), Some((Command::Manifests, 0)));
         assert_eq!(parse(&["link"]), None);
         assert_eq!(parse(&[]), None);
@@ -516,7 +523,7 @@ mod tests {
         let help = usage();
         assert_eq!(
             help,
-            "usage: repo-check <links|names|history|length|attributes|pipes|errexit|removal|spawns|blocking|manifests> \
+            "usage: repo-check <links|names|history|length|attributes|pipes|errexit|removal|spawns|blocking|sleeps|manifests> \
              < NUL-separated tracked paths\n       \
              repo-check digest < name\n       \
              repo-check writes --scratch <dir> --watch <dir>... [--skip <dir>...] -- <command>..."

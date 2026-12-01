@@ -29,7 +29,7 @@ pub use sched::{Moment, Schedstat, Scheduling};
 pub use shikumi_contract::Provenance;
 pub use stage::{Stage, quiet_ns, stage};
 pub use step::Step;
-pub use wake::{Waking, Watched, watch_wakes, watch_wakes_then};
+pub use wake::{BUSY, Waking, Watched, watch_wakes, watch_wakes_then};
 
 contract_version!(
     /// the trace contract's version.

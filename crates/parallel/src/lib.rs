@@ -5,9 +5,10 @@
 //! every job either pool runs from here carries the file and line of the call that started it.
 //! [`site`] reads it on the thread running the job, and on the thread firing the wake that hands
 //! the job's result over, so a wake the job ends with names where it came from, and no other
-//! wake does.
+//! wake does. the waits Shikumi makes on purpose, [`sleep`] and [`pause`], are made here too, so
+//! each is told to whoever records the job or the poll it was made in.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, Location, catch_unwind, resume_unwind};
 use std::pin::Pin;
@@ -167,6 +168,91 @@ impl Times {
 thread_local! {
     static SITE: Cell<Option<&'static Location<'static>>> = const { Cell::new(None) };
     static JOB: Cell<Option<JobTimes>> = const { Cell::new(None) };
+    static SLEPT: Slept = const {
+        Slept {
+            told: Cell::new(false),
+            sleeps: RefCell::new(Vec::new()),
+        }
+    };
+}
+
+/// a wait Shikumi makes on purpose, [`sleep`]'s or [`pause`]'s: where it was made, and when it
+/// began and ended, each a [`monotonic_ns`] reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sleep {
+    pub site: &'static Location<'static>,
+    pub from_ns: u64,
+    pub to_ns: u64,
+}
+
+/// the sleeps a thread made while something was told of them: a job on a pool thread, or a
+/// watched poll on the runtime's. kept only while told, so a thread nothing reads holds none.
+struct Slept {
+    told: Cell<bool>,
+    sleeps: RefCell<Vec<Sleep>>,
+}
+
+fn slept(sleep: Sleep) {
+    let _ = SLEPT.try_with(|slept| {
+        if slept.told.get() {
+            slept.sleeps.borrow_mut().push(sleep);
+        }
+    });
+}
+
+/// runs `work` with the sleeps it makes on this thread kept, the ones before it let go. they stay
+/// on the thread once it returns, for [`sleeps`] to take: a blocking job's are taken by the wake
+/// that hands its result over, on the same thread, and a poll's by its watcher, as the poll
+/// returns. the data-parallel pool's work never sleeps, and Rayon runs another job inside a
+/// `join` on the same stack, which would let go of the outer job's, so its jobs aren't told.
+pub fn telling<R>(work: impl FnOnce() -> R) -> R {
+    let outer = SLEPT
+        .try_with(|slept| {
+            slept.sleeps.borrow_mut().clear();
+            slept.told.replace(true)
+        })
+        .unwrap_or(false);
+    let done = work();
+    let _ = SLEPT.try_with(|slept| slept.told.set(outer));
+    done
+}
+
+/// takes the sleeps [`telling`] kept on this thread.
+pub fn sleeps() -> Vec<Sleep> {
+    SLEPT
+        .try_with(|slept| std::mem::take(&mut *slept.sleeps.borrow_mut()))
+        .unwrap_or_default()
+}
+
+/// waits `duration` on the runtime without holding its thread, as Tokio's sleep does, and tells
+/// the task's watcher where and for how long. a sleep dropped before it ends, as the losing arm
+/// of a `select!`, waited for nothing it names, so it tells nothing.
+#[track_caller]
+pub fn sleep(duration: Duration) -> impl Future<Output = ()> + Send + 'static {
+    let site = Location::caller();
+    async move {
+        let from_ns = monotonic_ns();
+        tokio::time::sleep(duration).await;
+        slept(Sleep {
+            site,
+            from_ns,
+            to_ns: monotonic_ns(),
+        });
+    }
+}
+
+/// holds this thread for `duration`, inside a blocking job or a thread of Shikumi's own, and
+/// tells the job's awaiter where and for how long: what a look between tries waits.
+#[track_caller]
+pub fn pause(duration: Duration) {
+    let site = Location::caller();
+    let from_ns = monotonic_ns();
+    std::thread::sleep(duration);
+    slept(Sleep {
+        site,
+        from_ns,
+        to_ns: monotonic_ns(),
+    });
 }
 
 /// the file and line of the call that started the job this thread runs, or whose result's wake
@@ -341,9 +427,10 @@ fn start_blocking_threads(handle: &tokio::runtime::Handle, threads: usize) {
 }
 
 /// `work`, made to name `site` as its thread's while it runs on the blocking pool, its take and
-/// end written into `times`. the times stay on the thread once it returns: Tokio fires the wake
-/// that hands its result over on this thread right after (tokio 1.54.1, runtime/task/harness.rs,
-/// `Harness::complete`), and the next job clears them as it starts. a wake fired here later, by a job Tokio started itself, names no site, which is what
+/// end written into `times` and its sleeps kept. the times and sleeps stay on the thread once it
+/// returns: Tokio fires the wake that hands its result over on this thread right after (tokio
+/// 1.54.1, runtime/task/harness.rs, `Harness::complete`), and the next job clears them as it
+/// starts. a wake fired here later, by a job Tokio started itself, names no site, which is what
 /// keeps a reader from taking these times for that job's.
 fn sited<R: Send + 'static>(
     site: &'static Location<'static>,
@@ -353,7 +440,7 @@ fn sited<R: Send + 'static>(
     move || {
         let done = {
             let _site = Named::to(site);
-            times.around(work)
+            times.around(|| telling(work))
         };
         let _ = JOB.try_with(|cell| cell.set(Some(times.read())));
         done

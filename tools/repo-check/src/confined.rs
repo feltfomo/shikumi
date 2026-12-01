@@ -143,6 +143,68 @@ pub(crate) const SPAWNS: Confinement = Confinement {
     tests: Tests::PassedOver,
 };
 
+/// every wait Shikumi makes on purpose is made by `shikumi_parallel::sleep` or `pause`, which tell
+/// the build's trace where and how long, so a build's timeline names it rather than leaving its
+/// time unaccounted. std's and Tokio's sleeps are both a module's `sleep`.
+pub(crate) const SLEEPS: Confinement = Confinement {
+    names: &[
+        Confined {
+            name: Name::Path(b"time", b"sleep"),
+            message: concat!(
+                "`tokio::time::sleep` waits without telling the build's trace; wait with ",
+                "`shikumi_parallel::sleep`, in ",
+                parallel!(),
+                ", which records where and how long for the build's timeline"
+            ),
+        },
+        Confined {
+            name: Name::Path(b"thread", b"sleep"),
+            message: concat!(
+                "`std::thread::sleep` waits without telling the build's trace; wait with ",
+                "`shikumi_parallel::pause`, in ",
+                parallel!(),
+                ", which records where and how long for the build's timeline"
+            ),
+        },
+    ],
+    owners: &[
+        (
+            "crates/parallel/src/",
+            "the crate whose sleeps every other one's go through",
+        ),
+        (
+            "crates/stat/src/lib.rs",
+            "the stat cache's wait for the coarse clock's tick, inside a blocking job whose own \
+                     wait line holds its time",
+        ),
+        (
+            "crates/state/src/database.rs",
+            "the busy handler's sleeps, each told to the build as a database wait by the \
+                     observer it's opened with",
+        ),
+        (
+            "crates/transport/src/memory.rs",
+            "the in-memory store's delays, which tests plant on its operations",
+        ),
+        (
+            "crates/cleanup/",
+            "the harnesses' store delete, which waits for the daemon's workers outside any \
+                     build",
+        ),
+        (
+            "crates/conformance/",
+            "a harness that polls Nix and Shikumi as a user would, outside any build's trace",
+        ),
+        (
+            "bench/",
+            "a harness that measures builds from outside them, in no build's trace",
+        ),
+        ("crates/testing/", "what tests share"),
+        ("tools/", "the repository's own checks"),
+    ],
+    tests: Tests::PassedOver,
+};
+
 impl Confinement {
     pub(crate) fn applies(&self, path: &str) -> bool {
         rust::applies(path)
@@ -586,6 +648,51 @@ mod tests {
                       #[cfg(not(test))]\n\
                       mod g { fn f() { Command::new(\"x\"); } }\n";
         assert_eq!(found(&SPAWNS, source), [(13, 18), (15, 18)]);
+    }
+
+    // a bare sleep is found however it's reached: std's or Tokio's by its full path, through its
+    // module, imported alone or in a group; a test module's isn't, nor the traced helpers, a word
+    // in text, or another module's `sleep`.
+    #[test]
+    fn a_bare_sleep_is_found() {
+        let source = "use std::thread::sleep;\n\
+                      use tokio::time::{Duration, sleep};\n\
+                      fn a() { std::thread::sleep(d); thread::sleep(d); }\n\
+                      async fn b() { tokio::time::sleep(d).await; time::sleep(d).await; }\n\
+                      fn c() { shikumi_parallel::pause(d); shikumi_parallel::sleep(d); }\n\
+                      // std::thread::sleep\n\
+                      const A: &str = \"tokio::time::sleep\";\n\
+                      fn d() { clock::sleep(d); thread::sleeping(); time::sleep_until(t); }\n\
+                      #[cfg(test)]\n\
+                      mod tests { fn e() { std::thread::sleep(d); } }\n";
+        assert_eq!(
+            found(&SLEEPS, source),
+            [(1, 10), (2, 12), (3, 15), (3, 33), (4, 23), (4, 45)]
+        );
+        for finding in SLEEPS.check("crates/a/src/lib.rs", source.as_bytes()) {
+            assert!(
+                finding.message().contains("shikumi_parallel::")
+                    && finding.message().contains(parallel!()),
+                "the finding doesn't name the traced helper: {}",
+                finding.message()
+            );
+        }
+    }
+
+    // the helpers' crate, the harnesses and integration tests aren't read; the engine, the state
+    // crate and the Rust backend are, and the stat crate's other files.
+    #[test]
+    fn only_the_sleep_owners_are_not_read() {
+        assert!(!SLEEPS.applies(parallel!()));
+        assert!(!SLEEPS.applies("crates/stat/src/lib.rs"));
+        assert!(!SLEEPS.applies("crates/state/src/database.rs"));
+        assert!(!SLEEPS.applies("crates/conformance/src/probes.rs"));
+        assert!(!SLEEPS.applies("bench/src/bar.rs"));
+        assert!(!SLEEPS.applies("crates/engine/tests/owned.rs"));
+        assert!(SLEEPS.applies("crates/engine/src/reserve.rs"));
+        assert!(SLEEPS.applies("crates/state/src/turns.rs"));
+        assert!(SLEEPS.applies("crates/rust/src/build.rs"));
+        assert!(SLEEPS.applies("crates/stat/src/cache.rs"));
     }
 
     // the owner, the allowed crates and integration tests aren't read; every other crate is.

@@ -91,6 +91,8 @@ a pool thread takes it up.
 | `job` | a blocking or data-parallel job one of the build's watched tasks awaited, named by the call that started it | the wake that hands the job's result over, on the job's thread |
 | `lock` | every take of a lock file's lock, from the ask to the hold, whether another holder had it or not | the hook the taker gives the lock's one taking function |
 | `database` | each sleep of the state database's busy handler retrying a statement another connection held up | the observer the build opens the database with |
+| `sleep` | a wait made on purpose, `shikumi_parallel::sleep` on the runtime or `pause` in a job, named by its call | the job's wake, or the watched poll it ended in |
+| `busy` | a poll of one of the build's tasks that held the runtime's thread past 100 µs, named by where the task was watched | the watched task's poll |
 
 A job awaited by a task nothing watches is recorded by no one. A lock wait line, which traces before
 13.8 wrote for a take another holder held up, reads as a `lock` wait line.

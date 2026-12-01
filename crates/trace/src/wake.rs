@@ -1,7 +1,8 @@
 //! the build's runtime thread's parks and unparks as wake lines of its trace, and what woke each:
 //! the runtime's hooks, which record them on the thread a [`Waking`] names, and the [`Watched`]
-//! wrapper, whose wakers mark where each wake was fired. the wrapper also records each job its
-//! task awaited as a wait.
+//! wrapper, whose wakers mark where each wake was fired. the wrapper also records the waits its
+//! task's polls and jobs tell it of: each job its task awaited, the sleeps they made, and each
+//! poll that held the thread past [`BUSY`].
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -30,6 +31,13 @@ thread_local! {
         }
     };
 }
+
+/// how long one poll of a build's task may hold the runtime's thread before it's a wait of its
+/// own, a busy wait line naming where the task was watched. the late bound is 5 ms, and fifty
+/// polls this long one after another would make a step late, so a poll under it is noise in that
+/// bound's terms and a poll past it is worth its line; it's also far above the two clock readings
+/// that time it.
+pub const BUSY: std::time::Duration = std::time::Duration::from_micros(100);
 
 /// the trace a [`Waking`] names, held by the guard alone, so the thread's hooks find it only while
 /// the guard lives, on whichever thread the guard is dropped.
@@ -252,6 +260,8 @@ impl Woken {
 pub struct Watched<F> {
     // boxed once, so the wrapper is `Unpin` and polling it needs no unsafe projection.
     future: Pin<Box<F>>,
+    /// where the task was watched from, which its busy waits name.
+    site: &'static Location<'static>,
     woken: Arc<Woken>,
     waits: crate::Waits,
     /// the waker the future was last polled with, wrapped, made again only when that changes:
@@ -282,7 +292,34 @@ impl<F: Future> Future for Watched<F> {
                 &this.waker.insert((watch, waker)).1
             }
         };
-        this.future.as_mut().poll(&mut Context::from_waker(waker))
+        let mut cx = Context::from_waker(waker);
+        let future = &mut this.future;
+        let from_ns = crate::monotonic_ns();
+        let polled = shikumi_parallel::telling(|| future.as_mut().poll(&mut cx));
+        let to_ns = crate::monotonic_ns();
+        record_sleeps(&this.waits);
+        if to_ns - from_ns > BUSY.as_nanos() as u64 {
+            this.waits.record(
+                crate::WaitKind::Busy,
+                Some(this.site),
+                None,
+                (from_ns, from_ns, to_ns),
+            );
+        }
+        polled
+    }
+}
+
+/// records the sleeps the thread kept since [`shikumi_parallel::telling`] last started, as the
+/// sleep waits of the build `waits` records.
+fn record_sleeps(waits: &crate::Waits) {
+    for sleep in shikumi_parallel::sleeps() {
+        waits.record(
+            crate::WaitKind::Sleep,
+            Some(sleep.site),
+            None,
+            (sleep.from_ns, sleep.from_ns, sleep.to_ns),
+        );
     }
 }
 
@@ -298,8 +335,8 @@ impl Wake for Watch {
     }
 
     // marked before the wake it passes on, which is what unparks the runtime thread. a job's
-    // result's wake carries the job's site and times, so the job is a wait of this build's,
-    // whether or not the wake ends a park.
+    // result's wake carries the job's site and times, so the job and the sleeps it made are
+    // waits of this build's, whether or not the wake ends a park.
     fn wake_by_ref(self: &Arc<Self>) {
         let here = WAKING
             .try_with(|waking| waking.here.get())
@@ -317,6 +354,7 @@ impl Wake for Watch {
                 None,
                 (job.handed_ns, job.taken_ns, job.ended_ns),
             );
+            record_sleeps(&self.waits);
         }
         self.inner.wake_by_ref();
     }
@@ -336,11 +374,14 @@ fn unwatched() -> WokenBy {
 
 impl Trace {
     /// `future`, its wakes marked with where they're fired, for the unpark line of the park they
-    /// end on the thread [`Trace::waking`] set. it costs one allocation for the future and one
-    /// for its waker, at its first poll, and none per wake.
+    /// end on the thread [`Trace::waking`] set, and each of its polls past [`BUSY`] a busy wait
+    /// naming the caller. it costs one allocation for the future and one for its waker, at its
+    /// first poll, none per wake, and two clock readings per poll.
+    #[track_caller]
     pub fn watched<F: Future>(&self, future: F) -> Watched<F> {
         Watched {
             future: Box::pin(future),
+            site: Location::caller(),
             woken: Arc::clone(&self.woken),
             waits: self.waits.clone(),
             waker: None,
@@ -712,6 +753,90 @@ mod tests {
         while crate::monotonic_ns() < until {
             std::hint::spin_loop();
         }
+    }
+
+    /// the waits of `kind` a finished trace holds, each with its site's line and its length.
+    fn waits_of(trace: &Trace, kind: crate::WaitKind) -> Vec<(Option<u32>, u64)> {
+        trace
+            .finish()
+            .unwrap()
+            .waits
+            .iter()
+            .filter(|wait| wait.kind() == kind)
+            .map(|wait| {
+                (
+                    wait.site().map(|site| site.line.get()),
+                    wait.ended_ns() - wait.began_ns(),
+                )
+            })
+            .collect()
+    }
+
+    // a poll that holds the runtime's thread 2 ms is a busy wait naming where its task was
+    // watched, and the next poll, held a fifth of the bound, is none.
+    #[test]
+    fn a_poll_past_the_busy_bound_is_a_busy_wait_and_one_under_it_is_not() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let trace = Arc::new(Trace::start());
+        let watched_at = line!() + 1;
+        runtime.block_on(trace.watched(async {
+            spin(std::time::Duration::from_millis(2));
+            tokio::task::yield_now().await;
+            spin(BUSY / 5);
+        }));
+        let busy = waits_of(&trace, crate::WaitKind::Busy);
+        let [(line, held)] = busy[..] else {
+            panic!("one poll was past the bound: {busy:?}");
+        };
+        assert_eq!(line, Some(watched_at));
+        assert!(
+            held >= 2_000_000,
+            "the busy wait is shorter than the poll: {held} ns"
+        );
+    }
+
+    // a sleep on the runtime and a pause inside a job the task awaits are sleep waits, each
+    // naming its own call and as long as it slept; a sleep dropped before it ended, and one made
+    // outside any watched poll, are none.
+    #[test]
+    fn a_traced_sleep_on_the_runtime_and_in_a_job_are_sleep_waits_naming_their_calls() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let trace = Arc::new(Trace::start());
+        let held = std::time::Duration::from_millis(5);
+        let (slept_at, paused_at) = (line!() + 4, line!() + 6);
+        runtime.block_on(async {
+            trace
+                .watched(async move {
+                    shikumi_parallel::sleep(held).await;
+                    shikumi_parallel::blocking(move || {
+                        shikumi_parallel::pause(held);
+                    })
+                    .await;
+                    tokio::select! {
+                        biased;
+                        () = std::future::ready(()) => {}
+                        () = shikumi_parallel::sleep(held) => {}
+                    }
+                })
+                .await;
+            shikumi_parallel::sleep(held).await;
+        });
+        let mut slept = waits_of(&trace, crate::WaitKind::Sleep);
+        slept.sort_unstable();
+        assert_eq!(
+            slept.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+            [Some(slept_at), Some(paused_at)],
+            "{slept:?}"
+        );
+        assert!(
+            slept.iter().all(|(_, ns)| *ns >= 5_000_000),
+            "a sleep wait is shorter than its sleep: {slept:?}"
+        );
     }
 
     // two jobs on a pool of one thread, each awaited by a step of its own task, end one right

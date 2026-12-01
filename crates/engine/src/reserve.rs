@@ -198,7 +198,7 @@ impl Reserve {
             changed.as_mut().enable();
             if self.any_in_memory() {
                 tokio::select! {
-                    () = tokio::time::sleep(EVERY) => {}
+                    () = shikumi_parallel::sleep(EVERY) => {}
                     () = &mut changed => {}
                 }
             } else {

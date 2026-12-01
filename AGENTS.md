@@ -86,6 +86,10 @@ builds every check in the flake's `checks` output for the current system:
 - `lint-blocking`: no tracked Rust file outside `crates/parallel/src/` names Tokio's
   `spawn_blocking` or `tokio::fs`, so every job the blocking pool runs is started through
   shikumi-parallel, which records the call that started it for the trace's wake lines.
+- `lint-sleeps`: no product Rust file outside `crates/parallel/src/` names std's `thread::sleep`
+  or Tokio's `time::sleep`, so every wait Shikumi makes on purpose goes through
+  `shikumi_parallel::sleep` or `pause`, which tell the build's trace where and how long. The
+  harnesses and tests are passed over, each for the reason `tools/repo-check` gives.
 - `lint-manifests`: every crate manifest carries `[lints] workspace = true`, since one without it
   drops the workspace's Clippy denials silently.
 - `conformance-cppnix-2-35`, `conformance-determinate-3-24`, `conformance-lix-2-95` and
@@ -185,7 +189,7 @@ The checks, and the gate's entry, see only what Git tracks, so a new file needs
 `git add --intent-to-add` before the gate sees it. For quick passes while working, run the same tools
 inside `nix develop`: `cargo nextest run`, `cargo clippy --all-targets`, and
 `git ls-files -z | cargo run -q -p repo-check -- links` (or `names`, `history`, `length`, `attributes`, `pipes`,
-`errexit`, `removal`, `spawns`, `blocking` or `manifests`), and `cargo run -q -p repo-check --
+`errexit`, `removal`, `spawns`, `blocking`, `sleeps` or `manifests`), and `cargo run -q -p repo-check --
 writes --scratch .runtime/scratch-home --watch . --watch /dev/shm --skip ./target --skip ./.runtime --
 cargo nextest run`
 for the test run's writes. Outside the gate's sandbox, `/dev/shm` is the machine's, so that form

@@ -345,6 +345,10 @@
                 name = "lint-blocking";
                 subcommand = "blocking";
               };
+              lint-sleeps = repoCheckRun {
+                name = "lint-sleeps";
+                subcommand = "sleeps";
+              };
               lint-manifests = repoCheckRun {
                 name = "lint-manifests";
                 subcommand = "manifests";

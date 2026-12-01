@@ -116,7 +116,7 @@ impl Turns {
                         _held: Held::Queue { _held: queue },
                     });
                 }
-                Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(LOOK),
+                Err(std::fs::TryLockError::WouldBlock) => shikumi_parallel::pause(LOOK),
                 Err(std::fs::TryLockError::Error(error)) => return Err(error),
             }
         }
@@ -166,7 +166,7 @@ impl Turns {
             if Instant::now() >= until {
                 return Ok(None);
             }
-            std::thread::sleep(LOOK);
+            shikumi_parallel::pause(LOOK);
         }
     }
 
