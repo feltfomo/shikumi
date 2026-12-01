@@ -23,8 +23,9 @@ shikumi-state.workspace = true
 shikumi-trace.workspace = true
 shikumi-transport.workspace = true
 shikumi-tree.workspace = true
-# Ctrl-C, which stops a build by dropping it, and the owned sandbox's jobserver FIFO.
-tokio = { workspace = true, features = ["net", "signal"] }
+# Ctrl-C, which stops a build by dropping it, the owned sandbox's jobserver FIFO, and the timer the
+# machine's reserve is read on while runs are in memory.
+tokio = { workspace = true, features = ["net", "signal", "time"] }
 
 [dev-dependencies]
 rustix.workspace = true

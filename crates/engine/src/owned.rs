@@ -8,8 +8,8 @@
 //! from, and the move of those that staged an output into the cache's front tier. when each
 //! directory goes is in execution.md there. it also
 //! places each run, in the engine's work directory or, once the memory filesystem that's on has
-//! filled, on disk, and says whether a run that failed there did so for want of room, as
-//! docs/architecture/memory-root.md says.
+//! filled or the machine's reserve wouldn't hold, on disk, and says whether a run that failed there
+//! did so for want of room, as docs/architecture/memory-root.md says.
 //!
 //! it also runs a fused pair's codegen unit with a [`Release`], and keeps the engine's jobserver.
 
@@ -26,6 +26,7 @@ use shikumi_derivation::{
 };
 use shikumi_parallel::blocking;
 use shikumi_sandbox::{Bind, Entries, Entry, Full, Sandbox, Slot, Spec, View, Watch, WatchLimit};
+use shikumi_state::memory::Machine;
 use shikumi_trace::{Chain, Moment, Resource, SetupPart, Step, Trace, UnitName, monotonic_ns};
 use shikumi_transport::StoreTransport;
 use tokio::sync::oneshot;
@@ -33,6 +34,7 @@ use tokio::sync::oneshot;
 use crate::closure::Closure;
 use crate::jobserver::{self, Jobserver};
 use crate::queue::Holder;
+use crate::reserve::Reserve;
 use crate::warm::{WarmDir, WarmStore};
 use crate::workdir::{Claim, WorkDir};
 use crate::{Core, EngineError};
@@ -109,6 +111,9 @@ pub(crate) struct Owned {
     pub(crate) warm: WarmStore,
     /// a token per core the process may use.
     tokens: usize,
+    /// where the machine's available memory is read while runs write in a work directory in
+    /// memory.
+    machine: Option<Machine>,
     /// the pool everything running on the engine shares, while anything does.
     pool: Mutex<Weak<Jobserver>>,
 }
@@ -202,7 +207,7 @@ impl Owned {
         sandbox: Sandbox,
         work: &crate::WorkPlace,
         mut warm: WarmStore,
-        tokens: usize,
+        (tokens, machine): (usize, Option<Machine>),
     ) -> std::io::Result<Self> {
         // the one on disk is claimed with the one in memory before any unit starts, so the sweep
         // of ended engines' leftovers there is file work at the build's start, never beside a
@@ -215,6 +220,7 @@ impl Owned {
             work,
             warm,
             tokens,
+            machine,
             pool: Mutex::new(Weak::new()),
             next: AtomicU64::new(0),
             files: builder::files()
@@ -556,6 +562,9 @@ pub(crate) struct Staging {
     /// whether the memory filesystem filled during the build: every run that starts after goes
     /// to disk. it's the build's alone, so the next build decides afresh.
     filled: std::sync::atomic::AtomicBool,
+    /// the machine's reserve, for a build whose work directory is in memory and whose engine
+    /// reads the machine.
+    reserve: Option<crate::reserve::Reserve>,
     /// the claims on the work directories the run directories are in, held by their removal
     /// when the staging is dropped, so each engine directory goes after them.
     claim: Vec<Arc<Claim>>,
@@ -589,6 +598,24 @@ struct Run {
     /// from.
     added: bool,
     placement: Placement,
+    /// whether a run's work may still write in the directory: from its start until the run that
+    /// began it returns or is dropped.
+    running: bool,
+}
+
+/// a run's directory while its run may still write there, which says it has ended once dropped,
+/// whether its run returned or was stopped part way.
+struct Begun<'a> {
+    staging: &'a Staging,
+    number: u64,
+}
+
+impl Drop for Begun<'_> {
+    fn drop(&mut self) {
+        if let Some(run) = self.staging.lock().runs.get_mut(&self.number) {
+            run.running = false;
+        }
+    }
 }
 
 /// what staging a run's output did.
@@ -632,7 +659,7 @@ pub(crate) enum Placement {
 /// and a run that fails is taken to have failed for want of room. a run's output and its
 /// program's scratch are what it holds, so this is a generous run's worth, not a bound on what
 /// the build keeps there.
-const RUN_ROOM: u64 = 256 << 20;
+pub(crate) const RUN_ROOM: u64 = 256 << 20;
 const RUN_ROOM_SHARE: u64 = 2;
 
 /// whether the memory filesystem the work directory `work` is on has less free than a run's
@@ -689,6 +716,16 @@ impl Staging {
                 root: work.root().to_owned(),
             })
         });
+        // a build whose runs or whose worktree's sessions are in memory writes there, and keeps
+        // the machine's reserve while it does.
+        let in_memory = dirs
+            .as_ref()
+            .is_some_and(|dirs: &crate::WorkPlace<BuildDir>| dirs.disk.is_some())
+            || owned.is_some_and(|owned| owned.warm.sessions_in_memory());
+        let reserve = owned
+            .and_then(|owned| owned.machine.clone())
+            .filter(|_| in_memory)
+            .map(|machine| crate::reserve::Reserve::new(machine, RUN_ROOM));
         Self {
             state: Mutex::default(),
             on_disk,
@@ -696,6 +733,7 @@ impl Staging {
             cached: Mutex::default(),
             dirs,
             filled: std::sync::atomic::AtomicBool::new(false),
+            reserve,
             claim: owned
                 .map(|owned| owned.work.iter().map(WorkDir::claim).collect())
                 .unwrap_or_default(),
@@ -703,23 +741,39 @@ impl Staging {
         }
     }
 
-    /// where the next run goes: on disk once the memory filesystem has filled, or once it has
-    /// less free than a run's room, which fills it for the rest of the build; in the work
-    /// directory otherwise, and always for a build whose work directory isn't in memory.
+    /// where the next run goes: on disk once the build has filled, or once the memory filesystem
+    /// has less free than a run's room, or once the machine's reserve wouldn't hold with the run
+    /// in memory, each of which fills it for the rest of the build; in the work directory
+    /// otherwise, and always for a build whose work directory isn't in memory. the reserve's
+    /// reading is taken for a build on disk too, whose runs' sessions may be in memory.
     pub(crate) fn placement(&self) -> Placement {
+        let admitted = self.reserve.as_ref().is_none_or(Reserve::admits);
         let Some(work) = self.in_memory() else {
             return Placement::Work;
         };
         if self.filled() {
             return Placement::Disk;
         }
-        match short_of_room(work) {
-            Some(true) => {
-                self.fill();
-                Placement::Disk
-            }
-            _ => Placement::Work,
+        if short_of_room(work) == Some(true) || !admitted {
+            self.fill();
+            return Placement::Disk;
         }
+        Placement::Work
+    }
+
+    /// whether a run placed at `placement` makes its directory in memory.
+    pub(crate) fn writes_in_memory(&self, placement: Placement) -> bool {
+        placement == Placement::Work && self.in_memory().is_some()
+    }
+
+    /// the machine's reserve, for a build whose runs it keeps.
+    pub(crate) fn reserve(&self) -> Option<&Reserve> {
+        self.reserve.as_ref()
+    }
+
+    /// whether the machine's available memory neared its reserve during the build.
+    pub(crate) fn drained(&self) -> bool {
+        self.reserve.as_ref().is_some_and(Reserve::drained)
     }
 
     /// the work directory the build's runs start in, for a build whose work directory is in
@@ -741,9 +795,11 @@ impl Staging {
     }
 
     /// what says `error`, a run's in the memory filesystem, failed for want of room there, as
-    /// [`ran_out_at`] reads it. none for a build whose work directory isn't in memory.
+    /// [`ran_out_at`] reads it, or failed once the machine's memory neared its reserve, as a run
+    /// the reserve stopped does. none for a build whose work directory isn't in memory.
     pub(crate) fn ran_out(&self, error: &EngineError) -> Option<shikumi_trace::RanOut> {
         ran_out_at(error, self.in_memory()?)
+            .or_else(|| self.drained().then_some(shikumi_trace::RanOut::Memory))
     }
 
     /// sets the build's directory aside whole, every run directory in it, for a remover off every
@@ -791,9 +847,38 @@ impl Staging {
                 staged: None,
                 added: false,
                 placement,
+                running: true,
             },
         );
         dir
+    }
+
+    /// removes the directory of each run in memory that ended without staging an output, such
+    /// as one the machine's reserve stopped, so its memory goes back now rather than with the
+    /// build's directory.
+    pub(crate) async fn free_ended(&self) {
+        if self.in_memory().is_none() {
+            return;
+        }
+        let dirs: Vec<PathBuf> = {
+            let mut state = self.lock();
+            let ended: Vec<u64> = state
+                .runs
+                .iter()
+                .filter(|(_, run)| {
+                    run.placement == Placement::Work && !run.running && run.staged.is_none()
+                })
+                .map(|(&number, _)| number)
+                .collect();
+            ended
+                .into_iter()
+                .filter_map(|number| state.runs.remove(&number))
+                .map(|run| run.dir)
+                .collect()
+        };
+        if !dirs.is_empty() {
+            blocking(move || remove_dirs(&dirs)).await;
+        }
     }
 
     /// the build's lease, which every read of the cache's rows the build makes adds to.
@@ -1147,6 +1232,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         step(SetupPart::Closure);
         let number = owned.next.fetch_add(1, Ordering::Relaxed);
         let run_dir = staging.begin(number, placement);
+        let _begun = Begun { staging, number };
         let making = run_dir.clone();
         blocking(move || std::fs::create_dir_all(&making))
             .await

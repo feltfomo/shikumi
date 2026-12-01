@@ -156,7 +156,7 @@
           "default": null
         },
         "session_ran_out": {
-          "description": "why the unit ran again with a session of its own on disk, unseeded, after a run whose\nsession was in the memory root failed for want of room there, null for a unit that\ndidn't. absent from every trace before a run again could take its session out of memory,\nwhich is why it's additive.",
+          "description": "why the unit ran with a session of its own on disk, unseeded, though its worktree's was in\nthe memory root: a run whose session there failed for want of room, or one placed or\nstopped as the machine's memory neared its reserve. null for a unit that didn't. absent from\nevery trace before a run could take its session out of memory, which is why it's additive.",
           "anyOf": [
             {
               "$ref": "#/$defs/RanOut"
@@ -554,6 +554,7 @@
       "enum": [
         "used",
         "filled",
+        "drained",
         "short",
         "bound",
         "no-filesystem"
@@ -685,11 +686,12 @@
       ]
     },
     "RanOut": {
-      "description": "what said a unit's run failed for want of room in the memory root, for its run directory or\nfor its session, which sends it to run again with that one on disk, once.",
+      "description": "what said a unit's run had no room in the memory root, for its run directory or for its\nsession, which sends it to run with that one on disk, once.",
       "type": "string",
       "enum": [
         "no-space",
-        "free-space"
+        "free-space",
+        "memory"
       ]
     },
     "Release": {
@@ -1224,7 +1226,7 @@
         },
         "minor": {
           "type": "integer",
-          "maximum": 6,
+          "maximum": 7,
           "minimum": 0
         }
       },

@@ -439,6 +439,7 @@ async fn command(
                     handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
                 },
                 sessions: None,
+                machine: None,
             },
         )
         .await

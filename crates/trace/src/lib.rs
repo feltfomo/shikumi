@@ -32,7 +32,7 @@ contract_version!(
     /// the trace contract's version.
     TraceVersion,
     13,
-    6,
+    7,
     reads_minors_from = 0
 );
 
@@ -657,10 +657,10 @@ pub struct UnitLine {
     /// that failed run's.
     #[serde(default)]
     pub ran_out: Option<RanOut>,
-    /// why the unit ran again with a session of its own on disk, unseeded, after a run whose
-    /// session was in the memory root failed for want of room there, null for a unit that
-    /// didn't. absent from every trace before a run again could take its session out of memory,
-    /// which is why it's additive.
+    /// why the unit ran with a session of its own on disk, unseeded, though its worktree's was in
+    /// the memory root: a run whose session there failed for want of room, or one placed or
+    /// stopped as the machine's memory neared its reserve. null for a unit that didn't. absent from
+    /// every trace before a run could take its session out of memory, which is why it's additive.
     #[serde(default)]
     pub session_ran_out: Option<RanOut>,
     /// why the unit got no cutoff or cache hit though nothing it reads changed, null for a unit
@@ -679,11 +679,12 @@ shikumi_contract::closed_set! {
 }
 
 shikumi_contract::closed_set! {
-    /// what said a unit's run failed for want of room in the memory root, for its run directory or
-    /// for its session, which sends it to run again with that one on disk, once.
+    /// what said a unit's run had no room in the memory root, for its run directory or for its
+    /// session, which sends it to run with that one on disk, once.
     RanOut {
         NoSpace = "no-space": "the run's own error named the filesystem as full",
         FreeSpace = "free-space": "the memory filesystem had less free than a run's room when the run failed",
+        Memory = "memory": "the machine's available memory neared its reserve, so the run was stopped in memory, or placed with its session on disk",
     }
 }
 
@@ -702,6 +703,7 @@ shikumi_contract::closed_set! {
     Memory {
         Used = "used": "in the user's memory root, the whole build",
         Filled = "filled": "in the user's memory root until it filled, then on disk",
+        Drained = "drained": "in the user's memory root until the machine's available memory neared its reserve, then on disk",
         Short = "short": "on disk: the memory filesystem or the machine was under its reserve as the build started, wherever the worktree's sessions are",
         Bound = "bound": "on disk: the worktree's sessions were taken out of memory to keep the user's worktrees within their bound",
         NoFilesystem = "no-filesystem": "on disk: there's no memory filesystem of the user's own",

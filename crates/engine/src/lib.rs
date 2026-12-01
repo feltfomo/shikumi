@@ -23,6 +23,7 @@ mod jobserver;
 mod owned;
 mod plan;
 mod queue;
+mod reserve;
 mod schedule;
 mod upkeep;
 mod warm;
@@ -52,6 +53,7 @@ pub use ingest::{
 };
 pub use owned::NO_SPACE;
 pub use plan::{Input, Node, Pair, Plan, ToolRun, Tree, Unit, Warm};
+pub use reserve::near_reserve;
 pub use shikumi_state::Confirmation;
 pub use upkeep::{Caching, Upkept, sweep_memory, upkeep, upkeep_memory};
 pub use warm::{HandedKeep, KeepArgs};
@@ -97,6 +99,10 @@ pub struct Config {
     /// seeds from first and keeps each finished run's in. without one, a run seeds only from a
     /// store snapshot and keeps nothing locally.
     pub sessions: Option<PathBuf>,
+    /// where the machine's available memory is read while the build's runs write in a work
+    /// directory in memory: the memory root's, for a build placed in one. none reads nothing, as
+    /// for a build on disk.
+    pub machine: Option<shikumi_state::memory::Machine>,
 }
 
 /// Shikumi's own cache, as an engine fills it: the user's cache directory, its disk tier and stable
@@ -471,6 +477,9 @@ pub struct Built<H> {
     /// whether the memory filesystem the build's work directory is on filled, which sent the
     /// runs that started after to disk.
     pub filled: bool,
+    /// whether the machine's available memory neared its reserve during the build, which filled
+    /// it as a full memory filesystem would and stopped runs in memory to run again on disk.
+    pub drained: bool,
     /// how many work products the runs' finished sessions kept from their seeds rather than made
     /// again, which is what shows a seed was used, not only given.
     pub reused: usize,
@@ -671,9 +680,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
                             warm::WarmStore::new(config.sessions, config.work_dir.dir.join("warm"));
                         // the sweep of ended engines' leftovers is blocking file work.
                         let made = {
-                            let into = config.work_dir.clone();
+                            let (into, machine) = (config.work_dir.clone(), config.machine);
                             shikumi_parallel::blocking(move || {
-                                Owned::new(sandbox, &into, warm, available)
+                                Owned::new(sandbox, &into, warm, (available, machine))
                             })
                             .await
                         };

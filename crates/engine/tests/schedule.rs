@@ -224,6 +224,7 @@ impl World {
                     ),
                 },
                 sessions: sessions.then(|| self.directory.path().join("sessions")),
+                machine: None,
             },
         )
         .await

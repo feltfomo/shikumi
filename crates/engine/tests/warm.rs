@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use shikumi_action::{Action, Family, Program, Template, Work, Writes};
@@ -221,6 +221,16 @@ impl World {
     /// an engine with a work directory of its own, as each command's is in practice: run
     /// directories and jobservers are numbered within a process.
     async fn engine(&self, sessions: Option<PathBuf>) -> Engine<MemoryStore> {
+        self.engine_reading(sessions, None).await
+    }
+
+    /// [`World::engine`], reading the machine's memory from `machine`, a file of the test's own
+    /// written as `/proc/meminfo`, where there's one.
+    async fn engine_reading(
+        &self,
+        sessions: Option<PathBuf>,
+        machine: Option<&Path>,
+    ) -> Engine<MemoryStore> {
         let work = tempfile::tempdir_in(self.directory.path()).unwrap().keep();
         let (engine, fallback) = Engine::new(
             self.store.shared(),
@@ -237,6 +247,7 @@ impl World {
                     ),
                 },
                 sessions,
+                machine: machine.map(shikumi_state::memory::Machine::at),
             },
         )
         .await
@@ -796,6 +807,89 @@ fn a_failed_compile_leaves_the_worktrees_session_to_the_next_build() {
             "the build after a failed one didn't seed from the worktree's latest session"
         );
         assert_eq!(built.seeds.own, 1);
+    });
+}
+
+/// writes `meminfo` as `/proc/meminfo` gives a machine with `available` bytes of `MemAvailable`.
+fn plant_meminfo(meminfo: &Path, available: u64) {
+    std::fs::write(
+        meminfo,
+        format!(
+            "MemTotal:       {} kB\nMemAvailable:   {} kB\n",
+            (64u64 << 30) >> 10,
+            available >> 10
+        ),
+    )
+    .unwrap();
+}
+
+// a session in memory grows there with every run that uses it. a run placed once the machine's
+// available memory has come near its reserve, still over it, takes a session of its own on disk
+// from its start, unseeded, and the worktree's session stays the latest for the next build.
+#[test]
+fn a_run_placed_near_the_reserve_takes_its_session_on_disk() {
+    shikumi_testing::passes_with_memory(
+        "a_run_placed_near_the_reserve_takes_its_session_on_disk_inside",
+        8 << 20,
+    );
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_run_placed_near_the_reserve_takes_its_session_on_disk"]
+fn a_run_placed_near_the_reserve_takes_its_session_on_disk_inside() {
+    shikumi_testing::in_memory_of_its_own();
+    let world = World::new();
+    let sessions = Path::new(shikumi_testing::MEMORY).join("sessions");
+    let meminfo = world.directory.path().join("meminfo");
+    plant_meminfo(&meminfo, 16 << 30);
+    runtime().block_on(async {
+        let engine = world
+            .engine_reading(Some(sessions.clone()), Some(&meminfo))
+            .await;
+        world
+            .build(&engine, Warmed::new(&world.store, "first", 1, true))
+            .await;
+        plant_meminfo(&meminfo, shikumi_state::memory::RESERVE + (256 << 20));
+        let trace = Arc::new(Trace::start());
+        let near = Warmed::new(&world.store, "near", 1, true);
+        let built = engine
+            .build(Arc::new(near), &trace, shikumi_trace::Chain::start())
+            .await
+            .expect("a build placed near the machine's reserve failed");
+        assert!(
+            built.drained,
+            "the build doesn't say the reserve drained it"
+        );
+        let text = String::from_utf8_lossy(&world.nar(&built.units[0].output).await).into_owned();
+        assert_eq!(
+            seeded_with(&text),
+            "none",
+            "the run placed near the reserve worked on its session in memory"
+        );
+        drop(built);
+        let lines = trace_lines(trace);
+        let unit = lines
+            .iter()
+            .find_map(|line| match line {
+                shikumi_trace::Line::Unit(unit) => Some(unit),
+                _ => None,
+            })
+            .expect("the build's trace has its unit's line");
+        assert_eq!(
+            unit.session_ran_out,
+            Some(shikumi_trace::RanOut::Memory),
+            "the unit's line doesn't say the reserve sent its session to disk"
+        );
+        assert_eq!(unit.ran_out, None);
+        plant_meminfo(&meminfo, 16 << 30);
+        let (next, _) = world
+            .build(&engine, Warmed::new(&world.store, "second", 1, true))
+            .await;
+        assert_eq!(
+            seeded_with(&next),
+            "first",
+            "the worktree's session didn't stay the latest past the run on disk"
+        );
     });
 }
 

@@ -121,6 +121,7 @@ fn an_output_is_addressed_and_handed_over_without_being_held_whole() {
                 choice: Choice::Edit,
                 cache: cache_beside(directory.path()),
                 sessions: None,
+                machine: None,
             },
         )
         .await

@@ -212,6 +212,7 @@ pub(crate) async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
                 handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
             },
             sessions,
+            machine: None,
         },
     )
     .await

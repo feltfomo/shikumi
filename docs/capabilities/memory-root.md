@@ -32,9 +32,12 @@ dies leaves its run directories in memory until the next sweep, whichever worktr
 | --- | --- |
 | a run's output doesn't fit in memory, as its own words or the free space say | it runs again on disk, once, and the build's later runs go there too, their sessions staying in memory |
 | a run's session in memory runs out of room the same way | it runs again once with a session of its own on disk, unseeded |
+| the machine's available memory nears the reserve while runs write in memory | the build's later runs go to disk, the newest run in memory is stopped and runs again on disk, and a run whose session is in memory takes one of its own on disk |
 | the memory filesystem forbids execution | executables and proc macros' dylibs are placed by copy, said by name, and a place still holding an earlier build's copy of the same output is kept |
 | `/dev/shm` isn't a memory filesystem, or is too small | builds work on disk |
 
 A build's trace says where its work was, and why, in its build line's `memory`. A unit that ran again
-on disk says why in its `ran_out`, or in its `session_ran_out` for its session. The memory
+on disk says why in its `ran_out`, or in its `session_ran_out` for its session. The reserve holds
+against the build's own writes; another program that takes memory faster than a tenth of a second's
+readings can still carry the machine under it. The memory
 filesystem's presence, size and limits are verified on NixOS only.

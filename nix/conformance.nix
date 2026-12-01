@@ -34,10 +34,12 @@ let
   # added between two commands. the value is the machine's memory in MiB.
   transports = {
     cli = 2048;
-    # the memory root's case runs only here, and puts a build in memory only while the machine
-    # has 2 GiB available, the reserve, which a smaller VM never has. the case mounts a memory
-    # filesystem of its own, so the VM's /dev/shm doesn't matter to it.
-    socket = 4096;
+    # the memory root's case runs only here. a build places a run in memory only while the machine
+    # has the reserve, its margin and a run's room for each run in memory available, with rustc
+    # running beside them, and the case's first step checks the machine against the engine's line
+    # before it builds. the case mounts a memory filesystem of its own, so the VM's /dev/shm
+    # doesn't matter to it.
+    socket = 6144;
     ssh = 2048;
   };
 

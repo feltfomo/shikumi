@@ -157,6 +157,7 @@ impl World {
                 choice,
                 cache: cache_beside(directory.path()),
                 sessions: None,
+                machine: None,
             },
         )
         .await

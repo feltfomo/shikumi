@@ -35,12 +35,13 @@ shikumi_contract::closed_set! {
         ThirteenFour = "13.4": "as 13.3, with a unit's line saying when its derivation gives different bytes from one build to the next",
         ThirteenFive = "13.5": "as 13.4, with the registry's keyed-copy steps, its staging, placing and registering of keyed copies, and its cache's upkeep",
         ThirteenSix = "13.6": "as 13.5, with a registry crate's unpack timed as a step of its own rather than as a compile",
+        ThirteenSeven = "13.7": "as 13.6, with a build sent to disk as the machine's available memory neared its reserve, and a run stopped or given its session on disk for it, said in the build's memory and the unit's ran-out readings",
     }
 }
 
 impl ReadVersion {
     /// the trace crate's own version.
-    pub const CURRENT: Self = Self::ThirteenSix;
+    pub const CURRENT: Self = Self::ThirteenSeven;
 
     /// the version's major and minor numbers, as a header writes them, read from its name in the
     /// set.
@@ -86,7 +87,8 @@ impl ReadVersion {
             | Self::ThirteenThree
             | Self::ThirteenFour
             | Self::ThirteenFive
-            | Self::ThirteenSix => true,
+            | Self::ThirteenSix
+            | Self::ThirteenSeven => true,
         }
     }
 
@@ -112,7 +114,8 @@ impl ReadVersion {
             | Self::ThirteenThree
             | Self::ThirteenFour
             | Self::ThirteenFive
-            | Self::ThirteenSix => true,
+            | Self::ThirteenSix
+            | Self::ThirteenSeven => true,
         }
     }
 
@@ -138,7 +141,8 @@ impl ReadVersion {
             | Self::ThirteenThree
             | Self::ThirteenFour
             | Self::ThirteenFive
-            | Self::ThirteenSix => true,
+            | Self::ThirteenSix
+            | Self::ThirteenSeven => true,
         }
     }
 
@@ -161,7 +165,8 @@ impl ReadVersion {
             | Self::ThirteenThree
             | Self::ThirteenFour
             | Self::ThirteenFive
-            | Self::ThirteenSix => Unmounts::Measured,
+            | Self::ThirteenSix
+            | Self::ThirteenSeven => Unmounts::Measured,
         }
     }
 }

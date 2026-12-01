@@ -496,6 +496,14 @@ impl WarmStore {
             .clone()
     }
 
+    /// whether the worktree's sessions are on a memory filesystem, where a session's growth is
+    /// memory the machine can only swap.
+    pub(crate) fn sessions_in_memory(&self) -> bool {
+        self.sessions
+            .as_deref()
+            .is_some_and(|sessions| shikumi_state::memory::in_memory_at(sessions) == Some(true))
+    }
+
     /// makes the directories runs work in, once, before any unit starts.
     pub(crate) fn make_dirs(&self) -> io::Result<()> {
         for own in self.own.iter() {
@@ -1898,6 +1906,7 @@ mod tests {
                 handed: crate::WorkPlace::on_disk(directory.path().join("handed")),
             },
             sessions: None,
+            machine: None,
         };
         let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
         let plan = Seeding {

@@ -1031,9 +1031,16 @@ where
     let set_up = trace.step(&mut ready, Step::RunSetup, None, setting_up, units_from);
     let (ran, added, placed, booked) = tokio::join!(
         async {
-            run(&shared, &graph, done, walked, ends, adds, &ready)
-                .await
-                .map_err(failing(0))
+            let running = run(&shared, &graph, done, walked, ends, adds, &ready);
+            // the reserve's readings go on while the units run, and end with them.
+            let ran = match shared.staging.reserve() {
+                Some(reserve) => tokio::select! {
+                    ran = running => ran,
+                    () = reserve.watch() => unreachable!("the reserve's watch never returns"),
+                },
+                None => running.await,
+            };
+            ran.map_err(failing(0))
         },
         async { gather(&shared, made, needed).await.map_err(failing(1)) },
         async {
@@ -1047,7 +1054,7 @@ where
                 .map_err(|error| failing(3)(Halt::Failed(error)))
         },
     );
-    let filled = shared.staging.filled();
+    let (filled, drained) = (shared.staging.filled(), shared.staging.drained());
     // a build asked to stop saves what its units finished: the hand-over below gives it to the
     // cache, and the warm work keeps what their runs left, before the build says it was
     // interrupted.
@@ -1478,6 +1485,7 @@ where
         cached: homed,
         warnings,
         filled,
+        drained,
         seeds: Seeds {
             own: counts.own.into_inner(),
             own_copy: counts.own_copy.into_inner(),
@@ -1677,6 +1685,7 @@ where
         cached: homes.cached.into_iter().collect(),
         seeds: Seeds::default(),
         filled: false,
+        drained: false,
         reused: 0,
         warnings,
         unwatched: None,
@@ -2821,11 +2830,16 @@ where
                         }
                     }
                     Err(_) => {
-                        return Err(EngineError::Unit {
+                        let failed = EngineError::Unit {
                             unit: name.to_string(),
                             detail: "its codegen unit's process ended without releasing it"
                                 .to_owned(),
-                        });
+                        };
+                        // a codegen unit stopped in memory as the machine neared its reserve
+                        // drops its release unsaid; the metadata unit runs alone, on disk.
+                        if !self.ran_out(&failed, name) {
+                            return Err(failed);
+                        }
                     }
                 }
             }
@@ -3061,8 +3075,25 @@ where
                 let mut session = crate::warm::Session::Worktree {
                     keeps: !self.metadata[unit],
                 };
+                let sessions_in_memory = owned.warm.sessions_in_memory();
                 let (staged, seeded) = loop {
                     let placement = self.staging.placement();
+                    // once the machine's memory has neared its reserve, a session in memory
+                    // would grow there too, so the run takes one of its own on disk from its
+                    // start, as one whose session ran out of room there does.
+                    if self.staging.drained()
+                        && sessions_in_memory
+                        && matches!(session, crate::warm::Session::Worktree { .. })
+                    {
+                        self.trace.ran_out(
+                            name,
+                            shikumi_trace::Room::Session,
+                            shikumi_trace::RanOut::Memory,
+                        );
+                        session = crate::warm::Session::OnDisk;
+                    }
+                    let session_in_memory = sessions_in_memory
+                        && matches!(session, crate::warm::Session::Worktree { .. });
                     let build_slot = crate::queue::Claim {
                         queue: &core.slots,
                         priority: build_slot.priority,
@@ -3073,9 +3104,35 @@ where
                         to.place.as_deref_mut(),
                         &mut *admitted,
                     );
-                    let attempt = self
-                        .owned_run(owned, made, inputs, claimed, (placement, session), chain)
-                        .await;
+                    let running =
+                        self.owned_run(owned, made, inputs, claimed, (placement, session), chain);
+                    // a run that writes in memory is counted against the machine's reserve, which
+                    // stops it, newest first, once a reading nears the reserve: it fails as a run
+                    // that ran out of room there, and runs again on disk.
+                    let in_memory = self
+                        .staging
+                        .reserve()
+                        .filter(|_| self.staging.writes_in_memory(placement) || session_in_memory);
+                    let attempt = match in_memory.map(crate::reserve::Reserve::enter) {
+                        Some(counted) => tokio::select! {
+                            attempt = running => attempt,
+                            () = counted.stop().stopped() => Err(Failed {
+                                error: EngineError::Unit {
+                                    unit: name.to_string(),
+                                    detail: "stopped in memory as the machine's available \
+                                             memory neared its reserve"
+                                        .to_owned(),
+                                },
+                                session: session_in_memory
+                                    .then_some(shikumi_trace::RanOut::Memory),
+                            }),
+                        },
+                        None => running.await,
+                    };
+                    // a run the reserve stopped gives its memory back now.
+                    if self.staging.drained() {
+                        self.staging.free_ended().await;
+                    }
                     match attempt {
                         // a run in memory that failed for want of room there runs again on disk,
                         // once: every run that starts after it goes to disk too, so the run again

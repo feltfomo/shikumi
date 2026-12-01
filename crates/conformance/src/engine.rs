@@ -360,6 +360,7 @@ pub(crate) async fn engine<T: StoreTransport + Send + Sync + 'static>(
             // the VM's own Nix configuration, read as `shikumi build` reads it, so every
             // implementation's command and its output are exercised here.
             sessions: None,
+            machine: None,
         },
     )
     .await

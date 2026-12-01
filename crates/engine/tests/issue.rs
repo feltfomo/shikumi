@@ -147,6 +147,7 @@ fn issued(units: usize) -> Issued {
                     handed: shikumi_engine::WorkPlace::on_disk(directory.path().join("handed")),
                 },
                 sessions: None::<PathBuf>,
+                machine: None,
             },
         )
         .await

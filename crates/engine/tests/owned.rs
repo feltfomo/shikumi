@@ -359,6 +359,12 @@ impl World {
     /// an engine working in `work`, a memory filesystem, with the world's work directory on disk
     /// to go on in once it's full.
     async fn engine_in_memory(&self, work: &Path) -> Engine<MemoryStore> {
+        self.engine_reading(work, None).await
+    }
+
+    /// [`World::engine_in_memory`], its runs in memory reading the machine's memory from
+    /// `machine`, a file of the test's own written as `/proc/meminfo`, where there's one.
+    async fn engine_reading(&self, work: &Path, machine: Option<&Path>) -> Engine<MemoryStore> {
         let (engine, fallback) = Engine::new(
             self.store.shared(),
             self.database.clone(),
@@ -380,6 +386,7 @@ impl World {
                     },
                 },
                 sessions: None,
+                machine: machine.map(shikumi_state::memory::Machine::at),
             },
         )
         .await
@@ -399,6 +406,7 @@ impl World {
                 choice: Choice::Edit,
                 cache: cache_beside(self.directory.path()),
                 sessions: None,
+                machine: None,
             },
         )
         .await
@@ -2343,6 +2351,7 @@ fn unmountable_view() {
                 choice: Choice::Edit,
                 cache: cache_beside(world.directory.path()),
                 sessions: None,
+                machine: None,
             },
         )
         .await
@@ -3157,6 +3166,118 @@ fn a_unit_runs_again_on_disk_at_most_once_inside() {
         assert_eq!(
             unit_line(&lines, "a").ran_out,
             Some(shikumi_trace::RanOut::NoSpace)
+        );
+    });
+}
+
+/// waits until `done` holds, for 30 s at most, and says whether it did. it yields to the runtime
+/// between looks, for a test whose build runs on the same thread.
+async fn yielding_until(done: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !done() {
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    true
+}
+
+/// writes `meminfo` as `/proc/meminfo` gives a machine with `available` bytes of `MemAvailable`.
+fn plant_meminfo(meminfo: &Path, available: u64) {
+    std::fs::write(
+        meminfo,
+        format!(
+            "MemTotal:       {} kB\nMemAvailable:   {} kB\n",
+            (64u64 << 30) >> 10,
+            available >> 10
+        ),
+    )
+    .unwrap();
+}
+
+// nothing bounds what a run writes in memory once it's placed. a run that has written past a
+// run's room is stopped once the machine's available memory nears its reserve, while it's still
+// over it, its memory given back, and it runs again on disk; the build goes on there.
+#[test]
+fn a_run_writing_in_memory_is_stopped_before_the_reserve_and_runs_again_on_disk() {
+    in_memory(
+        "a_run_writing_in_memory_is_stopped_before_the_reserve_inside",
+        512 << 20,
+    );
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_run_writing_in_memory_is_stopped_before_the_reserve_and_runs_again_on_disk"]
+fn a_run_writing_in_memory_is_stopped_before_the_reserve_inside() {
+    shikumi_testing::in_memory_of_its_own();
+    let world = World::new();
+    let work = Path::new(MEMORY).join("work");
+    let meminfo = world.directory.path().join("meminfo");
+    plant_meminfo(&meminfo, 16 << 30);
+    let token = "a-run-writing-past-its-room";
+    let plan = Arc::new(world.shells(&[(
+        "writer",
+        &[],
+        &format!(
+            "{{bb}} dd if=/dev/zero of=$out bs=1M count=300 2>/dev/null; {}{{bb}} true",
+            programs::waiting(token)
+        ),
+    )]));
+    let used = || {
+        let space = shikumi_state::memory::space_at(Path::new(MEMORY)).unwrap();
+        space.size - space.free
+    };
+    runtime().block_on(async {
+        let engine = world.engine_reading(&work, Some(&meminfo)).await;
+        let trace = Arc::new(Trace::start());
+        let planting = meminfo.clone();
+        let reacting = tokio::spawn(async move {
+            let first = loop {
+                if let Some(pid) = programs::program(token) {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert!(
+                used() > 256 << 20,
+                "the run in memory didn't write past its room"
+            );
+            // still over the reserve: the stop has to come before it's reached.
+            let near = shikumi_state::memory::RESERVE + (256 << 20);
+            plant_meminfo(&planting, near);
+            let stopped = yielding_until(|| programs::program(token) != Some(first)).await;
+            if !stopped {
+                // the build can't end while its program waits.
+                programs::let_go(token);
+            }
+            assert!(
+                stopped,
+                "the run in memory went on with the machine near its reserve"
+            );
+            assert!(
+                yielding_until(|| used() < 64 << 20).await,
+                "the stopped run's memory wasn't given back"
+            );
+            let again = yielding_until(|| programs::program(token).is_some()).await;
+            assert!(again, "the stopped run didn't run again");
+            assert!(used() < 64 << 20, "the run again wrote in memory");
+            programs::let_go(token);
+        });
+        let built = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .expect("a build whose run was stopped in memory failed");
+        reacting.await.unwrap();
+        assert!(
+            built.drained,
+            "the build doesn't say the reserve drained it"
+        );
+        assert!(built.filled, "the drained build didn't go to disk");
+        let lines = lines(trace);
+        assert_eq!(
+            unit_line(&lines, "writer").ran_out,
+            Some(shikumi_trace::RanOut::Memory)
         );
     });
 }

@@ -79,6 +79,7 @@ fn cost(length: usize) -> (u64, usize) {
                 choice: Choice::Derivations,
                 cache: cache_beside(directory.path()),
                 sessions: None,
+                machine: None,
             },
         )
         .await
@@ -169,6 +170,7 @@ fn late_steps(blocked: Option<std::time::Duration>) -> Vec<shikumi_trace::Late> 
                 choice: Choice::Derivations,
                 cache: cache_beside(directory.path()),
                 sessions: None,
+                machine: None,
             },
         )
         .await
@@ -239,6 +241,7 @@ fn a_collection_between_a_unit_s_steps_takes_nothing_the_unit_needs() {
                 choice: Choice::Derivations,
                 cache: cache_beside(directory.path()),
                 sessions: None,
+                machine: None,
             },
         )
         .await
@@ -296,6 +299,7 @@ fn built_with(slots: usize, store: MemoryStore) -> (BTreeSet<StorePath>, BTreeSe
                 choice: Choice::Derivations,
                 cache: cache_beside(directory.path()),
                 sessions: None,
+                machine: None,
             },
         )
         .await
@@ -370,6 +374,7 @@ fn a_second_build_on_one_engine_reads_no_span_of_the_first_s_trace() {
                 choice: Choice::Derivations,
                 cache: cache_beside(directory.path()),
                 sessions: None,
+                machine: None,
             },
         )
         .await
@@ -447,6 +452,7 @@ fn confirmations_side_by_side_take_a_build_slot_each() {
                 choice: Choice::Derivations,
                 cache: cache_beside(directory.path()),
                 sessions: None,
+                machine: None,
             },
         )
         .await
@@ -500,6 +506,7 @@ fn added_by(store: &Arc<MemoryStore>) -> Vec<String> {
                 choice: Choice::Derivations,
                 cache: cache_beside(directory.path()),
                 sessions: None,
+                machine: None,
             },
         )
         .await
@@ -584,6 +591,7 @@ fn a_unit_whose_rebuild_gave_other_bytes_says_why_it_got_no_cutoff() {
                 choice: Choice::Derivations,
                 cache: cache_beside(directory.path()),
                 sessions: None,
+                machine: None,
             },
         )
         .await

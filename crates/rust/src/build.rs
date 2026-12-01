@@ -298,6 +298,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                     handed: work_place(&placed.work, |dirs| &dirs.handed),
                 },
                 sessions: Some(sessions.clone()),
+                machine: memory.as_ref().map(|root| root.machine().clone()),
             },
         )
         .await
@@ -361,7 +362,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         Seeding::Supported
     };
     let mut line = BuildLine {
-        memory: Some(memory_of(&placed.work, built.filled)),
+        memory: Some(memory_of(&placed.work, (built.filled, built.drained))),
         source_bytes_sent: built.source_bytes,
         output_bytes_sent: output_bytes,
         // what the sessions the build keeps itself reused, known once it has handed the rest to
@@ -1235,11 +1236,16 @@ fn work_place(
 }
 
 /// where a build's work was, and why, for its trace: where its worktree's sessions are, and
-/// whether the memory filesystem filled during it.
-fn memory_of(work: &shikumi_state::memory::Work, filled: bool) -> shikumi_trace::Memory {
+/// whether the machine's memory neared its reserve during it, or else the memory filesystem
+/// filled. a build the reserve drained has filled too, so that's read first.
+fn memory_of(
+    work: &shikumi_state::memory::Work,
+    (filled, drained): (bool, bool),
+) -> shikumi_trace::Memory {
     use shikumi_state::memory::{Left, Work};
     use shikumi_trace::Memory;
     match work {
+        Work::InMemory { .. } if drained => Memory::Drained,
         Work::InMemory { .. } if filled => Memory::Filled,
         Work::InMemory { .. } => Memory::Used,
         Work::OnDisk(_, Left::Short) => Memory::Short,

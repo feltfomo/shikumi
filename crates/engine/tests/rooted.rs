@@ -190,6 +190,7 @@ impl World {
                     choice: Choice::Derivations,
                     cache: cache_beside(self.directory.path()),
                     sessions: None,
+                    machine: None,
                 },
             )
             .await

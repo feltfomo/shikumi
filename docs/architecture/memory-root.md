@@ -51,7 +51,8 @@ The build then reads what's free. The reserve is 2 GiB, free on the memory files
 machine's `MemAvailable` both. The machine's memory reaches the root through one source, the
 kernel's `/proc/meminfo` for a root `Root::find` finds, and a file of a test's own for one it plants.
 A worktree's first build puts its sessions in memory if the reserve holds, and on disk otherwise. A
-run's placement reads only the memory filesystem's room.
+run's placement reads the memory filesystem's room, and the machine as
+[the machine's reserve](#the-machines-reserve) says.
 
 A worktree in memory whose build starts under the reserve keeps its sessions there, within the bound
 below, and the build works on disk from its first run. Its run directories, and so the outputs it
@@ -59,8 +60,8 @@ hands the cache, go to the state directory's directories on disk, and each run r
 memory through its bind.
 
 Each build writes when it started into its worktree's record in the root. The build's trace says where
-its work was in its build line's `memory`: `used`, `filled`, `short`, `bound` or `no-filesystem`, as
-the trace's schema defines them.
+its work was in its build line's `memory`: `used`, `filled`, `drained`, `short`, `bound` or
+`no-filesystem`, as the trace's schema defines them.
 
 ## The bound
 
@@ -85,7 +86,8 @@ A run in memory that fails runs again on disk, once, when its own error says
 library's in the C locale, which every program in the owned sandbox runs in: its environment names no
 locale, and its view holds no locale data. A compile error the run would have hit anyway, caught by
 the free-space reading, costs one run on disk that fails the same way, with its own diagnostics. The
-failed run in memory leaves no record, and its directory goes with the build's.
+failed run in memory leaves no record, and its directory goes with the build's, or at once in a build
+the machine's reserve drained.
 
 Either reading fills the build's memory: every run that starts after it goes to disk, and its
 hand-over moves those outputs into the handed directory on disk. The next build decides afresh.
@@ -107,6 +109,30 @@ The failed run's session goes back to the worktree as any failed compile's does,
 rustc left unfinished. rustc removes those only as a later compile finishes, so one left in a full
 slot would keep the filesystem full until then. A session on disk that fails this way runs nothing
 again, since a session of the run's own would be on the same filesystem.
+
+## The machine's reserve
+
+A memory filesystem's pages are memory the machine can only swap, and nothing bounds what a run writes
+once it's placed: its output directory and its session are bound in from the root, outside the slot's
+bounded view. So a build whose run directories or whose worktree's sessions are in memory keeps the
+reserve by reading `MemAvailable` through its root's one source, the engine's `reserve` module owning
+the readings.
+
+- At each run's placement, the run goes to memory only if `MemAvailable` covers the reserve, a margin
+  above it, and a run's room for this run and for each run already in memory. Otherwise it goes to
+  disk, and the build fills, as a full filesystem fills it.
+- While any run is in memory, the build reads again at each run's end and every 100 ms between. A
+  reading under the reserve and its margin drains the build: no run starts in memory again, and it
+  stops the newest run in memory, one a reading, until a reading is back over.
+- A stopped run takes the ran-out path above: it runs again on disk, once, its unit's `ran_out` saying
+  `memory`, and its directory in memory goes at once, which is what gives the memory back.
+- Once drained, a run whose session is in memory takes a session of its own on disk from its start,
+  unseeded, its unit's `session_ran_out` saying `memory`.
+
+The build line's `memory` says `drained`. The margin, a GiB, is set in the `reserve` module from a
+guess at what the runs in memory write between two readings, not from a measurement. What the
+readings can't promise is the rest of the machine: another program that takes memory faster than the
+margin between two readings carries the machine under the reserve before a reading sees it.
 
 ## The upkeep
 

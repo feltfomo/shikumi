@@ -148,7 +148,7 @@ in the same work directory reads as such.
 
 | VM | Memory | Disk |
 | --- | --- | --- |
-| the socket's | 4 GiB, since the memory root's case runs only there and needs 2 GiB available | 1536 MiB |
+| the socket's | 6 GiB, since the memory root's case runs only there and needs the reserve, its margin and four runs' room available while rustc runs | 1536 MiB |
 | the CLI's and `ssh-ng`'s | 2 GiB | 1536 MiB |
 
 Each VM prints its guest's memory peak beside its report. The disk holds the most a run keeps on it

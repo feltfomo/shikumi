@@ -82,6 +82,12 @@ impl Machine {
         }
     }
 
+    /// `MemAvailable` in bytes, none where the source can't be read: what a build in memory reads
+    /// while its runs write there, against [`RESERVE`].
+    pub fn available(&self) -> Option<u64> {
+        self.memory().map(|(available, _)| available)
+    }
+
     /// `MemAvailable` and `MemTotal`, in bytes, none where the source can't be read.
     fn memory(&self) -> Option<(u64, u64)> {
         let text = std::fs::read_to_string(&self.meminfo).ok()?;
@@ -368,6 +374,12 @@ impl Root {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// where the root reads the machine's memory from, which a build in it keeps reading while its
+    /// runs write there.
+    pub fn machine(&self) -> &Machine {
+        &self.machine
     }
 
     /// the root's record of the worktree whose sessions directory is `sessions`, none where it

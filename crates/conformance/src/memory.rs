@@ -12,6 +12,7 @@ use std::sync::Arc;
 use shikumi_engine::{Choice, Config, Engine, WorkPlace};
 use shikumi_outputs::Generations;
 use shikumi_state::Database;
+use shikumi_state::memory::Machine;
 use shikumi_testing::MEMORY;
 use shikumi_trace::{Line, Memory, Trace};
 use shikumi_transport::StoreTransport;
@@ -25,6 +26,27 @@ use crate::report::Report;
 const ROOMY: u64 = 4 << 30;
 /// what's left free once the filesystem is made small: well under the reserve.
 const SHORT: u64 = 64 << 20;
+/// the slots the fall-back case's builds run with, so the most runs one of them places in memory
+/// at once.
+const SLOTS: NonZeroUsize = NonZeroUsize::new(4).expect("four isn't zero");
+/// what the room check says of a machine that has the room.
+const ENOUGH: &str = "enough";
+
+/// whether `machine` has the room a build of [`SLOTS`] needs to place a run in memory for each
+/// slot, by the engine's own line: under it every build drains, and the case's builds would read
+/// `drained` without saying why. the error says the line against what the machine has.
+fn room_for_the_case(machine: &Machine) -> Result<(), String> {
+    let needed = shikumi_engine::near_reserve(SLOTS.get());
+    match machine.available() {
+        Some(available) if available >= needed => Ok(()),
+        Some(available) => Err(format!(
+            "{} MiB available, under the {} MiB a build of {SLOTS} slots needs to work in memory",
+            available >> 20,
+            needed >> 20
+        )),
+        None => Err("the machine's available memory can't be read".to_owned()),
+    }
+}
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> HarnessError + '_ {
     move |error| HarnessError::Usage(format!("{}: {error}", path.display()))
@@ -148,6 +170,16 @@ async fn fall_back(
         &format!("the case's {MEMORY}, its namespace's own"),
         Path::new(MEMORY),
     );
+    let short = room_for_the_case(&Machine::host()).err();
+    Said::checked(
+        CASE,
+        &format!("the machine's room for a build of {SLOTS} slots in memory"),
+        ENOUGH,
+        short.as_deref().unwrap_or(ENOUGH),
+    );
+    if short.is_some() {
+        return Ok(());
+    }
     let root = work.join("ws");
     let salt = format!("memory-{}", context.salt.as_str());
     crate::rust::workspace(&root, &salt, toolchain).await?;
@@ -180,7 +212,7 @@ async fn fall_back(
             toolchain: toolchain.clone(),
             socket: socket.to_owned(),
             choice: Choice::Edit,
-            slots: NonZeroUsize::new(4).expect("four isn't zero"),
+            slots: SLOTS,
             keep: NonZeroUsize::new(2).expect("two isn't zero"),
             trace: Some(trace.clone()),
             rust_project: None,
@@ -294,6 +326,7 @@ async fn rustc_fills<T: StoreTransport + Send + Sync + 'static>(
                     choice: Choice::Edit,
                     cache: shikumi_engine::Cache { dir: cache, handed },
                     sessions: None,
+                    machine: None,
                 },
             )
             .await
@@ -391,4 +424,52 @@ fn tree_size(path: &Path) -> Result<u64, HarnessError> {
         size += tree_size(&entry.map_err(io(path))?.path())?;
     }
     Ok(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// a machine whose meminfo, under `directory`, says `available` bytes are available.
+    fn planted(directory: &Path, available: u64) -> Machine {
+        let meminfo = directory.join("meminfo");
+        std::fs::write(
+            &meminfo,
+            format!(
+                "MemTotal:       {} kB\nMemAvailable:   {} kB\n",
+                (available >> 10) * 2,
+                available >> 10
+            ),
+        )
+        .unwrap();
+        Machine::at(&meminfo)
+    }
+
+    // a VM sized under the engine's line read `used` against `drained` on every step that
+    // expected memory, naming nothing; the check names the line and what the machine had.
+    #[test]
+    fn a_machine_under_the_line_fails_the_case_naming_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let needed = shikumi_engine::near_reserve(SLOTS.get());
+        let short = room_for_the_case(&planted(directory.path(), needed - (1 << 20)))
+            .expect_err("a machine a MiB under the line has no room");
+        assert_eq!(
+            short,
+            format!(
+                "{} MiB available, under the {} MiB a build of 4 slots needs to work in memory",
+                (needed >> 20) - 1,
+                needed >> 20
+            )
+        );
+    }
+
+    #[test]
+    fn a_machine_at_the_line_has_room() {
+        let directory = tempfile::tempdir().unwrap();
+        let needed = shikumi_engine::near_reserve(SLOTS.get());
+        assert_eq!(
+            room_for_the_case(&planted(directory.path(), needed)),
+            Ok(())
+        );
+    }
 }
