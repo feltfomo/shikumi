@@ -3202,6 +3202,85 @@ fn plant_meminfo(meminfo: &Path, available: u64) {
     .unwrap();
 }
 
+// a machine held at the line a load near the reserve leaves, `near_reserve` for the build's
+// slots, still places a run in memory, and once the run's growth takes the reading under the
+// drain line the build drains it to disk: the path the bench's row near the reserve is for.
+#[test]
+fn a_build_started_at_the_near_reserve_line_places_in_memory_then_drains() {
+    in_memory(
+        "a_build_started_at_the_near_reserve_line_places_in_memory_then_drains_inside",
+        512 << 20,
+    );
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_build_started_at_the_near_reserve_line_places_in_memory_then_drains"]
+fn a_build_started_at_the_near_reserve_line_places_in_memory_then_drains_inside() {
+    shikumi_testing::in_memory_of_its_own();
+    let world = World::new();
+    let work = Path::new(MEMORY).join("work");
+    let meminfo = world.directory.path().join("meminfo");
+    // the engine here runs 2 slots, as `engine_reading` makes it.
+    plant_meminfo(&meminfo, shikumi_engine::near_reserve(2));
+    let token = "a-run-near-the-reserve";
+    let plan = Arc::new(world.shells(&[(
+        "writer",
+        &[],
+        &format!(
+            "{{bb}} dd if=/dev/zero of=$out bs=1M count=8 2>/dev/null; {}{{bb}} true",
+            programs::waiting(token)
+        ),
+    )]));
+    let used = || {
+        let space = shikumi_state::memory::space_at(Path::new(MEMORY)).unwrap();
+        space.size - space.free
+    };
+    runtime().block_on(async {
+        let engine = world.engine_reading(&work, Some(&meminfo)).await;
+        let trace = Arc::new(Trace::start());
+        let planting = meminfo.clone();
+        let reacting = tokio::spawn(async move {
+            let first = loop {
+                if let Some(pid) = programs::program(token) {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            let placed = used() > 4 << 20;
+            // what the run's growth leaves: under the drain line, still over the reserve.
+            plant_meminfo(&planting, shikumi_state::memory::RESERVE + (256 << 20));
+            let stopped = yielding_until(|| programs::program(token) != Some(first)).await;
+            if !stopped {
+                programs::let_go(token);
+            }
+            assert!(
+                placed,
+                "the run wasn't placed in memory at the near-reserve line"
+            );
+            assert!(stopped, "the run in memory went on under the drain line");
+            assert!(
+                yielding_until(|| programs::program(token).is_some()).await,
+                "the stopped run didn't run again"
+            );
+            programs::let_go(token);
+        });
+        let built = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .expect("a build drained near the reserve failed");
+        reacting.await.unwrap();
+        assert!(
+            built.drained,
+            "the build doesn't say the reserve drained it"
+        );
+        let lines = lines(trace);
+        assert_eq!(
+            unit_line(&lines, "writer").ran_out,
+            Some(shikumi_trace::RanOut::Memory)
+        );
+    });
+}
+
 // nothing bounds what a run writes in memory once it's placed. a run that has written past a
 // run's room is stopped once the machine's available memory nears its reserve, while it's still
 // over it, its memory given back, and it runs again on disk; the build goes on there.

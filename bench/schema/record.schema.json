@@ -81,6 +81,18 @@
       "format": "uint32",
       "minimum": 0
     },
+    "load": {
+      "description": "the load a row held on the machine's memory across its Shikumi build, so the build started\nnear the reserve: what it held, what it was sized from, how it ended and what else held\nthe machine's memory. null for every other record, and absent from a record before 17.4.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HeldLoad"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "machine": {
       "$ref": "#/$defs/Machine"
     },
@@ -967,6 +979,65 @@
         }
       ]
     },
+    "HeldLoad": {
+      "description": "what a row's load was and did, as its record keeps it.",
+      "type": "object",
+      "properties": {
+        "available_after_bytes": {
+          "description": "`MemAvailable` just after the load was held.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "available_before_bytes": {
+          "description": "`MemAvailable` as read to size the load.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "bytes": {
+          "description": "the bytes the load held.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "programs": {
+          "description": "the programs holding the most resident memory as the load was sized, the most first: a\ndrain another session's programs caused is told apart from one the load caused.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Program"
+          }
+        },
+        "released": {
+          "$ref": "#/$defs/Released"
+        },
+        "released_after_ns": {
+          "description": "for a load given back early, how long after it was held, in nanoseconds; null for one\nheld to its row's end.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "target_bytes": {
+          "description": "the available memory the load was sized to leave: the reserve, its margin and a run's\nroom for every slot, each the engine's own value.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "available_after_bytes",
+        "available_before_bytes",
+        "bytes",
+        "programs",
+        "released",
+        "released_after_ns",
+        "target_bytes"
+      ]
+    },
     "Identifier": {
       "description": "an identifier: a lowercase letter, then lowercase letters, digits and hyphens",
       "type": "string",
@@ -1532,6 +1603,27 @@
       },
       "additionalProperties": false
     },
+    "Program": {
+      "description": "a program's resident memory, summed over its processes, as a load names it.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "the program's name, as the kernel keeps it.",
+          "type": "string"
+        },
+        "resident_bytes": {
+          "description": "its processes' resident memory together, in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "resident_bytes"
+      ]
+    },
     "ReadVersion": {
       "description": "a released build trace version, named `major.minor` as its header has it.",
       "type": "string",
@@ -1567,7 +1659,7 @@
           "const": 17
         },
         "minor": {
-          "const": 3
+          "const": 4
         }
       },
       "additionalProperties": false,
@@ -1593,6 +1685,21 @@
         },
         {
           "$ref": "#/$defs/RetiredStep"
+        }
+      ]
+    },
+    "Released": {
+      "description": "how a held load ended.",
+      "oneOf": [
+        {
+          "description": "at its row's end, after the build's timer stopped.",
+          "type": "string",
+          "const": "end"
+        },
+        {
+          "description": "early, as a reading fell under the reserve: the engine hadn't drained in time, so the\nbench gave its load back rather than press on the machine.",
+          "type": "string",
+          "const": "under-reserve"
         }
       ]
     },
@@ -1859,6 +1966,11 @@
           "description": "in a copy of its own, on a memory filesystem of its own, a build after a public\nsignature changed, which starts with less free there than the reserve while the copy's\nsessions are there: the sessions stay in memory and the runs' outputs go to disk.",
           "type": "string",
           "const": "public-signature-short-memory"
+        },
+        {
+          "description": "in a copy of its own, a cold build with the machine held near the reserve by a load the\nbench holds across it, so the build's own growth drains its sessions to disk. it runs only\nwhen it's asked for by name.",
+          "type": "string",
+          "const": "cold-near-reserve"
         },
         {
           "description": "a wide graph of do-nothing units, every one built: the fixed cost an executor adds per unit.",

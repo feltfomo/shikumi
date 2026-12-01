@@ -892,6 +892,11 @@
           "const": "public-signature-short-memory"
         },
         {
+          "description": "in a copy of its own, a cold build with the machine held near the reserve by a load the\nbench holds across it, so the build's own growth drains its sessions to disk. it runs only\nwhen it's asked for by name.",
+          "type": "string",
+          "const": "cold-near-reserve"
+        },
+        {
           "description": "a wide graph of do-nothing units, every one built: the fixed cost an executor adds per unit.",
           "type": "string",
           "const": "unit-overhead"

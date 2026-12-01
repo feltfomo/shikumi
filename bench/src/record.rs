@@ -22,7 +22,7 @@ use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::steps::{Bucket, Step};
 use shikumi_fixtures::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 
-contract_version!(RecordVersion, 17, 3);
+contract_version!(RecordVersion, 17, 4);
 
 shikumi_contract::closed_set! {
     /// a record's version the bench reads, named `major.minor` as its `schema_version` has it.
@@ -37,12 +37,13 @@ shikumi_contract::closed_set! {
         SeventeenOne = "17.1": "as 17.0, with the rows a build in a copy of its own times, and the machine's memory, swap and stalls at each build",
         SeventeenTwo = "17.2": "as 17.1, with an identity saying how much of a build's actions it compared, when it leaves out derivations whose builds give different bytes",
         SeventeenThree = "17.3": "as 17.2, with the least memory available while each build ran",
+        SeventeenFour = "17.4": "as 17.3, with the load a row near the reserve held on the machine's memory",
     }
 }
 
 impl ReadRecord {
     /// the version the bench writes.
-    pub const CURRENT: Self = Self::SeventeenThree;
+    pub const CURRENT: Self = Self::SeventeenFour;
 
     /// the version's major and minor numbers, read from its name in the set.
     pub fn numbers(self) -> (u32, u32) {
@@ -102,6 +103,7 @@ pub struct RecordParts {
     pub conditions: Option<Conditions>,
     pub short_memory: Option<ShortMemory>,
     pub beside_owner: Option<bool>,
+    pub load: Option<crate::load::HeldLoad>,
 }
 
 /// the record as written. it owns the published schema and its field descriptions; [`Record`]
@@ -198,6 +200,11 @@ struct RawRecord {
     /// first, and null for every other record. absent from a record before 17.1.
     #[serde(default)]
     beside_owner: Option<bool>,
+    /// the load a row held on the machine's memory across its Shikumi build, so the build started
+    /// near the reserve: what it held, what it was sized from, how it ended and what else held
+    /// the machine's memory. null for every other record, and absent from a record before 17.4.
+    #[serde(default)]
+    load: Option<crate::load::HeldLoad>,
 }
 
 /// the machine around one build, read by [`crate::measure::ConditionsReading`]. the load the
@@ -1135,6 +1142,10 @@ pub enum Scenario {
     /// signature changed, which starts with less free there than the reserve while the copy's
     /// sessions are there: the sessions stay in memory and the runs' outputs go to disk.
     PublicSignatureShortMemory,
+    /// in a copy of its own, a cold build with the machine held near the reserve by a load the
+    /// bench holds across it, so the build's own growth drains its sessions to disk. it runs only
+    /// when it's asked for by name.
+    ColdNearReserve,
     /// a wide graph of do-nothing units, every one built: the fixed cost an executor adds per unit.
     UnitOverhead,
     /// a chain of do-nothing units, every one built in turn: the latency an executor adds per
@@ -1192,6 +1203,8 @@ pub enum OwnShape {
     /// the cold build and its owner done, on a memory filesystem of the row's own, a build after
     /// the edit, which starts under the reserve.
     ShortMemory(Edit),
+    /// the copy's cold build itself, timed, with the machine held near the reserve.
+    NearReserve,
 }
 
 /// what a Rust row's timed build follows, which decides what it has to build and send.
@@ -1258,6 +1271,7 @@ impl Scenario {
             Self::PublicSignatureShortMemory => {
                 Kind::OwnCopy(OwnShape::ShortMemory(Edit::PublicSignature))
             }
+            Self::ColdNearReserve => Kind::OwnCopy(OwnShape::NearReserve),
             Self::UnitOverhead | Self::LatencyFloor | Self::ReachOverhead => Kind::DoNothing(
                 DO_NOTHING
                     .iter()
@@ -1303,6 +1317,11 @@ impl Scenario {
         }
     }
 
+    /// whether the scenario's timed build runs with the machine held near the reserve.
+    pub fn near_reserve(self) -> bool {
+        self.own_copy() == Some(OwnShape::NearReserve)
+    }
+
     /// the edit a short-memory scenario's timed build follows, if it's one.
     pub fn short_memory(self) -> Option<Edit> {
         match self.own_copy() {
@@ -1320,7 +1339,7 @@ impl Scenario {
     /// what the scenario's timed build follows, for a build of the Rust fixture.
     fn change(self) -> Option<Change> {
         match self.kind() {
-            Kind::RustBuild(None) => Some(Change::Cold),
+            Kind::RustBuild(None) | Kind::OwnCopy(OwnShape::NearReserve) => Some(Change::Cold),
             Kind::RustNoOp | Kind::OwnCopy(OwnShape::AfterCold { timed: None, .. }) => {
                 Some(Change::Nothing)
             }
@@ -1343,7 +1362,7 @@ impl Scenario {
         match self {
             Self::EditAfterCold | Self::EditBesideOwnerCopy => Some(Self::OneFunctionEdit),
             Self::NoOpAfterCold => Some(Self::NoOp),
-            Self::SecondWorktreeCold => Some(Self::Cold),
+            Self::SecondWorktreeCold | Self::ColdNearReserve => Some(Self::Cold),
             Self::PublicSignatureShortMemory => Some(Self::PublicSignatureEdit),
             Self::Cold
             | Self::NoOp
@@ -1977,6 +1996,7 @@ impl Record {
             conditions,
             short_memory,
             beside_owner,
+            load,
         } = parts;
         let model = fixture.model()?;
         let raw = RawRecord {
@@ -2008,6 +2028,7 @@ impl Record {
             conditions,
             short_memory,
             beside_owner,
+            load,
         };
         check(&raw, &model)?;
         Ok(Self {
@@ -2085,6 +2106,11 @@ impl Record {
     /// untimed builds came before.
     pub fn beside_owner(&self) -> Option<bool> {
         self.raw.beside_owner
+    }
+
+    /// the load a row near the reserve held across its Shikumi build.
+    pub fn load(&self) -> Option<&crate::load::HeldLoad> {
+        self.raw.load.as_ref()
     }
 
     pub fn graph(&self) -> GraphFacts {
@@ -2342,7 +2368,8 @@ pub(crate) mod tests {
             "placement": null,
             "conditions": null,
             "short_memory": null,
-            "beside_owner": null
+            "beside_owner": null,
+            "load": null
         })
     }
 
@@ -3599,6 +3626,7 @@ pub(crate) mod tests {
                 "beside_owner",
                 "built",
                 "conditions",
+                "load",
                 "placement",
                 "short_memory"
             ]

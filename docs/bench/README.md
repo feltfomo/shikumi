@@ -18,7 +18,7 @@ Its contracts are JSON with schemas tracked in `bench/schema/`:
 
 | Contract | Schema | Version |
 | --- | --- | --- |
-| Benchmark record | `record.schema.json` | 17.3 |
+| Benchmark record | `record.schema.json` | 17.4 |
 | Operation counts | `counts.schema.json` | 1.2 |
 | Cargo critical path | `cargo-path.schema.json` | 6.0 |
 | Overhead fixture graph | `overhead-units.schema.json` | 4.0 |

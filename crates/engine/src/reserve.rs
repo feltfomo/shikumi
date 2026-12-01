@@ -20,11 +20,12 @@ const EVERY: Duration = Duration::from_millis(100);
 /// is reached: what the runs in memory write between two readings, and what a stopped run's
 /// directory holds until its removal gives it back. docs/bench/readings.md, under "The reserve's
 /// margin", records the readings it's held against.
-const MARGIN: u64 = 1 << 30;
+pub const MARGIN: u64 = 1 << 30;
 
 /// the available memory that leaves a build of `slots` just room enough to place a run in memory
 /// for each slot above the line a reading drains at: a machine held there drains as soon as the
-/// build's runs grow past their first wave.
+/// build's runs grow past their first wave. a measurement that holds the machine near the reserve
+/// on purpose reads it here, so it can't drift from the engine's own line.
 pub fn near_reserve(slots: usize) -> u64 {
     let slots = u64::try_from(slots).unwrap_or(u64::MAX);
     RESERVE

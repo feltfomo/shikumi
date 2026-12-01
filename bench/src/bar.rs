@@ -38,13 +38,18 @@ use shikumi_fixtures::rust_workspace::{Edit, Edits, RustWorkspace, RustWorkspace
 
 /// the rows that each build a copy of the round's fixture of their own, with a state of their
 /// own, in the order a round times them, after the rest.
-pub const OWN_COPY: [Scenario; 5] = [
+pub const OWN_COPY: [Scenario; 6] = [
     Scenario::EditAfterCold,
     Scenario::NoOpAfterCold,
     Scenario::EditBesideOwnerCopy,
     Scenario::SecondWorktreeCold,
     Scenario::PublicSignatureShortMemory,
+    Scenario::ColdNearReserve,
 ];
+
+/// the rows a round times only when they're asked for by name: a row near the reserve holds the
+/// machine's memory down for its build, which no campaign does unasked.
+pub const ON_REQUEST: [Scenario; 1] = [Scenario::ColdNearReserve];
 
 /// every row a round times, in the order it times them: the cold build and the edit loop after
 /// it, the edits built back to back, then the rows in copies of their own.
@@ -235,7 +240,11 @@ fn store_bytes(paths: &[String]) -> u64 {
 /// its sessions.
 pub fn rows_chosen(chosen: &[Scenario]) -> Result<Vec<Scenario>, String> {
     if chosen.is_empty() {
-        return Ok(ROWS.to_vec());
+        return Ok(ROWS
+            .iter()
+            .copied()
+            .filter(|row| !ON_REQUEST.contains(row))
+            .collect());
     }
     let shared = ROWS.iter().filter(|row| !OWN_COPY.contains(row));
     // the first row of the round's copy that wasn't chosen, once one is passed.
@@ -1789,7 +1798,7 @@ impl OwnRow {
                             .await?;
                     }
                 }
-                OwnShape::SecondWorktree => {}
+                OwnShape::SecondWorktree | OwnShape::NearReserve => {}
                 OwnShape::ShortMemory(edit) => {
                     let (path, contents) = file(edit);
                     own.write_edit(
@@ -1901,6 +1910,8 @@ impl OwnRow {
                         .map_err(|error| kept(ran, &self.trees, error))?;
                 }
             }
+            // the copy's cold build is the timed build, with nothing before it.
+            OwnShape::NearReserve => parts.next(Part::TimedEdit),
             OwnShape::SecondWorktree => {
                 if let Side::Shikumi(at) = side {
                     parts.next(Part::Lead);
@@ -3030,11 +3041,21 @@ mod tests {
     }
 
     // chosen rows run in the round's order with the cold row they measure against, no choice runs
-    // every row, and a row of the round's own copy runs only with every row before it there, since
-    // it builds on them: one chosen without them is refused, naming the first missing.
+    // every row but those run only on request, and a row of the round's own copy runs only with
+    // every row before it there, since it builds on them: one chosen without them is refused,
+    // naming the first missing. a row on request runs once it's named, with its cold control.
     #[test]
     fn a_chosen_row_runs_with_the_cold_row_and_every_row_before_it_in_the_round_s_copy() {
-        assert_eq!(rows_chosen(&[]).unwrap(), ROWS.to_vec());
+        let unasked: Vec<Scenario> = ROWS
+            .iter()
+            .copied()
+            .filter(|row| *row != Scenario::ColdNearReserve)
+            .collect();
+        assert_eq!(rows_chosen(&[]).unwrap(), unasked);
+        assert_eq!(
+            rows_chosen(&[Scenario::ColdNearReserve]).unwrap(),
+            [Scenario::Cold, Scenario::ColdNearReserve]
+        );
         assert_eq!(
             rows_chosen(&[Scenario::NoOpAfterCold, Scenario::EditAfterCold]).unwrap(),
             [
@@ -3701,6 +3722,7 @@ mod tests {
             conditions: None,
             short_memory: None,
             beside_owner: None,
+            load: None,
         }
     }
 

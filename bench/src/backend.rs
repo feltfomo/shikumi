@@ -84,6 +84,8 @@ pub(crate) struct Timed {
     peak_memory_bytes: Option<u64>,
     /// the machine around the command, none where it can't be read.
     conditions: Option<crate::record::Conditions>,
+    /// the load held across the command, for a row near the reserve.
+    load: Option<crate::load::HeldLoad>,
 }
 
 /// the store and the Nix every record of a measurement names, opened once for it.
@@ -152,6 +154,26 @@ pub(crate) struct Job<'a> {
     pub(crate) counted: bool,
     /// the memory filesystem of its own a short-memory row's build runs on.
     pub(crate) short: Option<Short<'a>>,
+}
+
+/// what a timed run does around its command: whether it's counted, the memory filesystem a
+/// short-memory row's build joins, and the slots a row near the reserve sizes its load for.
+#[derive(Debug, Clone, Copy)]
+struct Around<'a> {
+    counted: bool,
+    namespace: Option<&'a crate::memory_fs::Private>,
+    near: Option<usize>,
+}
+
+impl<'a> Around<'a> {
+    /// an uncounted run, in `namespace` if one is given, with no load.
+    fn plain(namespace: Option<&'a crate::memory_fs::Private>) -> Self {
+        Self {
+            counted: false,
+            namespace,
+            near: None,
+        }
+    }
 }
 
 /// a short-memory row's build's own memory filesystem: the namespace it and its owner's wait
@@ -377,8 +399,12 @@ pub(crate) async fn row(
         job.executor,
         job.state,
         Some(job.trace),
-        job.counted,
-        namespace,
+        Around {
+            counted: job.counted,
+            namespace,
+            // a row held near the reserve sizes its load for the slots its build runs.
+            near: job.scenario.near_reserve().then_some(shikumi.slots.get()),
+        },
     )
     .await?;
     // taken before the owner's upkeep can move the sessions, so what they share still stands.
@@ -521,6 +547,7 @@ pub(crate) async fn row(
         conditions: timed.conditions,
         short_memory,
         beside_owner,
+        load: timed.load,
     };
     Ok(Row {
         record: Pending::new(parts, digest, job.executor)?,
@@ -899,7 +926,11 @@ pub(crate) async fn build(
     counted: bool,
     namespace: Option<&crate::memory_fs::Private>,
 ) -> Result<Timed, String> {
-    let timed = run(backend, root, executor, state, trace, counted, namespace).await?;
+    let around = Around {
+        counted,
+        ..Around::plain(namespace)
+    };
+    let timed = run(backend, root, executor, state, trace, around).await?;
     owner_waited(backend, root, executor, state, trace, timed, namespace).await
 }
 
@@ -942,8 +973,7 @@ pub(crate) async fn lead(
         Executor::OwnedSandbox,
         state,
         Some(trace),
-        false,
-        None,
+        Around::plain(None),
     )
     .await
     .map(drop)
@@ -985,10 +1015,27 @@ async fn run(
     executor: Executor,
     state: &Path,
     trace: Option<&Path>,
-    counted: bool,
-    namespace: Option<&crate::memory_fs::Private>,
+    around: Around<'_>,
 ) -> Result<Timed, String> {
+    let Around {
+        counted,
+        namespace,
+        near,
+    } = around;
     let mut command = command(backend, root, executor, state, trace)?;
+    // a row near the reserve holds its load from just before the timer to just after it, sized
+    // from the same reading of the machine the engine makes.
+    let load = match near {
+        Some(slots) => {
+            let machine = shikumi_state::memory::Machine::host();
+            let sized = crate::load::size(&machine, Path::new("/proc"), slots)?;
+            Some(
+                crate::load::Load::hold(sized, machine)
+                    .map_err(|e| format!("holding the row's load: {e}"))?,
+            )
+        }
+        None => None,
+    };
     if let Some(namespace) = namespace {
         namespace
             .join(&mut command)
@@ -1017,6 +1064,7 @@ async fn run(
         }
     };
     let wall_time_ns = monotonic_ns() - start_ns;
+    let load = load.map(crate::load::Load::release);
     let cpu = CpuReading::now()
         .and_then(|now| now.since(cpu))
         .map_err(|e| e.to_string())?;
@@ -1060,6 +1108,7 @@ async fn run(
         said_ns,
         peak_memory_bytes,
         conditions,
+        load,
     })
 }
 
@@ -2010,6 +2059,7 @@ mod tests {
             said_ns: None,
             peak_memory_bytes: None,
             conditions: None,
+            load: None,
         }
     }
 

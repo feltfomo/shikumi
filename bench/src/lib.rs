@@ -14,6 +14,7 @@ pub mod fixture;
 pub mod frames;
 pub mod identity;
 pub mod late;
+pub mod load;
 pub mod measure;
 pub mod memory_fs;
 pub mod nix;
@@ -239,6 +240,18 @@ mod tests {
             crate::record::Record::from_json_line(&crate::record::tests::valid().to_string())
                 .unwrap();
         let row = crate::record::tests::valid();
+        // a row held near the reserve, so the walk reaches every field of its load.
+        let mut loaded = crate::record::tests::valid();
+        loaded["load"] = json!({
+            "bytes": 1,
+            "target_bytes": 2,
+            "available_before_bytes": 3,
+            "available_after_bytes": 2,
+            "released": "end",
+            "released_after_ns": null,
+            "programs": [{ "name": "rustc", "resident_bytes": 1 }]
+        });
+        let loaded = crate::record::Record::from_json_line(&loaded.to_string()).unwrap();
         let operations: serde_json::Map<String, Value> = shikumi_sandbox::count::Operation::ALL
             .iter()
             .map(|operation| (operation.as_str().to_owned(), json!(0)))
@@ -323,7 +336,7 @@ mod tests {
         vec![
             Written {
                 path: "bench/schema/record.schema.json",
-                documents: vec![record.to_json_line()],
+                documents: vec![record.to_json_line(), loaded.to_json_line()],
                 read: |text| {
                     crate::record::Record::from_json_line(text)
                         .map(drop)

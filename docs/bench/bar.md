@@ -69,10 +69,21 @@ bar's rows: the one-function edit, the no-op, the cold build and the public-sign
 | edit beside the owner's copy | the third build of a cold build, an edit's build at once and another edit's at once, so it starts while the cold build's owner still copies |
 | a second worktree | a cold build of a second Git worktree of the copy once the first's cold build and its owner are done; Cargo builds it as a cold build of its own copy |
 | short memory | public-signature on a memory filesystem of the row's own |
+| cold near the reserve | the copy's cold build, with the machine's memory held near the reserve; run only when `--row cold-near-reserve` names it |
 
 The short-memory row's filesystem is a user and mount namespace's, mounted over `/dev/shm`. It's
 sized from what the round's cold build's sessions took, so the reserve holds as its cold build starts
 and doesn't as the edit's does; the row refuses to time otherwise.
+
+The row near the reserve holds a load of the bench's own across its Shikumi build's timer: one memfd
+filled with `fallocate`, so its pages are shared memory, as the memory root's are. It's sized from one
+reading of the machine's available memory, through the same source the engine reads, less the engine's
+`near_reserve` line for the build's slots. A reading already at that line refuses the row.
+
+While the load is held, the bench reads the machine every 100 ms and gives it back at the first
+reading under the reserve. The kernel frees a memfd's pages with its last descriptor, so a bench that stops any way gives
+them back too. Its record's `load` says what it held, what it was sized from, how it ended, and the
+eight programs holding the most memory as it was sized.
 
 ### What a row records
 
@@ -136,7 +147,8 @@ A table of the machine through each round follows, over both candidates' builds 
 
 - the outside cores, the machine's CPU less the job's over the builds against their walls, so the
   job's own cgroup and the daemon's are left out;
-- the least memory available and swap free as a build started;
+- the least memory available while a build ran, "not read" for a record without it, and the least
+  swap free as a build started;
 - the pages swapped and the time every task fully stalled on memory and on I/O across them.
 
 ### Meeting the bar

@@ -51,9 +51,9 @@ pub use cache::{Evicted, Evicting, Leasing, name as name_in_cache, plan_eviction
 pub use ingest::{
     Ingested, KeptRuns, Owner, Running, adopt, running, running_lock, wait as wait_for_owner,
 };
-pub use owned::NO_SPACE;
+pub use owned::{NO_SPACE, RUN_ROOM};
 pub use plan::{Input, Node, Pair, Plan, ToolRun, Tree, Unit, Warm};
-pub use reserve::near_reserve;
+pub use reserve::{MARGIN, near_reserve};
 pub use shikumi_state::Confirmation;
 pub use upkeep::{Caching, Upkept, sweep_memory, upkeep, upkeep_memory};
 pub use warm::{HandedKeep, KeepArgs};

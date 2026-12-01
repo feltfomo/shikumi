@@ -659,7 +659,7 @@ pub(crate) enum Placement {
 /// and a run that fails is taken to have failed for want of room. a run's output and its
 /// program's scratch are what it holds, so this is a generous run's worth, not a bound on what
 /// the build keeps there.
-pub(crate) const RUN_ROOM: u64 = 256 << 20;
+pub const RUN_ROOM: u64 = 256 << 20;
 const RUN_ROOM_SHARE: u64 = 2;
 
 /// whether the memory filesystem the work directory `work` is on has less free than a run's

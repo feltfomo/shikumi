@@ -790,6 +790,7 @@ pub async fn collect(
             conditions: None,
             short_memory: None,
             beside_owner: None,
+            load: None,
         })
         .map_err(|e| e.to_string())?;
         write(&record)?;
