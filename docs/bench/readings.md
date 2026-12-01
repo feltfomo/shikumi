@@ -148,6 +148,23 @@ and how many of those units carried no tool interval. An unpack runs no tool, so
 carry one. A tool interval that ends before it starts fails the read, naming its unit, and so does a
 unit whose spans time two works.
 
+## The reserve's margin
+
+A build stops its runs in memory once a reading of the machine's available memory falls under the
+2 GiB reserve plus a 1 GiB margin, read every 100 ms while a run is in memory. The margin is held
+against these readings. Each is the lowest one-second `MemAvailable` a job's minute lines gave while
+a jj v0.47.1 cold build ran, beside what the build's trace says the reserve did.
+
+| Job | Lowest available | What the reserve did |
+| --- | --- | --- |
+| a cold row, one round, with per-thread captures of the runtime thread | 3.11 GiB | drained: 965 units ran with their session on disk, and no run was stopped |
+| a cold row, one round, with the build's timeline and no capture | 11.44 GiB | used: no run was stopped and no session placed on disk |
+
+In the second job the drop was the memory root's own pages. Over Shikumi's build, as the minute lines
+gave it, `MemAvailable` fell 10.8 GB while `Shmem` rose 10.3 GB and the root 10.5 GB. Anonymous pages
+moved 0.65 GB and the slab stayed near 1 GB. The root's pages, the runs' and sessions' files in the
+memory filesystem, are what a run in memory spends, and they're what the reserve's readings count.
+
 ## What the timeline costs
 
 `shikumi-bench trace-cost` times the recording path alone, on one thread, the way a build's runtime

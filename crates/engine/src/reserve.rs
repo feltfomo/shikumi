@@ -17,9 +17,9 @@ use tokio::sync::Notify;
 const EVERY: Duration = Duration::from_millis(100);
 
 /// how far above [`RESERVE`] a reading stops a run in memory, so the stop lands before the reserve
-/// is reached. it's a sum of guesses, not a measurement: 16 runs writing 256 MiB/s each for one
-/// reading's [`EVERY`] write 400 MiB, and a stopped run's directory takes its removal to give its
-/// memory back, so a GiB leaves room for both twice over.
+/// is reached: what the runs in memory write between two readings, and what a stopped run's
+/// directory holds until its removal gives it back. docs/bench/readings.md, under "The reserve's
+/// margin", records the readings it's held against.
 const MARGIN: u64 = 1 << 30;
 
 /// the available memory that leaves a build of `slots` just room enough to place a run in memory
