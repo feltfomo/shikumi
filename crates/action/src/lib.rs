@@ -1,7 +1,7 @@
 //! the action record: what a unit runs, the same whichever executor runs it. a backend makes one
 //! per unit once the unit's inputs are known: the program and its arguments and environment, its
-//! declared inputs as store paths, the output family its flags put it in, and whether it compiles
-//! or links. it writes to one output, [`OUTPUT`].
+//! declared inputs as store paths, the output family its flags put it in, and the [`Work`] its
+//! program does. it writes to one output, [`OUTPUT`].
 //!
 //! an action defines its own derivation, and that derivation's path is the action's identity: two
 //! actions with the same derivation are the same action, which is what the action index keys on.
@@ -76,12 +76,13 @@ pub enum Writes {
     File,
 }
 
-/// what an action's program does, which decides the step a trace times it as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Work {
-    Compile,
-    Link,
-    Unpack,
+shikumi_contract::closed_set! {
+    /// what an action's program does, which decides the step a trace times it as.
+    Work {
+        Compile = "compile",
+        Link = "link",
+        Unpack = "unpack",
+    }
 }
 
 impl Work {
@@ -91,6 +92,11 @@ impl Work {
             Self::Link => Step::Link,
             Self::Unpack => Step::Unpack,
         }
+    }
+
+    /// the work whose program a span of `step` times: what a trace's reader knows a unit did by.
+    pub fn of_step(step: Step) -> Option<Self> {
+        Self::ALL.iter().copied().find(|work| work.step() == step)
     }
 }
 

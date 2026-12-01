@@ -684,6 +684,8 @@ dependencies = [
 name = "shikumi-action"
 version = "0.1.0"
 dependencies = [
+ "schemars",
+ "serde",
  "shikumi-contract",
  "shikumi-derivation",
  "shikumi-trace",

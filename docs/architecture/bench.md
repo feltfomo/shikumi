@@ -69,10 +69,11 @@ the store paths a build or its owner added, held or rooted, which their build li
 builds a row ran before its timed one included. No executable is placed by copy where the memory
 root's filesystem runs programs, which a build line's `installed` says.
 
-`bar units` reads the same kept traces for their units' tool time. The trace names no unit kind, only
-how a unit ran, so that's what it sums by: the executor and, in the owned sandbox, whether the unit's
-process was its pair's and whether it started from a session. Both readers find a record's kept trace
-through one function in the bench's trace reader.
+`bar units` reads the same kept traces for their units' tool time. A unit's line names no kind, so it
+sums by what the trace does type: how the unit ran, the executor and, in the owned sandbox, whether
+the unit's process was its pair's and whether it started from a session, and the work its program
+did, by the step its spans time it as, from the action's own list of works. Both readers find a
+record's kept trace through one function in the bench's trace reader.
 
 ## Reading perf.data
 

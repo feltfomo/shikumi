@@ -669,6 +669,7 @@ enum BarCommand {
         about = concat!(
             "Sum each of a job's Shikumi builds' tool time by how its units ran: the executor, and in ",
             "the owned sandbox whether a unit was fused with its pair and seeded from a session, ",
+            "and the work its program did, by the step its spans time, ",
             "beside the build's memory word, from the job's records and kept traces"
         )
     )]

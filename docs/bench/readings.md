@@ -109,11 +109,14 @@ from the first's start to the last's end and summed.
 
 `shikumi-bench bar units` sums each Shikumi build's units' tool intervals by how they ran: by
 derivation, or in the owned sandbox fused with their pair or apart, seeded from a session or not.
+Within each, it splits them by the work their program did, from the step their spans time it as,
+or says a unit had no program span.
 
-Per row and candidate it prints the builds' memory words. Then, for each way a unit ran, it prints
-how many builds ran one that way, its units and its tool seconds a build, median and range, and how
-many of those units carried no tool interval. A tool interval that ends before it starts fails the
-read, naming its unit.
+Per row and candidate it prints the builds' memory words. Then, for each way a unit ran and work, it
+prints how many builds ran one that way, its units and its tool seconds a build, median and range,
+and how many of those units carried no tool interval. An unpack runs no tool, so its units never
+carry one. A tool interval that ends before it starts fails the read, naming its unit, and so does a
+unit whose spans time two works.
 
 ## A capture's records counted
 
