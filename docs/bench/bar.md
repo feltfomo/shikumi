@@ -18,6 +18,18 @@ Either way a round is a committed Git repository for each candidate, which it bu
 edit stacked on the last as the baseline stacks them. Each Shikumi build has a state of its own, and
 one more for the reference builds its rows are held to.
 
+A cold row compares cold builds, not cold networks, so both sides start it from the same downloads,
+with nothing extracted. A checkout's Cargo home holds every crate its lock names as Cargo downloaded
+it, and Cargo builds offline. Before each side's cold row, outside its timer, the bar removes what
+Cargo extracted into the home and gives Shikumi's store each downloaded `.crate` its store lacks, at
+the path Shikumi's download of it names. Cargo then extracts what it reads, as Shikumi unpacks its
+own. A Shikumi cold row whose trace still shows a fetch is refused, naming the row.
+
+A Shikumi cold row also has to add its workspace's member sources, so its start is refused, before
+the timer, when the store already holds any of them, naming each. The bar finds them by planning a
+copy of the row's tree in a child of itself, given the row's Cargo home, and removes the copy after.
+Planning writes its caches beside the workspace and touches no store, so the row itself stays cold.
+
 ### Reference builds
 
 A round's reference builds run once its timed builds are done, side by side. Each builds a copy of

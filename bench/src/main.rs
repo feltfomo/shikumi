@@ -59,6 +59,18 @@ enum Command {
     )]
     Store(StoreCommand),
     #[command(
+        hide = true,
+        about = "Print the member sources a plan of a workspace names, a store path a line; a cold row's start runs it on a copy of its checkout"
+    )]
+    MemberSources {
+        #[arg(help = "The copy's Cargo.toml", long)]
+        manifest_path: PathBuf,
+        #[arg(help = "The toolchain directory the row's builds use", long)]
+        toolchain: PathBuf,
+        #[arg(help = "The row's selection", long, value_parser = named::<Selection>)]
+        selection: Selection,
+    },
+    #[command(
         about = "Build the overhead fixture through the engine and append one record per build, or trace a build that finds an earlier one's work"
     )]
     Overhead(OverheadArgs),
@@ -1196,6 +1208,20 @@ fn run(command: Command) -> Result<ExitCode, String> {
         Command::CargoBaseline(args) => cargo_baseline(args),
         Command::Validate { records, checkout } => validate(&records, checkout),
         Command::Store(command) => store_command(command),
+        Command::MemberSources {
+            manifest_path,
+            toolchain,
+            selection,
+        } => {
+            let dir = shikumi_derivation::StoreDir::default();
+            let sources =
+                shikumi_bench::downloads::member_sources(&manifest_path, &toolchain, selection)?;
+            let mut out = BufWriter::new(io::stdout().lock());
+            for path in sources {
+                writeln!(out, "{}", dir.display(&path)).map_err(|e| e.to_string())?;
+            }
+            out.flush().map_err(|e| e.to_string())
+        }
         Command::Overhead(args) => overhead(args),
         Command::Backend(args) => backend(args),
         Command::Bar(args) => bar(*args),

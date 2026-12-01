@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use shikumi_contract::{Identifier, Text};
+use shikumi_derivation::StoreDir;
 use shikumi_sandbox::count::Counts;
 use shikumi_trace::Executor;
 
@@ -515,6 +516,9 @@ pub(crate) enum Part {
     /// copy's state copied first if a reference is planned of it, the file checked as the build
     /// starts, and its digests kept.
     TimedEdit,
+    /// a cold row's start: Cargo's extracted sources removed, and the fixture's downloads put in
+    /// Shikumi's store.
+    ColdStart,
     /// the timed build: its timer's window, and what starts and ends the command around it.
     Timed,
     /// the wait after the timer for the worktree's owner to add what the build handed it.
@@ -534,10 +538,11 @@ pub(crate) enum Part {
 }
 
 impl Part {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::LeadEdit,
         Self::Lead,
         Self::TimedEdit,
+        Self::ColdStart,
         Self::Timed,
         Self::OwnerWait,
         Self::Trace,
@@ -553,6 +558,7 @@ impl Part {
             Self::LeadEdit => "lead edit",
             Self::Lead => "lead build",
             Self::TimedEdit => "timed edit",
+            Self::ColdStart => "cold start",
             Self::Timed => "timed build",
             Self::OwnerWait => "owner wait",
             Self::Trace => "trace",
@@ -573,6 +579,7 @@ impl Part {
             Self::Lead => Some(crate::cores::Measured::Lead),
             Self::LeadEdit
             | Self::TimedEdit
+            | Self::ColdStart
             | Self::Trace
             | Self::Outputs
             | Self::CargoCheck
@@ -1402,6 +1409,23 @@ async fn measure_round(
                     .await
                     .map_err(|error| kept(ran, trees, error))?;
             }
+            // a cold row's two sides start from the same downloads, with nothing extracted.
+            if scenario == Scenario::Cold
+                && let Some(home) = run.shikumi[0].cargo_home.as_deref()
+            {
+                parts.next(Part::ColdStart);
+                if let Side::Shikumi(at) = side {
+                    refuse_held_sources(
+                        &trees.shikumi[at],
+                        &round.workspace,
+                        &run.shikumi[at],
+                        home,
+                        &trees.dir,
+                    )
+                    .await?;
+                }
+                ran.added.extend(crate::downloads::start_cold(home).await?);
+            }
             let taken = match side {
                 Side::Cargo => {
                     let mut taken = time_cargo(&timing, scenario, &cargo_root, &mut parts).await?;
@@ -1676,6 +1700,26 @@ async fn time_shikumi(
         Err(other) => return Err(other.into()),
     };
     ran.added.extend(row.added);
+    // a cold row compares cold builds, not cold networks: one whose build still fetched started
+    // from other downloads than Cargo's, and isn't a comparison.
+    if scenario == Scenario::Cold {
+        let path = target.trace.clone();
+        let text = shikumi_parallel::blocking(move || std::fs::read_to_string(path))
+            .await
+            .map_err(|e| format!("reading {}: {e}", target.trace.display()))?;
+        let (_, lines) = crate::traces::read(&text)?;
+        if crate::downloads::fetched(&lines) {
+            return Err(kept(
+                ran,
+                target.trees,
+                format!(
+                    "{}'s Shikumi build fetched a download, so it didn't start from the downloads \
+                     Cargo's did",
+                    scenario.name()
+                ),
+            ));
+        }
+    }
     // the timed build's wait outlasts its leads' owners too, so their traces are whole by now.
     for (index, lead) in target.leads.iter().enumerate() {
         ran.added.extend(backend::added_by(lead).await?);
@@ -2386,6 +2430,67 @@ impl Rows {
             })
             .collect()
     }
+}
+
+/// refuses a Shikumi side's cold start, naming them, when the store already holds any of the
+/// member sources a plan of its workspace names. the plan is of a copy of the side's `tree`, in
+/// `scratch`, made by this program run again with the row's `cargo_home`: planning writes its
+/// caches beside the workspace, which would warm the row, and takes Cargo's home from its
+/// process's environment, which this one can't set for itself while it runs threads. the copy goes
+/// once the plan is made, whatever it found.
+async fn refuse_held_sources(
+    tree: &Path,
+    workspace: &Path,
+    shikumi: &Shikumi,
+    cargo_home: &Path,
+    scratch: &Path,
+) -> Result<(), String> {
+    let (tree, copy) = (tree.to_owned(), scratch.join("cold-plan"));
+    let manifest = copy.join(workspace).join("Cargo.toml");
+    let (toolchain, selection, home) = (
+        shikumi.toolchain.clone(),
+        shikumi.selection,
+        cargo_home.to_owned(),
+    );
+    shikumi_parallel::blocking(move || {
+        copy_tree(&tree, &copy)
+            .map_err(|e| format!("copying {} to plan it: {e}", tree.display()))?;
+        let planned = std::env::current_exe()
+            .map_err(|e| format!("finding this program to plan with: {e}"))
+            .and_then(|program| {
+                std::process::Command::new(program)
+                    .arg("member-sources")
+                    .arg("--manifest-path")
+                    .arg(&manifest)
+                    .arg("--toolchain")
+                    .arg(&toolchain)
+                    .args(["--selection", selection.as_str()])
+                    .env("CARGO_HOME", &home)
+                    .output()
+                    .map_err(|e| format!("planning {}: {e}", manifest.display()))
+            });
+        let removed = shikumi_tree::remove_tree(&copy)
+            .map_err(|e| format!("removing {}: {e}", copy.display()));
+        let planned = planned?;
+        removed?;
+        if !planned.status.success() {
+            return Err(format!(
+                "planning {} for its member sources failed: {}",
+                manifest.display(),
+                String::from_utf8_lossy(&planned.stderr).trim()
+            ));
+        }
+        let dir = StoreDir::default();
+        let sources = String::from_utf8_lossy(&planned.stdout)
+            .lines()
+            .map(|line| {
+                dir.parse(line)
+                    .map_err(|e| format!("the plan printed {line}, not a store path: {e}"))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        crate::downloads::refuse_held_in_store(&sources)
+    })
+    .await
 }
 
 /// copies the tree at `from` to `to`, which doesn't exist yet: each directory, each link as it
