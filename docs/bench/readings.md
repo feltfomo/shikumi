@@ -161,6 +161,32 @@ and how many of those units carried no tool interval. An unpack runs no tool, so
 carry one. A tool interval that ends before it starts fails the read, naming its unit, and so does a
 unit whose spans time two works.
 
+## Each unit's compiler against Cargo's
+
+A bar job run with `--comparison` builds both sides with the checkout's `comparison-toolchain`, whose
+`rustc` is the bench's `rustc-timer`, and gives Cargo that rustc as `RUSTC`. The timer runs the real
+rustc beside it and writes one line per run on stderr: its arguments, its environment, its wall on
+the monotonic clock and the CPU `wait4` gave back. That line passes through the Rust builder and
+through Cargo as text, and `--traces` keeps each tool's stderr per round. The comparison job's rows
+are its own, never the timed bar's.
+
+```sh
+shikumi-bench bar compared --traces <dir> --candidate <shikumi build>
+```
+
+`bar compared` joins the two tools' runs by crate, version, crate type and test flag, a fused pair's
+one rustc against Cargo's one. Per unit and tool it prints the median and spread of wall and CPU over
+the rounds, and a unit differs only where the medians differ by more than both spreads. A wall that
+differs at equal CPU reads as the slower tool waiting inside rustc, and a CPU that differs as
+different work; a spread much wider under one tool is named. Below five rounds no unit gets a reading.
+
+Units rank by the milliseconds Shikumi lost on them, each marked on or off its critical path. A run
+is on it where the path's spans name its package and version and most of its wall falls inside the
+path's stretches. The report sums the loss over every unit and over the path's alone, and gives the
+five largest losses' share beside how many units lost anything. A unit only one tool built is a
+finding. Per unit it lists the arguments only one tool gave and the variables that differ, paths and
+hashes cut to names, a variable only one side has named without its value.
+
 ## The reserve's margin
 
 A build stops its runs in memory once a reading of the machine's available memory falls under the

@@ -119,6 +119,9 @@ pub(crate) struct Isolation {
     /// the Cargo home every build shares, when the fixture brings one: a checkout's, which holds
     /// the registry crates it resolves offline. without one, each build directory has its own.
     home: Option<PathBuf>,
+    /// the rustc every build is given as `RUSTC`, the scrubbed one put back on purpose, such as
+    /// the per-unit comparison's timer; without one, Cargo finds rustc as it would for a user.
+    rustc: Option<PathBuf>,
 }
 
 impl Isolation {
@@ -135,7 +138,13 @@ impl Isolation {
                 .filter(|name| name.to_string_lossy().starts_with("CARGO_PROFILE_"))
                 .collect(),
             home: home.map(Path::to_owned),
+            rustc: None,
         })
+    }
+
+    /// these rules, with every build given `rustc` as `RUSTC`.
+    pub(crate) fn with_rustc(self, rustc: Option<PathBuf>) -> Self {
+        Self { rustc, ..self }
     }
 
     fn apply(&self, command: &mut Command, dir: &Path) {
@@ -148,6 +157,9 @@ impl Isolation {
         }
         for name in &self.profile_vars {
             command.env_remove(name);
+        }
+        if let Some(rustc) = &self.rustc {
+            command.env("RUSTC", rustc);
         }
         // Cargo takes the first of `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, a target's rustflags
         // and `build.rustflags` that's set, so an empty one here means no flags, whatever a
@@ -315,7 +327,7 @@ pub fn run(
                 let expected = scenario
                     .expected_built(&model, crate::record::Mechanism::Cargo)
                     .expect("every scenario in the sequence is a build");
-                let (measurement, compiled, _) = build(
+                let (measurement, compiled, _, _) = build(
                     &config.cargo,
                     &dir,
                     config.selection,
@@ -500,16 +512,13 @@ pub(crate) fn build(
     scenario: Scenario,
     isolation: &Isolation,
     counted: bool,
-) -> Result<(Measurement, u32, Option<Counts>), BaselineError> {
+) -> Result<(Measurement, u32, Option<Counts>, String), BaselineError> {
     let mut command = command(cargo, dir, selection, incremental, isolation);
     let (measurement, output, counts) =
         run_measured(&mut command, counted).map_err(io_error("running cargo"))?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
-        return Err(BaselineError::Build {
-            scenario,
-            stderr: stderr.into_owned(),
-        });
+        return Err(BaselineError::Build { scenario, stderr });
     }
     let compiled = stderr
         .lines()
@@ -519,6 +528,7 @@ pub(crate) fn build(
         measurement,
         u32::try_from(compiled).unwrap_or(u32::MAX),
         counts,
+        stderr,
     ))
 }
 

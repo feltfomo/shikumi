@@ -1,7 +1,8 @@
-//! what the measured checkout builds: its flake's `shikumi` and `rust-toolchain` packages, the
-//! toolchain's builder among them, and the tree they're built from. it's the one definition the
-//! bench refuses a mismatched `--shikumi` or `--toolchain` by, and the identity every record of a
-//! measurement carries, so a row can't measure a binary or a builder the checkout doesn't make.
+//! what the measured checkout builds: its flake's `shikumi` package and the toolchain package a
+//! run builds with, the toolchain's builder among them, and the tree they're built from. it's the
+//! one definition the bench refuses a mismatched `--shikumi` or `--toolchain` by, and the identity
+//! every record of a measurement carries, so a row can't measure a binary or a builder the
+//! checkout doesn't make.
 
 use std::path::{Path, PathBuf};
 
@@ -9,13 +10,31 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use shikumi_contract::{Sha256, Text};
 
+/// which of the checkout's toolchain packages a run builds with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Toolchain {
+    /// `rust-toolchain`, what `shikumi build` builds with.
+    Rust,
+    /// `comparison-toolchain`, whose rustc is the bench's timer, for a per-unit comparison.
+    Comparison,
+}
+
+impl Toolchain {
+    fn package(self) -> &'static str {
+        match self {
+            Self::Rust => "rust-toolchain",
+            Self::Comparison => "comparison-toolchain",
+        }
+    }
+}
+
 /// the store paths a checkout builds, and the tree they're built from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Built {
     /// the flake's `shikumi` package.
     pub shikumi: Text,
-    /// the flake's `rust-toolchain` package.
+    /// the flake's toolchain package the run builds with.
     pub toolchain: Text,
     /// the builder the toolchain links, which every Rust unit runs.
     pub builder: Text,
@@ -24,9 +43,9 @@ pub struct Built {
 }
 
 impl Built {
-    /// what the checkout at `checkout` builds, building it where the store lacks it. the
-    /// checkout is fetched as Git tracks it, never as a plain path.
-    pub fn of(checkout: &Path) -> Result<Self, String> {
+    /// what the checkout at `checkout` builds, with `toolchain`, building it where the store lacks
+    /// it. the checkout is fetched as Git tracks it, never as a plain path.
+    pub fn of(checkout: &Path, toolchain: Toolchain) -> Result<Self, String> {
         let checkout = checkout
             .canonicalize()
             .map_err(|e| format!("{}: {e}", checkout.display()))?;
@@ -35,7 +54,7 @@ impl Built {
         let output = std::process::Command::new("nix")
             .args(["build", "--no-link", "--print-out-paths"])
             .arg(format!("{flake}#packages.{system}.shikumi"))
-            .arg(format!("{flake}#packages.{system}.rust-toolchain"))
+            .arg(format!("{flake}#packages.{system}.{}", toolchain.package()))
             .output()
             .map_err(|e| format!("running nix build: {e}"))?;
         if !output.status.success() {

@@ -100,15 +100,44 @@
             source = ./crates/rust-builder/src;
           };
 
-          # what `shikumi build` and the Rust backend's tests build with: each tool linked by the
-          # name `TOOLCHAIN_LINKS` and `LLD_LINK` in crates/rust give it, and the references of
-          # everything they reach, which a test's store held in memory has to know to bind a
-          # unit's closure into the owned sandbox.
-          rustToolchain =
+          # what `shikumi build` and the Rust backend's tests build with.
+          rustToolchain = toolchainWith {
+            name = "shikumi-rust-toolchain";
+            rustc = pkgs.rustc.unwrapped;
+          };
+
+          # the toolchain the bench's per-unit comparison gives both tools: the one above with its
+          # rustc's `bin/rustc` the bench's timer, copied, since it runs the `rustc.real` beside
+          # where it runs from, and everything else the real rustc's own.
+          comparisonToolchain = toolchainWith {
+            name = "shikumi-comparison-toolchain";
+            rustc = pkgs.runCommand "rustc-timed" { } ''
+              set -euo pipefail
+              shopt -s inherit_errexit
+              mkdir -p $out/bin
+              for entry in ${pkgs.rustc.unwrapped}/*; do
+                if [ "$(basename "$entry")" != bin ]; then
+                  ln -s "$entry" "$out/"
+                fi
+              done
+              for program in ${pkgs.rustc.unwrapped}/bin/*; do
+                ln -s "$program" "$out/bin/"
+              done
+              rm "$out/bin/rustc"
+              ln -s ${pkgs.rustc.unwrapped}/bin/rustc "$out/bin/rustc.real"
+              cp ${bench}/bin/rustc-timer "$out/bin/rustc"
+            '';
+          };
+
+          # a toolchain around `rustc`: each tool linked by the name `TOOLCHAIN_LINKS` and
+          # `LLD_LINK` in crates/rust give it, and the references of everything they reach, which a
+          # test's store held in memory has to know to bind a unit's closure into the owned sandbox.
+          toolchainWith =
+            { name, rustc }:
             let
               tools =
                 (with pkgs; {
-                  rustc = rustc.unwrapped;
+                  inherit rustc;
                   inherit (stdenv) cc;
                   bintools = stdenv.cc.bintools;
                   builder = rustBuilder;
@@ -123,7 +152,7 @@
                   lld = pkgs.llvmPackages.bintools;
                 };
             in
-            pkgs.runCommand "shikumi-rust-toolchain"
+            pkgs.runCommand name
               {
                 exportReferencesGraph = [
                   "closure"
@@ -214,6 +243,7 @@
             repo-check = repoCheck;
             rust-builder = rustBuilder;
             rust-toolchain = rustToolchain;
+            comparison-toolchain = comparisonToolchain;
             inherit conformance shikumi;
           }
           // lib.optionalAttrs (lib.hasSuffix "-linux" system) (

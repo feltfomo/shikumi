@@ -344,7 +344,7 @@
           "$ref": "#/$defs/Text"
         },
         "toolchain": {
-          "description": "the flake's `rust-toolchain` package.",
+          "description": "the flake's toolchain package the run builds with.",
           "$ref": "#/$defs/Text"
         },
         "tree": {

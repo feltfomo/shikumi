@@ -12,6 +12,7 @@ use shikumi_bench::cargo_path::CargoPath;
 use shikumi_bench::counts::Counted;
 use shikumi_bench::fixture::checkout::{Checkout, Checkouts};
 use shikumi_bench::fixture::overhead::{Action, Shape, UnitGraph};
+use shikumi_bench::identity::Toolchain;
 use shikumi_bench::record::{Record, Scenario, Selection};
 use shikumi_bench::{measure, store};
 use shikumi_contract::{Identifier, Text};
@@ -530,9 +531,9 @@ struct ShikumiParts {
 }
 
 impl ShikumiArgs {
-    fn parts(self) -> Result<ShikumiParts, String> {
+    fn parts(self, toolchain: Toolchain) -> Result<ShikumiParts, String> {
         // what the measured checkout builds is the one shikumi and toolchain a run may measure.
-        let built = shikumi_bench::identity::Built::of(&self.checkout)?;
+        let built = shikumi_bench::identity::Built::of(&self.checkout, toolchain)?;
         built.check(&self.shikumi, &self.toolchain)?;
         let name = self
             .machine
@@ -689,6 +690,23 @@ enum BarCommand {
     },
     #[command(
         about = concat!(
+            "Compare each unit's rustc under Shikumi with the same unit's under Cargo, from a cold ",
+            "row's rounds built on the comparison toolchain with --cargo-rustc and --traces: per ",
+            "unit, wall and CPU under each tool, which differ past both spreads and how, the ",
+            "seconds lost on Shikumi's critical path and off it, and the flags that differ"
+        )
+    )]
+    Compared {
+        #[arg(
+            help = "The directory the job kept its builds' traces and Cargo's stderr in, its --traces",
+            long
+        )]
+        traces: PathBuf,
+        #[arg(help = "The Shikumi build to compare, as the job's rows name it", long)]
+        candidate: String,
+    },
+    #[command(
+        about = concat!(
             "Name what each of a job's builds built: per row and round, Cargo's and each Shikumi ",
             "build's built, skipped and expected units against Cargo's count, and the units each ",
             "Shikumi build ran outside a build from nothing, from the job's records and kept traces"
@@ -798,7 +816,7 @@ fn compare_rustc(args: CompareArgs) -> Result<(), String> {
         shikumi,
         work_dir,
         out,
-    } = args.shikumi.parts()?;
+    } = args.shikumi.parts(Toolchain::Rust)?;
     let comparing = shikumi_bench::compare::Comparing {
         workspace: args.workspace.generate()?,
         edit: args.scenario,
@@ -846,8 +864,18 @@ struct BarArgs {
     cargo: PathBuf,
     #[arg(
         help = concat!(
+            "Build both sides with the checkout's comparison-toolchain, whose rustc is the ",
+            "bench's timer, Cargo given its rustc as RUSTC, for `bar compared` to read from the ",
+            "kept traces; --toolchain is that package then"
+        ),
+        long
+    )]
+    comparison: bool,
+    #[arg(
+        help = concat!(
             "A directory to keep every Shikumi build's trace in, as ",
-            "round-<n>-<scenario>-<candidate>.jsonl, the candidate named as its rows name it"
+            "round-<n>-<scenario>-<candidate>.jsonl, the candidate named as its rows name it, ",
+            "and every Cargo build's stderr, as round-<n>-<scenario>-cargo.stderr"
         ),
         long
     )]
@@ -918,6 +946,7 @@ impl SecondArgs {
     fn shikumi(
         self,
         first: &shikumi_bench::backend::Shikumi,
+        package: Toolchain,
     ) -> Result<Option<shikumi_bench::backend::Shikumi>, String> {
         let (Some(checkout), Some(shikumi), Some(toolchain)) = (
             self.second_checkout,
@@ -926,7 +955,7 @@ impl SecondArgs {
         ) else {
             return Ok(None);
         };
-        let built = shikumi_bench::identity::Built::of(&checkout)?;
+        let built = shikumi_bench::identity::Built::of(&checkout, package)?;
         built.check(&shikumi, &toolchain)?;
         if Some(&built) == first.run.built.as_ref() {
             return Err("--second-checkout builds what --checkout does".to_owned());
@@ -1614,7 +1643,7 @@ fn backend(args: BackendArgs) -> Result<(), String> {
         shikumi,
         work_dir,
         out,
-    } = args.shikumi.parts()?;
+    } = args.shikumi.parts(Toolchain::Rust)?;
     let workspace = args.workspace.generate()?;
     let backend = shikumi_bench::backend::Backend {
         seed: workspace.seed(),
@@ -1670,6 +1699,14 @@ fn bar(command: BarCommand) -> Result<(), String> {
         let records = read_records(&records)?;
         let builds = shikumi_bench::units::read_job(&records, &traces)?;
         print!("{}", shikumi_bench::units::render(&builds));
+        return Ok(());
+    }
+    if let BarCommand::Compared { traces, candidate } = command {
+        let rounds = shikumi_bench::per_unit::rounds_in(&traces, &candidate)?;
+        print!(
+            "{}",
+            shikumi_bench::per_unit::render(&shikumi_bench::per_unit::compare(&rounds))
+        );
         return Ok(());
     }
     if let BarCommand::Built { records, traces } = command {
@@ -1755,25 +1792,35 @@ fn bar(command: BarCommand) -> Result<(), String> {
         | BarCommand::Owner { .. }
         | BarCommand::Structure { .. }
         | BarCommand::Units { .. }
+        | BarCommand::Compared { .. }
         | BarCommand::Built { .. }
         | BarCommand::Tail { .. } => {
             unreachable!("a breakdown returns before the measured path")
         }
     };
+    let toolchain = if args.comparison {
+        Toolchain::Comparison
+    } else {
+        Toolchain::Rust
+    };
     let ShikumiParts {
         mut shikumi,
         work_dir,
         out,
-    } = args.shikumi.parts()?;
+    } = args.shikumi.parts(toolchain)?;
     let placement = shikumi_bench::placement::Placement::new(args.place)?;
     shikumi.run.placement = placement.named().cloned();
-    let second = args.second.shikumi(&shikumi)?;
+    // a comparison's Cargo builds run the same timer Shikumi's do: its toolchain's rustc.
+    let cargo_rustc =
+        (toolchain == Toolchain::Comparison).then(|| shikumi.toolchain.join("rustc/bin/rustc"));
+    let second = args.second.shikumi(&shikumi, toolchain)?;
     let shikumi = std::iter::once(shikumi).chain(second).collect();
     let bar = shikumi_bench::bar::Bar {
         fixture,
         rounds: args.rounds,
         counted_rounds: args.counted_rounds,
         cargo: args.cargo,
+        cargo_rustc,
         work_dir,
         shikumi,
         traces: args.traces,

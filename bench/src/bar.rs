@@ -84,6 +84,9 @@ pub struct Bar {
     /// [`Counted`] line per build.
     pub counted_rounds: u32,
     pub cargo: PathBuf,
+    /// the rustc Cargo's builds are given, such as the per-unit comparison's timer in its
+    /// toolchain; without one, Cargo finds rustc as it would for a user.
+    pub cargo_rustc: Option<PathBuf>,
     pub work_dir: PathBuf,
     /// the Shikumi builds timed, at least one. every one builds the same selection with the same
     /// slots, so each is paired with the same Cargo build.
@@ -749,7 +752,8 @@ pub async fn measure(
         }
     };
     let isolation = Isolation::new(&bar.work_dir, shikumi[0].cargo_home.as_deref())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .with_rustc(bar.cargo_rustc.clone());
     let cargo = Candidate::cargo(baseline::cargo_version(&bar.cargo).map_err(|e| e.to_string())?);
     // each build plans with its own toolchain, so each locks its copy with its own session.
     let mut sessions = Vec::new();
@@ -1623,7 +1627,7 @@ async fn time_cargo(
     let expected = scenario
         .expected_built(timing.model, Mechanism::Cargo)
         .expect("every row is a build");
-    let (measurement, compiled, counted_by) = cargo_row(
+    let (measurement, compiled, counted_by, stderr) = cargo_row(
         run.bar,
         run.isolation,
         root,
@@ -1632,6 +1636,18 @@ async fn time_cargo(
         parts,
     )
     .await?;
+    // what Cargo said, kept beside Shikumi's builds' traces as theirs is, outside the timer: a
+    // per-unit comparison reads each rustc's run from it.
+    if let Some(traces) = &run.bar.traces {
+        let kept = format!(
+            "{}.stderr",
+            kept_as(traces, timing.counted, timing.number, scenario, "cargo")
+        );
+        shikumi_parallel::blocking(move || {
+            std::fs::write(&kept, stderr).map_err(|e| format!("writing {kept}: {e}"))
+        })
+        .await?;
+    }
     parts.next(Part::CargoCheck);
     cargo_check(root, scenario, compiled, expected).await?;
     parts.next(Part::Record);
@@ -2847,7 +2863,7 @@ async fn cargo_row(
     scenario: Scenario,
     counted: bool,
     parts: &mut Parts,
-) -> Result<(crate::measure::Measurement, u32, Option<Counts>), String> {
+) -> Result<(crate::measure::Measurement, u32, Option<Counts>, String), String> {
     let (cargo, tree, isolation) = (bar.cargo.clone(), tree.to_owned(), isolation.clone());
     let selection = bar.shikumi[0].selection;
     parts.next(Part::Timed);

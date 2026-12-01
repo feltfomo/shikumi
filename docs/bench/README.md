@@ -11,7 +11,7 @@ How it works: [the benchmark harness](../architecture/bench.md).
 | --- | --- |
 | [Fixtures and records](fixtures.md) | the generated workspace, the checkout and overhead fixtures, the Cargo baseline, the result record and what a run measures |
 | [The bar](bar.md) | `bar` against Cargo, its rounds and its clean, the verdict, operation counts and placed directories |
-| [Reading a job](readings.md) | `bar late`, `bar structure`, `bar units` and `perf-stats` over what a job kept |
+| [Reading a job](readings.md) | `bar late`, `bar structure`, `bar units`, `bar compared` and `perf-stats` over what a job kept |
 | [Other measurements](measurements.md) | `backend`, `overhead`, `compare-rustc`, the store's operations and a run's CPU by step |
 
 Its contracts are JSON with schemas tracked in `bench/schema/`:
