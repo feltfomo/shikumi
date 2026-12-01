@@ -10,38 +10,6 @@ use super::cpu::{Cpu, split};
 use super::parks::Parks;
 use super::thread::{State, Thread, Wakeup};
 
-/// what names a running stretch: what the runtime thread's cpu-clock samples in it say it ran, or,
-/// with no such capture, its own stack at the switch-out that ended it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Frame {
-    /// a cpu-clock sample's innermost frame of Shikumi's own.
-    Ran(String),
-    /// a cpu-clock sample whose chain holds no frame of Shikumi's own: the function it was in.
-    RanOutside(String),
-    /// a cpu-clock sample taken in the kernel with no user frames: the kernel function.
-    RanKernel(String),
-    /// a running stretch with no cpu-clock sample in it, its thread's capture given.
-    NoSample,
-    /// the stack's innermost frame of Shikumi's own.
-    Shikumi(String),
-    /// a stack with no frame of Shikumi's own: how many user frames it was unwound to, and the
-    /// outermost of them, where the unwinding stopped.
-    NoShikumi { frames: usize, outermost: String },
-    /// no stack within [`MATCH_NS`] of the switch-out.
-    NoStack,
-    /// the stretch came before the thread's own captures began: its stack capture's, and its
-    /// cpu-clock capture's where one was given.
-    BeforeStacks,
-    /// no capture of the thread's own stacks was given.
-    StacksNotKept,
-    /// no stacks of the thread's own were read, and perf couldn't read some of the stack captures
-    /// given, which may have been its.
-    StacksUnreadable,
-}
-
-/// how a stretch before its thread's own captures began is named, on its CPU or off it.
-const BEFORE_CAPTURE: &str = "before its thread's capture began";
-
 /// why no record covers a stretch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Unobserved {
@@ -60,8 +28,8 @@ pub enum Unobserved {
 /// what a stretch of a late step's lateness went on.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Part {
-    /// on its CPU, named by its stack.
-    Running(Frame),
+    /// on its CPU: what it ran there is the timeline's to name, by its busy and job waits.
+    Running,
     /// off its CPU in a kernel path other than epoll's wait, by its switch-out's kernel chain.
     Off(String),
     /// parked: off its CPU in epoll's wait, or between a park and an unpark line, with the wake
@@ -76,30 +44,7 @@ pub enum Part {
 impl fmt::Display for Part {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Running(frame) => match frame {
-                Frame::Ran(frame) => write!(f, "running, ran {frame}"),
-                Frame::RanOutside(leaf) => write!(
-                    f,
-                    "running, ran {leaf}, no Shikumi frame on its sampled chain"
-                ),
-                Frame::RanKernel(leaf) => write!(f, "running, ran {leaf} in the kernel"),
-                Frame::NoSample => write!(f, "running, no cpu-clock sample in its stretch"),
-                Frame::Shikumi(frame) => write!(f, "running, in {frame}"),
-                Frame::NoShikumi { frames, outermost } => write!(
-                    f,
-                    "running, no Shikumi frame on its stack: {frames} user frames, unwound to \
-                     {outermost}"
-                ),
-                Frame::NoStack => write!(f, "running, no stack at its switch-out"),
-                Frame::BeforeStacks => write!(f, "running, {BEFORE_CAPTURE}"),
-                Frame::StacksNotKept => write!(f, "running, no capture of its stacks given"),
-                Frame::StacksUnreadable => {
-                    write!(
-                        f,
-                        "running, its stacks unread: a stack capture perf couldn't read"
-                    )
-                }
-            },
+            Self::Running => write!(f, "running on its CPU"),
             Self::Off(chain) => write!(f, "off CPU in {chain}"),
             Self::Parked(wake) => write!(f, "parked, {wake}"),
             Self::Runnable(waker) => {
@@ -216,11 +161,6 @@ impl Observed {
 pub struct Broken {
     pub late: Late,
     pub parts: BTreeMap<Part, u64>,
-    /// how many cpu-clock samples inside the lateness name each running part.
-    pub samples: BTreeMap<Part, u64>,
-    /// while the thread waited on a futex inside the lateness, the other threads of its process
-    /// sampled in the allocator, by what they did there, with their samples.
-    pub contenders: BTreeMap<String, u64>,
     pub remainder_ns: u64,
     /// time parked until a wake from a blocking-pool job or a thread that nothing names, kept apart
     /// from every part and from the remainder: a part would give it the wake's kind alone.
@@ -254,22 +194,10 @@ pub fn break_down(late: &[Late], observed: &Observed) -> Vec<Broken> {
         .map(|step| {
             let (lo, hi) = (step.allowed_ns, step.at_ns.max(step.allowed_ns));
             let mut edges = vec![lo, hi];
-            let ran = observed
-                .thread
-                .as_ref()
-                .and_then(|thread| thread.ran.as_ref());
             if let Some(thread) = &observed.thread {
                 edges.extend([thread.from, thread.to]);
                 edges.extend(thread.stretches.iter().flat_map(|(a, b, _)| [*a, *b]));
                 edges.extend(thread.wake_edges());
-            }
-            // each cpu-clock sample names the time nearer it than its neighbours, so the midpoints
-            // between them are where a running stretch's name can change.
-            if let Some(ran) = ran {
-                edges.extend(
-                    ran.windows(2)
-                        .map(|pair| pair[0].0 + (pair[1].0 - pair[0].0) / 2),
-                );
             }
             if let Some(parks) = &observed.parks {
                 edges.extend(parks.edges());
@@ -288,40 +216,12 @@ pub fn break_down(late: &[Late], observed: &Observed) -> Vec<Broken> {
                     None => {}
                 }
             }
-            let mut samples: BTreeMap<Part, u64> = BTreeMap::new();
-            for (at, _) in ran.into_iter().flatten() {
-                if (lo..hi).contains(at)
-                    && let Some(At::Part(part @ Part::Running(_))) = part_at(*at, observed)
-                {
-                    *samples.entry(part).or_default() += 1;
-                }
-            }
-            let mut contenders: BTreeMap<String, u64> = BTreeMap::new();
-            if let Some(thread) = &observed.thread
-                && let Some(others) = &thread.others
-            {
-                for (from, to, state) in &thread.stretches {
-                    let State::Off { kernel } = state else {
-                        continue;
-                    };
-                    if !kernel.iter().any(|frame| frame.contains("futex_wait")) {
-                        continue;
-                    }
-                    let (a, b) = ((*from).max(lo), (*to).min(hi));
-                    let first = others.partition_point(|(at, _)| *at < a);
-                    for (_, what) in others[first..].iter().take_while(|(at, _)| *at < b) {
-                        *contenders.entry(what.clone()).or_default() += 1;
-                    }
-                }
-            }
             let measured: u64 = parts.values().sum();
             Broken {
                 late: step.clone(),
                 remainder_ns: (hi - lo).saturating_sub(measured + unnamed_ns),
                 unnamed_ns,
                 parts,
-                samples,
-                contenders,
                 cpu: split(step, observed.counts),
             }
         })
@@ -337,18 +237,12 @@ fn part_at(ns: u64, observed: &Observed) -> Option<At> {
                 return Some(At::Part(Part::NotObserved(Unobserved::OutsideCapture)));
             }
             match thread.at(ns)? {
-                (from, to, State::On { out }) => Part::Running(thread.running(ns, from, to, *out)),
+                (_, _, State::On) => Part::Running,
                 (_, _, State::Off { kernel }) if in_epoll(kernel) => {
                     return Some(parked("in epoll's wait, no wake line names what ended it"));
                 }
                 (from, to, State::Off { kernel }) => {
-                    let off = match thread.waited(from) {
-                        Some(waited) => format!("{}, {waited}", chain(kernel)),
-                        None if thread.before_stacks(from) => {
-                            format!("{}, {BEFORE_CAPTURE}", chain(kernel))
-                        }
-                        None => chain(kernel),
-                    };
+                    let off = chain(kernel);
                     match thread.wakeup(from, to) {
                         Wakeup::NotRecorded => Part::Off(off),
                         Wakeup::None => Part::Off(format!("{off}, no wakeup of it recorded")),
@@ -379,11 +273,10 @@ mod tests {
     use super::*;
     use crate::late::cpu::{Cpu, Split, Unsplit};
     use crate::late::fixtures::{MS, late, switch, thread_of, wake};
-    use crate::late::script::Switch;
 
-    // a late step over a known stretch before the capture began, a known stretch on its CPU whose
-    // stack names a Shikumi frame, and a known park the trace says the gatherer's arrival ended:
-    // each is its part, at its length, and nothing is left over.
+    // a late step over a known stretch before the capture began, a known stretch on its CPU and
+    // a known park the trace says the gatherer's arrival ended: each is its part, at its length,
+    // and nothing is left over.
     #[test]
     fn a_planted_late_step_comes_out_as_its_measured_parts() {
         let switches = [
@@ -397,14 +290,6 @@ mod tests {
             switch(9, 0, 100, &[]),
             switch(7, 0, 120, &["schedule", "futex_wait"]),
         ];
-        let stacks = [Switch {
-            user: vec![
-                "epoll_wait".to_owned(),
-                "<shikumi_engine::schedule::Gatherer>::run".to_owned(),
-            ],
-            cpu: None,
-            ..switch(7, 0, 50, &[])
-        }];
         let lines = [
             wake(50, WakeSource::Park),
             wake(100, WakeSource::Woke),
@@ -412,7 +297,7 @@ mod tests {
         ];
         let observed = Observed {
             parks: Parks::of(&lines, 200 * MS),
-            thread: Some(thread_of(&switches, 7, 0).with_stacks(&stacks, 0)),
+            thread: Some(thread_of(&switches, 7, 0)),
             without: Unobserved::OutsideCapture,
             locks: Vec::new(),
             counts: false,
@@ -422,12 +307,7 @@ mod tests {
         assert_eq!(
             parts,
             [
-                (
-                    Part::Running(Frame::Shikumi(
-                        "<shikumi_engine::schedule::Gatherer>::run".to_owned()
-                    )),
-                    30 * MS
-                ),
+                (Part::Running, 30 * MS),
                 (
                     Part::Parked("woke, then gatherer-arrival".to_owned()),
                     50 * MS
@@ -482,15 +362,16 @@ mod tests {
                 round: 0,
                 steps: vec![broken.clone()],
                 admission: crate::late::Admission::default(),
+                timeline: crate::late::Timeline::of(&[], &[]),
             }],
             None,
         );
         for line in [
-            "| cold c | 1 | 20.000 | scheduler: waiting for a CPU | 12.000 | 60.0% | - |\n",
+            "| cold c | 1 | 20.000 | scheduler: waiting for a CPU | 12.000 | 60.0% |\n",
             "| cold c | 1 | 20.000 | scheduler: parked, off its CPU and not waiting for one | \
-             5.000 | 25.0% | - |\n",
+             5.000 | 25.0% |\n",
             "| cold c | 1 | 20.000 | scheduler: remainder: the counters' growth past the \
-             lateness | 0.000 | 0.0% | - |\n",
+             lateness | 0.000 | 0.0% |\n",
             "; scheduler: on its CPU 3.000 ms, waiting for a CPU 12.000 ms, parked, off its CPU \
              and not waiting for one 5.000 ms, remainder the counters' growth past the lateness \
              0.000 ms\n",

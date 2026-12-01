@@ -97,6 +97,12 @@ a pool thread takes it up.
 A job awaited by a task nothing watches is recorded by no one. A lock wait line, which traces before
 13.8 wrote for a take another holder held up, reads as a `lock` wait line.
 
+Every watched task gets a number in its trace, and each wait line and span names the task it was made
+for: a job's line the task that started it, a busy poll's the task polled, and a sleep, a lock take, a
+retry or a span the task being polled, or whose job was running, as it was recorded. So a reader can
+tell a step's own waits from the waits of the tasks running beside it. A line nothing watched made
+names none.
+
 ### Wake lines
 
 A wake line is written for each time the build's runtime thread parked and came back, and for each

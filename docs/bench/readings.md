@@ -5,44 +5,75 @@ after the fact: where a late step's time went, whether a build kept its outputs 
 how its units' tool time splits by how they ran. `bar thread` reads a single capture instead, for any
 thread it followed.
 
-## Late steps broken down
+## A build's timeline
 
-`shikumi-bench bar late` splits every step past the late bound of every Shikumi build by what the
-build's runtime thread was doing over it. A step its wait for a CPU keeps from being late is marked.
-Each part comes from a record that covers it, and what no record covers is the remainder, on its own
-line and never in a part.
+`shikumi-bench bar late --records <file> --traces <dir>` prints each Shikumi build's timeline from
+its trace alone. Every step is in a stage: start, inputs, units, sessions or end. A step is late when
+it started, or asked for a resource, more than the late bound after it was ready, once its wait for
+a CPU is taken off. Its stretch from ready to start is placed on what the trace says was waited on
+over it, and what no line covers is unaccounted, so the parts always add up to the stretch.
 
-### The parts
+```text
+| stage | workspace | builds | steps | late | late ms | longest ms | most of it | ms |
+| start | cold | 1 | 2 | 1 | 20.000 | 20.000 | lock: /state/ingest.lock, from an unnamed call | 10.000 |
+
+cold c round 0, start: state ready at 10.000 ms, started at 30.000 ms, 20.000 ms late
+        10.000 ms  lock: /state/ingest.lock, from an unnamed call
+         5.000 ms  job: running, from crates/engine/src/ingest.rs:312
+         5.000 ms  unaccounted
+```
+
+### What a stretch is placed on
+
+A step takes the busy polls of every task, since they held the thread every task runs on, and every
+other wait only of its own task, the one the trace numbered it with. An instant two lines cover goes
+to the first in this table, so a job's time is split by what it did.
+
+| Part | Comes from |
+| --- | --- |
+| busy | a poll of one of the build's tasks that held the runtime's thread past `BUSY`, 100 µs, named by where the task was watched |
+| database | the state database's busy handler retrying a statement another connection held up |
+| lock | a lock file's take, from the ask to the hold, whether another holder had it or not |
+| sleep | a wait made on purpose through `shikumi_parallel::sleep` or `pause`, named by its call |
+| job | a blocking job's run, named by the call that started it |
+| job waiting for a pool thread | a job handed to its pool and not yet taken up |
+| the daemon's step, or the step's program | another program's work, as a span of the late step's own unit or of the whole build times it |
+| unaccounted | no line |
+
+### What it prints
+
+1. Per stage and workspace, side by side: the steps its builds ran, the late ones, their time from
+   ready to start, the longest, and the part most of it went to.
+2. Every late step with its stage, when it was ready and when it started, its wait for a CPU, and
+   each part.
+3. How many steps were past the bound but not late once their wait for a CPU is taken off.
+4. Each build's trace lines, and its wait lines by kind, which the recording's cost is counted by.
+5. On stderr, how long its reads took.
+
+## A late step's kernel side
+
+With a system-wide capture of context switches with kernel chains, `--switches`, on the monotonic
+clock, `bar late` also splits every step past the late bound by what the build's runtime thread was
+doing over it, after the timeline. This is what a late row is run again alone for. Each part comes
+from a record that covers it, and what no record covers is the remainder, on its own line and never
+in a part.
 
 | The thread was | Named by |
 | --- | --- |
-| running, with per-thread cpu-clock captures given with `--cpu` | what its samples in the stretch ran, each sample naming the time nearer it than its neighbours, each part counting its samples, and a stretch with none saying so |
-| running, without them | the innermost frame of Shikumi's own crates on the thread's stack at the switch-out that ended it, or, on a stack with none, how many user frames it was unwound to and the outermost of them |
-| off its CPU | that switch-out's kernel chain and, where the thread's own capture has its stack, the two innermost user frames it blocked in and the Shikumi frame that called them |
+| running | on its CPU; what it ran is the timeline's busy and job parts |
+| off its CPU | that switch-out's kernel chain |
 | parked, in epoll's wait or between a park and an unpark line of the trace | the wake that ended it and, for a pool's job, the file and line that started it |
 | not observed | the record that wasn't there |
 
-For a futex wait off its CPU, the other threads of its process seen in the allocator meanwhile are
-named too, when a per-process capture of it is given with `--threads`. A parked stretch is also
-named by the path of each lock a lock wait line of the trace says was waited for over it.
-
-A thread Shikumi starts names itself by where it did, and a park its wake ended is named by that
+A parked stretch is also named by the path of each lock a wait line of the trace says was taken over
+it. A thread Shikumi starts names itself by where it did, and a park its wake ended is named by that
 site. A park ended by a wake from a blocking-pool job or a thread, that no wake site, lock wait or
 kernel chain names, is a remainder of its own, on a line of its own.
 
-### The captures
-
-The switch records are a system-wide capture of context switches with kernel chains, `--switches`,
-and the stacks are per-thread captures, `--stacks`, both on the monotonic clock.
-
-The bench reads the system-wide capture itself, on every core. It reads within the late steps'
-windows, and further around any step whose runtime thread's switches don't reach its start or end,
-up to the ends of the step's build. Its kernel frames are named from this boot's `/proc/kallsyms`,
-so a capture from another boot is refused.
-
-The stacks are read through `perf script` from `--perf`. How many bytes of the user stack each
-capture copies is printed, since no stack is unwound past that copy. A capture that can't be read is
-not observed, naming why.
+The bench reads the capture itself, on every core. It reads within the late steps' windows, and
+further around any step whose runtime thread's switches don't reach its start or end, up to the ends
+of the step's build. Its kernel frames are named from this boot's `/proc/kallsyms`, so a capture from
+another boot is refused.
 
 ### Wakeups
 
@@ -52,14 +83,13 @@ switch-in is a part of its own, runnable and waiting for its CPU. A build the ca
 stretch has no wakeup of it says so. Recording it needs read access to the kernel's tracing
 directory, `/sys/kernel/tracing`.
 
-### What it prints
+### What the kernel side prints
 
 1. One table, by row and candidate and then by kind of step.
 2. Every step past the bound with its parts, and its split by the runtime thread's scheduler counters
    into on its CPU, waiting for a CPU and parked, with a remainder line, or why it isn't split.
 3. Per build, each wait for admission on its critical path, with the time a build slot sat free over
    it and the longest such stretch.
-4. On stderr, how long its reads took.
 
 ## A thread's whole window broken down
 
@@ -117,6 +147,24 @@ prints how many builds ran one that way, its units and its tool seconds a build,
 and how many of those units carried no tool interval. An unpack runs no tool, so its units never
 carry one. A tool interval that ends before it starts fails the read, naming its unit, and so does a
 unit whose spans time two works.
+
+## What the timeline costs
+
+`shikumi-bench trace-cost` times the recording path alone, on one thread, the way a build's runtime
+thread pays it, with the machine's load before and after. A build's share is these costs times its
+counts, which `bar late` prints per build.
+
+| Cost | ns, over 200,000 repetitions |
+| --- | --- |
+| recording one wait line | 42.5 |
+| writing one wait line | 47.9 |
+| what watching adds to one poll | 80.7 |
+
+The load was 2.48, 14.11 and 16.42, just after a jj v0.47.1 cold round. That round's Shikumi build,
+252.16 s of wall and 2863.5 CPU s, wrote 96,142 lines, 19,521 of them wait lines: 16,816 jobs, 2,043
+sleeps, 660 busy polls and 2 lock takes. Its wait lines cost about 1.8 ms, seven millionths of its
+wall and less than one of its CPU time. Nothing counts a build's polls, so the poll cost's share
+isn't read.
 
 ## A capture's records counted
 

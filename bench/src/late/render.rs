@@ -41,18 +41,6 @@ pub fn render(builds: &[Build], capture: Option<&Capture>) -> String {
                 losses.counted()
             ));
         }
-        out.push_str(&format!(
-            "the runtime threads' stack captures: {} threads read\n",
-            capture.stacks.kept.len()
-        ));
-        out.push_str(&format!(
-            "the runtime threads' cpu-clock captures: {} threads read\n",
-            capture.ran.kept.len()
-        ));
-        out.push_str(&format!(
-            "the heavy builds' per-process captures: {} processes read\n",
-            capture.threads.kept.seen.len()
-        ));
         match &capture.wakes {
             None => {}
             Some(Ok(wakes)) => out.push_str(&format!(
@@ -62,45 +50,6 @@ pub fn render(builds: &[Build], capture: Option<&Capture>) -> String {
             Some(Err(why)) => out.push_str(&format!(
                 "the wakeup capture couldn't be read, so no wait is named by its waker: {why}\n"
             )),
-        }
-        for (file, why) in &capture.threads.unread {
-            out.push_str(&format!(
-                "a per-process capture perf couldn't read, so its waits name no contenders: {}: \
-                 {why}\n",
-                file.display()
-            ));
-        }
-        for (file, why) in &capture.ran.unread {
-            out.push_str(&format!(
-                "a cpu-clock capture perf couldn't read, so its thread's running isn't named by \
-                 what ran: {}: {why}\n",
-                file.display()
-            ));
-        }
-        let mut dumps: BTreeMap<Option<u32>, usize> = BTreeMap::new();
-        for (file, dump) in &capture.stack_dumps {
-            match dump {
-                Ok(bytes) => *dumps.entry(*bytes).or_default() += 1,
-                Err(why) => out.push_str(&format!(
-                    "a stack capture whose user-stack copy couldn't be read: {}: {why}\n",
-                    file.display()
-                )),
-            }
-        }
-        for (bytes, files) in dumps {
-            match bytes {
-                Some(bytes) => out.push_str(&format!(
-                    "{files} stack captures copy {bytes} bytes of the user stack a sample, so a \
-                     stack is unwound no further than that copy reaches\n"
-                )),
-                None => out.push_str(&format!("{files} stack captures copy no user stack\n")),
-            }
-        }
-        for (file, why) in &capture.stacks.unread {
-            out.push_str(&format!(
-                "a stack capture perf couldn't read, not observed: {}: {why}\n",
-                file.display()
-            ));
         }
         out.push('\n');
     }
@@ -121,11 +70,8 @@ pub fn render(builds: &[Build], capture: Option<&Capture>) -> String {
         builds.len(),
         ms(late)
     ));
-    out.push_str(
-        "| group | late steps | late ms | part | ms | share of the group's lateness | cpu-clock \
-         samples |\n",
-    );
-    out.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
+    out.push_str("| group | late steps | late ms | part | ms | share of the group's lateness |\n");
+    out.push_str("| --- | --- | --- | --- | --- | --- |\n");
     let mut groups: BTreeMap<String, Vec<&Broken>> = BTreeMap::new();
     for build in builds {
         for step in &build.steps {
@@ -142,15 +88,11 @@ pub fn render(builds: &[Build], capture: Option<&Capture>) -> String {
     for (name, steps) in groups.iter().chain(kinds.iter()) {
         let total: u64 = steps.iter().map(|s| s.lateness_ns()).sum();
         let mut parts: BTreeMap<&Part, u64> = BTreeMap::new();
-        let mut samples: BTreeMap<&Part, u64> = BTreeMap::new();
         let mut remainder = 0;
         let mut unnamed = 0;
         for step in steps {
             for (part, ns) in &step.parts {
                 *parts.entry(part).or_default() += ns;
-            }
-            for (part, count) in &step.samples {
-                *samples.entry(part).or_default() += count;
             }
             remainder += step.remainder_ns;
             unnamed += step.unnamed_ns;
@@ -162,11 +104,8 @@ pub fn render(builds: &[Build], capture: Option<&Capture>) -> String {
         let mut ordered: Vec<(&Part, u64)> = parts.into_iter().collect();
         ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         for (part, ns) in ordered {
-            let sampled = samples
-                .get(part)
-                .map_or_else(|| "-".to_owned(), u64::to_string);
             out.push_str(&format!(
-                "| {name} | {} | {:.3} | {part} | {:.3} | {:.1}% | {sampled} |\n",
+                "| {name} | {} | {:.3} | {part} | {:.3} | {:.1}% |\n",
                 steps.len(),
                 ms(total),
                 ms(ns),
@@ -174,14 +113,14 @@ pub fn render(builds: &[Build], capture: Option<&Capture>) -> String {
             ));
         }
         out.push_str(&format!(
-            "| {name} | {} | {:.3} | remainder: lateness no record covers | {:.3} | {:.1}% | - |\n",
+            "| {name} | {} | {:.3} | remainder: lateness no record covers | {:.3} | {:.1}% |\n",
             steps.len(),
             ms(total),
             ms(remainder),
             share(remainder)
         ));
         out.push_str(&format!(
-            "| {name} | {} | {:.3} | remainder: {UNNAMED} | {:.3} | {:.1}% | - |\n",
+            "| {name} | {} | {:.3} | remainder: {UNNAMED} | {:.3} | {:.1}% |\n",
             steps.len(),
             ms(total),
             ms(unnamed),
@@ -211,7 +150,7 @@ pub fn render(builds: &[Build], capture: Option<&Capture>) -> String {
             .map(|(why, ns)| (format!("not split: {why}"), ns));
         for (part, ns) in scheduler.into_iter().chain(unsplit) {
             out.push_str(&format!(
-                "| {name} | {} | {:.3} | scheduler: {part} | {:.3} | {:.1}% | - |\n",
+                "| {name} | {} | {:.3} | scheduler: {part} | {:.3} | {:.1}% |\n",
                 steps.len(),
                 ms(total),
                 ms(ns),
@@ -226,10 +165,7 @@ pub fn render(builds: &[Build], capture: Option<&Capture>) -> String {
             let parts: Vec<String> = step
                 .parts
                 .iter()
-                .map(|(part, ns)| match step.samples.get(part) {
-                    Some(count) => format!("{part} {:.3} ms, {count} samples", ms(*ns)),
-                    None => format!("{part} {:.3} ms", ms(*ns)),
-                })
+                .map(|(part, ns)| format!("{part} {:.3} ms", ms(*ns)))
                 .collect();
             out.push_str(&format!(
                 "- {} {} round {}: {} {:.3} ms late: {}; remainder {:.3} ms",
@@ -262,17 +198,6 @@ pub fn render(builds: &[Build], capture: Option<&Capture>) -> String {
                 Cpu::NotRecorded(why) => out.push_str(&format!("; scheduler: not split: {why}")),
             }
             out.push('\n');
-            if !step.contenders.is_empty() {
-                let named: Vec<String> = step
-                    .contenders
-                    .iter()
-                    .map(|(what, n)| format!("{what} ({n} samples)"))
-                    .collect();
-                out.push_str(&format!(
-                    "  its futex waits' contenders, other threads in the allocator meanwhile: {}\n",
-                    named.join("; ")
-                ));
-            }
         }
     }
     out

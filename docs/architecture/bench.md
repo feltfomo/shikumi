@@ -34,13 +34,32 @@ The verdict judges a row on its pairs, Shikumi's wall minus Cargo's in each roun
 after the other, so load that slows a round moves both halves together. There's one definition of the
 pairs, read by the verdict and its table.
 
+## A build's timeline
+
+`bar late` reads each kept trace into its timeline, from the trace's lines alone, through the trace
+crate's `place`, the one rule a reader and a page use. Each step's stage comes from its step and the
+build's quiet grant, since a build's state and holds come at both its ends. Each step past the late
+bound has its stretch from ready to start cut wherever a line it can take starts or ends inside it:
+a busy poll of any task, since it held the thread every task runs on, a job, sleep, lock take or retry
+of the step's own task, and another program's span of the step's unit or the whole build. Each piece
+goes to the one cause that says most of what held it, and a piece no line covers is unaccounted, so
+the parts add up to the stretch by construction of the cuts, never by a remainder taken off. A wait
+of another task isn't the step's, however long it ran beside it.
+
+The wait lines are what make the stretch the trace's own. A watched task records each blocking job it
+awaited, from the wake that hands the job's result over, and each poll that held the runtime's thread
+past `BUSY`. Lock takes and the database's retries are told by the state crate's hooks, and every
+deliberate wait goes through shikumi-parallel's `sleep` or `pause`, which the gate's `lint-sleeps`
+holds. Lines are found by their start, from a search that reaches back by the longest line, so
+placing every late step costs a search and the few lines near each.
+
 ## Breaking a late step down
 
-A late step is broken down by the same harness, from what a job kept. `bar late` takes every step past
-the trace's late bound, marks those its wait for a CPU keeps from being late, and cuts each one's
-stretch at every record's edge. Each piece goes to the one part its record gives it: the trace's park
-and unpark lines, and when the job kept a perf capture, the runtime thread's switch records and its
-own stacks.
+With a system-wide capture, `bar late` also breaks each late step down by its runtime thread's side
+of the kernel, for a late row run again alone. It takes every step past the trace's late bound, marks
+those its wait for a CPU keeps from being late, and cuts each one's stretch at every record's edge.
+Each piece goes to the one part its record gives it: the trace's park and unpark lines, and the
+runtime thread's switch records.
 
 A park is named by the wake that ended it and, for a pool's job, the file and line that started the
 job, so parts group by both; a piece a lock wait line covers names that lock's path. A piece no record
@@ -49,12 +68,11 @@ a blocking-pool job's wake ended that names no site, under no lock wait and with
 remainder of its own beside it, since the parts give it a kind and nothing else. A piece no record was
 there for is not observed, naming which.
 
-The runtime thread is the one a per-thread capture followed inside the build's trace, else the
-`shikumi` main thread the system-wide capture saw most there. With a wakeup capture, a stretch off its
-CPU is named by the wakeup that ended it, its waker's task and kernel path, and from the wakeup to the
-switch-in is the thread's runnable part. `bar late` also sets each critical-path wait for admission
-beside the build slots held over it, on the path `shikumi_trace::path` walks, the same one the critical
-path's breakdown reads.
+The runtime thread is the `shikumi` main thread the system-wide capture saw most inside the build's
+trace. With a wakeup capture, a stretch off its CPU is named by the wakeup that ended it, its waker's
+task and kernel path, and from the wakeup to the switch-in is the thread's runnable part. `bar late`
+also sets each critical-path wait for admission beside the build slots held over it, on the path
+`shikumi_trace::path` walks, the same one the critical path's breakdown reads.
 
 Each step's lateness is also split by the runtime thread's counters where it began, its release's end
 or the grant after it, and where it ended, its own start or its ask. The parts are on its CPU, waiting
@@ -101,14 +119,6 @@ The first walk indexes each round by the span of times its samples carry. Wherev
 or end isn't covered by one of its thread's stretches, the read widens around that step, twice as far
 each time. It walks only the rounds whose times reach the new stretch, until the step is covered or
 its build is read to its ends.
-
-The per-thread stack captures, which need perf's unwinding, go through `perf script` on the same pool
-alongside, and so do the per-thread cpu-clock captures. A switch-out's stack says only where a running
-stretch ended, so where cpu-clock samples of the thread are given, they name what the stretch ran.
-Given a per-thread cpu-clock capture and no switch capture, the reader takes the thread it sampled as
-the build's runtime thread, and its samples as the stretches it ran: a sample is taken only while
-the thread runs, so samples a few intervals apart are one stretch, and the time between is left
-unnamed, since nothing says why the thread was off its CPU.
 
 ### A thread's whole window
 

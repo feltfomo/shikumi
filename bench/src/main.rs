@@ -158,6 +158,20 @@ enum Command {
     },
     #[command(
         about = concat!(
+            "Measure what the build trace's wait recording costs: a wait line's record and write, ",
+            "and what watching adds to a poll, in nanoseconds, with the machine's load beside them"
+        )
+    )]
+    TraceCost {
+        #[arg(
+            help = "How many times each cost is repeated",
+            long,
+            default_value_t = 200_000
+        )]
+        count: u32,
+    },
+    #[command(
+        about = concat!(
             "Record a command's run as samples of every CPU's and process's CPU time beside the ",
             "Nix build activities on its stderr, or break a record down by step"
         ),
@@ -591,9 +605,9 @@ enum BarCommand {
     },
     #[command(
         about = concat!(
-            "Break each late step of a job's Shikumi builds down by what the build's runtime thread ",
-            "was doing over it, from the job's records and kept traces and its perf capture if given, ",
-            "with what no record covers as the remainder"
+            "Each Shikumi build's timeline from the job's records and kept traces: per stage and ",
+            "workspace, its late steps and what their time went to, with what no line covers as ",
+            "unaccounted; and, with a system-wide capture, each late step's kernel side"
         )
     )]
     Late {
@@ -610,31 +624,10 @@ enum BarCommand {
         )]
         switches: Option<PathBuf>,
         #[arg(
-            help = "A per-thread perf capture of a runtime thread's context switches with its stacks; once per file",
-            long
-        )]
-        stacks: Vec<PathBuf>,
-        #[arg(
-            help = "A per-thread perf capture of a runtime thread's cpu-clock samples with frame-pointer chains, naming what it ran; once per file",
-            long
-        )]
-        cpu: Vec<PathBuf>,
-        #[arg(
-            help = "A per-process perf capture of every thread of a heavy build's process, cpu-clock samples with frame-pointer chains, naming who else was in malloc or free while its runtime thread waited on the allocator's lock; once per file",
-            long
-        )]
-        threads: Vec<PathBuf>,
-        #[arg(
             help = "A system-wide perf capture of sched:sched_waking with kernel chains, on the monotonic clock, naming what woke a runtime thread off its CPU and when it was runnable again",
             long
         )]
         wakes: Option<PathBuf>,
-        #[arg(
-            help = "The perf program that reads the captures",
-            long,
-            default_value = "perf"
-        )]
-        perf: PathBuf,
     },
     #[command(
         about = concat!(
@@ -1228,6 +1221,7 @@ fn run(command: Command) -> Result<ExitCode, String> {
         Command::CompareRustc(args) => compare_rustc(args),
         Command::Waits { trace } => waits(&trace),
         Command::PerfStats { files } => perf_stats(&files),
+        Command::TraceCost { count } => trace_cost(count),
         Command::Verdict {
             records,
             baseline,
@@ -1415,9 +1409,8 @@ fn late(
     );
     if let Some(capture) = &capture {
         eprintln!(
-            "bar late: the system-wide capture read in {:.3} s, the stack captures in {:.3} s, side by side",
-            capture.timing.system.as_secs_f64(),
-            capture.timing.per_thread.as_secs_f64()
+            "bar late: the system-wide capture read in {:.3} s",
+            capture.timing.system.as_secs_f64()
         );
         eprintln!(
             "bar late: then {} reads past the late steps' windows in {:.3} s",
@@ -1425,7 +1418,31 @@ fn late(
             capture.timing.widened.as_secs_f64()
         );
     }
-    print!("{}", shikumi_bench::late::render(&builds, capture.as_ref()));
+    let named: Vec<shikumi_bench::late::Named<'_>> = builds
+        .iter()
+        .map(shikumi_bench::late::Build::named)
+        .collect();
+    print!("{}", shikumi_bench::late::render_timeline(&named));
+    // the kernel's side of a late step, from a capture of the whole machine, is what a late row
+    // is run again alone for: the timeline above covers Shikumi's own threads from its trace.
+    if capture.is_some() {
+        print!(
+            "\n{}",
+            shikumi_bench::late::render(&builds, capture.as_ref())
+        );
+    }
+    Ok(())
+}
+
+fn trace_cost(count: u32) -> Result<(), String> {
+    let before = shikumi_bench::frames::load(Path::new(shikumi_bench::frames::LOADAVG))?;
+    let costs = shikumi_bench::trace_cost::measure(count)?;
+    let after = shikumi_bench::frames::load(Path::new(shikumi_bench::frames::LOADAVG))?;
+    println!(
+        "over {} repetitions each: a wait line's record {:.1} ns, its write {:.1} ns; watching a \
+         poll {:.1} ns; load before {before}, after {after}",
+        costs.count, costs.record_ns, costs.write_ns, costs.poll_ns
+    );
     Ok(())
 }
 
@@ -1671,26 +1688,11 @@ fn bar(command: BarCommand) -> Result<(), String> {
         records,
         traces,
         switches,
-        stacks,
-        cpu,
-        threads,
         wakes,
-        perf,
     } = command
     {
-        let given = switches.is_some()
-            || !stacks.is_empty()
-            || !cpu.is_empty()
-            || !threads.is_empty()
-            || wakes.is_some();
-        let files = given.then_some(shikumi_bench::late::CaptureFiles {
-            perf,
-            switches,
-            stacks,
-            cpu,
-            threads,
-            wakes,
-        });
+        let given = switches.is_some() || wakes.is_some();
+        let files = given.then_some(shikumi_bench::late::CaptureFiles { switches, wakes });
         return late(&records, &traces, files);
     }
     if let BarCommand::Thread {

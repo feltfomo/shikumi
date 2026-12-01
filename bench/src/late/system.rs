@@ -265,7 +265,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::late::breakdown::{Frame, Observed, Part, Unobserved, break_down};
+    use crate::late::breakdown::{Observed, Part, Unobserved, break_down};
     use crate::late::fixtures::{MS, late, thread_of};
 
     // a capture is kept as it's read: a main thread's switches and the CPU's sample before each,
@@ -307,7 +307,7 @@ mod tests {
         assert_eq!(
             parts,
             [
-                (Part::Running(Frame::StacksNotKept), 50 * MS),
+                (Part::Running, 50 * MS),
                 (Part::Off("futex_wait".to_owned()), 10 * MS),
             ]
         );
@@ -370,7 +370,7 @@ mod tests {
             whole[0]
                 .0
                 .iter()
-                .any(|(part, _)| matches!(part, Part::Running(_))),
+                .any(|(part, _)| matches!(part, Part::Running)),
             "the planted capture's running stretches didn't come back: {whole:?}"
         );
         for pieces in [3, 8, 40] {
@@ -404,17 +404,14 @@ mod tests {
             candidate: "c".to_owned(),
             round: 0,
             counted: false,
+            timeline: crate::late::Timeline::of(&[], &[]),
             lines: Vec::new(),
             start_ns: 0,
             end_ns: 500 * MS,
             late: vec![late(40, 60)],
         };
         let files = CaptureFiles {
-            perf: PathBuf::from("/nonexistent/perf"),
             switches: Some(system),
-            stacks: Vec::new(),
-            cpu: Vec::new(),
-            threads: Vec::new(),
             wakes: None,
         };
         let capture = observe(std::slice::from_ref(&build), &files, &kallsyms).unwrap();
@@ -478,6 +475,7 @@ mod tests {
             candidate: "c".to_owned(),
             round: 0,
             counted: false,
+            timeline: crate::late::Timeline::of(&[], &[]),
             lines: Vec::new(),
             start_ns: 0,
             end_ns: 100 * MS,
@@ -485,11 +483,7 @@ mod tests {
         };
         let parts = |wakes: Option<PathBuf>| {
             let files = CaptureFiles {
-                perf: PathBuf::from("/nonexistent/perf"),
                 switches: Some(system.clone()),
-                stacks: Vec::new(),
-                cpu: Vec::new(),
-                threads: Vec::new(),
                 wakes,
             };
             let capture = observe(std::slice::from_ref(&build), &files, &kallsyms).unwrap();
@@ -501,10 +495,7 @@ mod tests {
                 .map(|(part, ns)| (part.to_string(), *ns))
                 .collect::<Vec<_>>()
         };
-        let running = (
-            "running, no capture of its stacks given".to_owned(),
-            20 * MS,
-        );
+        let running = ("running on its CPU".to_owned(), 20 * MS);
         assert_eq!(
             parts(Some(wakes(true))),
             [
@@ -572,17 +563,14 @@ mod tests {
             candidate: "c".to_owned(),
             round: 0,
             counted: false,
+            timeline: crate::late::Timeline::of(&[], &[]),
             lines: Vec::new(),
             start_ns: 0,
             end_ns: 100 * MS,
             late: vec![late(10, 80)],
         };
         let files = CaptureFiles {
-            perf: PathBuf::from("/nonexistent/perf"),
             switches: Some(system),
-            stacks: Vec::new(),
-            cpu: Vec::new(),
-            threads: Vec::new(),
             wakes: None,
         };
         let capture = observe(std::slice::from_ref(&build), &files, &kallsyms).unwrap();
@@ -591,7 +579,7 @@ mod tests {
         assert_eq!(
             parts,
             [
-                (Part::Running(Frame::StacksNotKept), 20 * MS),
+                (Part::Running, 20 * MS),
                 (Part::Off("futex_wait".to_owned()), 10 * MS),
             ],
             "the stretch from 10 ms to 50 ms on CPU 0 holds its lost records"

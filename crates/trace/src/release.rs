@@ -552,7 +552,7 @@ impl Activity {
     /// compile or link counts as its program's here, its tool's run being the unit's apart; a
     /// unit's output-add in the owned sandbox reads its output on disk, while the build's sends
     /// outputs to the daemon.
-    fn of(step: Step, build: bool) -> Self {
+    pub(crate) fn of(step: Step, build: bool) -> Self {
         match step {
             // `nix-store --load-db` is a program the registry runs, as a compile is a build's.
             Step::Compile | Step::Link | Step::KeyedRegister => Self::Program,

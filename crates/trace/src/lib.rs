@@ -8,6 +8,7 @@ mod release;
 mod sched;
 mod stage;
 mod step;
+mod timeline;
 mod wake;
 
 use std::borrow::Cow;
@@ -29,6 +30,7 @@ pub use sched::{Moment, Schedstat, Scheduling};
 pub use shikumi_contract::Provenance;
 pub use stage::{Stage, quiet_ns, stage};
 pub use step::Step;
+pub use timeline::{Cause, Placed, Timed, place, timeline};
 pub use wake::{BUSY, Waking, Watched, watch_wakes, watch_wakes_then};
 
 contract_version!(
@@ -167,6 +169,7 @@ pub struct WaitLine {
     kind: WaitKind,
     site: Option<WakeSite>,
     what: Option<Text>,
+    task: Option<u64>,
     asked_ns: u64,
     began_ns: u64,
     ended_ns: u64,
@@ -183,14 +186,27 @@ impl WaitLine {
             on: kind,
             site,
             what,
+            task: None,
             asked_ns,
             began_ns,
             ended_ns,
         })
     }
 
+    /// the line, made for the watched task numbered `task`.
+    pub fn with_task(self, task: Option<u64>) -> Self {
+        Self { task, ..self }
+    }
+
     pub fn kind(&self) -> WaitKind {
         self.kind
+    }
+
+    /// the watched task the wait was made for, by the number its trace gave it: the task that
+    /// started a job or polled the busy poll, the one a sleep, a lock take or a retry was made in.
+    /// none where no watched task was running it.
+    pub fn task(&self) -> Option<u64> {
+        self.task
     }
 
     /// the code the wait came from, where it's known: a job's start, a sleep's or a task's.
@@ -223,6 +239,7 @@ impl From<LockWaitLine> for WaitLine {
             kind: WaitKind::Lock,
             site: None,
             what: Some(line.path),
+            task: None,
             asked_ns: line.asked_ns,
             began_ns: line.asked_ns,
             ended_ns: line.held_ns,
@@ -243,6 +260,10 @@ struct RawWaitLine {
     /// what was waited on, a lock file or a statement; null for a wait with no such name.
     #[serde(deserialize_with = "Option::deserialize")]
     what: Option<Text>,
+    /// the watched task the wait was made for, by the number the trace gave it; null where no
+    /// watched task ran it.
+    #[serde(default)]
+    task: Option<u64>,
     /// when it was asked, in nanoseconds after the trace started.
     asked_ns: u64,
     /// when it began, a job's take by a pool thread or every other wait's ask, as asked_ns is.
@@ -271,6 +292,7 @@ impl TryFrom<RawWaitLine> for WaitLine {
             kind: raw.on,
             site: raw.site,
             what: raw.what,
+            task: raw.task,
             asked_ns: raw.asked_ns,
             began_ns: raw.began_ns,
             ended_ns: raw.ended_ns,
@@ -284,6 +306,7 @@ impl From<WaitLine> for RawWaitLine {
             on: line.kind,
             site: line.site,
             what: line.what,
+            task: line.task,
             asked_ns: line.asked_ns,
             began_ns: line.began_ns,
             ended_ns: line.ended_ns,
@@ -530,14 +553,16 @@ impl Waits {
         self.log.lock().expect("no panic holds a trace's waits")
     }
 
-    /// records a wait of `kind` from `site` on `what`, between three monotonic-clock readings: its
-    /// ask, its begin and its end, taken no earlier than each other. one from before the trace's
-    /// start is left out, as a tool's is, and a wait isn't worth failing the build over.
+    /// records a wait of `kind` from `site` on `what`, made for the watched task `task`, between
+    /// three monotonic-clock readings: its ask, its begin and its end, taken no earlier than each
+    /// other. one from before the trace's start is left out, as a tool's is, and a wait isn't
+    /// worth failing the build over.
     pub fn record(
         &self,
         kind: WaitKind,
         site: Option<&'static std::panic::Location<'static>>,
         what: Option<&str>,
+        task: Option<u64>,
         (asked_ns, began_ns, ended_ns): (u64, u64, u64),
     ) {
         let began_ns = began_ns.max(asked_ns);
@@ -559,6 +584,7 @@ impl Waits {
         let Ok(line) = WaitLine::new(kind, site, what, (asked, began, ended)) else {
             return;
         };
+        let line = line.with_task(task);
         let mut log = self.log();
         if !log.closed {
             log.waits.push(line);
@@ -573,6 +599,7 @@ impl Waits {
             WaitKind::Lock,
             None,
             Some(&path.to_string_lossy()),
+            shikumi_parallel::owner(),
             (asked_ns, asked_ns, held_ns),
         );
     }
@@ -618,6 +645,7 @@ pub struct Span {
     released: Vec<Release>,
     runtime_thread: Option<Scheduling>,
     stopped: bool,
+    task: Option<u64>,
 }
 
 impl Span {
@@ -636,7 +664,20 @@ impl Span {
             released,
             runtime_thread: None,
             stopped: false,
+            task: None,
         })
+    }
+
+    /// the span, recorded for the watched task numbered `task`.
+    pub fn with_task(self, task: Option<u64>) -> Self {
+        Self { task, ..self }
+    }
+
+    /// the watched task the run was recorded for, by the number its trace gave it: the task being
+    /// polled, or the one that started the job it was recorded in. none where no watched task
+    /// ran it, and in a trace written before spans said.
+    pub fn task(&self) -> Option<u64> {
+        self.task
     }
 
     /// the span, marked as a run stopped part way or not.
@@ -721,6 +762,10 @@ struct RawSpan {
     /// leaves it out.
     #[serde(default)]
     stopped: bool,
+    /// the watched task the run was recorded for, by the number the trace gave it; null where
+    /// no watched task ran it. a trace from before spans said leaves it out.
+    #[serde(default)]
+    task: Option<u64>,
 }
 
 impl TryFrom<RawSpan> for Span {
@@ -786,6 +831,7 @@ impl TryFrom<RawSpan> for Span {
             released: raw.released,
             runtime_thread: raw.runtime_thread,
             stopped: raw.stopped,
+            task: raw.task,
         })
     }
 }
@@ -800,6 +846,7 @@ impl From<Span> for RawSpan {
             released: span.released,
             runtime_thread: span.runtime_thread,
             stopped: span.stopped,
+            task: span.task,
         }
     }
 }
@@ -1355,6 +1402,8 @@ pub struct Trace {
     /// runtime thread there with it.
     wakes: Mutex<WakeLog>,
     waits: Waits,
+    /// the number the next watched task gets, from 1, so a line names the task it was made for.
+    tasks: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -1398,6 +1447,7 @@ struct Recording {
     released: Vec<Release>,
     runtime_thread: Option<Scheduling>,
     stopped: bool,
+    task: Option<u64>,
 }
 
 /// a unit's name as a trace records it: checked once, when the unit's handle is made, and shared
@@ -1486,6 +1536,7 @@ impl Trace {
                 start_ns,
                 log: Arc::default(),
             },
+            tasks: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -1569,6 +1620,7 @@ impl Trace {
             released,
             runtime_thread,
             stopped,
+            task: shikumi_parallel::owner(),
         });
         id
     }
@@ -1824,7 +1876,8 @@ impl Trace {
             )
             .map_err(TraceError::Span)?
             .with_runtime_thread(recording.runtime_thread)
-            .with_stopped(recording.stopped);
+            .with_stopped(recording.stopped)
+            .with_task(recording.task);
             follows(&spans, &span).map_err(TraceError::Span)?;
             spans.push(span);
         }

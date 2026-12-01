@@ -368,13 +368,14 @@ mod tests {
                 round: 0,
                 steps: broken,
                 admission: crate::late::Admission::default(),
+                timeline: crate::late::Timeline::of(&[], &[]),
             }],
             None,
         );
         assert!(
             rendered.contains(
                 "| cold c | 1 | 60.000 | remainder: parked until a wake from a blocking-pool job or a \
-                 thread no site, lock wait or kernel chain names | 20.000 | 33.3% | - |\n"
+                 thread no site, lock wait or kernel chain names | 20.000 | 33.3% |\n"
             ),
             "{rendered}"
         );
@@ -433,10 +434,7 @@ mod tests {
         assert_eq!(
             parts,
             [
-                (
-                    "running, no capture of its stacks given".to_owned(),
-                    10 * MS
-                ),
+                ("running on its CPU".to_owned(), 10 * MS),
                 (
                     "off CPU in locks_lock_inode_wait <- __se_sys_flock <- do_syscall_64"
                         .to_owned(),

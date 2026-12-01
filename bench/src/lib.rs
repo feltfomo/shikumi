@@ -26,6 +26,7 @@ pub mod steps;
 pub mod store;
 pub mod structure;
 pub mod tail;
+pub mod trace_cost;
 pub mod traces;
 pub mod units;
 pub mod verdict;

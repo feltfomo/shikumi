@@ -247,6 +247,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                                 shikumi_trace::WaitKind::Database,
                                 None,
                                 Some("the state database's write lock"),
+                                shikumi_parallel::owner(),
                                 (from_ns, from_ns, to_ns),
                             );
                         }

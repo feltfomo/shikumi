@@ -82,6 +82,16 @@
           "type": "boolean",
           "default": false
         },
+        "task": {
+          "description": "the watched task the run was recorded for, by the number the trace gave it; null where\nno watched task ran it. a trace from before spans said leaves it out.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
         "unit": {
           "description": "the unit the run was for; null for a step that serves the whole build.",
           "anyOf": [
@@ -443,6 +453,16 @@
               "type": "null"
             }
           ]
+        },
+        "task": {
+          "description": "the watched task the wait was made for, by the number the trace gave it; null where no\nwatched task ran it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
         },
         "what": {
           "description": "what was waited on, a lock file or a statement; null for a wait with no such name.",

@@ -118,7 +118,6 @@ const CPU: u64 = 1 << 7;
 const PERIOD: u64 = 1 << 8;
 const STREAM_ID: u64 = 1 << 9;
 const RAW: u64 = 1 << 10;
-const STACK_USER: u64 = 1 << 13;
 const IDENTIFIER: u64 = 1 << 16;
 
 /// `PERF_TYPE_TRACEPOINT`, whose attribute's config is the tracepoint's id in its format text.
@@ -298,15 +297,14 @@ impl Losses {
 }
 
 /// one event's attribute: which fields its samples carry and whether its other records carry
-/// them too, the ids its samples name it by, how many bytes of a thread's user stack each sample
-/// copies, the clock its times are on, none when it names none, and where a wakeup tracepoint's
-/// raw record holds the woken task's pid, none for any other event.
+/// them too, the ids its samples name it by, the clock its times are on, none when it names none,
+/// and where a wakeup tracepoint's raw record holds the woken task's pid, none for any other
+/// event.
 #[derive(Debug, Clone)]
 struct Attr {
     sample_type: u64,
     sample_id_all: bool,
     ids: Vec<u64>,
-    stack_user: u32,
     clock: Option<i32>,
     waking: Option<usize>,
 }
@@ -350,17 +348,6 @@ pub fn read(path: &Path, windows: &[(u64, u64)]) -> Result<(Read, Rounds), Strin
         .len();
     let pieces = (shikumi_parallel::threads().max(1) * 4).min((size >> 20).max(1) as usize);
     read_split(path, windows, pieces)
-}
-
-/// how many bytes of the user stack the first event that copies one copies with each sample, or
-/// none when no event of `path` does: a stack unwound from that copy stops where the copy ends.
-pub fn stack_dump_bytes(path: &Path) -> Result<Option<u32>, String> {
-    let file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
-    Ok(header(&file, path)?
-        .attrs
-        .iter()
-        .find(|attr| attr.sample_type & STACK_USER != 0)
-        .map(|attr| attr.stack_user))
 }
 
 /// [`read`], with the data section cut into at most `pieces` before each is walked, so a test can
@@ -668,9 +655,9 @@ fn header(file: &File, path: &Path) -> Result<Header, String> {
         ));
     }
     // each entry is perf's `struct perf_file_attr`: the event's attribute, then the section of its
-    // ids, and the header's size counts both. `sample_stack_user` is the attribute's u32 at 88 and
-    // `clockid` its i32 at 92 (include/uapi/linux/perf_event.h at linux-7.3); an attribute too old
-    // to reach one copies no stack, or names no clock.
+    // ids, and the header's size counts both. `clockid` is the attribute's i32 at 92
+    // (include/uapi/linux/perf_event.h at linux-7.3); an attribute too old to reach it names no
+    // clock.
     if attr_size < 16 + 48 {
         return Err(format!(
             "{} gives attributes of {attr_size} bytes",
@@ -713,10 +700,6 @@ fn header(file: &File, path: &Path) -> Result<Header, String> {
                 .iter()
                 .map(|id| u64::from_le_bytes(*id))
                 .collect(),
-            stack_user: match attr_size - 16 >= 92 {
-                true => u32_at(entry, 88),
-                false => 0,
-            },
             waking: match u32_at(entry, 0) == TRACEPOINT {
                 true => waking.get(&u64_at(entry, 8)).copied(),
                 false => None,
@@ -2018,21 +2001,6 @@ pub(crate) mod tests {
             error.contains("doesn't fit") || error.contains("runs past"),
             "{error}"
         );
-    }
-
-    // a capture's user-stack size comes from the event that copies stacks, and one with no such
-    // event has none.
-    #[test]
-    fn a_capture_s_user_stack_size_is_read_from_its_event() {
-        let mut bytes = file(&[switch(7, 0, 10, &[0xffff_0010])]);
-        let (_directory, path) = written(&[switch(7, 0, 10, &[0xffff_0010])]);
-        assert_eq!(stack_dump_bytes(&path).unwrap(), None);
-        let attrs_at = u64_at(&bytes, 24) as usize;
-        let sample_type = u64_at(&bytes, attrs_at + 24) | STACK_USER;
-        bytes[attrs_at + 24..attrs_at + 32].copy_from_slice(&sample_type.to_le_bytes());
-        bytes[attrs_at + 88..attrs_at + 92].copy_from_slice(&8192u32.to_le_bytes());
-        std::fs::write(&path, bytes).unwrap();
-        assert_eq!(stack_dump_bytes(&path).unwrap(), Some(8192));
     }
 
     // a file perf never finished, with an empty data section, is refused by name, not read as an

@@ -20,6 +20,12 @@ struct ThreadWaking {
     live: std::cell::RefCell<std::sync::Weak<Live>>,
     switches: std::cell::Cell<Option<u64>>,
     here: std::cell::Cell<Here>,
+    /// how many watched futures are being polled on the thread, one inside another: only the
+    /// outermost, the task's own, takes the sleeps its poll made, so none is counted twice.
+    polling: std::cell::Cell<u32>,
+    /// how long the watched polls inside the one being polled took so far: each poll is busy
+    /// by its own time less theirs, so a long poll names the future whose own work held it.
+    nested_ns: std::cell::Cell<u64>,
 }
 
 thread_local! {
@@ -28,15 +34,16 @@ thread_local! {
             live: std::cell::RefCell::new(std::sync::Weak::new()),
             switches: std::cell::Cell::new(None),
             here: std::cell::Cell::new(Here::Elsewhere),
+            polling: std::cell::Cell::new(0),
+            nested_ns: std::cell::Cell::new(0),
         }
     };
 }
 
 /// how long one poll of a build's task may hold the runtime's thread before it's a wait of its
-/// own, a busy wait line naming where the task was watched. the late bound is 5 ms, and fifty
-/// polls this long one after another would make a step late, so a poll under it is noise in that
-/// bound's terms and a poll past it is worth its line; it's also far above the two clock readings
-/// that time it.
+/// own, a busy wait line naming the task. the late bound is 5 ms, and fifty polls this long one
+/// after another would make a step late, so a poll under it is noise in that bound's terms and a
+/// poll past it is worth its line; it's also far above the two clock readings that time it.
 pub const BUSY: std::time::Duration = std::time::Duration::from_micros(100);
 
 /// the trace a [`Waking`] names, held by the guard alone, so the thread's hooks find it only while
@@ -262,6 +269,9 @@ pub struct Watched<F> {
     future: Pin<Box<F>>,
     /// where the task was watched from, which its busy waits name.
     site: &'static Location<'static>,
+    /// the task's number in its trace, which every line made while it's polled, and every job it
+    /// starts, carries.
+    task: u64,
     woken: Arc<Woken>,
     waits: crate::Waits,
     /// the waker the future was last polled with, wrapped, made again only when that changes:
@@ -293,20 +303,81 @@ impl<F: Future> Future for Watched<F> {
             }
         };
         let mut cx = Context::from_waker(waker);
+        let task = Some(this.task);
         let future = &mut this.future;
+        let polling = Polling::enter();
+        let outermost = polling.outermost;
         let from_ns = crate::monotonic_ns();
-        let polled = shikumi_parallel::telling(|| future.as_mut().poll(&mut cx));
+        let polled = shikumi_parallel::owning(task, || match outermost {
+            true => shikumi_parallel::telling(|| future.as_mut().poll(&mut cx)),
+            false => future.as_mut().poll(&mut cx),
+        });
         let to_ns = crate::monotonic_ns();
-        record_sleeps(&this.waits);
-        if to_ns - from_ns > BUSY.as_nanos() as u64 {
+        let inner_ns = polling.leave(to_ns - from_ns);
+        if outermost {
+            record_sleeps(&this.waits);
+        }
+        // the line covers the whole poll, so a reader sees what it held, but only the future
+        // whose own work passed the bound writes one.
+        if (to_ns - from_ns).saturating_sub(inner_ns) > BUSY.as_nanos() as u64 {
             this.waits.record(
                 crate::WaitKind::Busy,
                 Some(this.site),
                 None,
+                task,
                 (from_ns, from_ns, to_ns),
             );
         }
         polled
+    }
+}
+
+/// one watched poll's place among those on its thread, given back as it ends, however it ends:
+/// a task's panic is caught by its runtime, which goes on polling on the same thread.
+struct Polling {
+    outermost: bool,
+    /// the time the polls inside the enclosing one had taken as this one began.
+    enclosing_ns: u64,
+    left: bool,
+}
+
+impl Polling {
+    fn enter() -> Self {
+        WAKING
+            .try_with(|waking| Self {
+                outermost: waking.polling.replace(waking.polling.get() + 1) == 0,
+                enclosing_ns: waking.nested_ns.replace(0),
+                left: false,
+            })
+            .unwrap_or(Self {
+                outermost: false,
+                enclosing_ns: 0,
+                left: true,
+            })
+    }
+
+    /// ends the poll, which took `took_ns` in all: gives back how long the watched polls inside
+    /// it took, and counts all of it as the enclosing poll's nested time.
+    fn leave(mut self, took_ns: u64) -> u64 {
+        self.left = true;
+        WAKING
+            .try_with(|waking| {
+                waking.polling.set(waking.polling.get().saturating_sub(1));
+                waking.nested_ns.replace(self.enclosing_ns + took_ns)
+            })
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for Polling {
+    fn drop(&mut self) {
+        if self.left {
+            return;
+        }
+        let _ = WAKING.try_with(|waking| {
+            waking.polling.set(waking.polling.get().saturating_sub(1));
+            waking.nested_ns.set(self.enclosing_ns);
+        });
     }
 }
 
@@ -318,6 +389,7 @@ fn record_sleeps(waits: &crate::Waits) {
             crate::WaitKind::Sleep,
             Some(sleep.site),
             None,
+            sleep.owner,
             (sleep.from_ns, sleep.from_ns, sleep.to_ns),
         );
     }
@@ -346,12 +418,13 @@ impl Wake for Watch {
             self.woken.mark(by, site.filter(|_| by.sited()));
         }
         if let Some(site) = site
-            && let Some(job) = shikumi_parallel::job()
+            && let Some(job) = shikumi_parallel::take_job()
         {
             self.waits.record(
                 crate::WaitKind::Job,
                 Some(site),
                 None,
+                job.owner,
                 (job.handed_ns, job.taken_ns, job.ended_ns),
             );
             record_sleeps(&self.waits);
@@ -382,6 +455,9 @@ impl Trace {
         Watched {
             future: Box::pin(future),
             site: Location::caller(),
+            task: self
+                .tasks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             woken: Arc::clone(&self.woken),
             waits: self.waits.clone(),
             waker: None,
@@ -797,6 +873,62 @@ mod tests {
         );
     }
 
+    // a job awaited by a watched future inside another is one job wait, though its result's wake
+    // goes through both futures' wakers, and it's the inner future's task's.
+    #[test]
+    fn a_job_awaited_inside_nested_watched_futures_is_one_wait() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let trace = Arc::new(Trace::start());
+        let inner = trace.watched(async {
+            shikumi_parallel::blocking(|| spin(std::time::Duration::from_millis(2))).await;
+        });
+        runtime.block_on(trace.watched(inner));
+        let jobs: Vec<crate::WaitLine> = trace
+            .finish()
+            .unwrap()
+            .waits
+            .into_iter()
+            .filter(|wait| wait.kind() == crate::WaitKind::Job)
+            .collect();
+        let [job] = &jobs[..] else {
+            panic!("the job isn't one wait: {jobs:?}");
+        };
+        // the inner future is watched first, so it's the trace's first task.
+        assert_eq!(job.task(), Some(1), "the job isn't the inner future's");
+    }
+
+    // a watched future inside another, holding the thread 2 ms, is the one its busy line names,
+    // and the future around it, whose own work in that poll is short, writes none; the outer
+    // one's own 2 ms in a later poll is its own line.
+    #[test]
+    fn a_long_poll_names_the_watched_future_whose_own_work_held_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let trace = Arc::new(Trace::start());
+        let (outer_at, inner_at) = (line!() + 1, line!() + 2);
+        let outer = trace.watched({
+            let inner = trace.watched(async {
+                spin(std::time::Duration::from_millis(2));
+            });
+            async move {
+                inner.await;
+                tokio::task::yield_now().await;
+                spin(std::time::Duration::from_millis(2));
+            }
+        });
+        runtime.block_on(outer);
+        let mut busy = waits_of(&trace, crate::WaitKind::Busy);
+        busy.sort_unstable();
+        assert_eq!(
+            busy.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+            [Some(outer_at), Some(inner_at)],
+            "{busy:?}"
+        );
+    }
+
     // a sleep on the runtime and a pause inside a job the task awaits are sleep waits, each
     // naming its own call and as long as it slept; a sleep dropped before it ended, and one made
     // outside any watched poll, are none.
@@ -889,6 +1021,71 @@ mod tests {
         assert!(
             first.ended_ns() <= second.began_ns(),
             "the second job was taken up before the first ended: {first:?} {second:?}"
+        );
+    }
+
+    // a step waits on its own task's job while another task sleeps beside it the whole time, as
+    // the reserve's watch does: each line carries the task it was made for, the step's span its
+    // task, and the step's late stretch comes back as its own job's, never the other's sleep.
+    #[test]
+    fn a_late_step_takes_its_own_task_s_job_and_not_another_task_s_sleep() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let trace = Arc::new(Trace::start());
+        let held = std::time::Duration::from_millis(20);
+        let job_at = line!() + 10;
+        runtime.block_on(async {
+            let sleeping = tokio::spawn(trace.watched(async move {
+                for _ in 0..8 {
+                    shikumi_parallel::sleep(held / 4).await;
+                }
+            }));
+            let waiting = tokio::spawn({
+                let trace = Arc::clone(&trace);
+                trace.clone().watched(async move {
+                    shikumi_parallel::blocking(move || spin(held)).await;
+                    trace.time(crate::Step::State, &[crate::Release::Start], || ());
+                })
+            });
+            waiting.await.unwrap();
+            sleeping.await.unwrap();
+        });
+        let finished = trace.finish().unwrap();
+        let tasks: std::collections::BTreeSet<Option<u64>> =
+            finished.waits.iter().map(crate::WaitLine::task).collect();
+        assert!(
+            tasks.len() == 2 && !tasks.contains(&None),
+            "the two tasks' waits don't each name their own task: {:?}",
+            finished.waits
+        );
+        let placed = crate::place(&finished.spans, &finished.waits);
+        let [step] = &placed[..] else {
+            panic!("the step isn't the one late: {placed:?}");
+        };
+        assert!(
+            step.parts.iter().all(|(cause, _)| !matches!(
+                cause,
+                crate::Cause::Wait {
+                    kind: crate::WaitKind::Sleep,
+                    ..
+                }
+            )),
+            "another task's sleep was put on the step: {:?}",
+            step.parts
+        );
+        let own = step.parts.iter().find(|(cause, _)| {
+            matches!(cause, crate::Cause::Wait {
+                kind: crate::WaitKind::Job,
+                site: Some(site),
+                ..
+            } if site.line.get() == job_at)
+        });
+        assert!(
+            own.is_some_and(|(_, ns)| *ns >= 15_000_000),
+            "the step's own job isn't its part: {:?}",
+            step.parts
         );
     }
 

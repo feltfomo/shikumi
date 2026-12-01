@@ -129,19 +129,26 @@ pub struct JobTimes {
     pub handed_ns: u64,
     pub taken_ns: u64,
     pub ended_ns: u64,
+    /// the task the job was started for, [`owner`] where it was handed to its pool.
+    pub owner: Option<u64>,
 }
 
-/// a job's times as its pool thread writes them and its wake reads them, on two threads.
+/// a job's times as its pool thread writes them and its wake reads them, on two threads, and the
+/// task it was started for.
 #[derive(Debug, Default)]
 struct Times {
     handed: AtomicU64,
     taken: AtomicU64,
     ended: AtomicU64,
+    owner: Option<u64>,
 }
 
 impl Times {
     fn handed_now() -> Arc<Self> {
-        let times = Self::default();
+        let times = Self {
+            owner: owner(),
+            ..Self::default()
+        };
         times.handed.store(monotonic_ns(), Ordering::Relaxed);
         Arc::new(times)
     }
@@ -153,6 +160,7 @@ impl Times {
             handed_ns: self.handed.load(Ordering::Relaxed),
             taken_ns: self.taken.load(Ordering::Relaxed),
             ended_ns: self.ended.load(Ordering::Relaxed),
+            owner: self.owner,
         }
     }
 
@@ -168,6 +176,7 @@ impl Times {
 thread_local! {
     static SITE: Cell<Option<&'static Location<'static>>> = const { Cell::new(None) };
     static JOB: Cell<Option<JobTimes>> = const { Cell::new(None) };
+    static OWNER: Cell<Option<u64>> = const { Cell::new(None) };
     static SLEPT: Slept = const {
         Slept {
             told: Cell::new(false),
@@ -176,11 +185,31 @@ thread_local! {
     };
 }
 
-/// a wait Shikumi makes on purpose, [`sleep`]'s or [`pause`]'s: where it was made, and when it
-/// began and ended, each a [`monotonic_ns`] reading.
+/// the task this thread's work is for, as its caller numbered it: the task being polled, on a
+/// runtime's thread, and the task that started the job, on a pool's. none elsewhere.
+pub fn owner() -> Option<u64> {
+    OWNER.try_with(Cell::get).ok().flatten()
+}
+
+/// runs `work` with `task` as this thread's [`owner`], the one before it back once it returns,
+/// however it returns.
+pub fn owning<R>(task: Option<u64>, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = OWNER.try_with(|owner| owner.set(self.0));
+        }
+    }
+    let _restore = Restore(OWNER.try_with(|owner| owner.replace(task)).ok().flatten());
+    work()
+}
+
+/// a wait Shikumi makes on purpose, [`sleep`]'s or [`pause`]'s: where it was made, for which
+/// task, and when it began and ended, each a [`monotonic_ns`] reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sleep {
     pub site: &'static Location<'static>,
+    pub owner: Option<u64>,
     pub from_ns: u64,
     pub to_ns: u64,
 }
@@ -235,6 +264,7 @@ pub fn sleep(duration: Duration) -> impl Future<Output = ()> + Send + 'static {
         tokio::time::sleep(duration).await;
         slept(Sleep {
             site,
+            owner: owner(),
             from_ns,
             to_ns: monotonic_ns(),
         });
@@ -250,6 +280,7 @@ pub fn pause(duration: Duration) {
     std::thread::sleep(duration);
     slept(Sleep {
         site,
+        owner: owner(),
         from_ns,
         to_ns: monotonic_ns(),
     });
@@ -266,6 +297,12 @@ pub fn site() -> Option<&'static Location<'static>> {
 /// with the wake. none on a running job's own thread, since its end isn't known until it returns.
 pub fn job() -> Option<JobTimes> {
     JOB.try_with(Cell::get).ok().flatten()
+}
+
+/// [`job`]'s times, taken, so the next reader on this thread finds none: a job's result's wake
+/// passes through every watcher between the job and its task, and only the first records it.
+pub fn take_job() -> Option<JobTimes> {
+    JOB.try_with(Cell::take).ok().flatten()
 }
 
 /// names a thread Shikumi starts outside its pools by the call that makes this, the thread's first
@@ -440,7 +477,7 @@ fn sited<R: Send + 'static>(
     move || {
         let done = {
             let _site = Named::to(site);
-            times.around(|| telling(work))
+            times.around(|| owning(times.owner, || telling(work)))
         };
         let _ = JOB.try_with(|cell| cell.set(Some(times.read())));
         done

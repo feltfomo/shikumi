@@ -32,8 +32,9 @@ pub struct Frames {
 /// where Linux gives the machine's load averages.
 pub const LOADAVG: &str = "/proc/loadavg";
 
-/// the three load averages in `loadavg`, as each sample records them.
-fn load(loadavg: &Path) -> Result<String, String> {
+/// the three load averages in `loadavg`, as each sample, and every other timing beside its
+/// figures, records them.
+pub fn load(loadavg: &Path) -> Result<String, String> {
     let text = std::fs::read_to_string(loadavg)
         .map_err(|e| format!("reading the load from {}: {e}", loadavg.display()))?;
     Ok(text

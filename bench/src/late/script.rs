@@ -183,19 +183,10 @@ fn seconds_ns(text: &str) -> Result<u64, String> {
     Ok(seconds * 1_000_000_000 + fraction * 10u64.pow(9 - digits as u32))
 }
 
-/// `file`'s samples as `perf` decodes them, each handed to `each`. a capture off the monotonic
-/// clock is refused before it's decoded, since its samples are matched against the system-wide
-/// capture's switches and the trace's times, which are on that clock.
-pub(super) fn script(perf: &Path, file: &Path, mut each: impl FnMut(Switch)) -> Result<(), String> {
-    script_printed(perf, file, &[], |printed| {
-        if let Printed::Sample(sample) = printed {
-            each(sample);
-        }
-    })
-}
-
-/// [`script`], with `shown` added to perf's options, such as `--show-switch-events`, and every
-/// thing it prints handed to `each`.
+/// `file` as `perf` decodes it, with `shown` added to perf's options, such as
+/// `--show-switch-events`, and every thing it prints handed to `each`. a capture off the monotonic
+/// clock is refused before it's decoded, since its records are matched against the trace's times,
+/// which are on that clock.
 pub(super) fn script_printed(
     perf: &Path,
     file: &Path,
