@@ -57,12 +57,11 @@ pub(crate) struct Handing {
     begun: tokio::sync::OnceCell<Begun>,
 }
 
-/// the worktree's ingest lock, with when the begin that took it asked for it and was granted it,
-/// if it had to wait.
+/// the worktree's ingest lock, with when it was granted.
 #[derive(Debug)]
 struct Begun {
     _ingest: File,
-    waited: Option<(u64, u64)>,
+    granted: u64,
 }
 
 impl Handing {
@@ -78,8 +77,10 @@ impl Handing {
         self.begun.initialized()
     }
 
-    /// takes the worktree's ingest lock, once. a wait for it is recorded in `trace`, and on
-    /// `chain` as a queue for ingest, since another build's owner may hold it.
+    /// takes the worktree's ingest lock, once. a wait on another build's owner holding it is
+    /// recorded in `trace`, and every caller that came before the grant names its wait on `chain`
+    /// as a queue for ingest, held or not: taking the lock is a job on the blocking pool, and what
+    /// waits behind it waited for that too.
     pub(crate) async fn begin(
         &self,
         (trace, chain): (&Trace, &mut Chain),
@@ -92,14 +93,10 @@ impl Handing {
                 let on_wait = trace.lock_waits().on_wait();
                 blocking(move || {
                     std::fs::create_dir_all(generations.dir())?;
-                    let mut asked = None;
-                    let ingest = lock::take(&generations.dir().join(LOCK), |at| {
-                        asked = Some(monotonic_ns());
-                        on_wait(at)
-                    })?;
+                    let ingest = lock::take(&generations.dir().join(LOCK), on_wait)?;
                     Ok(Begun {
                         _ingest: ingest,
-                        waited: asked.map(|asked| (asked, monotonic_ns())),
+                        granted: monotonic_ns(),
                     })
                 })
                 .await
@@ -109,12 +106,10 @@ impl Handing {
                 })
             })
             .await?;
-        // a caller that came while the first was still waiting for the lock waited for the same
-        // grant, from its own call; one that came after the grant waited for nothing.
-        if let Some((asked, granted)) = begun.waited
-            && called < granted
-        {
-            chain.queued(Resource::Ingest, called.max(asked), granted);
+        // a caller that came while the first was still taking the lock waited for the same grant,
+        // from its own call; one that came after the grant waited for nothing.
+        if called < begun.granted {
+            chain.queued(Resource::Ingest, called, begun.granted);
         }
         Ok(())
     }
@@ -566,6 +561,40 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    // a begin that no owner holds the lock against still waits for the blocking pool to take it,
+    // and what waits behind the begin names that wait as a queue for ingest ending at the grant,
+    // or it starts later than its reasons say; a begin after the grant still names nothing.
+    #[test]
+    fn an_uncontended_begin_names_its_wait_for_the_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let generations =
+            Generations::new(directory.path().join("roots"), std::num::NonZeroUsize::MIN);
+        let handing = Handing::new(generations);
+        let trace = Trace::start();
+        let (mut first, mut after) = (Chain::start(), Chain::start());
+        let called = monotonic_ns();
+        shikumi_testing::runtime()
+            .block_on(handing.begin((&trace, &mut first)))
+            .unwrap();
+        let returned = monotonic_ns();
+        shikumi_testing::runtime()
+            .block_on(handing.begin((&trace, &mut after)))
+            .unwrap();
+        let queued = queued_for_ingest(&first);
+        assert_eq!(queued.len(), 1, "the first begin named no wait: {queued:?}");
+        let (asked, granted) = queued[0];
+        assert!(
+            called <= asked && asked < granted && granted <= returned,
+            "the wait named isn't the begin's: called {called}, asked {asked}, granted \
+             {granted}, returned {returned}"
+        );
+        assert_eq!(
+            after.released(),
+            Chain::start().released(),
+            "a begin after the grant named a wait"
+        );
     }
 
     // a hand-over that waits for the worktree's ingest lock, which another build's owner holds,
