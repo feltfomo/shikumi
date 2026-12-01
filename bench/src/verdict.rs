@@ -520,11 +520,15 @@ const COLUMNS: [Column; 6] = [
     },
     Column {
         heading: "least available GiB",
+        // the least read while each build ran: one build's start and end can both have room
+        // around a dip between them. a record from before the reading was taken says nothing.
         cell: |builds| {
-            gib(conditions(builds)
-                .map(|one| one.memory_available_bytes)
-                .min()
-                .unwrap_or(0))
+            let least: Option<Vec<u64>> = conditions(builds)
+                .map(|one| one.memory_available_least_bytes)
+                .collect();
+            least
+                .and_then(|least| least.into_iter().min())
+                .map_or_else(|| "not read".to_owned(), gib)
         },
     },
     Column {
@@ -1246,6 +1250,7 @@ mod tests {
         let at = |available: u64, stall: u64| crate::record::Conditions {
             memory_available_bytes: available << 30,
             memory_free_bytes: 0,
+            memory_available_least_bytes: Some(available << 30),
             swap_total_bytes: 8 << 30,
             swap_free_bytes: 4 << 30,
             swapped_in_pages: 1,
@@ -1271,6 +1276,36 @@ mod tests {
             rows[0].ends_with("| 0 | 2 | 1.50 | 18.0 | 4.0 | 2/4 | 0.750 | not read |"),
             "{table}"
         );
+    }
+
+    // a build that started and ended with room and dipped low between says the dip: the column is
+    // the least read while the builds ran, not as they started, as capture5's cold row went from
+    // 23.7 GB at its start to 3.1 GB and back. a record with no such reading says nothing.
+    #[test]
+    fn a_round_s_least_available_is_the_dip_inside_its_builds() {
+        let at = |started: u64, least: Option<u64>| crate::record::Conditions {
+            memory_available_bytes: started << 30,
+            memory_free_bytes: 0,
+            memory_available_least_bytes: least.map(|least| least << 30),
+            swap_total_bytes: 8 << 30,
+            swap_free_bytes: 4 << 30,
+            swapped_in_pages: 0,
+            swapped_out_pages: 0,
+            memory_stall: None,
+            io_stall: None,
+        };
+        let mut cargo = measured(true, 0, 2_000_000_000, Vec::new());
+        cargo.conditions = Some(at(22, Some(18)));
+        let mut ours = measured(false, 0, 2_000_000_000, Vec::new());
+        ours.conditions = Some(at(23, Some(3)));
+        let table = render_conditions(&[cargo.clone(), ours]);
+        let row = table.lines().nth(2).unwrap();
+        assert!(row.contains("| 3.0 | 4.0 |"), "{table}");
+        let mut older = measured(false, 0, 2_000_000_000, Vec::new());
+        older.conditions = Some(at(23, None));
+        let table = render_conditions(&[cargo, older]);
+        let row = table.lines().nth(2).unwrap();
+        assert!(row.contains("| not read | 4.0 |"), "{table}");
     }
 
     // the cold build is a judged row, as every edit is.

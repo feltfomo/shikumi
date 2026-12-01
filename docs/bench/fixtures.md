@@ -88,8 +88,9 @@ the bar refuses to measure without it. The daemon's cgroup is given with `--daem
 
 A record carries the most memory the bench's cgroup held at once over the build, from its
 `memory.peak`. It also carries the machine around the build: its available and free memory and free
-swap as it started, and the pages it swapped and the time its tasks stalled on memory and on I/O over
-it.
+swap as it started, the least memory available while it ran, read every 100 ms since the kernel keeps
+no low mark of it across the machine, and the pages it swapped and the time its tasks stalled on
+memory and on I/O over it.
 
 ### The outcome
 

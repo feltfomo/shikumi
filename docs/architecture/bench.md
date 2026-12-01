@@ -127,7 +127,7 @@ wake sources can't read as anything. So an older campaign's traces are read by t
 that measured them. The trace crate's own reader takes its own major's minors, 13.0 to 13.7.
 
 The bench's records are another matter, since the regression rule compares each row with the last
-campaign's. It reads every record version it can map, 14.0 to 17.2, which share one shape, and each
+campaign's. It reads every record version it can map, 14.0 to 17.3, which share one shape, and each
 record it reads keeps the version it was written at.
 
 - A record before 17.0 can name the steps and the resource 13.0 dropped, `output-wait`, `eviction` and
@@ -135,6 +135,8 @@ record it reads keeps the version it was written at.
 - A record before 17.1 has no rows in copies of their own and says nothing of the machine around each
   build.
 - A record before 17.2 compares every action a build ran, and its identity says nothing of coverage.
+- A record before 17.3 has the machine's available memory only as each build started, not its least
+  while the build ran.
 - What else differs between the versions is what a critical path's waits mean, so a verdict over an
   older record says which version it read and what that version charged a wait to.
 

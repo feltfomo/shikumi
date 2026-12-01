@@ -426,6 +426,16 @@
           "format": "uint64",
           "minimum": 0
         },
+        "memory_available_least_bytes": {
+          "description": "the least `MemAvailable` read while the build ran, every 100 ms from its start to its end,\nin bytes: a dip between the two readings above shows only here. null where nothing could\nbe read, and absent from a record before 17.3.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
         "memory_free_bytes": {
           "type": "integer",
           "format": "uint64",
@@ -1556,7 +1566,7 @@
           "const": 17
         },
         "minor": {
-          "const": 2
+          "const": 3
         }
       },
       "additionalProperties": false,

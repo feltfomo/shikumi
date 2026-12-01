@@ -22,7 +22,7 @@ use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::steps::{Bucket, Step};
 use shikumi_fixtures::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 
-contract_version!(RecordVersion, 17, 2);
+contract_version!(RecordVersion, 17, 3);
 
 shikumi_contract::closed_set! {
     /// a record's version the bench reads, named `major.minor` as its `schema_version` has it.
@@ -36,12 +36,13 @@ shikumi_contract::closed_set! {
         Seventeen = "17.0": "each wait for a queued resource is charged from its own ask, or the grant before it, to its grant, a wait behind a hold its trace's queues name to what that holding step did, and each late step says its runtime thread's wait for a CPU, with no output room among a build's resources or steps",
         SeventeenOne = "17.1": "as 17.0, with the rows a build in a copy of its own times, and the machine's memory, swap and stalls at each build",
         SeventeenTwo = "17.2": "as 17.1, with an identity saying how much of a build's actions it compared, when it leaves out derivations whose builds give different bytes",
+        SeventeenThree = "17.3": "as 17.2, with the least memory available while each build ran",
     }
 }
 
 impl ReadRecord {
     /// the version the bench writes.
-    pub const CURRENT: Self = Self::SeventeenTwo;
+    pub const CURRENT: Self = Self::SeventeenThree;
 
     /// the version's major and minor numbers, read from its name in the set.
     pub fn numbers(self) -> (u32, u32) {
@@ -207,6 +208,11 @@ pub struct Conditions {
     /// /proc/meminfo's `MemAvailable` and `MemFree` as the build started, in bytes.
     pub memory_available_bytes: u64,
     pub memory_free_bytes: u64,
+    /// the least `MemAvailable` read while the build ran, every 100 ms from its start to its end,
+    /// in bytes: a dip between the two readings above shows only here. null where nothing could
+    /// be read, and absent from a record before 17.3.
+    #[serde(default)]
+    pub memory_available_least_bytes: Option<u64>,
     /// /proc/meminfo's `SwapTotal` and `SwapFree` as the build started, in bytes.
     pub swap_total_bytes: u64,
     pub swap_free_bytes: u64,

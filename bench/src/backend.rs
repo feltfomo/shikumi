@@ -995,6 +995,7 @@ async fn run(
             .map_err(|e| format!("joining the row's memory filesystem: {e}"))?;
     }
     let around = crate::measure::ConditionsReading::now();
+    let least = crate::measure::LeastAvailable::start();
     let peak = crate::measure::PeakMemory::start();
     let started_at_unix_ms = unix_ms();
     let cpu = CpuReading::now().map_err(|e| e.to_string())?;
@@ -1020,9 +1021,10 @@ async fn run(
         .and_then(|now| now.since(cpu))
         .map_err(|e| e.to_string())?;
     let peak_memory_bytes = peak.and_then(crate::measure::PeakMemory::read);
+    let least = least.stop();
     let conditions = around
         .zip(crate::measure::ConditionsReading::now())
-        .map(|(start, end)| start.until(end));
+        .map(|(start, end)| start.until(end, least));
     // what the build said beside its trace, outside the timer: its warnings and where its
     // incremental sessions came from, which no record carries.
     if let Some(trace) = trace {

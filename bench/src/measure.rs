@@ -278,11 +278,13 @@ impl ConditionsReading {
     }
 
     /// the conditions from this reading at a build's start to `end`, at its end: memory and swap
-    /// as it started, and what swapped and stalled in between.
-    pub fn until(self, end: Self) -> Conditions {
+    /// as it started, the least memory available while it ran, as [`LeastAvailable`] read it,
+    /// and what swapped and stalled in between.
+    pub fn until(self, end: Self, least_available: Option<u64>) -> Conditions {
         let grew = |start: Option<Stall>, end: Option<Stall>| Some(end?.since(start?));
         Conditions {
             memory_available_bytes: self.memory.available,
+            memory_available_least_bytes: least_available,
             memory_free_bytes: self.memory.free,
             swap_total_bytes: self.memory.swap_total,
             swap_free_bytes: self.memory.swap_free,
@@ -336,6 +338,86 @@ fn kib(entry: Option<(u64, &[u8])>) -> Option<u64> {
         .and_then(|(kib, _)| kib.checked_mul(1024))
 }
 
+/// how often [`LeastAvailable`] reads the machine's available memory: a dip shorter than this
+/// can fall between two readings.
+const AVAILABLE_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// the least `MemAvailable` /proc/meminfo gave while a build ran, read every [`AVAILABLE_EVERY`]
+/// on a thread of its own from [`LeastAvailable::start`] to [`LeastAvailable::stop`]. the kernel
+/// keeps no low mark of it across the machine, as it keeps `memory.peak` for a cgroup, so a dip
+/// between a build's start and its end shows only in readings taken while it runs. the thread
+/// ends with the value, joined by `stop` or the drop.
+#[derive(Debug)]
+pub struct LeastAvailable {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    reading: Option<std::thread::JoinHandle<Option<u64>>>,
+}
+
+impl LeastAvailable {
+    /// starts reading the machine's /proc/meminfo.
+    pub fn start() -> Self {
+        Self::reading("/proc/meminfo".into(), AVAILABLE_EVERY)
+    }
+
+    /// starts reading the meminfo text at `path` every `every`, a test's planted file or the
+    /// machine's. a thread that can't start leaves nothing read.
+    fn reading(path: std::path::PathBuf, every: std::time::Duration) -> Self {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let read = move || {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| available(&text))
+        };
+        let reading = std::thread::Builder::new()
+            .name("least-available".to_owned())
+            .spawn(move || {
+                let mut least = read();
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(every)
+                {
+                    least = lower(least, read());
+                }
+                // the reading as the build ended, so a build shorter than one interval is read.
+                lower(least, read())
+            })
+            .ok();
+        Self {
+            stop: Some(stop),
+            reading,
+        }
+    }
+
+    /// the least read, once the thread has taken its last reading; none if nothing could be.
+    pub fn stop(mut self) -> Option<u64> {
+        self.end()
+    }
+
+    fn end(&mut self) -> Option<u64> {
+        drop(self.stop.take());
+        self.reading.take()?.join().ok().flatten()
+    }
+}
+
+impl Drop for LeastAvailable {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// the lower of two readings, either of which may be missing.
+fn lower(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// /proc/meminfo's `MemAvailable`, as bytes.
+fn available(meminfo: &str) -> Option<u64> {
+    let [available] = keyed(meminfo.as_bytes(), ["MemAvailable"]).map(kib);
+    available
+}
+
 /// /proc/meminfo's available, free and swap lines, as bytes.
 fn memory(meminfo: &str) -> Option<MemoryReading> {
     let [available, free, swap_total, swap_free] = keyed(
@@ -386,6 +468,7 @@ pub fn run_measured(
 ) -> io::Result<(Measurement, Output, Option<Counts>)> {
     let tree = children_rusage()?;
     let around = ConditionsReading::now();
+    let least = LeastAvailable::start();
     let cpu = CpuReading::now()?;
     let peak = PeakMemory::start();
     let started_at_unix_ms = unix_ms();
@@ -399,9 +482,10 @@ pub fn run_measured(
     };
     let wall_time_ns = monotonic_ns() - start_ns;
     let cpu = CpuReading::now()?.since(cpu)?;
+    let least = least.stop();
     let conditions = around
         .zip(ConditionsReading::now())
-        .map(|(start, end)| start.until(end));
+        .map(|(start, end)| start.until(end, least));
     let measurement = Measurement {
         started_at_unix_ms,
         start_ns,
@@ -589,7 +673,8 @@ mod tests {
             }),
             io_stall: None,
         };
-        let conditions = reading((7, 9), 100).until(reading((10, 19), 300));
+        let conditions = reading((7, 9), 100).until(reading((10, 19), 300), Some(5));
+        assert_eq!(conditions.memory_available_least_bytes, Some(5));
         assert_eq!(
             (conditions.swapped_in_pages, conditions.swapped_out_pages),
             (3, 10)
@@ -602,6 +687,38 @@ mod tests {
             })
         );
         assert_eq!(conditions.io_stall, None);
+    }
+
+    // the least available memory is read while the build runs, from the file it's given: a dip
+    // planted between readings is kept, the reading as it stops is taken, and stopping joins the
+    // thread whatever it read.
+    #[test]
+    fn the_least_available_is_read_while_the_build_runs() {
+        let directory = tempfile::tempdir().unwrap();
+        let meminfo = directory.path().join("meminfo");
+        let plant = |kib: u64| {
+            let next = directory.path().join("next");
+            std::fs::write(&next, format!("MemTotal: 100 kB\nMemAvailable: {kib} kB\n")).unwrap();
+            std::fs::rename(&next, &meminfo).unwrap();
+        };
+        plant(40);
+        let least = LeastAvailable::reading(meminfo.clone(), std::time::Duration::from_millis(5));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        plant(3);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        plant(30);
+        assert_eq!(least.stop(), Some(3 * 1024));
+        let ended = LeastAvailable::reading(meminfo, std::time::Duration::from_secs(3600));
+        assert_eq!(
+            ended.stop(),
+            Some(30 * 1024),
+            "the reading as it stopped wasn't taken"
+        );
+        let nothing = LeastAvailable::reading(
+            directory.path().join("absent"),
+            std::time::Duration::from_millis(5),
+        );
+        assert_eq!(nothing.stop(), None);
     }
 
     // a flush's writeback is /proc/meminfo's `Dirty` and `Writeback` in bytes, never
