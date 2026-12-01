@@ -417,6 +417,36 @@ mod tests {
         assert!(disagreements.is_empty(), "{}", disagreements.join("\n"));
     }
 
+    // a field a definition leaves out of `required` is one a document may leave out, so its
+    // schema says what the reader takes in its place, a default. the walk above drops only the
+    // fields its documents hold; this one reads every definition. a definition with no `required`
+    // list is a map, each of whose keys is optional.
+    #[test]
+    fn every_field_a_schema_lets_a_document_leave_out_has_its_default() {
+        let mut unsaid = Vec::new();
+        for (path, schema) in super::published() {
+            if path == "bench/schema/overhead-units.schema.json" {
+                continue;
+            }
+            let schema = serde_json::to_value(schema).unwrap();
+            let defs = schema["$defs"].as_object().cloned().unwrap_or_default();
+            let named = defs.iter().map(|(name, def)| (name.as_str(), def));
+            for (name, def) in std::iter::once(("<top>", &schema)).chain(named) {
+                let (Some(properties), Some(required)) =
+                    (def["properties"].as_object(), def["required"].as_array())
+                else {
+                    continue;
+                };
+                for (field, property) in properties {
+                    if !required.contains(&json!(field)) && property.get("default").is_none() {
+                        unsaid.push(format!("{path}: {name}.{field}"));
+                    }
+                }
+            }
+        }
+        assert!(unsaid.is_empty(), "{}", unsaid.join("\n"));
+    }
+
     // the tracked benchmark schemas are generated from the types; this fails when one drifts, and
     // `shikumi-bench schema --write .` from the repository's root regenerates them.
     #[test]

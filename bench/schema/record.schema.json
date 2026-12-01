@@ -489,10 +489,12 @@
       },
       "additionalProperties": false,
       "required": [
+        "io_stall",
         "memory_available_bytes",
         "memory_free_bytes",
-        "swap_total_bytes",
+        "memory_stall",
         "swap_free_bytes",
+        "swap_total_bytes",
         "swapped_in_pages",
         "swapped_out_pages"
       ]
@@ -1178,9 +1180,10 @@
       },
       "additionalProperties": false,
       "required": [
+        "by_ns",
         "step",
-        "what",
-        "by_ns"
+        "unit",
+        "what"
       ]
     },
     "Lateness": {
@@ -2067,8 +2070,11 @@
       },
       "additionalProperties": false,
       "required": [
+        "blocks_per_file_bytes",
         "blocks_per_path_bytes",
-        "blocks_per_file_bytes"
+        "link",
+        "recorded",
+        "recorded_bytes"
       ]
     },
     "Setting_SandboxMode": {

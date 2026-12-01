@@ -211,6 +211,7 @@ struct RawRecord {
 /// rest of the machine put on it is the record's CPU, [`Cpu::outside`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
 pub struct Conditions {
     /// /proc/meminfo's `MemAvailable` and `MemFree` as the build started, in bytes.
     pub memory_available_bytes: u64,
@@ -279,13 +280,17 @@ pub struct ShortMemory {
 /// user's memory root there says they are, and what they hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
 pub struct SessionsAfter {
     /// where the worktree's sessions link points; null where its sessions directory isn't a link.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub link: Option<Text>,
     /// where the memory root's record of the worktree says the sessions are; null where the root
     /// keeps none of it.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub recorded: Option<Recorded>,
     /// the bytes the worktree's owner last measured its sessions at, as that record has it.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub recorded_bytes: Option<u64>,
     /// the blocks the sessions' files take, in bytes, counted at every path, as a hard-linked
     /// file is counted once for each of its names, and at every file once.
@@ -1459,6 +1464,7 @@ impl Scenario {
 /// a CPU. [`LateStep::is_late`] judges it by the trace's late rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
 pub struct LateStep {
     /// a step of a record before 17.0 can be one the trace no longer has.
     pub step: crate::retired::RecordedStep,

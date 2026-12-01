@@ -598,9 +598,10 @@
       },
       "additionalProperties": false,
       "required": [
-        "linked",
+        "copied",
         "kept",
-        "copied"
+        "linked",
+        "memory_runs_programs"
       ]
     },
     "Interval": {

@@ -1149,6 +1149,7 @@ pub struct BuildLine {
 /// programs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
 pub struct Installed {
     pub linked: u32,
     /// places that were the link already, left as they were.
