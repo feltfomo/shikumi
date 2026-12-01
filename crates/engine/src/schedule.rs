@@ -1004,7 +1004,11 @@ where
             &mut placed,
         )
         .await?;
-        crate::added(trace, &core.dir, &shared.placing);
+        crate::added(
+            trace,
+            &core.dir,
+            &crate::inputs::adding(shared.plan.inputs(), &valid, &shared.staging.on_disk()),
+        );
         let _ = place.send(Some(Placed { chain: placed }));
         Ok::<_, EngineError>(sent)
     };

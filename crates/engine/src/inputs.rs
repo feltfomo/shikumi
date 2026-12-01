@@ -57,6 +57,24 @@ pub(crate) fn placing(
         .collect()
 }
 
+/// every path [`place`] makes for `inputs`, by `valid`, what the build's hold found: what
+/// [`placing`] names, and each fetched derivation's `.drv` it writes that the store lacked, which no
+/// unit reads but the build added all the same.
+pub(crate) fn adding(
+    inputs: &[Input],
+    valid: &BTreeSet<StorePath>,
+    on_disk: &HashMap<StorePath, PathBuf>,
+) -> BTreeSet<StorePath> {
+    let mut adding = placing(inputs, valid, on_disk);
+    adding.extend(inputs.iter().filter_map(|input| match input {
+        Input::Fetched(drv) if !valid.contains(output(drv)) && !valid.contains(drv.path()) => {
+            Some(drv.path().clone())
+        }
+        _ => None,
+    }));
+    adding
+}
+
 /// adds every input the store lacks, by `valid`, what the build's hold found, apart from those
 /// in `on_disk`, and builds every fetch whose output it lacks, the two side by side, since
 /// neither reads the other. `chain` is what released the hold's answer, and once both are done,
@@ -178,4 +196,46 @@ fn nar_of(input: &Input) -> Option<SourceNar> {
 fn output(drv: &StoreDerivation) -> &StorePath {
     drv.output(shikumi_action::OUTPUT)
         .expect("a fetch has the one output every action has")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shikumi_derivation::{Derivation, FixedHash, Ingestion, Outputs, Sha256, StoreName};
+
+    fn fetch(name: &str) -> StoreDerivation {
+        let drv = Derivation::new(
+            StoreName::new(name).unwrap(),
+            Outputs::Fixed(FixedHash {
+                ingestion: Ingestion::Flat,
+                sha256: Sha256::digest(name.as_bytes()),
+            }),
+            "x86_64-linux",
+            "/bin/sh",
+        );
+        StoreDir::default().synthesize(drv).unwrap()
+    }
+
+    // a fetch the store lacks is written as a `.drv` and built, and a run that frees what its
+    // builds added has to be told of both: the build names its `.drv` among what it added. a
+    // `.drv` the store had already, or one whose output it had, the build didn't make.
+    #[test]
+    fn a_fetch_the_store_lacks_adds_its_derivation_beside_its_output() {
+        let (missing, drv_held, output_held) = (fetch("a"), fetch("b"), fetch("c"));
+        let inputs =
+            [&missing, &drv_held, &output_held].map(|drv| Input::Fetched(Box::new(drv.clone())));
+        let valid = BTreeSet::from([drv_held.path().clone(), output(&output_held).clone()]);
+        let adding = adding(&inputs, &valid, &HashMap::new());
+        assert_eq!(
+            adding,
+            BTreeSet::from([
+                missing.path().clone(),
+                output(&missing).clone(),
+                output(&drv_held).clone(),
+            ]),
+            "the build's added paths for its fetches"
+        );
+        // the units wait only on what they read: a fetch's output, never its `.drv`.
+        assert!(!placing(&inputs, &valid, &HashMap::new()).contains(missing.path()));
+    }
 }
