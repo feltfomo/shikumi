@@ -38,10 +38,14 @@ It owns its connections: two bounded pools of long-lived ones, one for operation
 reads, so an add whose sources are NARs read from the same store can't wait on itself. A store opens
 no connection until it's opened or first used, so a command that needs no daemon starts none.
 
-Opening it opens its connections side by side: one for each operations slot, one more for the
-build's hold, which keeps an operations connection for itself, and one for NAR reads. So none of the
-operations a build's ready units run at once, nor its hold, nor its first add or re-add, pays a
-handshake on the runtime thread that issues them.
+Opening it opens the three connections a build takes first side by side, two for operations, one
+of which the build's hold keeps for itself, and one for NAR reads, and returns once they're open.
+The rest of the operations pool, a connection for each slot, opens side by side in a task the store
+owns, while the build plans and walks, and ends when the store drops, closing every connection it
+was still greeting. An operation that finds no idle connection while that task still has greets
+pending waits for the next one to open rather than greeting its own. So none of the operations a
+build's ready units run at once, nor its hold, nor its first add or re-add, pays a handshake on the
+runtime thread that issues them, and the build waits on three handshakes, not the whole pool's.
 On Lix a handshake is a daemon process of its own on every platform (`daemonLoopForSocket` in Lix
 2.95.4 `lix/nix/daemon.cc` re-executes itself for each).
 

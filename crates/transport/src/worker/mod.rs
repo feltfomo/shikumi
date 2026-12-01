@@ -54,10 +54,23 @@ pub struct WorkerStore {
     hello: Arc<OnceLock<Hello>>,
     /// set once [`StoreTransport::open`] has opened the store's first connections.
     opened: tokio::sync::OnceCell<()>,
+    /// the rest of the operations pool, opening after [`StoreTransport::open`] returns.
+    filling: OnceLock<Filling>,
     /// which await each add in flight is at, for [`WorkerStore::watching`].
     stages: Arc<AddStages>,
     /// how much of a NAR goes into one frame: [`FRAME`] unless [`WorkerStore::with_frame`] set it.
     frame: usize,
+}
+
+/// the task opening the rest of a store's operations pool. dropped with its store, it's aborted,
+/// which ends each greet still unanswered and closes its connection.
+#[derive(Debug)]
+struct Filling(tokio::task::JoinHandle<()>);
+
+impl Drop for Filling {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// how many of a store's adds are at each await: waiting for an operations slot, sending their
@@ -151,6 +164,7 @@ impl WorkerStore {
             nars: Arc::new(Pool::new(endpoint, store_dir, connections, hello.clone())),
             hello,
             opened: tokio::sync::OnceCell::new(),
+            filling: OnceLock::new(),
             stages: Arc::default(),
             frame: FRAME,
         }
@@ -441,21 +455,28 @@ impl StoreTransport for WorkerStore {
         Ok(self.hello().trust)
     }
 
-    /// opens a connection for each operations slot and one more, and one for NAR reads, side by
-    /// side, and keeps them for the first of each. a connection opened only when first needed puts
-    /// a handshake, and on a socket-activated daemon a process's start, on the path of whatever
-    /// needed it: of the first re-add for NAR reads, and for operations of the units a build
-    /// issues together, as many at once as there are slots, after the build's hold has taken one
-    /// for good (see [`StoreTransport::hold`]). opened side by side they cost far less than one
-    /// after another.
+    /// opens the connections a build takes first, side by side: two for operations, one of which
+    /// its hold keeps for good (see [`StoreTransport::hold`]), and one for NAR reads. it returns
+    /// once they're open, and the rest of the operations pool, a connection for each slot, opens
+    /// side by side in a task the store owns. a connection opened only when first needed puts a
+    /// handshake, and on a socket-activated daemon a process's start, on the path of whatever
+    /// needed it, so the pool is open before the units a build issues together ask for it; and
+    /// greeting the whole pool before returning put every one of those handshakes on the build's
+    /// path instead.
     async fn open(&self) -> Result<(), TransportError> {
         self.opened
             .get_or_try_init(|| async {
-                tokio::try_join!(
-                    self.operations.fill(self.operations.limit() + 1),
-                    self.nars.greet()
-                )
-                .map(|_| ())
+                tokio::try_join!(self.operations.fill(2), self.nars.greet())?;
+                let rest = self.operations.limit() - 1;
+                if rest > 0 {
+                    let operations = Arc::clone(&self.operations);
+                    let _ = self.filling.set(Filling(tokio::spawn(async move {
+                        // a greet that fails here is met again, and said, by the operation that
+                        // then opens its own.
+                        let _ = operations.fill(rest).await;
+                    })));
+                }
+                Ok(())
             })
             .await
             .copied()
@@ -1489,8 +1510,16 @@ mod tests {
             assert_eq!(seen.lock().unwrap().len(), 0, "a new store connected");
             store.open().await.unwrap();
             store.open().await.unwrap();
-            // a connection for each operations slot, one for the build's hold, one for NARs.
+            // a connection for each operations slot, one for the build's hold, one for NARs: the
+            // first three as `open` returns, the rest from the store's fill after it.
             let pools = slots.get() + 2;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while seen.lock().unwrap().len() < pools {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the store's fill opened the rest of its pool");
             assert_eq!(seen.lock().unwrap().len(), pools);
             let hold = WorkerHold::default();
             store.hold(&hold, &paths(3)).await.unwrap();
@@ -1499,6 +1528,162 @@ mod tests {
                 seen.lock().unwrap().len(),
                 pools,
                 "an operation opened its own"
+            );
+        });
+    }
+
+    /// a daemon that greets the first `greeted` connections and leaves every later one unanswered,
+    /// and hands each accepted stream out, so a test can see which of them hang up.
+    fn slow_daemon(
+        listener: UnixListener,
+        greeted: usize,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<UnixStream>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (accepted, streams) = tokio::sync::mpsc::unbounded_channel();
+        let accepting = tokio::spawn(async move {
+            let mut answered = 0;
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                if answered < greeted {
+                    greet(&mut stream).await;
+                    answered += 1;
+                }
+                let _ = accepted.send(stream);
+            }
+        });
+        (streams, accepting)
+    }
+
+    /// whether `stream`'s other end hung up within a second: its reads reach the end. what's still
+    /// unread, such as an unanswered greet's hello, is read past.
+    async fn hung_up(stream: &mut UnixStream) -> bool {
+        let mut buffer = [0; 64];
+        let to_end = async {
+            loop {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), to_end)
+            .await
+            .is_ok()
+    }
+
+    // a build opens its store from its start, beside its planning, and waits for it only where it
+    // first needs the store. the three connections its first steps take, the hold's, one for
+    // operations and the NAR one, are all it waits for: the rest of a 16-slot pool answers while
+    // the build plans and walks, off its path.
+    #[test]
+    fn opening_returns_once_its_first_three_connections_answer() {
+        let slots = NonZeroUsize::new(16).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (_streams, _daemon) = slow_daemon(UnixListener::bind(&socket).unwrap(), 3);
+            let store =
+                WorkerStore::new(Endpoint::Socket(socket.clone()), StoreDir::default(), slots);
+            let opened = tokio::time::timeout(Duration::from_secs(2), store.open()).await;
+            assert!(
+                matches!(opened, Ok(Ok(()))),
+                "the store waited on greets past its first three to open: {opened:?}"
+            );
+        });
+    }
+
+    // the store owns the rest of its pool's opening: dropped with greets still unanswered, it ends
+    // them, and every connection it opened, idle or still greeting, is closed.
+    #[test]
+    fn dropping_a_store_ends_its_fill_and_closes_every_connection() {
+        let slots = NonZeroUsize::new(4).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (mut streams, _daemon) = slow_daemon(UnixListener::bind(&socket).unwrap(), 3);
+            let store =
+                WorkerStore::new(Endpoint::Socket(socket.clone()), StoreDir::default(), slots);
+            tokio::time::timeout(Duration::from_secs(2), store.open())
+                .await
+                .expect("the store opened")
+                .unwrap();
+            // the pool's slots, one for the hold and one for NARs: the fill's three still greeting.
+            let mut accepted = Vec::new();
+            while accepted.len() < slots.get() + 2 {
+                let stream = tokio::time::timeout(Duration::from_secs(2), streams.recv())
+                    .await
+                    .expect("the store's fill opened the rest of its pool")
+                    .unwrap();
+                accepted.push(stream);
+            }
+            drop(store);
+            for (at, stream) in accepted.iter_mut().enumerate() {
+                assert!(
+                    hung_up(stream).await,
+                    "connection {at} stayed open once the store dropped"
+                );
+            }
+        });
+    }
+
+    // a fill dropped before its greets first ran, as a store dropped straight after `open` drops
+    // its fill, still ends every greet it counted: one left pending would keep each later caller
+    // with no idle connection waiting for it for good.
+    #[test]
+    fn a_fill_dropped_before_its_greets_run_leaves_none_pending() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (_seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+            let pool = Arc::new(Pool::new(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                NonZeroUsize::new(4).unwrap(),
+                Arc::default(),
+            ));
+            // polled once, the fill spawns its greets, and it's dropped before this task yields,
+            // so the one-thread runtime hasn't run any of them.
+            let mut fill = Box::pin(pool.fill(3));
+            let first = std::future::poll_fn(|context| Poll::Ready(fill.as_mut().poll(context)));
+            assert!(first.await.is_pending(), "the fill ended in its first poll");
+            drop(fill);
+            tokio::time::timeout(Duration::from_secs(2), pool.take_unpooled())
+                .await
+                .expect("a caller waited on greets the dropped fill never ended")
+                .unwrap();
+        });
+    }
+
+    // an operation asked while the pool is still filling takes the fill's next connection rather
+    // than greeting one of its own, which would put a handshake on its path and open more than the
+    // pool's limit.
+    #[test]
+    fn an_operation_during_the_fill_takes_a_filled_connection() {
+        let slots = NonZeroUsize::new(4).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+            let store = Arc::new(WorkerStore::new(
+                Endpoint::Socket(socket.clone()),
+                StoreDir::default(),
+                slots,
+            ));
+            store.open().await.unwrap();
+            let hold = WorkerHold::default();
+            store.hold(&hold, &paths(3)).await.unwrap();
+            let mut operations = tokio::task::JoinSet::new();
+            for path in paths(slots.get()) {
+                let store = store.clone();
+                operations.spawn(async move { store.query_valid(&[path]).await.unwrap() });
+            }
+            while operations.join_next().await.is_some() {}
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                slots.get() + 2,
+                "operations asked during the fill opened connections of their own"
             );
         });
     }
@@ -1521,7 +1706,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let opened = seen.lock().unwrap().len();
+            let opened = filled(&seen, 4).await;
             let info = PathInfo {
                 path: paths(1).remove(0),
                 nar_hash: nar.hash,
@@ -1556,7 +1741,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let before = seen.lock().unwrap().len();
+            let before = filled(&seen, 4).await;
             let hold = WorkerHold::default();
             let all = paths(5);
             store.hold(&hold, &all[..2]).await.unwrap();
@@ -1571,6 +1756,21 @@ mod tests {
             assert_eq!(temp_roots, 5);
             assert_eq!(seen.len(), before, "{seen:?}");
         });
+    }
+
+    /// how many connections a store of `slots` has opened once its whole pool is open, a connection
+    /// for each slot, one for the hold and one for NARs: its fill opens the rest after `open`
+    /// returns, so a test counting what a later step opens starts from there.
+    async fn filled(seen: &Seen, slots: usize) -> usize {
+        let pool = slots + 2;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while seen.lock().unwrap().len() < pool {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the store's fill opened the rest of its pool");
+        seen.lock().unwrap().len()
     }
 
     /// the connections a hold's temporary roots went to.
@@ -1596,7 +1796,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let before = seen.lock().unwrap().len();
+            let before = filled(&seen, 4).await;
             let hold = WorkerHold::default();
             store.hold(&hold, &paths(3)).await.unwrap();
             let opened = seen.lock().unwrap().len() - before;
@@ -1621,7 +1821,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let before = seen.lock().unwrap().len();
+            let before = filled(&seen, 4).await;
             let hold = WorkerHold::default();
             store.hold(&hold, &paths(3)).await.unwrap();
             store.query_valid(&paths(3)).await.unwrap();
@@ -1651,7 +1851,7 @@ mod tests {
             );
             let hold = WorkerHold::default();
             store.hold(&hold, &paths(3)).await.unwrap();
-            let before = seen.lock().unwrap().len();
+            let before = filled(&seen, 4).await;
             let mut operations = tokio::task::JoinSet::new();
             for path in paths(slots.get()) {
                 let store = store.clone();
@@ -1686,7 +1886,7 @@ mod tests {
                 .await
                 .unwrap(),
             );
-            let before = seen.lock().unwrap().len();
+            let before = filled(&seen, 4).await;
             let hold = Arc::new(WorkerHold::default());
             let all = paths(32);
             let mut growing = tokio::task::JoinSet::new();

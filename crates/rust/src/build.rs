@@ -1404,8 +1404,9 @@ mod tests {
             let store = worker_store(socket);
             let trace = Arc::new(Trace::start());
             let _opening = Opening::start(store.clone(), trace.clone());
-            // the store's two operations slots, the build's hold and its NAR reads.
-            let opens = 4;
+            // the three a build takes first, two for operations, one of which its hold keeps, and
+            // one for its NAR reads; the rest of the pool opens only once those are answered.
+            let opens = 3;
             let planned = tokio::time::timeout(Duration::from_secs(1), async {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             })

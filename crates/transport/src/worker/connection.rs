@@ -14,13 +14,14 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use shikumi_derivation::StoreDir;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, Command};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use super::wire::{
     Decoder, Encoder, MAGIC_ACCESS_DENIED, MAGIC_CLIENT, MAGIC_DAEMON, MINIMUM_MINOR,
@@ -473,6 +474,11 @@ pub(crate) struct Pool {
     limit: usize,
     /// what the daemon said of itself, from whichever connection of the store opened first.
     hello: Arc<OnceLock<Hello>>,
+    /// greets a [`Pool::fill`] started that haven't ended. while there are any, a caller with no
+    /// idle connection waits for one rather than opening its own beside them.
+    filling: AtomicUsize,
+    /// told whenever a connection goes idle or a fill's greet ends, opened or not.
+    changed: Notify,
 }
 
 impl Pool {
@@ -490,6 +496,39 @@ impl Pool {
             slots: Arc::new(Semaphore::new(limit.get())),
             limit: limit.get(),
             hello,
+            filling: AtomicUsize::new(0),
+            changed: Notify::new(),
+        }
+    }
+
+    fn keep_idle(&self, connection: Connection) {
+        self.idle
+            .lock()
+            .expect("no panic holds the pool's lock")
+            .push(connection);
+        self.changed.notify_waiters();
+    }
+
+    /// an idle connection, or a new one once no fill's greet is still pending: a fill opening
+    /// connections already will hand one over sooner than a handshake of the caller's own.
+    async fn idle_or_new(&self) -> Result<Connection, TransportError> {
+        loop {
+            // armed before the checks, so a connection kept or a greet ended between them wakes it.
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let idle = self
+                .idle
+                .lock()
+                .expect("no panic holds the pool's lock")
+                .pop();
+            if let Some(connection) = idle {
+                return Ok(connection);
+            }
+            if self.filling.load(Ordering::Acquire) == 0 {
+                return self.connection().await;
+            }
+            changed.await;
         }
     }
 
@@ -529,15 +568,7 @@ impl Pool {
             .acquire_owned()
             .await
             .expect("the pool's semaphore is never closed");
-        let idle = self
-            .idle
-            .lock()
-            .expect("no panic holds the pool's lock")
-            .pop();
-        let connection = match idle {
-            Some(connection) => connection,
-            None => self.connection().await?,
-        };
+        let connection = self.idle_or_new().await?;
         Ok(Pooled {
             connection: Some(connection),
             pool: self.clone(),
@@ -551,41 +582,52 @@ impl Pool {
     /// and on a socket-activated daemon a process of its own, on the path of whatever asked; the
     /// pool opens another when an operation next needs one.
     pub(crate) async fn take_unpooled(&self) -> Result<Connection, TransportError> {
-        let idle = self
-            .idle
-            .lock()
-            .expect("no panic holds the pool's lock")
-            .pop();
-        match idle {
-            Some(connection) => Ok(connection),
-            None => self.connection().await,
-        }
+        self.idle_or_new().await
     }
 
     /// opens a connection outside any slot and keeps it idle for the first operation.
     pub(crate) async fn greet(&self) -> Result<(), TransportError> {
         let connection = self.connection().await?;
-        self.idle
-            .lock()
-            .expect("no panic holds the pool's lock")
-            .push(connection);
+        self.keep_idle(connection);
         Ok(())
     }
 
     /// opens `count` connections side by side outside any slot and keeps them idle, so the
-    /// operations that run together first find them open.
+    /// operations that run together first find them open. dropped part way, it ends every greet
+    /// still unanswered, which closes its connection.
     pub(crate) async fn fill(self: &Arc<Self>, count: usize) -> Result<(), TransportError> {
         let mut opening = tokio::task::JoinSet::new();
         for _ in 0..count {
-            let pool = Arc::clone(self);
-            opening.spawn(async move { pool.greet().await });
+            let pending = Pending::start(self);
+            opening.spawn(async move { pending.0.greet().await });
         }
         while let Some(opened) = opening.join_next().await {
-            opened.expect("a greeting is never aborted and doesn't panic")?;
+            opened.expect("a greeting is never aborted while its fill runs, and doesn't panic")?;
         }
         Ok(())
     }
+}
 
+/// a fill's greet from its spawn until it ends, answered, failed or dropped: callers waiting for a
+/// connection look again, and open their own once none is pending. it's made before the spawn and
+/// moved into the task, so a task aborted before its first poll still drops it.
+struct Pending(Arc<Pool>);
+
+impl Pending {
+    fn start(pool: &Arc<Pool>) -> Self {
+        pool.filling.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(pool))
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.filling.fetch_sub(1, Ordering::AcqRel);
+        self.0.changed.notify_waiters();
+    }
+}
+
+impl Pool {
     /// closes every idle connection and waits for each daemon to hang up.
     pub(crate) async fn close_idle(&self) -> Result<(), TransportError> {
         let idle = std::mem::take(&mut *self.idle.lock().expect("no panic holds the pool's lock"));
@@ -611,11 +653,7 @@ impl Pooled {
             .connection
             .take()
             .expect("a pooled connection is released once");
-        self.pool
-            .idle
-            .lock()
-            .expect("no panic holds the pool's lock")
-            .push(connection);
+        self.pool.keep_idle(connection);
     }
 }
 
