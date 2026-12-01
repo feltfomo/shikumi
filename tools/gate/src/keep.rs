@@ -571,11 +571,11 @@ fn git(tools: &Tools, tree: &Path) -> Command {
     command
 }
 
-fn nix_store(tools: &Tools) -> Command {
+pub(crate) fn nix_store(tools: &Tools) -> Command {
     Command::new(&tools.nix_store)
 }
 
-fn run(command: &mut Command) -> Result<String, KeepError> {
+pub(crate) fn run(command: &mut Command) -> Result<String, KeepError> {
     run_with_input(command, "")
 }
 

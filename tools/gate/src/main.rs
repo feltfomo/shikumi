@@ -1,12 +1,14 @@
 //! the repository's gate: `nix flake check` over every check the flake defines, with its build slots
 //! and each build's cores sized from the machine this process runs on, its time against the last
-//! green gate's, and the dependency builds a green gate keeps for the next. the gate's entry is
-//! built from no crate outside this repository, as `flake.nix` says.
+//! green gate's, the dependency builds a green gate keeps for the next, and what each run built.
+//! the gate's entry is built from no crate outside this repository, as `flake.nix` says.
 
+mod added;
 mod keep;
 mod signals;
 mod times;
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::num::NonZeroUsize;
@@ -48,7 +50,7 @@ fn main() -> ExitCode {
         eprintln!("gate: installing its signal handlers: {error}");
         return ExitCode::from(2);
     }
-    let (status, times) = match run(command(cores, forwarded), shown, started) {
+    let (status, times, built) = match run(command(cores, forwarded), shown, started) {
         Ok(ran) => ran,
         Err(error) => {
             eprintln!("gate: running nix: {error}");
@@ -57,6 +59,10 @@ fn main() -> ExitCode {
     };
     match env::current_dir().ok().as_deref().and_then(checkout) {
         Some(root) => {
+            match added::write(&tools, &root, &built) {
+                Ok(line) => eprintln!("{line}"),
+                Err(error) => eprintln!("gate: naming what it built: {error}"),
+            }
             compare(&times, status.success(), &root.join(KEPT));
             if status.success() {
                 // the gate's result is Nix's: a keep that fails leaves the builds to the run's
@@ -135,9 +141,14 @@ fn sets_log_format(forwarded: &[OsString]) -> bool {
     })
 }
 
-/// runs Nix to its end, relaying its stderr and timing each build from it as it goes. the times
-/// are measured from `started`, this process's start.
-fn run(mut command: Command, shown: Shown, started: Instant) -> io::Result<(ExitStatus, Times)> {
+/// runs Nix to its end, relaying its stderr and timing each build from it as it goes, and gives
+/// every derivation it started a build of. the times are measured from `started`, this process's
+/// start.
+fn run(
+    mut command: Command,
+    shown: Shown,
+    started: Instant,
+) -> io::Result<(ExitStatus, Times, BTreeSet<String>)> {
     let mut child = command.stderr(Stdio::piped()).spawn()?;
     signals::started(child.id());
     let stderr = child.stderr.take().expect("stderr is piped above");
@@ -145,20 +156,25 @@ fn run(mut command: Command, shown: Shown, started: Instant) -> io::Result<(Exit
     // Nix is waited for even when its log can't be read, so it isn't left running unreaped.
     let status = child.wait();
     signals::reaped();
-    let timing = relayed?;
-    Ok((status?, timing.finish(started.elapsed())))
+    let (timing, built) = relayed?;
+    Ok((status?, timing.finish(started.elapsed()), built))
 }
 
 /// reads Nix's stderr to its end, which comes when every process holding the pipe has closed it.
-fn relay(mut reader: impl BufRead, shown: Shown, started: Instant) -> io::Result<Timing> {
+fn relay(
+    mut reader: impl BufRead,
+    shown: Shown,
+    started: Instant,
+) -> io::Result<(Timing, BTreeSet<String>)> {
     let mut timing = Timing::default();
+    let mut built = BTreeSet::new();
     let mut terminal = io::stderr().lock();
     let mut line = Vec::new();
     let mut out = Vec::new();
     loop {
         line.clear();
         if reader.read_until(b'\n', &mut line)? == 0 {
-            return Ok(timing);
+            return Ok((timing, built));
         }
         let at = started.elapsed();
         let event = nixlog::event(&line);
@@ -176,7 +192,10 @@ fn relay(mut reader: impl BufRead, shown: Shown, started: Instant) -> io::Result
         // nobody reads.
         let _ = terminal.write_all(&out);
         match event {
-            Some(Event::BuildStart { id, derivation }) => timing.start(id, &derivation, at),
+            Some(Event::BuildStart { id, derivation }) => {
+                timing.start(id, &derivation, at);
+                built.insert(derivation);
+            }
             Some(Event::Stop { id }) => timing.stop(id, at),
             _ => {}
         }
@@ -234,7 +253,7 @@ fn compare(times: &Times, green: bool, kept: &Path) {
         ended: now,
         times: times.clone(),
     };
-    if let Err(error) = keep(kept, &record.render()) {
+    if let Err(error) = write_whole(kept, &record.render()) {
         eprintln!(
             "gate: keeping this green gate's times in {}: {error}",
             kept.display()
@@ -242,13 +261,13 @@ fn compare(times: &Times, green: bool, kept: &Path) {
     }
 }
 
-/// written beside and renamed over, so a gate reading it never sees half a file.
-fn keep(kept: &Path, text: &str) -> io::Result<()> {
-    let dir = kept.parent().expect("the kept path has a directory");
+/// written beside and renamed over, so a reader never sees half a file.
+fn write_whole(at: &Path, text: &str) -> io::Result<()> {
+    let dir = at.parent().expect("the written path has a directory");
     fs::create_dir_all(dir)?;
-    let partial = kept.with_extension("partial");
+    let partial = at.with_extension("partial");
     fs::write(&partial, text)?;
-    fs::rename(&partial, kept)
+    fs::rename(&partial, at)
 }
 
 /// Nix's own exit code, or the shell's 128 plus the signal that ended it.
@@ -302,12 +321,18 @@ mod tests {
         let mut stand_in = Command::new("sh");
         stand_in.args(["-c", script]);
         let started = Instant::now();
-        let (status, times) = run(stand_in, Shown::Rendered, started).unwrap();
+        let (status, times, built) = run(stand_in, Shown::Rendered, started).unwrap();
         assert_eq!(status.code(), Some(3));
         assert_eq!(exit_code(status), ExitCode::from(3));
         assert_eq!(
             times.builds.keys().collect::<Vec<_>>(),
             ["clippy", "nextest"]
+        );
+        // what a run built is the derivations its stream started, so a run that frees what it
+        // added can name them.
+        assert_eq!(
+            built.into_iter().collect::<Vec<_>>(),
+            ["/nix/store/a-clippy.drv", "/nix/store/b-nextest.drv"]
         );
         assert!(times.before_first_build.is_some_and(|at| at <= times.wall));
     }
