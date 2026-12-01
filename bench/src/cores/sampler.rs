@@ -35,6 +35,56 @@ pub(super) const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 /// unit, so the unit's cpu.stat counts them too.
 pub(super) const DAEMON_SLICE: &str = "/system.slice/system-nix\\x2ddaemon.slice";
 
+/// where a record reads the machine: its machine-wide /proc files (stat, vmstat, pressure/io and
+/// schedstat), the cgroup v2 mount, and the job's cgroup in it. [`Host::machine`] is the one the
+/// product reads; a test plants its own. a process's /proc entry is always read where the process
+/// is, since the recorded command and its children are real.
+#[derive(Debug, Clone)]
+pub struct Host {
+    proc: std::path::PathBuf,
+    cgroup: String,
+    job: JobAt,
+}
+
+/// which cgroup a record takes for the job's.
+#[derive(Debug, Clone)]
+enum JobAt {
+    /// the one the recorder runs in, as its /proc entry names it.
+    Own,
+    /// the one at this path under the host's cgroup mount.
+    #[cfg(test)]
+    Path(String),
+    /// none: the record says the job's total wasn't read.
+    #[cfg(test)]
+    Absent,
+}
+
+impl Host {
+    /// this machine's /proc and cgroup v2 mount, the job the recorder's own cgroup.
+    pub fn machine() -> Self {
+        Self {
+            proc: "/proc".into(),
+            cgroup: CGROUP_ROOT.to_owned(),
+            job: JobAt::Own,
+        }
+    }
+
+    /// a planted /proc tree at `proc`, a planted cgroup mount at `cgroup`, and the job's cgroup
+    /// at `job` under it, or none.
+    #[cfg(test)]
+    fn planted(proc: &Path, cgroup: &Path, job: Option<&str>) -> Self {
+        Self {
+            proc: proc.to_owned(),
+            cgroup: cgroup.to_string_lossy().into_owned(),
+            job: job.map_or(JobAt::Absent, |job| JobAt::Path(job.to_owned())),
+        }
+    }
+
+    fn file(&self, name: &str) -> std::path::PathBuf {
+        self.proc.join(name)
+    }
+}
+
 /// what a run of [`record`] measured of itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Recorded {
@@ -48,13 +98,18 @@ pub struct Recorded {
 /// its record to `out`. every line on its stderr that isn't a Nix build activity or a step mark
 /// goes on to this process's stderr.
 pub fn record(out: &Path, command: &[String]) -> Result<Recorded, String> {
+    record_on(out, command, &Host::machine())
+}
+
+/// [`record`], reading the machine at `host`.
+fn record_on(out: &Path, command: &[String], host: &Host) -> Result<Recorded, String> {
     let (program, args) = command
         .split_first()
         .ok_or("a record needs a command to run")?;
     let ticks_per_second =
         crate::measure::ticks_per_second().map_err(|e| format!("reading the clock tick: {e}"))?;
-    let cpus = cpu_count().map_err(|e| format!("reading /proc/stat: {e}"))?;
-    let run_time = run_time_source();
+    let cpus = cpu_count(host).map_err(|e| format!("reading /proc/stat: {e}"))?;
+    let run_time = run_time_source(host);
     if let RunTimeSource::Unavailable { why } = &run_time {
         eprintln!(
             "cores record: no per-CPU run time, so a reading takes /proc/stat's tick-sampled busy \
@@ -66,7 +121,7 @@ pub fn record(out: &Path, command: &[String]) -> Result<Recorded, String> {
     let writer = Mutex::new(BufWriter::new(file));
     // the command starts in the recorder's cgroup, so that's the job's, read before the command
     // starts, and the cgroup its steps are told to make theirs in.
-    let job_cgroup = job_cgroup_source(std::process::id());
+    let job_cgroup = job_cgroup_source(std::process::id(), host);
     if let JobCgroupSource::Unavailable { why } = &job_cgroup {
         eprintln!("cores record: no exact total for the job: {why}");
     }
@@ -84,7 +139,7 @@ pub fn record(out: &Path, command: &[String]) -> Result<Recorded, String> {
         .map_err(|e| format!("starting {program}: {e}"))?;
     let child_pid = child.id();
     let stderr = child.stderr.take().expect("the child's stderr was piped");
-    let daemon = daemon_source();
+    let daemon = daemon_source(host);
     if let DaemonSource::Unavailable { why } = &daemon {
         eprintln!("cores record: the Nix daemon's connections aren't recorded: {why}");
     }
@@ -116,7 +171,8 @@ pub fn record(out: &Path, command: &[String]) -> Result<Recorded, String> {
     // the command is waited for whatever went wrong here, so a failed record never leaves it
     // running unwatched; the first failure is reported once it has exited.
     let (sampled, relayed, exited) = std::thread::scope(|scope| {
-        let sampler = scope.spawn(move || sample_until(writing, &stopped, schedstat, cgroups));
+        let sampler =
+            scope.spawn(move || sample_until(writing, &stopped, schedstat, cgroups, host));
         let relay = scope.spawn(move || relay(writing, stderr));
         let exited = wait_exited(child_pid);
         drop(stop);
@@ -176,8 +232,9 @@ fn sample_until(
     stop: &mpsc::Receiver<()>,
     schedstat: bool,
     cgroups: Cgroups,
+    host: &Host,
 ) -> io::Result<()> {
-    let mut sampler = Sampler::new(schedstat, cgroups)?;
+    let mut sampler = Sampler::new(schedstat, cgroups, host)?;
     let mut text = Vec::new();
     let interval = u64::try_from(INTERVAL.as_nanos()).expect("the interval fits a u64");
     let mut next = monotonic_ns();
@@ -230,6 +287,11 @@ struct Sampler {
     /// the daemon's slice, as a full path, opened again for each sample: systemd may remove it
     /// once its last connection closes and make it again for the next.
     daemon_slice: Option<std::ffi::CString>,
+    /// the machine-wide /proc files each sample reads, at the record's host.
+    stat: std::path::PathBuf,
+    vmstat: std::path::PathBuf,
+    io_pressure: std::path::PathBuf,
+    schedstat_file: std::path::PathBuf,
     path: String,
     buffer: Vec<u8>,
     known: HashMap<u32, Known>,
@@ -250,16 +312,17 @@ struct KnownCgroup {
 }
 
 impl Sampler {
-    fn new(schedstat: bool, cgroups: Cgroups) -> io::Result<Self> {
+    fn new(schedstat: bool, cgroups: Cgroups, host: &Host) -> io::Result<Self> {
+        let root = &host.cgroup;
         let daemon_slice = cgroups
             .daemon
-            .then(|| std::ffi::CString::new(format!("{CGROUP_ROOT}{DAEMON_SLICE}")))
+            .then(|| std::ffi::CString::new(format!("{root}{DAEMON_SLICE}")))
             .transpose()
             .map_err(io::Error::other)?;
         let job_dir = cgroups
             .job
             .as_ref()
-            .map(|job| std::ffi::CString::new(format!("{CGROUP_ROOT}{job}")))
+            .map(|job| std::ffi::CString::new(format!("{root}{job}")))
             .transpose()
             .map_err(io::Error::other)?;
         Ok(Self {
@@ -268,10 +331,14 @@ impl Sampler {
             job_stat: cgroups
                 .job
                 .as_ref()
-                .map(|job| format!("{CGROUP_ROOT}{job}/cpu.stat")),
+                .map(|job| format!("{root}{job}/cpu.stat")),
             job_dir,
             cgroups,
             daemon_slice,
+            stat: host.file("stat"),
+            vmstat: host.file("vmstat"),
+            io_pressure: host.file("pressure/io"),
+            schedstat_file: host.file("schedstat"),
             path: String::with_capacity(128),
             buffer: Vec::with_capacity(4096),
             known: HashMap::new(),
@@ -293,6 +360,10 @@ impl Sampler {
             job_stat,
             job_dir,
             daemon_slice,
+            stat,
+            vmstat,
+            io_pressure,
+            schedstat_file,
             path,
             buffer,
             known,
@@ -352,22 +423,22 @@ impl Sampler {
             )?;
         }
         buffer.clear();
-        File::open("/proc/stat")?.read_to_end(buffer)?;
+        File::open(&*stat)?.read_to_end(buffer)?;
         per_cpu(buffer, &mut sample.cpus);
         buffer.clear();
-        File::open("/proc/vmstat")?.read_to_end(buffer)?;
+        File::open(&*vmstat)?.read_to_end(buffer)?;
         // the counters only grow, and the kernel never drops one, so each sample writes over the
         // last one's entries in place rather than allocating a map's nodes again.
         compacting(buffer, sample.compaction.get_or_insert_default());
         // a kernel built without pressure stall information has no file, and a sample says none.
         buffer.clear();
-        sample.io_pressure = File::open("/proc/pressure/io")
+        sample.io_pressure = File::open(&*io_pressure)
             .and_then(|mut file| file.read_to_end(buffer))
             .ok()
             .and_then(|_| crate::measure::pressure(std::str::from_utf8(buffer).ok()?));
         if *schedstat {
             buffer.clear();
-            File::open("/proc/schedstat")?.read_to_end(buffer)?;
+            File::open(&*schedstat_file)?.read_to_end(buffer)?;
             run_times(buffer, |cpu, ns| {
                 if let Ok(at) = sample.cpus.binary_search_by_key(&cpu, |busy| busy.cpu) {
                     sample.cpus[at].run_ns = Some(ns);
@@ -608,17 +679,28 @@ fn within(path: &str, cgroup: &str) -> bool {
 
 /// where the record's exact total for the job comes from: the cgroup v2 process `pid` runs in, if
 /// its cpu.stat reads, or why not. the root cgroup counts the whole machine, so it's no job's own.
-fn job_cgroup_source(pid: u32) -> JobCgroupSource {
+fn job_cgroup_source(pid: u32, host: &Host) -> JobCgroupSource {
     let unavailable = |why: String| JobCgroupSource::Unavailable {
         why: Text::new(why).expect("a reason is never blank"),
     };
-    let file = format!("/proc/{pid}/cgroup");
-    let body = match std::fs::read(&file) {
-        Ok(body) => body,
-        Err(e) => return unavailable(format!("{file} can't be read: {e}")),
-    };
-    let Some(path) = cgroup_path(&body) else {
-        return unavailable(format!("{file} has no cgroup v2 line"));
+    let found: String;
+    let path = match &host.job {
+        #[cfg(test)]
+        JobAt::Path(job) => job.as_str(),
+        #[cfg(test)]
+        JobAt::Absent => return unavailable("the planted host has no job cgroup".to_owned()),
+        JobAt::Own => {
+            let file = format!("/proc/{pid}/cgroup");
+            let body = match std::fs::read(&file) {
+                Ok(body) => body,
+                Err(e) => return unavailable(format!("{file} can't be read: {e}")),
+            };
+            let Some(path) = cgroup_path(&body) else {
+                return unavailable(format!("{file} has no cgroup v2 line"));
+            };
+            found = path.to_owned();
+            found.as_str()
+        }
     };
     if path == "/" {
         return unavailable(
@@ -626,7 +708,7 @@ fn job_cgroup_source(pid: u32) -> JobCgroupSource {
                 .to_owned(),
         );
     }
-    let stat = format!("{CGROUP_ROOT}{path}/cpu.stat");
+    let stat = format!("{}{path}/cpu.stat", host.cgroup);
     match std::fs::read(&stat) {
         Ok(text) if usage_usec(&text).is_some() => JobCgroupSource::CpuStat {
             path: Text::new(path).expect("a cgroup path starts with a slash"),
@@ -637,8 +719,8 @@ fn job_cgroup_source(pid: u32) -> JobCgroupSource {
 }
 
 /// where the record's daemon connections come from: the daemon's slice, if it's there.
-fn daemon_source() -> DaemonSource {
-    let slice = format!("{CGROUP_ROOT}{DAEMON_SLICE}");
+fn daemon_source(host: &Host) -> DaemonSource {
+    let slice = format!("{}{DAEMON_SLICE}", host.cgroup);
     match std::fs::metadata(&slice) {
         Ok(meta) if meta.is_dir() => DaemonSource::Units {
             slice: Text::new(DAEMON_SLICE).expect("the slice's path isn't blank"),
@@ -827,11 +909,11 @@ fn per_cpu(stat: &[u8], into: &mut Vec<CpuBusy>) {
 /// [`run_times`] knows and lists a CPU, or why not. it exists only in a kernel built with
 /// `CONFIG_SCHEDSTATS` (`kernel/sched/build_utility.c` lines 73-74 at v7.3), which selects
 /// `CONFIG_SCHED_INFO` (`lib/Kconfig.debug` lines 1353-1356), the code that keeps the run time.
-fn run_time_source() -> RunTimeSource {
+fn run_time_source(host: &Host) -> RunTimeSource {
     let unavailable = |why: String| RunTimeSource::Unavailable {
         why: Text::new(why).expect("a reason is never blank"),
     };
-    let text = match std::fs::read("/proc/schedstat") {
+    let text = match std::fs::read(host.file("schedstat")) {
         Ok(text) => text,
         Err(e) => return unavailable(format!("/proc/schedstat can't be read: {e}")),
     };
@@ -888,9 +970,9 @@ fn number(digits: &[u8]) -> Option<u64> {
     })
 }
 
-fn cpu_count() -> io::Result<u32> {
+fn cpu_count(host: &Host) -> io::Result<u32> {
     let mut cpus = Vec::new();
-    per_cpu(&std::fs::read("/proc/stat")?, &mut cpus);
+    per_cpu(&std::fs::read(host.file("stat"))?, &mut cpus);
     u32::try_from(cpus.len()).map_err(io::Error::other)
 }
 
@@ -1143,7 +1225,8 @@ mod tests {
         let command = ["sh".to_owned(), "-c".to_owned(), script.to_owned()];
         let spent = |usage: CpuTime| usage.user_ns + usage.system_ns;
         let before = spent(crate::measure::rusage(libc::RUSAGE_CHILDREN).unwrap());
-        assert_eq!(record(&out, &command).unwrap().exit.code(), 0);
+        let host = planted_host(dir.path(), None);
+        assert_eq!(record_on(&out, &command, &host).unwrap().exit.code(), 0);
         let used = spent(crate::measure::rusage(libc::RUSAGE_CHILDREN).unwrap()) - before;
         let record = read(&std::fs::read_to_string(&out).unwrap()).unwrap();
         let breakdown = breakdown(&record, SECOND);
@@ -1165,51 +1248,96 @@ mod tests {
         );
     }
 
-    // a real run: a shell spins for about a second as the recorded command's child, and prints
-    // one build activity's start and stop on its stderr. the record holds per-CPU lines in every
-    // sample, the shell with CPU time, and both activity lines.
+    /// a planted machine for a record to read: two CPUs in /proc/stat, schedstat at the version
+    /// the recorder reads with each CPU's run time, still pressure and vmstat, and, given a
+    /// usage, a job cgroup `/job` whose cpu.stat says it; with none, no job cgroup, so the
+    /// command's CPU is its processes'.
+    fn planted_host(dir: &Path, job_usage_usec: Option<u64>) -> Host {
+        let proc = dir.join("proc");
+        std::fs::create_dir_all(proc.join("pressure")).unwrap();
+        std::fs::write(
+            proc.join("stat"),
+            "cpu  2 0 2 20 0 0 0 0 0 0\ncpu0 1 0 1 10 0 0 0 0 0 0\ncpu1 1 0 1 10 0 0 0 0 0 0\n",
+        )
+        .unwrap();
+        std::fs::write(proc.join("vmstat"), "compact_stall 0\n").unwrap();
+        std::fs::write(
+            proc.join("pressure/io"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\
+             full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proc.join("schedstat"),
+            "version 17\ntimestamp 1\ncpu0 0 0 0 0 0 0 1111 0 0\ncpu1 0 0 0 0 0 0 2222 0 0\n",
+        )
+        .unwrap();
+        let cgroup = dir.join("cgroup");
+        std::fs::create_dir_all(&cgroup).unwrap();
+        let Some(usage_usec) = job_usage_usec else {
+            return Host::planted(&proc, &cgroup, None);
+        };
+        std::fs::create_dir_all(cgroup.join("job")).unwrap();
+        std::fs::write(
+            cgroup.join("job/cpu.stat"),
+            format!("usage_usec {usage_usec}\nuser_usec 0\nsystem_usec 0\n"),
+        )
+        .unwrap();
+        Host::planted(&proc, &cgroup, Some("/job"))
+    }
+
+    /// a command that spins for 450 ms of wall time, however fast the machine counts: it runs
+    /// until a `sleep` it started ends, so it lasts a known span and uses CPU all of it.
+    const SPINS: &str = "sleep 0.45 & s=$!; while kill -0 $s 2>/dev/null; do :; done; ";
+
+    // a real run: a shell spins for a known span as the recorded command's child, and prints one
+    // build activity's start and stop on its stderr. the record holds every planted CPU's line,
+    // with its planted run time, in every sample, the shell with CPU time, both activity lines,
+    // and the planted job's usage.
     #[test]
     fn the_sampler_records_a_real_command() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("record.jsonl");
-        let script = concat!(
-            "echo '@nix {\"action\":\"start\",\"id\":5,\"level\":3,\"type\":105,\"text\":\"\",",
-            "\"parent\":0,\"fields\":[\"/nix/store/zzzz-z.drv\",\"\",1,1]}' >&2; ",
-            "i=0; while [ $i -lt 400000 ]; do i=$((i+1)); done; ",
-            "echo '@nix {\"action\":\"stop\",\"id\":5}' >&2"
+        let script = format!(
+            "echo '{start}' >&2; {SPINS}echo '{stop}' >&2",
+            start = concat!(
+                "@nix {\"action\":\"start\",\"id\":5,\"level\":3,\"type\":105,\"text\":\"\",",
+                "\"parent\":0,\"fields\":[\"/nix/store/zzzz-z.drv\",\"\",1,1]}"
+            ),
+            stop = "@nix {\"action\":\"stop\",\"id\":5}",
         );
-        let command = ["sh".to_owned(), "-c".to_owned(), script.to_owned()];
-        let recorded = record(&out, &command).unwrap();
+        let command = ["sh".to_owned(), "-c".to_owned(), script];
+        let host = planted_host(dir.path(), None);
+        let recorded = record_on(&out, &command, &host).unwrap();
         assert_eq!(recorded.exit.code(), 0);
         let record = read(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        // 450 ms against a 100 ms interval: a sample as it starts, at least three between, and
+        // one as it ends.
         assert!(
             record.samples.len() >= 3,
             "{} samples",
             record.samples.len()
         );
-        let cpus = record.header.cpus as usize;
-        assert!(cpus > 0);
-        assert!(
-            record
-                .samples
-                .iter()
-                .all(|sample| sample.cpus.len() == cpus)
+        assert_eq!(record.header.cpus, 2);
+        assert!(record.samples.iter().all(|sample| sample.cpus.len() == 2));
+        assert_eq!(
+            record.header.run_time,
+            RunTimeSource::Schedstat {
+                version: SCHEDSTAT_VERSION
+            }
         );
-        // where this host has /proc/schedstat at the version the recorder reads, every CPU of
-        // every sample carries its run time; elsewhere none does, and the header says why.
         let run_ns: Vec<Option<u64>> = record
             .samples
             .iter()
             .flat_map(|sample| &sample.cpus)
             .map(|cpu| cpu.run_ns)
             .collect();
-        match &record.header.run_time {
-            RunTimeSource::Schedstat { .. } => assert!(run_ns.iter().all(Option::is_some)),
-            RunTimeSource::Unavailable { why } => {
-                eprintln!("no run time on this host: {why}");
-                assert!(run_ns.iter().all(Option::is_none));
-            }
-        }
+        assert!(
+            run_ns
+                .chunks(2)
+                .all(|cpus| cpus == [Some(1111), Some(2222)]),
+            "{run_ns:?}"
+        );
         let child = record.header.child_pid;
         let ticks = record
             .samples
@@ -1236,32 +1364,40 @@ mod tests {
             "run time: {:?}; machine {} ns, tick-sampled {} ns, remainder {} ns",
             record.header.run_time, breakdown.machine, breakdown.tick_sampled, breakdown.remainder
         );
-        // where the test runs in a cgroup of its own, every sample carries its usage, and the
-        // rows inside it fall short of it, but for a tick truncated per process listed in it.
-        match &breakdown.job {
-            Exact::Read(total) => {
-                assert!(record.samples.iter().all(|s| s.cgroup_usec.is_some()));
-                let listed: std::collections::HashSet<ProcessKey> = record
+        // a host with no job cgroup gives none, and the header says why.
+        assert!(record.samples.iter().all(|s| s.cgroup_usec.is_none()));
+        assert!(matches!(breakdown.job, Exact::NotRecorded(_)));
+    }
+
+    // a job cgroup at the host's mount is the record's: the header names it, and every sample
+    // reads its planted usage.
+    #[test]
+    fn a_planted_job_s_usage_is_read_in_every_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("record.jsonl");
+        let host = planted_host(dir.path(), Some(1_000));
+        let command = ["sh".to_owned(), "-c".to_owned(), SPINS.to_owned()];
+        assert_eq!(record_on(&out, &command, &host).unwrap().exit.code(), 0);
+        let record = read(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(
+            record.header.job_cgroup,
+            JobCgroupSource::CpuStat {
+                path: Text::new("/job").unwrap()
+            }
+        );
+        assert!(
+            record.samples.len() >= 3
+                && record
                     .samples
                     .iter()
-                    .flat_map(|sample| &sample.processes)
-                    .filter(|process| process.cgroup == Placement::Job)
-                    .map(Process::key)
-                    .collect();
-                eprintln!(
-                    "job's cgroup {}: {} ns, remainder {} ns over {} processes in it",
-                    total.path,
-                    total.ns,
-                    total.remainder,
-                    listed.len()
-                );
-                assert!(
-                    total.remainder >= -i128::from(TICK_NS) * listed.len() as i128,
-                    "{total:?}"
-                );
-            }
-            Exact::NotRecorded(why) => eprintln!("no job cgroup on this host: {why}"),
-        }
+                    .all(|sample| sample.cgroup_usec == Some(1_000)),
+            "{:?}",
+            record
+                .samples
+                .iter()
+                .map(|s| s.cgroup_usec)
+                .collect::<Vec<_>>()
+        );
     }
 
     // a job's stderr is kept line by line, each with when it came, an internal-json activity the
@@ -1281,7 +1417,8 @@ mod tests {
             mark.trim_end()
         );
         let command = ["sh".to_owned(), "-c".to_owned(), script];
-        assert_eq!(record(&out, &command).unwrap().exit.code(), 0);
+        let host = planted_host(dir.path(), None);
+        assert_eq!(record_on(&out, &command, &host).unwrap().exit.code(), 0);
         let record = read(&std::fs::read_to_string(&out).unwrap()).unwrap();
         let texts: Vec<&str> = record
             .stderr

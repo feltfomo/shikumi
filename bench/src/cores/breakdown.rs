@@ -2186,6 +2186,52 @@ mod tests {
         );
     }
 
+    // a job's exact total holds the rows listed in it but for a tick each process there can lose
+    // to its own rounding: rows 1 tick past the total are held, 3 past it aren't, and the
+    // remainder says by how much.
+    #[test]
+    fn a_job_s_total_holds_its_rows_up_to_a_tick_a_process_and_no_further() {
+        let tick_usec = TICK_NS / 1000;
+        for (job_ticks, holds) in [(10, true), (8, false)] {
+            let mut header = header();
+            header.job_cgroup = JobCgroupSource::CpuStat {
+                path: Text::new("/app.slice/job.scope").unwrap(),
+            };
+            let at = |pid: u32, ppid: u32, ticks: u64| Process {
+                cgroup: Placement::Job,
+                ..process(pid, ppid, ME, ticks)
+            };
+            // the command and its child list 11 ticks between the two samples.
+            let lines = vec![
+                Line::Header(header),
+                Line::Sample(Sample {
+                    cpus: busy(0),
+                    cgroup_usec: Some(0),
+                    processes: vec![at(COMMAND, 1, 0), at(150, COMMAND, 0)],
+                    ..Sample::default()
+                }),
+                Line::Sample(Sample {
+                    at_ns: 100 * MS,
+                    cpus: busy(11),
+                    cgroup_usec: Some(job_ticks * tick_usec),
+                    processes: vec![at(COMMAND, 1, 6), at(150, COMMAND, 5)],
+                    ..Sample::default()
+                }),
+                end_at(100),
+            ];
+            let breakdown = breakdown(&Record::from_lines(lines).unwrap(), SECOND);
+            let Exact::Read(job) = &breakdown.job else {
+                panic!("the job's cgroup is recorded: {breakdown:?}");
+            };
+            assert_eq!(
+                job.remainder,
+                (i128::from(job_ticks) - 11) * i128::from(TICK_NS)
+            );
+            // two processes listed in the job: the bound is two ticks below its total.
+            assert_eq!(job.remainder >= -2 * i128::from(TICK_NS), holds, "{job:?}");
+        }
+    }
+
     // a step's process spends 8 ticks after the last sample that saw it and is gone before the
     // next: the step's cgroup's final read holds all 20 of its ticks, its row says so exactly, and
     // nothing is left in the cgroup's remainder.
