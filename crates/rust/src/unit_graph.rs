@@ -145,13 +145,13 @@ pub(crate) async fn run(
     selection: Selection,
     caller: &Caller,
 ) -> Result<Vec<u8>, RustError> {
-    let output = caller
-        .command(&toolchain.cargo)
+    let mut cargo = caller.command(&toolchain.cargo);
+    cargo
         .args(args(manifest, selection))
         .env(BOOTSTRAP, "1")
         .env("RUSTC", toolchain.builder_program(dir))
-        .env(shikumi_rust_builder::AS_RUSTC, toolchain.rustc_program(dir))
-        .output()
+        .env(shikumi_rust_builder::AS_RUSTC, toolchain.rustc_program(dir));
+    let output = crate::ask::output(cargo)
         .await
         .map_err(|source| RustError::Tool {
             tool: command(toolchain.cargo.display(), selection),

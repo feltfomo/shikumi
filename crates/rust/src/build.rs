@@ -265,7 +265,10 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
             .map_err(RustError::State)
             .map(|opened| (opened, span))
     };
-    let (made, ((state, database), opened)) = tokio::try_join!(planning, opening)?;
+    // each part the root joins is watched on its own, so a poll that holds the runtime's thread
+    // names the part whose own work held it, not the whole build.
+    let (made, ((state, database), opened)) =
+        tokio::try_join!(trace.watched(planning), trace.watched(opening))?;
     let crate::Made {
         plan,
         planned,
@@ -347,15 +350,16 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     let building = async {
         // the build holds `placed`, and with it the user's build lock, until it returns.
         let (placed, (engine, fallback)) = trace
-            .time_step(&mut made, Step::SandboxSetup, None, placing)
+            .time_step(&mut made, Step::SandboxSetup, None, trace.watched(placing))
             .await?;
-        let built = engine
-            .build_rooted(plan.clone(), trace, made, &rooting)
+        let built = trace
+            .watched(engine.build_rooted(plan.clone(), trace, made, &rooting))
             .await
             .map_err(RustError::Engine)?;
         Ok::<_, RustError>((placed, engine, fallback, built))
     };
-    let (placed, engine, fallback, mut built) = beside_registration(register, building).await?;
+    let (placed, engine, fallback, mut built) =
+        beside_registration(trace.watched(register), building).await?;
     let returned = trace.now();
     let mut generation = built.rooted_by.written().cloned();
     // the worktree's owner keeps the runs' sessions, writes a generation the build named for it,
@@ -401,20 +405,21 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         rooted: Vec::new(),
     };
     trace.step(&mut built.chain, Step::Results, None, returned, trace.now());
-    let back = hand_back(
-        Made {
-            plan: &plan,
-            dir: &dir,
-            outputs,
-            cached: &built.cached,
-            cache: &cache,
-            rust_project: request.rust_project.as_deref(),
-            toolchain: &request.toolchain,
-            memory: memory.as_ref(),
-        },
-        (trace, &mut built.chain),
-    )
-    .await;
+    let back = trace
+        .watched(hand_back(
+            Made {
+                plan: &plan,
+                dir: &dir,
+                outputs,
+                cached: &built.cached,
+                cache: &cache,
+                rust_project: request.rust_project.as_deref(),
+                toolchain: &request.toolchain,
+                memory: memory.as_ref(),
+            },
+            (trace, &mut built.chain),
+        ))
+        .await;
     let HandedBack {
         projected,
         host_variables,
@@ -438,7 +443,15 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         let count = keeps.len();
         // the build's hold keeps everything a pending path refers to until the worktree's owner
         // holds it too, which it does across the owner's exec, before the build lets it go.
-        match hand_to_owner(&request, handing, (keeps, &built.hold), trace).await? {
+        match trace
+            .watched(hand_to_owner(
+                &request,
+                handing,
+                (keeps, &built.hold),
+                trace,
+            ))
+            .await?
+        {
             Owned::Started => owner_keeps = count,
             Owned::Here {
                 warning,
@@ -484,7 +497,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     let units = plan.units().len();
     let mut spent = std::mem::take(&mut built.spent);
     spent.keep(plan);
-    Ok(Report {
+    let report = Report {
         handed: built
             .cached
             .values()
@@ -509,7 +522,30 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         output_bytes,
         generation,
         executables,
-    })
+    };
+    // what the build made and what made it, megabytes of maps, the engine's sandbox and the
+    // connections, are let go on a blocking thread: dropped here they'd hold the runtime's thread
+    // for milliseconds as the build returns. they go in the order they'd drop in here, the
+    // build's hold after the owner holds what it kept.
+    let leftovers = (
+        std::mem::take(&mut built.units),
+        std::mem::take(&mut built.cached),
+        std::mem::take(&mut built.hold),
+        engine,
+        placed,
+        store,
+        database,
+    );
+    let_go(leftovers).await;
+    Ok(report)
+}
+
+/// lets go of `value` on a blocking thread, named by the call that hands it over: what a build
+/// holds at its end, maps of thousands of entries, lock descriptors and connections, takes
+/// milliseconds to free, which on the runtime's thread would hold every task there.
+#[track_caller]
+fn let_go<T: Send + 'static>(value: T) -> impl Future<Output = ()> + Send + 'static {
+    shikumi_parallel::blocking(move || drop(value))
 }
 
 /// what [`hand_back`] reads of a build the engine has returned.
@@ -988,7 +1024,12 @@ async fn hand_to_owner(
         };
         match started {
             // the owner holds each key's lock and each connection through its own copies now.
-            Ok(()) => return Ok(Owned::Started),
+            // the build's own copies of the keys' locks close on a blocking thread: a close each,
+            // hundreds at a large build's end.
+            Ok(()) => {
+                let_go(keeps).await;
+                return Ok(Owned::Started);
+            }
             // the build waits out the owner's work in its stead, which the person sees as a build
             // that takes longer, so it says why.
             Err(error) => {
@@ -1123,7 +1164,10 @@ async fn start_owner(
     // SAFETY: the hook runs in the child between fork and exec and calls only setsid and fcntl,
     // which are async-signal-safe, over a vector made before the fork.
     unsafe { command.pre_exec(inherit) };
-    command.spawn().map(drop)
+    // the hook makes std fork this whole process, a copy of its page tables that takes
+    // milliseconds at a build's end, so the spawn waits on a blocking thread, not the runtime's.
+    let spawning = shikumi_parallel::blocking(move || command.spawn().map(drop));
+    spawning.await
 }
 
 /// starts `shikumi ingest --set-aside-only` for the worktree at `root`, which removes what builds
@@ -1852,6 +1896,71 @@ mod tests {
                 let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
             }
         }
+    }
+
+    /// the job waits `waits` holds from the line `line` of the file ending in `file`.
+    fn jobs_at(waits: &[shikumi_trace::WaitLine], file: &str, line: u32) -> usize {
+        waits
+            .iter()
+            .filter(|wait| {
+                wait.kind() == shikumi_trace::WaitKind::Job
+                    && wait
+                        .site()
+                        .is_some_and(|site| site.file.ends_with(file) && site.line.get() == line)
+            })
+            .count()
+    }
+
+    // starting the worktree's owner, whose hook makes std fork the whole build, and letting go
+    // of what a build holds at its end, each run off the runtime's thread: a build's trace has
+    // each as a job of the build's task from its own call.
+    #[test]
+    fn the_owner_s_start_and_what_a_build_lets_go_are_jobs_off_the_runtime_s_thread() {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = owner_program(directory.path(), "true");
+        let generations = Generations::for_worktree(directory.path(), NonZeroUsize::MIN);
+        std::fs::create_dir_all(generations.dir()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let trace = Arc::new(Trace::start());
+        let let_go_at = line!() + 15;
+        let started = runtime.block_on(trace.watched(async {
+            let running = shikumi_engine::running(&generations).await.unwrap();
+            let handed = Handed {
+                running: running.into_file(),
+                keeps: &[],
+                sockets: Vec::new(),
+            };
+            let started = start_owner(
+                owner.path(),
+                ingest_args(directory.path()),
+                directory.path().join("ingest.log"),
+                handed,
+            )
+            .await;
+            let_go(vec![0u8; 1 << 20]).await;
+            started
+        }));
+        assert!(started.is_ok(), "the owner didn't start: {started:?}");
+        let waits = trace.finish().unwrap().waits;
+        let spawn_at = shikumi_testing::line_of(include_str!("build.rs"), "let spawning =");
+        let found = [
+            (
+                "the owner's start",
+                jobs_at(&waits, "crates/rust/src/build.rs", spawn_at),
+            ),
+            (
+                "what the build let go",
+                jobs_at(&waits, "crates/rust/src/build.rs", let_go_at),
+            ),
+        ];
+        assert_eq!(
+            found,
+            [("the owner's start", 1), ("what the build let go", 1)],
+            "each isn't one job from its own call"
+        );
     }
 
     fn ingest_args(directory: &Path) -> crate::cli::IngestArgs {

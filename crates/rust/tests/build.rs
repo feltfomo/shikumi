@@ -124,6 +124,49 @@ impl World {
     }
 }
 
+// planning's program starts, its reading of what Cargo printed and its read set's cover each run
+// off the runtime's thread: a plan's trace has each as a job of the planning task from its own
+// call. the starts, which fork the whole process where a limit is given back, are one job each.
+#[test]
+fn planning_s_starts_and_readings_are_jobs_off_the_runtime_s_thread() {
+    let world = World::new();
+    let trace = std::sync::Arc::new(Trace::start());
+    let planned = runtime().block_on(trace.watched(shikumi_rust::plan(
+        &StoreDir::default(),
+        &world.toolchain,
+        &world.directory.path().join("ws/Cargo.toml"),
+        Selection::Tests,
+        Choice::Edit,
+        &trace,
+    )));
+    planned.unwrap();
+    let waits = trace.finish().unwrap().waits;
+    let source = include_str!("../src/ask.rs");
+    let mut missed = Vec::new();
+    for (what, call, least) in [
+        ("a program's start", "let starting =", 3),
+        ("the reading of what Cargo printed", "let reading =", 1),
+        ("the read set's cover", "let covering =", 1),
+    ] {
+        let line = shikumi_testing::line_of(source, call);
+        let jobs = waits
+            .iter()
+            .filter(|wait| {
+                wait.kind() == shikumi_trace::WaitKind::Job
+                    && wait.site().is_some_and(|site| {
+                        site.file.ends_with("crates/rust/src/ask.rs") && site.line.get() == line
+                    })
+            })
+            .count();
+        if jobs < least {
+            missed.push(format!(
+                "{what} made {jobs} jobs from ask.rs:{line}, not at least {least}"
+            ));
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
 // only a library's metadata and codegen units pair: a proc macro's dependents need its built
 // library, and a unit that links has no metadata to release, so neither ever runs fused. a
 // paired codegen unit reads exactly what its metadata unit does.

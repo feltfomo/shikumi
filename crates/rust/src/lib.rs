@@ -369,16 +369,15 @@ impl Host {
             async move {
                 // the variable changes the version rustc prints and never the one it hashes into
                 // a crate's id, and no unit's rustc sees the caller's environment.
-                let output = caller
-                    .command(Path::new(&rustc))
-                    .env_remove(VERSION_OVERRIDE)
-                    .args(args)
-                    .output()
-                    .await
-                    .map_err(|source| RustError::Tool {
-                        tool: rustc.clone(),
-                        detail: source.to_string(),
-                    })?;
+                let mut command = caller.command(Path::new(&rustc));
+                command.env_remove(VERSION_OVERRIDE).args(args);
+                let output =
+                    crate::ask::output(command)
+                        .await
+                        .map_err(|source| RustError::Tool {
+                            tool: rustc.clone(),
+                            detail: source.to_string(),
+                        })?;
                 if !output.status.success() {
                     return Err(RustError::Tool {
                         tool: format!("{rustc} {}", args.join(" ")),

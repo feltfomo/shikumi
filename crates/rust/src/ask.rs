@@ -52,6 +52,21 @@ impl Caller {
     }
 }
 
+/// runs `command`, made by [`Caller::command`], to its end, and gives back what it printed. a
+/// command with a limit to give back carries a hook between fork and exec, so std forks this
+/// whole process to start it, a copy of its page tables that takes milliseconds
+/// (crates/descriptors/src/lib.rs, `command`): the start runs on a blocking thread so the
+/// runtime's isn't held, and only the wait for the program is the task's.
+pub(crate) async fn output(
+    mut command: tokio::process::Command,
+) -> std::io::Result<std::process::Output> {
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let starting = shikumi_parallel::blocking(move || command.spawn());
+    starting.await?.wait_with_output().await
+}
+
 /// what Cargo and the compiler say of a workspace, which needs no store, so a command can ask it
 /// while it connects.
 #[derive(Debug)]
@@ -275,13 +290,22 @@ pub(crate) async fn ask(
         .await
     };
     let (printed, asked) = fresh(dir, toolchain, manifest, selection, caller).await?;
-    let kept = match before {
+    let (asked, kept) = match before {
         Ok((began, reads)) => {
-            let covered = discover::covered(&reads, &asked.metadata);
-            shikumi_parallel::run(move || keep(&path, began, question, reads, covered, printed))
-                .await
+            // the read set's cover walks every package the metadata names, so it's worked out on
+            // the pool, not on the runtime's thread.
+            let covering = shikumi_parallel::run(move || {
+                let covered = discover::covered(&reads, &asked.metadata);
+                (asked, reads, covered)
+            });
+            let (asked, reads, covered) = covering.await;
+            let kept = shikumi_parallel::run(move || {
+                keep(&path, began, question, reads, covered, printed)
+            })
+            .await;
+            (asked, kept)
         }
-        Err(unkeyed) => Err(unkeyed),
+        Err(unkeyed) => (asked, Err(unkeyed)),
     };
     let asked_span = trace.record(
         Step::Planning,
@@ -409,26 +433,33 @@ async fn fresh(
     })
     .await
     .map_err(RustError::io(&lock_path))?;
-    let raw = |printed: Vec<u8>, what: &str| {
-        String::from_utf8(printed)
-            .ok()
-            .and_then(|text| RawValue::from_string(text).ok())
-            .ok_or_else(|| RustError::Tool {
-                tool: format!("cargo {what}"),
-                detail: "its output isn't JSON".to_owned(),
-            })
-    };
-    let mut printed = Printed {
-        told: Told {
-            rustc_version,
-            rustc_cfg,
-            lock,
-            lints: BTreeMap::new(),
-        },
-        metadata: raw(printed_metadata, "metadata")?,
-        graph: raw(printed_graph, "--unit-graph")?,
-    };
-    match printed.read() {
+    // checking and reading what Cargo printed walks every byte of it, megabytes for a large
+    // workspace, so it runs on the data-parallel pool rather than holding the runtime's thread.
+    let reading = shikumi_parallel::run(move || {
+        let raw = |printed: Vec<u8>, what: &str| {
+            String::from_utf8(printed)
+                .ok()
+                .and_then(|text| RawValue::from_string(text).ok())
+                .ok_or_else(|| RustError::Tool {
+                    tool: format!("cargo {what}"),
+                    detail: "its output isn't JSON".to_owned(),
+                })
+        };
+        let printed = Printed {
+            told: Told {
+                rustc_version,
+                rustc_cfg,
+                lock,
+                lints: BTreeMap::new(),
+            },
+            metadata: raw(printed_metadata, "metadata")?,
+            graph: raw(printed_graph, "--unit-graph")?,
+        };
+        let read = printed.read();
+        Ok::<_, RustError>((printed, read))
+    });
+    let (mut printed, read) = reading.await?;
+    match read {
         Ok(mut asked) => {
             let lints = {
                 let members = members(&asked.metadata);

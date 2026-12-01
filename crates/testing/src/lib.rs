@@ -2,7 +2,8 @@
 //! runtime to drive async code with, a way to tell that every process a test started is gone,
 //! bounded waits, a test binary run again as one of its own ignored tests and what it printed, a
 //! command run with a memory filesystem of its own size, the process's peak memory, a process's or
-//! thread's scheduler state and the futex word it sleeps on, and a file's mtime set by hand.
+//! thread's scheduler state and the futex word it sleeps on, a file's mtime set by hand, and the
+//! line a call was made from in a test's own source.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -409,6 +410,16 @@ pub fn futex_word(dir: impl AsRef<Path>) -> Option<usize> {
     (number == libc::SYS_futex)
         .then(|| usize::from_str_radix(word, 16).ok())
         .flatten()
+}
+
+/// the line of `source` that starts with `text`, past its indent: where a call a test looks for
+/// in a trace was made, read from the source the test was compiled with.
+pub fn line_of(source: &str, text: &str) -> u32 {
+    let at = source
+        .lines()
+        .position(|line| line.trim_start().starts_with(text))
+        .unwrap_or_else(|| panic!("no line starts with {text:?}"));
+    u32::try_from(at + 1).expect("a source file has fewer lines than u32 holds")
 }
 
 /// sets the mtime of the file at `path` to `at`. its ctime becomes now, which no test can set.

@@ -77,12 +77,12 @@ pub(crate) async fn run(
     manifest: &Path,
     caller: &Caller,
 ) -> Result<Vec<u8>, RustError> {
-    let output = caller
-        .command(cargo)
+    let mut command = caller.command(cargo);
+    command
         .args(["metadata", "--format-version", "1", "--locked"])
         .arg("--manifest-path")
-        .arg(manifest)
-        .output()
+        .arg(manifest);
+    let output = crate::ask::output(command)
         .await
         .map_err(|source| RustError::Tool {
             tool: format!("{} metadata", cargo.display()),
