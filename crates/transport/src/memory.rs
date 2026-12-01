@@ -12,6 +12,7 @@
 //! removed is gone from both, and the directory goes with the store.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,6 +54,8 @@ pub struct MemoryStore {
     disk: Option<Disk>,
     /// see [`MemoryStore::opens`].
     opens: std::sync::atomic::AtomicUsize,
+    /// set by [`MemoryStore::bound_operations`]; it runs any number at once until then.
+    operations: Mutex<Option<NonZeroUsize>>,
 }
 
 /// a store directory of a [`MemoryStore`]'s own, inside a temporary directory, removed with it.
@@ -360,6 +363,16 @@ impl MemoryStore {
         self.hooks().entry(operation).or_default().delay = Some(delay);
     }
 
+    /// says the store runs at most `operations` at once, as a daemon store's pool does, so a
+    /// caller that takes part of them can be checked against the bound. it says so and no more:
+    /// nothing here makes an operation wait.
+    pub fn bound_operations(&self, operations: NonZeroUsize) {
+        *self
+            .operations
+            .lock()
+            .expect("the store's lock is never poisoned") = Some(operations);
+    }
+
     /// stops the next call of `operation` until the returned pause is released.
     pub fn pause(&self, operation: Operation) -> Pause {
         let pause = Pause::default();
@@ -556,6 +569,13 @@ impl StoreTransport for MemoryStore {
 
     fn local(&self) -> bool {
         !self.elsewhere.load(Ordering::Relaxed)
+    }
+
+    fn operations(&self) -> Option<NonZeroUsize> {
+        *self
+            .operations
+            .lock()
+            .expect("the store's lock is never poisoned")
     }
 
     fn local_roots(&self) -> Option<crate::LocalRoots> {

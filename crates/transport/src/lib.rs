@@ -28,6 +28,7 @@ mod worker;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use shikumi_derivation::{OutputName, Sha256, SourceAddress, StoreDerivation, StorePath};
@@ -120,6 +121,11 @@ pub trait StoreTransport {
     /// whether the daemon builds on this machine, whose cores are then the ones a build told its
     /// cores runs on. a daemon reached over `ssh-ng` builds on a machine of its own.
     fn local(&self) -> bool;
+
+    /// how many operations the store runs at once, none when it runs any number: a caller whose
+    /// operations hold a place for long, as builds that download do, takes only part of them so
+    /// the rest stay free for everything else.
+    fn operations(&self) -> Option<NonZeroUsize>;
 
     /// the store's paths and its indirect roots' registrations as this machine's files, when
     /// they're there to read without asking the daemon; see [`LocalRoots`].

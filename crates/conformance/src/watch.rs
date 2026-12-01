@@ -292,6 +292,10 @@ impl<T: StoreTransport + Sync> StoreTransport for Watched<T> {
         self.0.local()
     }
 
+    fn operations(&self) -> Option<std::num::NonZeroUsize> {
+        self.0.operations()
+    }
+
     fn local_roots(&self) -> Option<LocalRoots> {
         self.0.local_roots()
     }

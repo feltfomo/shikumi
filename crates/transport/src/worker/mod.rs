@@ -493,6 +493,11 @@ impl StoreTransport for WorkerStore {
         }
     }
 
+    /// one for each operations slot: each operation holds a pooled connection to its end.
+    fn operations(&self) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(self.operations.limit())
+    }
+
     /// the local daemon's, reached at its usual socket, when every path is named in the store
     /// directory it keeps them in.
     fn local_roots(&self) -> Option<crate::LocalRoots> {

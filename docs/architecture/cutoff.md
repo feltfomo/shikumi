@@ -106,8 +106,9 @@ engine gives it the outputs of the unit's inputs. A build then runs in three ste
    come next, which read files and nothing of the store's: when they hold, every unit is reused and
    the store is never opened. Otherwise there's one hold over the plan's inputs, everything the walk
    found, and the manifests and snapshots the worktree's generations name, which is one batched query.
-   The inputs it found missing are added or built beside the units, and a unit waits for them only
-   once it would run its program on one. A unit whose output is still valid, with all its inputs valid
+   The inputs it found missing are added or built beside the units, each download a build of its own,
+   at most half the store's operations at once, since each holds one for its whole download. A unit
+   waits only for the inputs it reads, each as it lands, and only once it would run its program. A unit whose output is still valid, with all its inputs valid
    too, is reused, and a no-op roots from that answer without asking again.
 3. The rest run as dataflow, each unit a task that starts once its own inputs are done. It looks
    itself up again first, since an input it waited for may have given the bytes it had before, which

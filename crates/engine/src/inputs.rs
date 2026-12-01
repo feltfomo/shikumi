@@ -2,11 +2,14 @@
 //! before any unit reads them, so every unit finds what it reads valid and held.
 
 use std::collections::{BTreeSet, HashMap};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use shikumi_derivation::{StoreDerivation, StoreDir, StorePath};
-use shikumi_trace::{Chain, Step, Trace};
+use shikumi_trace::{Chain, Resource, Step, Trace};
 use shikumi_transport::{BuildTarget, SourceNar, StoreTransport};
+use tokio::sync::watch;
 
 use crate::{EngineError, Input};
 
@@ -75,18 +78,91 @@ pub(crate) fn adding(
     adding
 }
 
+/// each path [`place`] adds or builds, as the store comes to have it, with what released it: what
+/// a unit that reads one waits on. a unit waits for its own inputs alone, so one slow download
+/// holds back the units that read it and no others.
+pub(crate) struct Placed(HashMap<StorePath, watch::Receiver<Option<Chain>>>);
+
+/// [`place`]'s side of [`Placed`]. dropped with a path unsent, as a failed placing drops it, it
+/// tells every unit waiting on that path that it never will be.
+pub(crate) struct Placing(HashMap<StorePath, watch::Sender<Option<Chain>>>);
+
+/// both sides for `paths`, what [`placing`] names.
+pub(crate) fn placings(paths: BTreeSet<StorePath>) -> (Placing, Placed) {
+    let mut sending = HashMap::with_capacity(paths.len());
+    let mut waiting = HashMap::with_capacity(paths.len());
+    for path in paths {
+        let (send, wait) = watch::channel(None);
+        sending.insert(path.clone(), send);
+        waiting.insert(path, wait);
+    }
+    (Placing(sending), Placed(waiting))
+}
+
+impl Placing {
+    fn placed(&self, path: &StorePath, chain: &Chain) {
+        if let Some(send) = self.0.get(path) {
+            send.send_replace(Some(chain.clone()));
+        }
+    }
+
+    /// `path`'s side alone, for the fetch that places it to send from its own task.
+    fn take(&mut self, path: &StorePath) -> Option<watch::Sender<Option<Chain>>> {
+        self.0.remove(path)
+    }
+}
+
+impl Placed {
+    /// waits until the store has each of `inputs` the build places, and adds what released each
+    /// to `chain`. an input the build doesn't place, the store had already.
+    pub(crate) async fn wait(
+        &self,
+        inputs: impl IntoIterator<Item = &StorePath>,
+        chain: &mut Chain,
+    ) -> Result<(), EngineError> {
+        for input in inputs {
+            let Some(placed) = self.0.get(input) else {
+                continue;
+            };
+            let mut placed = placed.clone();
+            let placed = placed.wait_for(Option::is_some).await.map_err(|_| {
+                EngineError::Plan("the build's inputs were never placed".to_owned())
+            })?;
+            chain.join(placed.as_ref().expect("waited for until placed"));
+        }
+        Ok(())
+    }
+}
+
+/// how many fetches build at once: half the store's operations, rounded up, since each holds one
+/// for its whole download and the units' own operations need the rest, and never more than there
+/// are fetches.
+fn fetches_at_once(operations: Option<NonZeroUsize>, fetches: NonZeroUsize) -> NonZeroUsize {
+    operations.map_or(fetches, |operations| {
+        NonZeroUsize::new(operations.get().div_ceil(2))
+            .expect("half of at least one, rounded up, is at least one")
+            .min(fetches)
+    })
+}
+
 /// adds every input the store lacks, by `valid`, what the build's hold found, apart from those
 /// in `on_disk`, and builds every fetch whose output it lacks, the two side by side, since
-/// neither reads the other. `chain` is what released the hold's answer, and once both are done,
-/// it's what releases a unit that reads them. returns the NAR bytes the adds sent.
-pub(crate) async fn place<T: StoreTransport>(
-    store: &T,
+/// neither reads the other. each fetch is a build of its own, started as soon as there's room for
+/// it, so a unit that reads one fetch waits for that one alone. `chain` is what released the
+/// hold's answer; each path is sent to `placing` with what released it once the store has it,
+/// and once all are, `chain` is what released them all. returns the NAR bytes the adds sent.
+pub(crate) async fn place<T>(
+    store: &Arc<T>,
     inputs: &[Input],
     valid: &BTreeSet<StorePath>,
     on_disk: &HashMap<StorePath, PathBuf>,
-    trace: &Trace,
+    trace: &Arc<Trace>,
     chain: &mut Chain,
-) -> Result<u64, EngineError> {
+    mut placing: Placing,
+) -> Result<u64, EngineError>
+where
+    T: StoreTransport + Send + Sync + 'static,
+{
     let mut adds = Vec::new();
     let mut sent = 0;
     let mut missing: Vec<&StoreDerivation> = Vec::new();
@@ -106,37 +182,67 @@ pub(crate) async fn place<T: StoreTransport>(
             }
         }
     }
+    // each fetch's task sends its own output's placing, so it's split from the adds' here.
+    let mut fetching_jobs: Vec<(StoreDerivation, Option<watch::Sender<Option<Chain>>>)> = missing
+        .iter()
+        .map(|drv| ((*drv).clone(), placing.take(output(drv))))
+        .collect();
     let (mut added, mut fetched) = (chain.clone(), chain.clone());
     let adding = async {
         if !adds.is_empty() {
+            let paths: Vec<StorePath> = adds
+                .iter()
+                .map(|source| source.address.path().clone())
+                .collect();
             trace
                 .time_step(&mut added, Step::SourceAdd, None, store.add_sources(adds))
                 .await?;
+            for path in &paths {
+                placing.placed(path, &added);
+            }
         }
         Ok::<_, EngineError>(())
     };
     let fetching = async {
-        if !missing.is_empty() {
-            trace
-                .time_step(
-                    &mut fetched,
-                    Step::DrvWrite,
-                    None,
-                    store.add_derivations(&missing),
-                )
-                .await?;
-            let targets: Vec<BuildTarget> = missing
-                .iter()
-                .map(|drv| BuildTarget {
+        let Some(fetches) = NonZeroUsize::new(missing.len()) else {
+            return Ok(());
+        };
+        trace
+            .time_step(
+                &mut fetched,
+                Step::DrvWrite,
+                None,
+                store.add_derivations(&missing),
+            )
+            .await?;
+        let asked = trace.now();
+        let mut jobs: Vec<Option<_>> = fetching_jobs.drain(..).map(Some).collect();
+        let independent = vec![Vec::new(); jobs.len()];
+        let room = fetches_at_once(store.operations(), fetches);
+        let built = shikumi_parallel::batch::tasks(room, &independent, |at| {
+            let (drv, sending): (StoreDerivation, Option<watch::Sender<Option<Chain>>>) =
+                jobs[at].take().expect("each fetch starts once");
+            let (store, trace, mut chain) = (Arc::clone(store), Arc::clone(trace), fetched.clone());
+            async move {
+                // a fetch starts once there's room among the store's connections for it to hold.
+                chain.queued(Resource::Connection, asked, trace.now());
+                let target = BuildTarget {
                     derivation: drv.path().clone(),
                     outputs: BTreeSet::from([shikumi_action::output().clone()]),
-                })
-                .collect();
-            // downloads, which use no cores; the daemon's `max-jobs` paces them.
-            trace
-                .time_step(&mut fetched, Step::Build, None, store.build(&targets, None))
-                .await?;
-        }
+                };
+                // a download, which uses no cores; the daemon's `max-jobs` paces its builds.
+                trace
+                    .time_step(&mut chain, Step::Build, None, store.build(&[target], None))
+                    .await?;
+                // the units reading this fetch go now, whatever the others' downloads take.
+                if let Some(sending) = sending {
+                    sending.send_replace(Some(chain.clone()));
+                }
+                Ok::<_, shikumi_transport::TransportError>(chain)
+            }
+        })
+        .await?;
+        fetched.join_all(&built);
         Ok::<_, EngineError>(())
     };
     tokio::try_join!(adding, fetching)?;
@@ -201,7 +307,10 @@ fn output(drv: &StoreDerivation) -> &StorePath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
     use shikumi_derivation::{Derivation, FixedHash, Ingestion, Outputs, Sha256, StoreName};
+    use shikumi_transport::{MemoryStore, Operation};
 
     fn fetch(name: &str) -> StoreDerivation {
         let drv = Derivation::new(
@@ -237,5 +346,142 @@ mod tests {
         );
         // the units wait only on what they read: a fetch's output, never its `.drv`.
         assert!(!placing(&inputs, &valid, &HashMap::new()).contains(missing.path()));
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    /// places `fetches`, none of which `store` has, with `checking` beside it, and fails if the
+    /// placing does.
+    fn placing_beside(
+        store: &Arc<MemoryStore>,
+        fetches: &[StoreDerivation],
+        trace: &Arc<Trace>,
+        checking: impl FnOnce(Placed) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+    ) {
+        let inputs: Vec<Input> = fetches
+            .iter()
+            .map(|drv| Input::Fetched(Box::new(drv.clone())))
+            .collect();
+        let paths = placing(&inputs, &BTreeSet::new(), &HashMap::new());
+        let (sending, placed) = placings(paths);
+        let (valid, on_disk) = (BTreeSet::new(), HashMap::new());
+        runtime().block_on(async {
+            let mut chain = Chain::start();
+            let placed_all = place(store, &inputs, &valid, &on_disk, trace, &mut chain, sending);
+            let (placed_all, ()) = tokio::join!(placed_all, checking(placed));
+            placed_all.unwrap();
+        });
+    }
+
+    // a cold build downloads every crate its plan names. one slow download held every unit that
+    // read any download until the last landed; each unit waits for its own fetch alone, and what
+    // released it names that fetch's build, so a trace's reader sees which download it waited on.
+    #[test]
+    fn a_unit_waits_for_the_fetch_it_reads_and_no_other() {
+        let store = Arc::new(MemoryStore::default());
+        let fetches = [fetch("slow"), fetch("b"), fetch("c")];
+        // the first fetch's build is the first build the store is asked for, and it's held.
+        let held = store.pause(Operation::Build);
+        let (outputs, checked) = (
+            fetches.clone().map(|drv| output(&drv).clone()),
+            store.clone(),
+        );
+        let trace = Arc::new(Trace::start());
+        let released = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let waited = released.clone();
+        placing_beside(&store, &fetches, &trace, |placed| {
+            Box::pin(async move {
+                held.entered.notified().await;
+                for landed in &outputs[1..] {
+                    let mut chain = Chain::start();
+                    tokio::time::timeout(Duration::from_secs(2), placed.wait([landed], &mut chain))
+                        .await
+                        .expect("a unit reading a fetch that landed waited on the held one")
+                        .unwrap();
+                    waited.lock().unwrap().push(chain);
+                }
+                assert!(!checked.holds(&outputs[0]), "the held fetch landed");
+                held.release.notify_one();
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    placed.wait([&outputs[0]], &mut Chain::start()),
+                )
+                .await
+                .expect("the held fetch never placed once let go")
+                .unwrap();
+            })
+        });
+        assert_eq!(store.calls(Operation::Build), 3, "a build request each");
+        let spans = trace.finish().unwrap().spans;
+        let builds: Vec<Vec<usize>> = released
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|chain| {
+                chain
+                    .released()
+                    .iter()
+                    .filter_map(|release| match release {
+                        shikumi_trace::Release::After { span }
+                            if spans[span.index()].step() == Step::Build =>
+                        {
+                            Some(span.index())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        assert!(
+            builds.iter().all(|spans| spans.len() == 1) && builds[0] != builds[1],
+            "a unit's release doesn't name the one fetch it waited on: {builds:?}"
+        );
+    }
+
+    // each fetch holds one of the store's operations for its whole download, so the fetches take
+    // half of them at most, rounded up, and the units' own queries and adds keep the rest.
+    #[test]
+    fn fetches_hold_at_most_half_the_store_s_operations() {
+        let store = Arc::new(MemoryStore::default());
+        store.bound_operations(NonZeroUsize::new(2).unwrap());
+        let fetches = [fetch("a"), fetch("b"), fetch("c")];
+        let held = store.pause(Operation::Build);
+        let checked = store.clone();
+        placing_beside(&store, &fetches, &Arc::new(Trace::start()), |_| {
+            Box::pin(async move {
+                held.entered.notified().await;
+                for _ in 0..64 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    checked.calls(Operation::Build),
+                    1,
+                    "a second fetch started beside the first on a store of two operations"
+                );
+                held.release.notify_one();
+            })
+        });
+        assert_eq!(store.calls(Operation::Build), 3);
+        let at_once = |operations, fetches| {
+            fetches_at_once(
+                NonZeroUsize::new(operations),
+                NonZeroUsize::new(fetches).unwrap(),
+            )
+            .get()
+        };
+        assert_eq!(
+            [
+                at_once(16, 550),
+                at_once(5, 550),
+                at_once(16, 3),
+                at_once(0, 7)
+            ],
+            [8, 3, 3, 7]
+        );
     }
 }

@@ -109,6 +109,10 @@ impl<T: StoreTransport + Send + Sync + 'static> StoreTransport for Collecting<T>
         self.inner.local()
     }
 
+    fn operations(&self) -> Option<std::num::NonZeroUsize> {
+        self.inner.operations()
+    }
+
     fn local_roots(&self) -> Option<shikumi_transport::LocalRoots> {
         self.inner.local_roots()
     }

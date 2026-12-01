@@ -130,6 +130,10 @@ impl StoreTransport for CliStore {
         true
     }
 
+    fn operations(&self) -> Option<NonZeroUsize> {
+        Some(self.parallelism)
+    }
+
     async fn options(&self) -> Result<crate::ClientOptions, TransportError> {
         crate::ClientOptions::read().await
     }

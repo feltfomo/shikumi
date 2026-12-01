@@ -49,13 +49,6 @@ struct Adding {
     sent: Moment,
 }
 
-/// the inputs a build adds or builds before units that read them can run, once the store has
-/// them, with what released them.
-#[derive(Clone)]
-struct Placed {
-    chain: Chain,
-}
-
 /// what a unit is made into from its inputs' outputs: an action to run, with its derivation, or a
 /// node the engine writes.
 enum Recipe {
@@ -414,11 +407,9 @@ struct Build<T: StoreTransport, P> {
     leftovers: Arc<crate::warm::Leftovers>,
     /// what the build's runs were seeded from, and what they reused.
     counts: crate::warm::Counts,
-    /// the paths the build adds or builds for its plan's inputs, which a unit reading one of them
-    /// waits for before it runs, and nothing else does.
-    placing: BTreeSet<StorePath>,
-    /// the inputs' placing, once it's done.
-    placed: watch::Receiver<Option<Placed>>,
+    /// the paths the build adds or builds for its plan's inputs, each as the store comes to have
+    /// it: a unit reading one of them waits for it before it runs, and nothing else does.
+    placed: crate::inputs::Placed,
     /// what each unit's program printed when it succeeded, by unit.
     printed: Mutex<Vec<(usize, String)>>,
     /// the source-reads records units reused that are due for a refresh, written together once
@@ -945,7 +936,7 @@ where
     for pair in plan.pairs() {
         metadata[pair.metadata] = true;
     }
-    let (place, placed) = watch::channel(None);
+    let (place, placed) = crate::inputs::placings(placing);
     let shared = Arc::new(Build {
         started: core
             .started
@@ -970,7 +961,6 @@ where
         ),
         slots: crate::owned::Slots::default(),
         jobserver,
-        placing,
         placed,
         printed: Mutex::new(Vec::new()),
         refreshes: Mutex::new(Vec::new()),
@@ -991,17 +981,18 @@ where
         },
     });
     shared.take_cached(homes.cached);
-    // the inputs the store lacks are added or built beside the units, which wait only where they
-    // read one of them, so a unit's seeding overlaps the add.
+    // the inputs the store lacks are added or built beside the units, which wait only for the
+    // ones they read, so a unit's seeding overlaps the add.
     let placing = async {
         let mut placed = chain.clone();
         let sent = crate::inputs::place(
-            &*core.store,
+            &core.store,
             shared.plan.inputs(),
             &valid,
             &shared.staging.on_disk(),
             trace,
             &mut placed,
+            place,
         )
         .await?;
         crate::added(
@@ -1009,7 +1000,6 @@ where
             &core.dir,
             &crate::inputs::adding(shared.plan.inputs(), &valid, &shared.staging.on_disk()),
         );
-        let _ = place.send(Some(Placed { chain: placed }));
         Ok::<_, EngineError>(sent)
     };
     // every part runs to its end, and the first to fail stops the rest, so the build returns
@@ -1272,7 +1262,7 @@ where
         printed,
         refreshes,
         nodes,
-        placing,
+        placed,
         handing,
         staging,
         ..
@@ -1281,7 +1271,7 @@ where
     let found_cached = staging.take_cached();
     drop(staging);
     // a pass over every unit to free, which the runtime's thread would pay before rooting.
-    spent.keep((nodes, placing));
+    spent.keep((nodes, placed));
     let refreshes = refreshes
         .into_inner()
         .expect("no panic holds the build's refreshes");
@@ -3020,23 +3010,10 @@ where
         })
     }
 
-    /// waits, if the action reads an input the build is still adding or building, until the
-    /// store has it, and adds what released that to `chain`.
+    /// waits, for each input the action reads that the build is still adding or building, until
+    /// the store has it, and adds what released each to `chain`.
     async fn placed(&self, action: &Action, chain: &mut Chain) -> Result<(), EngineError> {
-        if !action
-            .inputs()
-            .iter()
-            .any(|input| self.placing.contains(input))
-        {
-            return Ok(());
-        }
-        let mut placed = self.placed.clone();
-        let placed = placed
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| EngineError::Plan("the build's inputs were never placed".to_owned()))?;
-        chain.join(&placed.as_ref().expect("waited for until placed").chain);
-        Ok(())
+        self.placed.wait(action.inputs(), chain).await
     }
 
     /// runs the unit in the build's executor; with `release`, as a fused pair's codegen unit.
