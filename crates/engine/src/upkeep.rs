@@ -402,7 +402,8 @@ impl Upkeep<'_> {
     }
 
     /// takes what serves nothing out of use with the build lock held, finds what moves that
-    /// stopped left where no build reaches, and removes both.
+    /// stopped left where no build reaches, and removes both; then removes each ended engine's
+    /// directory from the engine directories the root still serves, which a build that died left.
     fn sweep(&self) -> Result<(), Halt> {
         let Some(root) = self.root else {
             return Ok(());
@@ -411,6 +412,16 @@ impl Upkeep<'_> {
         let left = self.quiet.step(|| root.leftovers(self.held))?;
         for tree in going.iter().chain(&left) {
             self.remove(tree)?;
+        }
+        let engines = self.quiet.step(|| root.engines(self.held))?;
+        for engine in engines {
+            // an ended engine's lock is held while its directory goes, so nothing claims its name;
+            // a stop part way leaves the lock file, and a later sweep finds it ended again.
+            let ended = crate::workdir::ended(&engine.join(crate::workdir::layout::ENGINES), None);
+            for one in ended {
+                self.remove(&one.dir)?;
+                one.gone();
+            }
         }
         Ok(())
     }
@@ -1767,5 +1778,73 @@ mod tests {
         let kept = handed.keep(&directory.path().join("sessions"));
         assert_eq!(kept.landed_bytes, 8);
         assert_eq!(handed.front(), None);
+    }
+
+    // a build that dies leaves its run directories in its engine's directory in the root, beside
+    // a state directory that's still there, and only an engine claiming that work directory again
+    // swept it: a killed capture's 8 GB stayed in memory with no later build in its worktree. any
+    // sweep of the root takes an ended engine's directory, and leaves a running one's.
+    #[test]
+    fn a_dead_build_s_run_directories_go_at_the_next_sweep() {
+        shikumi_testing::passes_with_memory(
+            "upkeep::tests::a_dead_build_s_run_directories_go_at_the_next_sweep_inside",
+            MEMORY,
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a namespace of its own by a_dead_build_s_run_directories_go_at_the_next_sweep"]
+    fn a_dead_build_s_run_directories_go_at_the_next_sweep_inside() {
+        shikumi_testing::in_memory_of_its_own();
+        let directory = tempfile::tempdir().unwrap();
+        let meminfo = directory.path().join("meminfo");
+        std::fs::write(
+            &meminfo,
+            "MemTotal:       33554432 kB\nMemAvailable:   16777216 kB\n",
+        )
+        .unwrap();
+        let root = Root::find_at(
+            Path::new(shikumi_testing::MEMORY),
+            shikumi_state::memory::Machine::at(&meminfo),
+        )
+        .expect("the namespace mounts a memory filesystem");
+        let state = StateDir::new(directory.path().join("state"));
+        std::fs::create_dir_all(state.root()).unwrap();
+        let sessions = directory.path().join("worktree/.shikumi/roots/sessions");
+        let placed = place(
+            (Some(&root), root.building().unwrap()),
+            &state,
+            &sessions,
+            |_| {},
+        )
+        .unwrap();
+        let Work::InMemory { memory, .. } = &placed.work else {
+            panic!("the build wasn't placed in memory: {:?}", placed.work);
+        };
+        let engine = memory.engine.clone();
+        drop(placed);
+        let running = crate::workdir::WorkDir::claim_in(&engine).unwrap();
+        let running_dir = running.build_dir(0);
+        std::fs::create_dir_all(&running_dir).unwrap();
+        // an engine whose process died: its lock file is there, and nothing holds it.
+        let engines = engine.join(crate::workdir::layout::ENGINES);
+        let dead = engines.join("1-dead");
+        std::fs::create_dir_all(dead.join("staging/0/out")).unwrap();
+        std::fs::write(dead.join("staging/0/out/lib.rlib"), [0; 4096]).unwrap();
+        std::fs::write(engines.join("1-dead.lock"), []).unwrap();
+        assert_eq!(sweep_memory(Some(root)), Vec::<String>::new());
+        assert!(
+            !dead.exists(),
+            "the dead build's run directories stayed in memory"
+        );
+        assert!(
+            !engines.join("1-dead.lock").exists(),
+            "the dead engine's lock stayed after its directory went"
+        );
+        assert!(
+            running_dir.exists(),
+            "the sweep took a running engine's directory"
+        );
+        drop(running);
     }
 }

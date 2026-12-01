@@ -151,8 +151,34 @@ fn random_part() -> io::Result<String> {
 /// files, removed it, and its engine may well be running. `between` is called with each ended
 /// engine's name once it's found ended and before its directory goes.
 fn sweep(engines: &Path, mine: &str, mut between: impl FnMut(&str)) {
+    for ended in ended(engines, Some(mine)) {
+        between(&ended.name);
+        remove_engine(&ended.dir, &ended.lock_path);
+    }
+}
+
+/// an engine that has ended, found by its lock, which is held so no engine claims its name while
+/// its directory goes.
+pub(crate) struct Ended {
+    name: String,
+    pub(crate) dir: PathBuf,
+    lock_path: PathBuf,
+    _lock: File,
+}
+
+impl Ended {
+    /// its directory has gone: its lock goes too, last, as an engine's does.
+    pub(crate) fn gone(self) {
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+/// every engine in `engines` but `mine` that has ended, as [`sweep`] tells them: for whoever
+/// removes their directories a step at a time, such as the memory root's upkeep, which reaches a
+/// dead build's run directories without waiting for an engine to claim that work directory again.
+pub(crate) fn ended(engines: &Path, mine: Option<&str>) -> Vec<Ended> {
     let Ok(entries) = std::fs::read_dir(engines) else {
-        return;
+        return Vec::new();
     };
     let mut names = std::collections::BTreeSet::new();
     for entry in entries.flatten() {
@@ -162,7 +188,10 @@ fn sweep(engines: &Path, mine: &str, mut between: impl FnMut(&str)) {
         };
         names.insert(name.strip_suffix(LOCK).unwrap_or(name).to_owned());
     }
-    names.remove(mine);
+    if let Some(mine) = mine {
+        names.remove(mine);
+    }
+    let mut ended = Vec::new();
     for name in names {
         let lock_path = lock_of(engines, &name);
         let lock = File::options().append(true).open(&lock_path);
@@ -170,10 +199,14 @@ fn sweep(engines: &Path, mine: &str, mut between: impl FnMut(&str)) {
         else {
             continue;
         };
-        between(&name);
-        remove_engine(&engines.join(&name), &lock_path);
-        drop(lock);
+        ended.push(Ended {
+            dir: engines.join(&name),
+            name,
+            lock_path,
+            _lock: lock,
+        });
     }
+    ended
 }
 
 /// whether `file` is the file at `path` now.

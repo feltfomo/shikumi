@@ -135,7 +135,8 @@ progress as it starts is the only one beside its compilers.
 
 1. **The sweep.** A directory under the root whose worktree's link is gone or leads elsewhere, or whose
    state directory is gone, is taken out of use and removed, with its record; so is a record of a
-   worktree on disk that's gone.
+   worktree on disk that's gone. Then each ended engine's run directories go from the engine
+   directories still in use.
 2. **The measure.** The owner's worktree's sessions, wherever they are, by the bytes they take. A
    measure that stops leaves the size the last one wrote.
 3. **The bound.** It counts the worktrees in memory and the owner's own, wherever that is, and moves
@@ -154,6 +155,12 @@ With the sweep's directories goes what a move that stopped part way left: a copy
 worktree still on disk, taken out of use with the rest. Beside a worktree's sessions on disk it takes a
 copy out of memory that didn't land, or the sessions a move in replaced, found outside the build lock,
 since no build reaches them.
+
+An engine directory in use can still hold a dead build's run directories. Each engine holds a lock
+beside its own directory for its life, which the kernel drops however the process ends, and the
+engine's work directory module is the one place that tells an ended engine by it. The sweep takes
+each ended engine's directory a step at a time, its lock held so nothing claims the name, so a build
+that died is cleaned up by whichever owner sweeps next, not only by a later build in its worktree.
 
 No move is under way while the upkeep's lock is held, so none of these serves anything, and the sweep
 is their one remover: the bound runs only after a sweep that finished. What a sweep took out and

@@ -23,7 +23,8 @@ which keep their path in the worktree as a link.
 
 A build that starts under the reserve keeps the worktree's sessions there, and puts its run
 directories and the outputs it hands over on disk. The moving, measuring and sweeping is the
-worktree's owner's last work, and it runs only while none of the user's builds does.
+worktree's owner's last work, and it runs only while none of the user's builds does. A build that
+dies leaves its run directories in memory until the next sweep, whichever worktree's owner runs it.
 
 ## When it doesn't fit
 

@@ -10,6 +10,7 @@
 //! a worktree whose sessions are on disk keeps its record in the root too, alone, so its owner
 //! can move it back. a record is replaced whole by a rename, so a reader never sees half of one.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
@@ -586,6 +587,30 @@ impl Root {
             }
         }
         Ok(going)
+    }
+
+    /// the engine directory under the root of each state directory a record names that's still
+    /// there. a build that died left its run directories in its own engine's directory in one of
+    /// these, which serves its state directory as long as that's there, so only the engines'
+    /// locks can say it's left over.
+    pub fn engines(&self, _upkeep: &Upkeeping) -> io::Result<Vec<PathBuf>> {
+        let _lock = self.lock(|_| {})?;
+        let mut engines = BTreeSet::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if !entry.file_name().as_bytes().ends_with(RECORD.as_bytes()) {
+                continue;
+            }
+            if let Some(Recorded::Beside(state)) = read_record(&entry.path())?
+                && state.is_dir()
+            {
+                let engine = in_root(self, &StateDir::new(state)).engine;
+                if engine.is_dir() {
+                    engines.insert(engine);
+                }
+            }
+        }
+        Ok(engines.into_iter().collect())
     }
 
     /// what moves that stopped part way left on disk beside the worktrees whose records the root
