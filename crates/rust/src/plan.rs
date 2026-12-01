@@ -1149,6 +1149,7 @@ fn tool_run(line: &str) -> Option<shikumi_engine::ToolRun> {
             .into_iter()
             .map(|(step, at)| (part(step), at))
             .collect(),
+        release: read.release,
     })
 }
 

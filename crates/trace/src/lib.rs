@@ -4,6 +4,8 @@
 //! [`Line`] is the contract's one definition: the schema is generated from it, and a trace is
 //! read back, and checked, through it.
 
+mod handoff;
+mod idle;
 mod release;
 mod sched;
 mod stage;
@@ -21,6 +23,8 @@ use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
 use shikumi_contract::{ContractError, Text, contract_version};
 
+pub use handoff::{Handoff, Written, handoffs};
+pub use idle::{Idle, Waiting, idle};
 pub use release::{
     Activity, Chain, Counted, Critical, Late, Lateness, Leg, Release, Resource,
     SCHEDULING_BOUND_NS, SpanId, Tail, Unread, Wait, critical, is_late, late, past_bound, path,
@@ -1080,6 +1084,7 @@ shikumi_contract::closed_set! {
         LibraryLinks = "library-links": "the builder linking each library at its named path",
         Command = "command": "the builder writing rustc's command line",
         Token = "token": "the builder waiting for a jobserver token",
+        Release = "release": "the builder releasing a fused pair's metadata, from reading rustc's notice that it's written to saying it's released, after copying it and what rustc read",
         MoveOutputs = "move-outputs": "the builder moving rustc's outputs into place",
         Reads = "reads": "the builder writing what rustc read",
         WorkRemoval = "work-removal": "the builder removing rustc's work",

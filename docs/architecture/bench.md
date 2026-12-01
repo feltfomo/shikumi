@@ -53,6 +53,21 @@ deliberate wait goes through shikumi-parallel's `sleep` or `pause`, which the ga
 holds. Lines are found by their start, from a search that reaches back by the longest line, so
 placing every late step costs a search and the few lines near each.
 
+The same trace gives a build's idle cores, through the trace crate's `idle`. The cores are the build
+slots its record names, since the trace holds none, and a core is busy while a program's span runs on
+it. The build's wall is cut wherever a program or a ready step's wait starts or ends. In each piece,
+the idle cores are the plan's shape when no step was ready, and the build's own overhead when one
+was, apart again when a waiting step is on the critical path. A waiting step's wait is placed by the
+same cuts a late step's is, so the steps named beside the idle time say what held each.
+
+The trace crate's `handoffs` walks the critical path for each place where one unit's output releases
+another's step. The first moment is the tool's exit from the unit line, or for a fused pair the read of
+rustc's metadata line, which the dependent's part-way release carries. Then come the release, the
+dependent's readiness once its queued resources were granted, and its start. The stretch before the
+release goes to the releasing unit's steps, the queued one to its resources, and the last is placed
+as a late step's is. The bench sets the handoffs' sum beside the build's gap to Cargo in its row and
+round, from the job's records.
+
 ## Breaking a late step down
 
 With a system-wide capture, `bar late` also breaks each late step down by its runtime thread's side

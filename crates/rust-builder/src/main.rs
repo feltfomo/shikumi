@@ -34,7 +34,7 @@ use shikumi_rust_builder::Command as Builder;
 
 use shikumi_rust_builder::{
     AS_RUSTC, BuilderStep, Compile, DIRECTIVES, Directive, Kind, LinkTarget, Node, OUT_DIR,
-    OUT_TOKEN, RELEASED, RunBuildScript, SEPARATOR, SOURCE, SOURCE_READS, Stage, TOOL_RAN,
+    OUT_TOKEN, RELEASE, RELEASED, RunBuildScript, SEPARATOR, SOURCE, SOURCE_READS, Stage, TOOL_RAN,
     canonicalize_file, compile_env, envify, last_string, monotonic_ns, parse, place_output,
     record_env_reads, recorded, relative_within, render, source_reads,
 };
@@ -147,6 +147,9 @@ fn applies(compile: &Compile, target: &LinkTarget) -> bool {
 struct Steps {
     ran: Option<(u64, u64)>,
     ends: Vec<(BuilderStep, u64)>,
+    /// from reading rustc's notice that a fused pair's metadata is written to saying it's
+    /// released, inside rustc's run.
+    release: Option<(u64, u64)>,
 }
 
 impl Steps {
@@ -160,6 +163,9 @@ impl Steps {
         let mut line = format!("{TOOL_RAN} {started} {ended}");
         for (step, at) in &self.ends {
             line.push_str(&format!(" {}={at}", step.name()));
+        }
+        if let Some((read, released)) = self.release {
+            line.push_str(&format!(" {RELEASE}={read}:{released}"));
         }
         line.push('\n');
         Some(line)
@@ -308,6 +314,7 @@ fn compile(
             if last_string(&line, "emit").as_deref() != Some("metadata") || released {
                 continue;
             }
+            let read = monotonic_ns();
             let artifact = PathBuf::from(
                 last_string(&line, "artifact").ok_or("an artifact notice without its path")?,
             );
@@ -333,6 +340,7 @@ fn compile(
                     let _ = io::stderr().write_all(format!("{RELEASED}\n").as_bytes());
                 }
             }
+            steps.release = Some((read, monotonic_ns()));
         } else if let Some(rendered) = last_string(&line, "rendered") {
             eprint!("{rendered}");
         }

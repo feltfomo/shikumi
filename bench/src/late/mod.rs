@@ -101,10 +101,22 @@ pub fn read_job(
     let capture = files
         .map(|files| system::observe(&traced, files, Path::new("/proc/kallsyms")))
         .transpose()?;
+    // Cargo's wall in each row and round, which a Shikumi build's gap is taken against.
+    let cargo: BTreeMap<(String, u32), u64> = records
+        .iter()
+        .filter(|record| record.candidate().mechanism == crate::record::Mechanism::Cargo)
+        .map(|record| {
+            (
+                (record.scenario().name().to_owned(), record.iteration()),
+                record.wall_time_ns(),
+            )
+        })
+        .collect();
     let builds = traced
         .into_par_iter()
-        .map(|build| {
+        .map(|mut build| {
             let observed = observed_of(&build, capture.as_ref());
+            build.timeline.cargo_ns = cargo.get(&(build.row.clone(), build.round)).copied();
             Build {
                 steps: break_down(&build.late, &observed),
                 admission: admission(&build.lines),
@@ -145,7 +157,7 @@ fn trace_of(record: &Record, traces: &Path) -> Result<Option<Traced>, String> {
         round: record.iteration(),
         late: shikumi_trace::past_bound(&spans),
         counted: version.counts_scheduling(),
-        timeline: Timeline::of(&lines, &spans),
+        timeline: Timeline::given(&lines, &spans, record.slots(), Some(record.wall_time_ns())),
         lines,
         start_ns,
         end_ns,

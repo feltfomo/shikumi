@@ -47,8 +47,21 @@ to the first in this table, so a job's time is split by what it did.
 2. Every late step with its stage, when it was ready and when it started, its wait for a CPU, and
    each part.
 3. How many steps were past the bound but not late once their wait for a CPU is taken off.
-4. Each build's trace lines, and its wait lines by kind, which the recording's cost is counted by.
-5. On stderr, how long its reads took.
+4. Each build's cores, as its record's build slots give them, how many core-seconds a program ran
+   on, and every idle core-second split by why: nothing was ready, the plan's shape, or a ready step
+   hadn't started, the build's own overhead, with the part on the critical path apart. A build whose
+   record names no slots says its cores aren't recorded.
+5. Per build, the ten steps that waited longest while cores sat idle, each with its idle core-time,
+   whether it's on the critical path, and its wait placed as a late step's is.
+6. Per build, its gap to Cargo's build in the same row and round beside the handoffs on its critical
+   path: their count, the gap per handoff, the handoffs' median and spread, their sum, and the gap
+   they leave to place elsewhere.
+7. Each handoff on the critical path, cut where the program said its output was written, where the
+   output released the dependent, where the dependent was ready and where it started, each stretch
+   with what held it. A fused pair's handoff starts where Shikumi read rustc's metadata line; the time
+   from rustc writing the line to the read isn't in the trace.
+8. Each build's trace lines, and its wait lines by kind, which the recording's cost is counted by.
+9. On stderr, how long its reads took.
 
 ## A late step's kernel side
 

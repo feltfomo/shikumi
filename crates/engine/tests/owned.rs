@@ -194,6 +194,7 @@ impl Plan for Shells {
             start_ns: now - 1_000_000,
             end_ns: now,
             steps: Vec::new(),
+            release: None,
         })
     }
 
@@ -722,6 +723,7 @@ fn a_ran_unit_s_line_carries_every_part_of_its_setup() {
             SetupPart::LibraryLinks,
             SetupPart::Command,
             SetupPart::Token,
+            SetupPart::Release,
             SetupPart::MoveOutputs,
             SetupPart::Reads,
             SetupPart::WorkRemoval,

@@ -1099,6 +1099,7 @@
         "library-links",
         "command",
         "token",
+        "release",
         "move-outputs",
         "reads",
         "work-removal",

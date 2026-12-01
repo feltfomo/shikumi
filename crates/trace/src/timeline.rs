@@ -215,13 +215,13 @@ impl Whose {
 /// every stretch a trace's lines cover, by its start, with the longest: a late stretch looks only
 /// among those starting no earlier than its own start less that, so placing every late step costs
 /// a search and the few lines near each rather than every line of the build.
-struct Covering {
+pub(crate) struct Covering {
     covered: Vec<Covered>,
     longest_ns: u64,
 }
 
 impl Covering {
-    fn new(spans: &[Span], waits: &[WaitLine]) -> Self {
+    pub(crate) fn new(spans: &[Span], waits: &[WaitLine]) -> Self {
         let mut covered = Vec::with_capacity(waits.len() + spans.len());
         for wait in waits {
             let site = wait.site().cloned();
@@ -280,7 +280,7 @@ impl Covering {
     /// the stretch from `from_ns` to `to_ns` of the span at `index`, for `unit` and recorded for
     /// `task`, cut where any line it can take starts or ends, each piece given to the
     /// lowest-ranked cause covering all of it, the pieces summed by cause.
-    fn parts(
+    pub(crate) fn parts(
         &self,
         index: usize,
         (unit, task): (Option<&Text>, Option<u64>),

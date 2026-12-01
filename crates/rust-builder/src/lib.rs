@@ -38,8 +38,12 @@ pub const RELEASED: &str = "shikumi-rust-builder: metadata released";
 /// of the monotonic clock in nanoseconds, separated by spaces: the clock every process on the
 /// machine shares, which the engine's trace reads too. after them come the builder's own steps
 /// around the tool, each `name=<end>` on the same clock, which a measurement reads and the trace
-/// doesn't.
+/// doesn't, and for a run that released a fused pair's metadata, `[`RELEASE`]=<read>:<released>`.
 pub const TOOL_RAN: &str = "shikumi-rust-builder: tool ran";
+
+/// the name a [`TOOL_RAN`] line gives the stretch from the builder's read of rustc's notice that
+/// a fused pair's metadata is written to its [`RELEASED`] line.
+pub const RELEASE: &str = "release";
 
 /// the monotonic clock's reading in nanoseconds, as [`TOOL_RAN`] carries it.
 pub fn monotonic_ns() -> u64 {
@@ -99,6 +103,8 @@ pub struct ToolLine {
     pub start_ns: u64,
     pub end_ns: u64,
     pub steps: Vec<(BuilderStep, u64)>,
+    /// from the read of rustc's metadata notice to the [`RELEASED`] line, for a run that released.
+    pub release: Option<(u64, u64)>,
 }
 
 /// the line `line` says, if it's a [`TOOL_RAN`] line as the builder writes it as its tool's run ends.
@@ -108,17 +114,22 @@ pub fn tool_ran(line: &str) -> Option<ToolLine> {
         readings.next()?.parse().ok()?,
         readings.next()?.parse().ok()?,
     );
-    let steps = readings
-        .map(|step| {
-            let (name, at) = step.split_once('=')?;
-            let step = BuilderStep::ALL.iter().find(|step| step.name() == name)?;
-            Some((*step, at.parse().ok()?))
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let (mut steps, mut release) = (Vec::new(), None);
+    for reading in readings {
+        let (name, at) = reading.split_once('=')?;
+        if name == RELEASE {
+            let (read, released) = at.split_once(':')?;
+            release = Some((read.parse().ok()?, released.parse().ok()?));
+            continue;
+        }
+        let step = BuilderStep::ALL.iter().find(|step| step.name() == name)?;
+        steps.push((*step, at.parse().ok()?));
+    }
     Some(ToolLine {
         start_ns,
         end_ns,
         steps,
+        release,
     })
 }
 
@@ -239,8 +250,14 @@ mod tests {
             Some(ToolLine {
                 start_ns: start,
                 end_ns: end,
-                steps: Vec::new()
+                steps: Vec::new(),
+                release: None,
             })
+        );
+        // a fused pair's release reads back as its two readings.
+        assert_eq!(
+            tool_ran(&format!("{TOOL_RAN} {start} {end} {RELEASE}=5:9")).map(|read| read.release),
+            Some(Some((5, 9)))
         );
         // every step reads back by its name, whatever the builder took.
         let every: String = BuilderStep::ALL

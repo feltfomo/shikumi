@@ -188,6 +188,9 @@ pub struct ToolRun {
     pub start_ns: u64,
     pub end_ns: u64,
     pub steps: Vec<(shikumi_trace::SetupPart, u64)>,
+    /// for a fused pair's run, from the program reading the tool's notice that the metadata is
+    /// written to its saying the metadata is released, inside the tool's run.
+    pub release: Option<(u64, u64)>,
 }
 
 /// a backend's units and their actions.

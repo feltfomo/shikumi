@@ -70,6 +70,9 @@ fn program_parts(trace: &Trace, unit: &UnitName, run: &crate::ToolRun, exec: u64
         from = end;
     }
     trace.part(unit, SetupPart::ProgramExit, from, exit);
+    if let Some((read, released)) = run.release {
+        trace.part(unit, SetupPart::Release, read, released);
+    }
 }
 
 /// a run's step, recorded as stopped at the moment it's dropped unless the run's own span was
@@ -1987,7 +1990,8 @@ fn names_no_space(error: &EngineError) -> bool {
 mod tests {
     // a program's own steps go on its line as parts that tile its run: from its exec to its first
     // step, each from the one before, the first after its tool from the tool's exit, and its exit
-    // from its last step, so nothing of the program's own time is left out or counted twice.
+    // from its last step, so nothing of the program's own time is left out or counted twice. a
+    // fused pair's release, inside the tool's run, goes on beside them as a part of its own.
     #[test]
     fn a_program_s_steps_tile_its_run_around_its_tool() {
         use shikumi_trace::{Line, SetupPart};
@@ -2004,6 +2008,7 @@ mod tests {
                 (SetupPart::MoveOutputs, 95),
                 (SetupPart::NamedLink, 99),
             ],
+            release: Some((50, 60)),
         };
         super::program_parts(&trace, &unit, &run, 10, 120);
         let mut written = Vec::new();
@@ -2030,6 +2035,7 @@ mod tests {
                 (SetupPart::MoveOutputs, 90, 95),
                 (SetupPart::NamedLink, 95, 99),
                 (SetupPart::ProgramExit, 99, 120),
+                (SetupPart::Release, 50, 60),
             ]
         );
     }

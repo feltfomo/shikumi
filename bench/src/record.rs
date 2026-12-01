@@ -2114,6 +2114,12 @@ impl Record {
         self.raw.beside_owner
     }
 
+    /// how many units the candidate let run at once, the cores its build was given; none for a
+    /// candidate without build slots.
+    pub fn slots(&self) -> Option<NonZeroU32> {
+        self.raw.slots
+    }
+
     /// the load a row near the reserve held across its Shikumi build.
     pub fn load(&self) -> Option<&crate::load::HeldLoad> {
         self.raw.load.as_ref()
