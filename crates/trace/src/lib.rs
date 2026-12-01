@@ -927,6 +927,7 @@ shikumi_contract::closed_set! {
         Used = "used": "in the user's memory root, the whole build",
         Filled = "filled": "in the user's memory root until it filled, then on disk",
         Drained = "drained": "in the user's memory root until the machine's available memory neared its reserve, then on disk",
+        Unread = "unread": "on disk from the first, or from the point the machine's available memory or the memory filesystem's room couldn't be read, since a build that can't read them can't keep the reserve",
         Short = "short": "on disk: the memory filesystem or the machine was under its reserve as the build started, wherever the worktree's sessions are",
         Bound = "bound": "on disk: the worktree's sessions were taken out of memory to keep the user's worktrees within their bound",
         NoFilesystem = "no-filesystem": "on disk: there's no memory filesystem of the user's own",

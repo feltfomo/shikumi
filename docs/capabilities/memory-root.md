@@ -33,6 +33,7 @@ dies leaves its run directories in memory until the next sweep, whichever worktr
 | a run's output doesn't fit in memory, as its own words or the free space say | it runs again on disk, once, and the build's later runs go there too, their sessions staying in memory |
 | a run's session in memory runs out of room the same way | it runs again once with a session of its own on disk, unseeded |
 | the machine's available memory nears the reserve while runs write in memory | the build's later runs go to disk, the newest run in memory is stopped and runs again on disk, and a run whose session is in memory takes one of its own on disk |
+| the machine's memory or the memory filesystem's room can't be read | the build works on disk, or goes there as near the reserve, and its build line says `unread` |
 | the memory filesystem forbids execution | executables and proc macros' dylibs are placed by copy, said by name, and a place still holding an earlier build's copy of the same output is kept |
 | `/dev/shm` isn't a memory filesystem, or is too small | builds work on disk |
 

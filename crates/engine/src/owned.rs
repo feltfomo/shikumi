@@ -774,9 +774,15 @@ impl Staging {
         self.reserve.as_ref()
     }
 
-    /// whether the machine's available memory neared its reserve during the build.
+    /// whether the build stopped placing runs in memory, the machine's memory near its reserve or
+    /// unreadable.
     pub(crate) fn drained(&self) -> bool {
         self.reserve.as_ref().is_some_and(Reserve::drained)
+    }
+
+    /// why the build stopped placing runs in memory, if it did.
+    pub(crate) fn why_drained(&self) -> Option<crate::Drained> {
+        self.reserve.as_ref().and_then(Reserve::why_drained)
     }
 
     /// the work directory the build's runs start in, for a build whose work directory is in

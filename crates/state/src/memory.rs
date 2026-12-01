@@ -154,6 +154,9 @@ pub enum Work {
     NoRoot(Dirs),
     /// on disk, for the reason given, wherever the worktree's sessions are.
     OnDisk(Dirs, Left),
+    /// on disk, since the memory filesystem's room or the machine's available memory couldn't be
+    /// read as the build started: a build that can't read them can't keep the reserve.
+    Unread(Dirs),
     /// in memory beside the worktree's sessions there, with the same pair on disk, where the
     /// build's runs go on once the memory filesystem is full.
     InMemory { memory: Dirs, disk: Dirs },
@@ -163,7 +166,7 @@ impl Work {
     /// where the build starts its work.
     pub fn dirs(&self) -> &Dirs {
         match self {
-            Self::NoRoot(dirs) | Self::OnDisk(dirs, _) => dirs,
+            Self::NoRoot(dirs) | Self::OnDisk(dirs, _) | Self::Unread(dirs) => dirs,
             Self::InMemory { memory, .. } => memory,
         }
     }
@@ -171,7 +174,7 @@ impl Work {
     /// where the build goes on once the memory filesystem is full, for a build in memory.
     pub fn disk(&self) -> Option<&Dirs> {
         match self {
-            Self::NoRoot(_) | Self::OnDisk(..) => None,
+            Self::NoRoot(_) | Self::OnDisk(..) | Self::Unread(_) => None,
             Self::InMemory { disk, .. } => Some(disk),
         }
     }
@@ -683,6 +686,10 @@ fn place_in<H: Held>(
     let roomy = room.is_some_and(|room| room.holds_reserve());
     let _lock = root.lock(on_wait)?;
     let work = match record_build(root, sessions, roomy)? {
+        Kind::Disk(Left::Bound) => Work::OnDisk(on_disk, Left::Bound),
+        // a room that can't be read can't keep the reserve, so the runs go to disk, and the build
+        // says that rather than a reading it didn't make.
+        _ if room.is_none() => Work::Unread(on_disk),
         Kind::Disk(why) => Work::OnDisk(on_disk, why),
         // the sessions stay, within the bound the upkeep keeps them to, and the runs go to disk
         // from the first, so what the build makes doesn't take the reserve the compilers need.
@@ -1249,6 +1256,21 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(record(&root, &sessions).kind, Kind::Disk(Left::Short));
+    }
+
+    // a room that can't be read can't keep the reserve: the build works on disk and says the
+    // room was unread, not that a reading fell short, whether the sessions are new or in memory.
+    #[test]
+    fn a_build_whose_room_cant_be_read_works_on_disk_and_says_so() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, state, sessions) = setup(directory.path());
+        let placed = place_at(&root, None, &state, &sessions).unwrap();
+        assert_eq!(placed.work, Work::Unread(on_disk(&state)));
+        drop(placed);
+        let other = directory.path().join("other-sessions");
+        place_at(&root, Some(roomy()), &state, &other).unwrap();
+        let placed = place_at(&root, None, &state, &other).unwrap();
+        assert_eq!(placed.work, Work::Unread(on_disk(&state)));
     }
 
     // a build that starts under the reserve keeps its worktree's sessions in memory, what they

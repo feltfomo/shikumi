@@ -50,9 +50,11 @@ with a look at the lock before each.
 The build then reads what's free. The reserve is 2 GiB, free on the memory filesystem and in the
 machine's `MemAvailable` both. The machine's memory reaches the root through one source, the
 kernel's `/proc/meminfo` for a root `Root::find` finds, and a file of a test's own for one it plants.
+
 A worktree's first build puts its sessions in memory if the reserve holds, and on disk otherwise. A
-run's placement reads the memory filesystem's room, and the machine as
-[the machine's reserve](#the-machines-reserve) says.
+build that can't read the memory filesystem's room or the machine's memory works on disk, wherever
+its sessions are, since nothing would hold the reserve. A run's placement reads the memory
+filesystem's room, and the machine as [the machine's reserve](#the-machines-reserve) says.
 
 A worktree in memory whose build starts under the reserve keeps its sessions there, within the bound
 below, and the build works on disk from its first run. Its run directories, and so the outputs it
@@ -60,8 +62,8 @@ hands the cache, go to the state directory's directories on disk, and each run r
 memory through its bind.
 
 Each build writes when it started into its worktree's record in the root. The build's trace says where
-its work was in its build line's `memory`: `used`, `filled`, `drained`, `short`, `bound` or
-`no-filesystem`, as the trace's schema defines them.
+its work was in its build line's `memory`: `used`, `filled`, `drained`, `unread`, `short`, `bound`
+or `no-filesystem`, as the trace's schema defines them.
 
 ## The bound
 
@@ -119,17 +121,17 @@ reserve by reading `MemAvailable` through its root's one source, the engine's `r
 the readings.
 
 - At each run's placement, the run goes to memory only if `MemAvailable` covers the reserve, a margin
-  above it, and a run's room for this run and for each run already in memory. Otherwise it goes to
-  disk, and the build fills, as a full filesystem fills it.
+  above it, and a run's room for this run and for each run already in memory. Otherwise, or when
+  the machine can't be read, it goes to disk, and the build fills, as a full filesystem fills it.
 - While any run is in memory, the build reads again at each run's end and every 100 ms between. A
-  reading under the reserve and its margin drains the build: no run starts in memory again, and it
-  stops the newest run in memory, one a reading, until a reading is back over.
+  reading under the reserve and its margin, or one that fails, drains the build: no run starts in
+  memory again, and it stops the newest run in memory, one a reading, until a reading is back over.
 - A stopped run takes the ran-out path above: it runs again on disk, once, its unit's `ran_out` saying
   `memory`, and its directory in memory goes at once, which is what gives the memory back.
 - Once drained, a run whose session is in memory takes a session of its own on disk from its start,
   unseeded, its unit's `session_ran_out` saying `memory`.
 
-The build line's `memory` says `drained`. The margin, a GiB, is set in the `reserve` module from a
+The build line's `memory` says `drained`, or `unread` when a reading failed. The margin, a GiB, is set in the `reserve` module from a
 guess at what the runs in memory write between two readings, not from a measurement. What the
 readings can't promise is the rest of the machine: another program that takes memory faster than the
 margin between two readings carries the machine under the reserve before a reading sees it.

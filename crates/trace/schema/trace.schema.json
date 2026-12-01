@@ -640,6 +640,7 @@
         "used",
         "filled",
         "drained",
+        "unread",
         "short",
         "bound",
         "no-filesystem"

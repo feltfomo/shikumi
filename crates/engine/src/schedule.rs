@@ -1044,7 +1044,7 @@ where
                 .map_err(|error| failing(3)(Halt::Failed(error)))
         },
     );
-    let (filled, drained) = (shared.staging.filled(), shared.staging.drained());
+    let (filled, drained) = (shared.staging.filled(), shared.staging.why_drained());
     // a build asked to stop saves what its units finished: the hand-over below gives it to the
     // cache, and the warm work keeps what their runs left, before the build says it was
     // interrupted.
@@ -1700,7 +1700,7 @@ where
         cached: homes.cached.into_iter().collect(),
         seeds: Seeds::default(),
         filled: false,
-        drained: false,
+        drained: None,
         reused: 0,
         warnings,
         unwatched: None,

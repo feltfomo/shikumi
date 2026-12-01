@@ -33,6 +33,15 @@ pub fn near_reserve(slots: usize) -> u64 {
         .saturating_add(crate::owned::RUN_ROOM.saturating_mul(slots))
 }
 
+/// why a build stopped placing runs in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drained {
+    /// a reading neared the reserve.
+    Reserve,
+    /// a reading found the machine unreadable, and nothing then holds the reserve.
+    Unread,
+}
+
 /// a build's runs in memory and the reserve they keep.
 #[derive(Debug)]
 pub(crate) struct Reserve {
@@ -41,6 +50,8 @@ pub(crate) struct Reserve {
     room: u64,
     /// whether a reading has neared the reserve: no run starts in memory again in this build.
     drained: AtomicBool,
+    /// whether a reading found the machine unreadable, which drains the build as well.
+    unread: AtomicBool,
     runs: Mutex<Runs>,
     /// told when a run enters memory or leaves it.
     changed: Notify,
@@ -108,19 +119,34 @@ impl Reserve {
             machine,
             room,
             drained: AtomicBool::new(false),
+            unread: AtomicBool::new(false),
             runs: Mutex::default(),
             changed: Notify::new(),
         }
     }
 
-    /// whether a reading has neared the reserve during the build.
+    /// whether a reading has neared the reserve during the build, or failed.
     pub(crate) fn drained(&self) -> bool {
         self.drained.load(Ordering::Acquire)
     }
 
+    /// whether a reading during the build found the machine unreadable.
+    pub(crate) fn unread(&self) -> bool {
+        self.unread.load(Ordering::Acquire)
+    }
+
+    /// why the build stopped placing runs in memory, if it did.
+    pub(crate) fn why_drained(&self) -> Option<Drained> {
+        if self.unread() {
+            Some(Drained::Unread)
+        } else {
+            self.drained().then_some(Drained::Reserve)
+        }
+    }
+
     /// whether a run placed now keeps the reserve, with [`MARGIN`] above it, while it and every
-    /// run in memory write their whole room. one that doesn't drains the build. a machine that
-    /// can't be read admits it, as a build with no reading would.
+    /// run in memory write their whole room. one that doesn't drains the build, and so does a
+    /// machine that can't be read, since nothing then holds the reserve.
     pub(crate) fn admits(&self) -> bool {
         if self.drained() {
             return false;
@@ -135,11 +161,15 @@ impl Reserve {
             .saturating_mul(self.room)
             .saturating_add(RESERVE + MARGIN);
         match self.machine.available() {
-            Some(available) if available < needed => {
+            Some(available) if available >= needed => true,
+            Some(_) => {
                 self.drain();
                 false
             }
-            _ => true,
+            None => {
+                self.lose_reading();
+                false
+            }
         }
     }
 
@@ -163,6 +193,12 @@ impl Reserve {
 
     fn drain(&self) {
         self.drained.store(true, Ordering::Release);
+    }
+
+    /// drains the build for a reading that failed, and records that it did.
+    fn lose_reading(&self) {
+        self.unread.store(true, Ordering::Release);
+        self.drain();
     }
 
     /// stops the newest run in memory not yet stopped, if there is one.
@@ -189,9 +225,10 @@ impl Reserve {
     }
 
     /// reads the machine at each run's entry and end, and every [`EVERY`] while any run is in
-    /// memory, and on each reading under [`RESERVE`] and [`MARGIN`] drains the build and stops
-    /// its newest run in memory. it never returns: the build drops it once its units are done.
-    /// each reading is a file read on the blocking pool, never on the runtime's thread.
+    /// memory, and on each reading under [`RESERVE`] and [`MARGIN`], or that fails, drains the
+    /// build and stops its newest run in memory. it never returns: the build drops it once its
+    /// units are done. each reading is a file read on the blocking pool, never on the runtime's
+    /// thread.
     pub(crate) async fn watch(&self) {
         loop {
             let changed = self.changed.notified();
@@ -207,9 +244,16 @@ impl Reserve {
             }
             let machine = self.machine.clone();
             let available = shikumi_parallel::blocking(move || machine.available()).await;
-            if available.is_some_and(|available| available < RESERVE + MARGIN) {
-                self.drain();
-                self.stop_newest();
+            match available {
+                Some(available) if available >= RESERVE + MARGIN => {}
+                Some(_) => {
+                    self.drain();
+                    self.stop_newest();
+                }
+                None => {
+                    self.lose_reading();
+                    self.stop_newest();
+                }
             }
         }
     }
@@ -299,6 +343,50 @@ mod tests {
             assert!(
                 reserve.drained(),
                 "the short reading didn't drain the build"
+            );
+        });
+    }
+
+    // a machine that can't be read can't keep its reserve: a build reading none placed its runs
+    // in memory, writing there unbounded. it places none, and says the machine was unread.
+    #[test]
+    fn a_machine_that_cant_be_read_places_no_run_in_memory() {
+        let directory = tempfile::tempdir().unwrap();
+        let reserve = Reserve::new(Machine::at(&directory.path().join("missing")), MIB);
+        assert!(
+            !reserve.admits(),
+            "a run was placed in memory on a machine that couldn't be read"
+        );
+        assert!(
+            reserve.drained() && reserve.unread(),
+            "the unread machine didn't drain the build, saying why"
+        );
+    }
+
+    // a reading that fails mid-build stops the newest run in memory, as a reading under the line
+    // does, and the build says the machine went unread.
+    #[test]
+    fn a_reading_that_fails_stops_the_newest_run_in_memory() {
+        let (reserve, directory) = planted(MIB, 16 << 30);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let newer = reserve.enter();
+            std::fs::remove_file(directory.path().join("meminfo")).unwrap();
+            let stopped = async {
+                tokio::time::timeout(Duration::from_secs(5), newer.stop().stopped())
+                    .await
+                    .expect("a failed reading stopped no run");
+            };
+            tokio::select! {
+                () = stopped => {}
+                () = reserve.watch() => unreachable!("the watch never returns"),
+            }
+            assert!(
+                reserve.drained() && reserve.unread(),
+                "the failed reading didn't drain the build, saying why"
             );
         });
     }

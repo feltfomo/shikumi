@@ -53,7 +53,7 @@ pub use ingest::{
 };
 pub use owned::{NO_SPACE, RUN_ROOM};
 pub use plan::{Input, Node, Pair, Plan, ToolRun, Tree, Unit, Warm};
-pub use reserve::{MARGIN, near_reserve};
+pub use reserve::{Drained, MARGIN, near_reserve};
 pub use shikumi_state::Confirmation;
 pub use upkeep::{Caching, Upkept, sweep_memory, upkeep, upkeep_memory};
 pub use warm::{HandedKeep, KeepArgs};
@@ -481,9 +481,10 @@ pub struct Built<H> {
     /// whether the memory filesystem the build's work directory is on filled, which sent the
     /// runs that started after to disk.
     pub filled: bool,
-    /// whether the machine's available memory neared its reserve during the build, which filled
-    /// it as a full memory filesystem would and stopped runs in memory to run again on disk.
-    pub drained: bool,
+    /// why the build stopped placing runs in memory, if it did: the machine's available memory
+    /// neared its reserve, or couldn't be read. either filled the build as a full memory
+    /// filesystem would and stopped runs in memory to run again on disk.
+    pub drained: Option<Drained>,
     /// how many work products the runs' finished sessions kept from their seeds rather than made
     /// again, which is what shows a seed was used, not only given.
     pub reused: usize,

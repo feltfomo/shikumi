@@ -3271,8 +3271,9 @@ fn a_build_started_at_the_near_reserve_line_places_in_memory_then_drains_inside(
             .await
             .expect("a build drained near the reserve failed");
         reacting.await.unwrap();
-        assert!(
+        assert_eq!(
             built.drained,
+            Some(shikumi_engine::Drained::Reserve),
             "the build doesn't say the reserve drained it"
         );
         let lines = lines(trace);
@@ -3356,8 +3357,9 @@ fn a_run_writing_in_memory_is_stopped_before_the_reserve_inside() {
             .await
             .expect("a build whose run was stopped in memory failed");
         reacting.await.unwrap();
-        assert!(
+        assert_eq!(
             built.drained,
+            Some(shikumi_engine::Drained::Reserve),
             "the build doesn't say the reserve drained it"
         );
         assert!(built.filled, "the drained build didn't go to disk");

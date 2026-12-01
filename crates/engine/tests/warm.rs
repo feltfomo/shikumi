@@ -857,8 +857,9 @@ fn a_run_placed_near_the_reserve_takes_its_session_on_disk_inside() {
             .build(Arc::new(near), &trace, shikumi_trace::Chain::start())
             .await
             .expect("a build placed near the machine's reserve failed");
-        assert!(
+        assert_eq!(
             built.drained,
+            Some(shikumi_engine::Drained::Reserve),
             "the build doesn't say the reserve drained it"
         );
         let text = String::from_utf8_lossy(&world.nar(&built.units[0].output).await).into_owned();

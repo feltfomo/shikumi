@@ -1371,20 +1371,23 @@ fn work_place(
 }
 
 /// where a build's work was, and why, for its trace: where its worktree's sessions are, and
-/// whether the machine's memory neared its reserve during it, or else the memory filesystem
-/// filled. a build the reserve drained has filled too, so that's read first.
+/// whether the build stopped placing runs in memory during it, or else the memory filesystem
+/// filled. a drained build has filled too, so that's read first.
 fn memory_of(
     work: &shikumi_state::memory::Work,
-    (filled, drained): (bool, bool),
+    (filled, drained): (bool, Option<shikumi_engine::Drained>),
 ) -> shikumi_trace::Memory {
+    use shikumi_engine::Drained;
     use shikumi_state::memory::{Left, Work};
     use shikumi_trace::Memory;
     match work {
-        Work::InMemory { .. } if drained => Memory::Drained,
+        Work::InMemory { .. } if drained == Some(Drained::Unread) => Memory::Unread,
+        Work::InMemory { .. } if drained == Some(Drained::Reserve) => Memory::Drained,
         Work::InMemory { .. } if filled => Memory::Filled,
         Work::InMemory { .. } => Memory::Used,
         Work::OnDisk(_, Left::Short) => Memory::Short,
         Work::OnDisk(_, Left::Bound) => Memory::Bound,
+        Work::Unread(_) => Memory::Unread,
         Work::NoRoot(_) => Memory::NoFilesystem,
     }
 }
