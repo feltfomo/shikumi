@@ -19,7 +19,7 @@ use shikumi_state::{Database, StateDir};
 use shikumi_trace::{BuildLine, Chain, Outcome, Release, Resource, Step, Trace};
 use shikumi_transport::{Endpoint, StoreTransport, WorkerStore};
 
-use crate::{Executable, HostVariable, Planned, RustError, RustPlan, Selection, Toolchain};
+use crate::{HostVariable, Planned, RustError, RustPlan, Selection, Toolchain};
 
 /// what to build and how.
 #[derive(Debug)]
@@ -362,20 +362,26 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         beside_registration(trace.watched(register), building).await?;
     let returned = trace.now();
     let mut generation = built.rooted_by.written().cloned();
+    let cached = Arc::new(std::mem::take(&mut built.cached));
+    let Summed {
+        units,
+        handed,
+        ran,
+        output_bytes,
+        outputs,
+    } = summed(
+        std::mem::take(&mut built.units),
+        cached.clone(),
+        dir.clone(),
+    )
+    .await;
+    built.units = units;
     // the worktree's owner keeps the runs' sessions, writes a generation the build named for it,
     // and lands what the build handed the cache, so a build that handed anything starts one.
-    let handed = built.cached.values().any(|row| row.front.is_some());
     let keeps = match std::mem::replace(&mut built.rooted_by, RootedBy::Nothing) {
         RootedBy::Owner { keeps, .. } => Some(keeps),
-        RootedBy::Nothing | RootedBy::Generation(_) => handed.then(Vec::new),
+        RootedBy::Nothing | RootedBy::Generation(_) => (!handed.is_empty()).then(Vec::new),
     };
-    let ran = built
-        .units
-        .iter()
-        .filter(|unit| matches!(unit.outcome, Outcome::Ran { .. }))
-        .count();
-    let output_bytes = built.units.iter().map(|unit| unit.sent).sum();
-    let outputs: Vec<_> = built.units.iter().map(|unit| unit.output.clone()).collect();
     let seeding = if !plan.keeps_sessions() {
         Seeding::NotSupported(Unseeded::NoFixedPaths)
     } else if engine.executor() == Executor::Derivation {
@@ -392,13 +398,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         reused: None,
         // the trace fills it from what the engine recorded adding.
         added: Vec::new(),
-        handed: shikumi_trace::Handed::of(
-            built
-                .cached
-                .values()
-                .filter(|row| row.front.is_some())
-                .map(|row| dir.display(&row.path)),
-        ),
+        handed: shikumi_trace::Handed::of(handed),
         copied: None,
         installed: None,
         held: Vec::new(),
@@ -411,7 +411,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                 plan: &plan,
                 dir: &dir,
                 outputs,
-                cached: &built.cached,
+                cached: Arc::clone(&cached),
                 cache: &cache,
                 rust_project: request.rust_project.as_deref(),
                 toolchain: &request.toolchain,
@@ -529,7 +529,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     // build's hold after the owner holds what it kept.
     let leftovers = (
         std::mem::take(&mut built.units),
-        std::mem::take(&mut built.cached),
+        cached,
         std::mem::take(&mut built.hold),
         engine,
         placed,
@@ -538,6 +538,47 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     );
     let_go(leftovers).await;
     Ok(report)
+}
+
+/// what a build's line says of its units and what it handed the cache.
+struct Summed {
+    units: Vec<shikumi_engine::Produced>,
+    /// the outputs the build handed the cache, as the store's paths name them.
+    handed: Vec<String>,
+    ran: usize,
+    output_bytes: u64,
+    outputs: Vec<StorePath>,
+}
+
+/// sums `units` and names what of `cached` the build handed the cache, on the pool: each is a pass
+/// over every unit or cached row, which on the runtime's thread would hold every task there as a
+/// large build ends.
+async fn summed(
+    units: Vec<shikumi_engine::Produced>,
+    cached: Arc<BTreeMap<StorePath, shikumi_state::Cached>>,
+    dir: StoreDir,
+) -> Summed {
+    let summing = shikumi_parallel::run(move || {
+        let handed = cached
+            .values()
+            .filter(|row| row.front.is_some())
+            .map(|row| dir.display(&row.path))
+            .collect();
+        let ran = units
+            .iter()
+            .filter(|unit| matches!(unit.outcome, Outcome::Ran { .. }))
+            .count();
+        let output_bytes = units.iter().map(|unit| unit.sent).sum();
+        let outputs = units.iter().map(|unit| unit.output.clone()).collect();
+        Summed {
+            units,
+            handed,
+            ran,
+            output_bytes,
+            outputs,
+        }
+    });
+    summing.await
 }
 
 /// lets go of `value` on a blocking thread, named by the call that hands it over: what a build
@@ -554,8 +595,8 @@ struct Made<'a> {
     dir: &'a StoreDir,
     outputs: Vec<StorePath>,
     /// the cache's rows of the outputs it's home to, which are read where the cache holds them
-    /// and named by their stable names.
-    cached: &'a BTreeMap<StorePath, shikumi_state::Cached>,
+    /// and named by their stable names; shared, so the jobs that read every row take no copy.
+    cached: Arc<BTreeMap<StorePath, shikumi_state::Cached>>,
     cache: &'a shikumi_state::CacheDir,
     rust_project: Option<&'a Path>,
     toolchain: &'a Toolchain,
@@ -590,25 +631,34 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
         toolchain,
         memory,
     } = made;
-    let bin = bin_dir(plan.root());
-    let places: Vec<(Executable<'_>, PathBuf)> = plan
-        .executables()
-        .map(|executable| {
-            let at = bin.join(executable.package).join(executable.file);
-            (executable, at)
-        })
-        .collect();
-    // the outputs a person or an editor is given: the executables', and every one where the
-    // project model names them.
-    let given: BTreeSet<StorePath> = places
-        .iter()
-        .map(|(executable, _)| outputs[executable.unit].clone())
-        .chain(outputs.iter().filter(|_| rust_project.is_some()).cloned())
-        .filter(|output| cached.contains_key(output))
-        .collect();
+    let outputs = Arc::new(outputs);
+    // the rows of the outputs a person or an editor is given, the executables' and every one
+    // where the project model names them, and where every cached output's bytes are: each grows
+    // with the build, so it's worked out on the pool.
+    let preparing = shikumi_parallel::run({
+        let (plan, outputs, cached, cache) =
+            (plan.clone(), outputs.clone(), cached.clone(), cache.clone());
+        let every = rust_project.is_some();
+        move || {
+            let given: BTreeSet<&StorePath> = plan
+                .executables()
+                .map(|executable| &outputs[executable.unit])
+                .chain(outputs.iter().filter(|_| every))
+                .filter(|output| cached.contains_key(*output))
+                .collect();
+            let rows: Vec<shikumi_state::Cached> = given
+                .into_iter()
+                .map(|output| cached[output].clone())
+                .collect();
+            let copies: BTreeMap<StorePath, PathBuf> = cached
+                .iter()
+                .map(|(path, row)| (path.clone(), row.copy(&cache)))
+                .collect();
+            (rows, copies)
+        }
+    });
+    let (rows, copies) = preparing.await;
     let naming = {
-        let rows: Vec<shikumi_state::Cached> =
-            given.iter().map(|output| cached[output].clone()).collect();
         let cache = cache.clone();
         shikumi_parallel::batch::side_by_side(rows, install_width(), move |row| {
             shikumi_engine::name_in_cache(&cache, &row)
@@ -628,30 +678,39 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
     let names = Arc::new(names);
     // what a step reads of an output is read where its bytes are: the cache's copy for one the
     // cache is home to, the store otherwise.
-    let copies: Arc<BTreeMap<StorePath, PathBuf>> = Arc::new(
-        cached
-            .iter()
-            .map(|(path, row)| (path.clone(), row.copy(cache)))
-            .collect(),
-    );
+    let copies = Arc::new(copies);
     let on_disk = {
         let (copies, dir) = (copies.clone(), dir.clone());
         move |path: &Path| located(&dir, &copies, path)
     };
+    let bin = bin_dir(plan.root());
     let mut installed_on = chain.clone();
     let installing = async {
-        let installing: Vec<(PathBuf, PathBuf, bool)> = places
-            .iter()
-            .filter_map(|(executable, at)| {
-                let output = &outputs[executable.unit];
-                let named = names.get(output)?;
-                let runs = copies
-                    .get(output)
-                    .is_none_or(|copy| shikumi_state::memory::executes_on(copy).unwrap_or(true));
-                Some((named.join(executable.file), at.clone(), runs))
-            })
-            .collect();
-        let installed = install_all(installing, install_width());
+        // whether a copy's filesystem runs programs is a statfs for each executable, so the list
+        // is made on a blocking thread.
+        let listing = shikumi_parallel::blocking({
+            let (plan, outputs, names, copies, bin) = (
+                plan.clone(),
+                outputs.clone(),
+                names.clone(),
+                copies.clone(),
+                bin.clone(),
+            );
+            move || {
+                plan.executables()
+                    .filter_map(|executable| {
+                        let output = &outputs[executable.unit];
+                        let named = names.get(output)?;
+                        let runs = copies.get(output).is_none_or(|copy| {
+                            shikumi_state::memory::executes_on(copy).unwrap_or(true)
+                        });
+                        let at = bin.join(executable.package).join(executable.file);
+                        Some((named.join(executable.file), at, runs))
+                    })
+                    .collect::<Vec<(PathBuf, PathBuf, bool)>>()
+            }
+        });
+        let installed = install_all(listing.await, install_width());
         trace
             .time_step(&mut installed_on, Step::Install, None, installed)
             .await
@@ -723,32 +782,46 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
     let projected = projected.map(|copied| warnings.extend(copied));
     chain.join(&installed_on);
     let installed_at = trace.now();
-    let executables = places
-        .into_iter()
-        .map(|(executable, at)| {
-            let output = &outputs[executable.unit];
-            let path = if installed.contains_key(&at) {
-                at
-            } else if let Some(named) = names.get(output) {
-                named.join(executable.file)
-            } else {
-                Path::new(&dir.display(output)).join(executable.file)
-            };
-            Built {
-                test: executable.test,
-                package: executable.package.to_owned(),
-                target: executable.target.to_owned(),
-                path,
-                directory: executable.directory.to_owned(),
-            }
-        })
-        .collect();
+    // the executables read the plan's every one, and the install's line a statfs of the memory
+    // root's filesystem, so both are worked out on a blocking thread, which lets go of the maps
+    // made here as it ends.
+    let finding = shikumi_parallel::blocking({
+        let (plan, outputs, dir, memory) =
+            (plan.clone(), outputs.clone(), dir.clone(), memory.cloned());
+        move || {
+            let executables: Vec<Built> = plan
+                .executables()
+                .map(|executable| {
+                    let at = bin.join(executable.package).join(executable.file);
+                    let output = &outputs[executable.unit];
+                    let path = if installed.contains_key(&at) {
+                        at
+                    } else if let Some(named) = names.get(output) {
+                        named.join(executable.file)
+                    } else {
+                        Path::new(&dir.display(output)).join(executable.file)
+                    };
+                    Built {
+                        test: executable.test,
+                        package: executable.package.to_owned(),
+                        target: executable.target.to_owned(),
+                        path,
+                        directory: executable.directory.to_owned(),
+                    }
+                })
+                .collect();
+            let line = installed_line(&installed, memory.as_ref());
+            drop((names, copies, on_disk, installed));
+            (executables, line)
+        }
+    });
+    let (executables, installed) = finding.await;
     trace.step(chain, Step::Results, None, installed_at, trace.now());
     HandedBack {
         projected,
         host_variables,
         executables,
-        installed: installed_line(&installed, memory),
+        installed,
         warnings,
     }
 }
@@ -1614,9 +1687,10 @@ mod tests {
 
         fn made<'a>(
             &'a self,
-            cached: &'a BTreeMap<StorePath, shikumi_state::Cached>,
+            cached: &BTreeMap<StorePath, shikumi_state::Cached>,
             rust_project: Option<&'a Path>,
         ) -> Made<'a> {
+            let cached = Arc::new(cached.clone());
             Made {
                 plan: &self.plan,
                 dir: &self.dir,
@@ -1717,6 +1791,62 @@ mod tests {
                 assert!(span.end_ns() <= results.start_ns(), "{span:?} {results:?}");
             }
         }
+    }
+
+    // the hand-back's work that grows with the build runs off the runtime's thread: the rows it
+    // names and where every cached output's bytes are, the installing list with a statfs for each
+    // executable, and the executables with the install's line. a hand-back's trace has each as a
+    // job from its own call.
+    #[test]
+    fn the_hand_back_s_work_over_every_output_runs_in_jobs_off_the_runtime_s_thread() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = App::new(directory.path());
+        let trace = Arc::new(Trace::start());
+        let mut chain = Chain::start();
+        let made = app.made(&app.cached, None);
+        app.runtime
+            .block_on(trace.watched(hand_back(made, (&*trace, &mut chain))));
+        let waits = trace.finish().unwrap().waits;
+        let source = include_str!("build.rs");
+        let found: Vec<(&str, usize)> = ["let preparing =", "let listing =", "let finding ="]
+            .into_iter()
+            .map(|call| {
+                let line = shikumi_testing::line_of(source, call);
+                (call, jobs_at(&waits, "crates/rust/src/build.rs", line))
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("let preparing =", 1),
+                ("let listing =", 1),
+                ("let finding =", 1)
+            ],
+            "each isn't one job from its own call"
+        );
+    }
+
+    // the build line's sums over every unit and its names of what the build handed the cache run
+    // off the runtime's thread: a trace has them as one job from their own call.
+    #[test]
+    fn a_build_line_s_sums_over_every_unit_are_a_job_off_the_runtime_s_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let trace = Arc::new(Trace::start());
+        runtime.block_on(trace.watched(summed(
+            Vec::new(),
+            Arc::new(BTreeMap::new()),
+            StoreDir::default(),
+        )));
+        let waits = trace.finish().unwrap().waits;
+        let line = shikumi_testing::line_of(include_str!("build.rs"), "let summing =");
+        assert_eq!(
+            jobs_at(&waits, "crates/rust/src/build.rs", line),
+            1,
+            "the sums aren't one job from build.rs:{line}"
+        );
     }
 
     // a program running from its stable place in the worktree goes on running when the next

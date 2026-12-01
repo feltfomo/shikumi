@@ -388,6 +388,55 @@ fn a_generation_written_by_files_alone_names_no_store_rooting() {
     );
 }
 
+// the build's passes over every unit and output at its end run off the runtime's thread: what every
+// made output's run released, the hand-over's made outputs, where each lands in the cache and their
+// records, and then what the units released, their results and the outputs the cache is home to. a
+// build's trace has each as one job from its own call.
+#[test]
+fn a_build_s_passes_over_every_unit_at_its_end_are_a_job_off_the_runtime_s_thread() {
+    let world = World::new();
+    let plan = Arc::new(world.chained(&[
+        "{bb} mkdir $out; echo lib > $out/lib",
+        "{bb} mkdir $out; {bb} cat {input}/lib > $out/bin",
+    ]));
+    let rooting = world.handing();
+    let trace = Arc::new(Trace::start());
+    runtime().block_on(trace.watched(async {
+        let engine = world.engine(false).await;
+        engine
+            .build_rooted(plan, &trace, Chain::start(), &rooting)
+            .await
+            .unwrap()
+    }));
+    let waits = Arc::into_inner(trace).unwrap().finish().unwrap().waits;
+    let found: Vec<(&str, usize)> = ["let joining =", "let gathering =", "let collecting ="]
+        .into_iter()
+        .map(|call| {
+            let line = shikumi_testing::line_of(include_str!("../src/schedule.rs"), call);
+            let jobs = waits
+                .iter()
+                .filter(|wait| {
+                    wait.kind() == shikumi_trace::WaitKind::Job
+                        && wait.site().is_some_and(|site| {
+                            site.file.ends_with("crates/engine/src/schedule.rs")
+                                && site.line.get() == line
+                        })
+                })
+                .count();
+            (call, jobs)
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("let joining =", 1),
+            ("let gathering =", 1),
+            ("let collecting =", 1)
+        ],
+        "the passes at the build's end aren't each one job from its own call"
+    );
+}
+
 // a unit failing while another's warm state is still being worked out off the runtime's thread
 // fails the build with its error: the build stops its units and returns, and the job working out
 // the warm state, which goes on past its unit's stop, holds nothing the build's end takes apart.

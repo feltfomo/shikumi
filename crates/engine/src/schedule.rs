@@ -1180,19 +1180,25 @@ where
         match built {
             Ok((done, mut gathered, source_bytes, booked)) if !gathered.made.is_empty() => {
                 // what each output's run released, and its wait for the build's quiet, which the
-                // hand-over is the first work of.
-                let mut released = gathered.chain.clone();
-                released.join(&warmed);
-                released.join_all(gathered.made.iter().map(|adding| &adding.chain));
-                if let Some(last) = gathered
-                    .made
-                    .iter()
-                    .map(|adding| adding.sent)
-                    .max_by_key(|sent| sent.ns())
-                {
+                // hand-over is the first work of. joining every output's chain and finding the
+                // last one sent is a pass over every output, so it's worked out on the pool.
+                let made = std::mem::take(&mut gathered.made);
+                let joining = shikumi_parallel::run({
+                    let (mut released, warmed) = (gathered.chain.clone(), warmed.clone());
+                    move || {
+                        released.join(&warmed);
+                        released.join_all(made.iter().map(|adding| &adding.chain));
+                        let last = made
+                            .iter()
+                            .map(|adding| adding.sent)
+                            .max_by_key(|sent| sent.ns());
+                        (released, last, made)
+                    }
+                });
+                let (mut released, last, made) = joining.await;
+                if let Some(last) = last {
                     released.queued(Resource::Quiet, last, quiet);
                 }
-                let made = std::mem::take(&mut gathered.made);
                 let (handed, span) = trace
                     .time_async(
                         Step::State,
@@ -1285,15 +1291,14 @@ where
     let mut warnings = warnings
         .into_inner()
         .expect("no panic holds the build's warnings");
-    let (done, sent, source_bytes, mut homed) = match built {
+    let (done, sent, source_bytes, homed, published) = match built {
         Ok((done, gathered, source_bytes, (), rows)) => {
             let Gathered {
                 sent,
                 chain: published,
                 ..
             } = gathered;
-            chain.join_all(std::iter::once(&published).chain(done.iter().map(|done| &done.chain)));
-            (done, sent, source_bytes + shown_sent, rows)
+            (done, sent, source_bytes + shown_sent, rows, published)
         }
         Err(error) => {
             // the tidy bounds the sessions the warm work kept, as a build that succeeded does,
@@ -1313,20 +1318,33 @@ where
             });
         }
     };
-    let mut done: Vec<Produced> = done.into_iter().map(|done| done.produced).collect();
-    // only an output a unit ran for was sent.
-    for produced in done.iter_mut() {
-        if matches!(produced.outcome, Outcome::Ran { .. })
-            && let Some(sent) = sent.get(&produced.output)
-        {
-            produced.sent = *sent;
+    // what each unit released, its result, the cache's rows and the outputs the cache or a
+    // snapshot is home to are each a pass over every unit or output, so they're worked out on the
+    // pool, and the build's chain joins what the units released in one step.
+    let collecting = shikumi_parallel::run(move || {
+        let mut released = Chain::of(Vec::new());
+        released.join_all(std::iter::once(&published).chain(done.iter().map(|done| &done.chain)));
+        let mut done: Vec<Produced> = done.into_iter().map(|done| done.produced).collect();
+        // only an output a unit ran for was sent.
+        for produced in done.iter_mut() {
+            if matches!(produced.outcome, Outcome::Ran { .. })
+                && let Some(sent) = sent.get(&produced.output)
+            {
+                produced.sent = *sent;
+            }
         }
-    }
-    // the rows of the outputs the build found in the cache, beside those it handed over, are
-    // every unit output whose home is the cache.
-    for (path, row) in found_cached {
-        homed.entry(path).or_insert(row);
-    }
+        // the rows of the outputs the build found in the cache, beside those it handed over,
+        // are every unit output whose home is the cache.
+        let mut homed = homed;
+        for (path, row) in found_cached {
+            homed.entry(path).or_insert(row);
+        }
+        // every snapshot a build publishes is the cache's, beside the outputs it's home to.
+        let local: BTreeSet<StorePath> = homed.keys().chain(&snapshots).cloned().collect();
+        (released, done, homed, local, snapshots)
+    });
+    let (released, done, homed, local, snapshots) = collecting.await;
+    chain.join(&released);
     // the sessions are tidied while the outputs are rooted, since neither reads the other.
     // the tidy bounds the sessions the warm work kept.
     chain.join(&warmed);
@@ -1339,8 +1357,6 @@ where
     // back for the build's result. a generation whose store part stays is written by files
     // alone, here; one whose store part changed asks the store, which is the owner's work where
     // the build may leave it one, and the build's own otherwise.
-    // every snapshot a build publishes is the cache's, beside the outputs it's home to.
-    let local: BTreeSet<StorePath> = homed.keys().chain(&snapshots).cloned().collect();
     let rooting = async {
         let Some(rooting) = rooting else {
             return Ok::<_, EngineError>((done, snapshots, None));
@@ -1520,17 +1536,26 @@ where
             path: core.cache.handed.dir.clone(),
             source,
         })?;
-    let outputs: Vec<StorePath> = made
-        .iter()
-        .map(|adding| adding.staged.address.path().clone())
-        .collect();
-    let handed: HashMap<StorePath, PathBuf> = shared
-        .staging
-        .handable(&outputs, &runs)
-        .into_iter()
-        .collect();
-    let mut made = made;
-    let records = Records::of(&mut made, shikumi_state::Home::Cache);
+    // the made outputs' paths, where each lands in the cache and their records are each a pass
+    // over every output, so they're worked out on the pool.
+    let gathering = shikumi_parallel::run({
+        let (shared, runs) = (Arc::clone(shared), runs.clone());
+        move || {
+            let mut made = made;
+            let outputs: Vec<StorePath> = made
+                .iter()
+                .map(|adding| adding.staged.address.path().clone())
+                .collect();
+            let handed: HashMap<StorePath, PathBuf> = shared
+                .staging
+                .handable(&outputs, &runs)
+                .into_iter()
+                .collect();
+            let records = Records::of(&mut made, shikumi_state::Home::Cache);
+            (made, outputs, handed, records)
+        }
+    });
+    let (made, outputs, handed, records) = gathering.await;
     // each copy's stats walk its tree, and a build makes thousands, so they're the pool's.
     let rows = shikumi_parallel::run(move || {
         made.into_par_iter()
