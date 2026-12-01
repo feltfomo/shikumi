@@ -20,6 +20,7 @@ mod report;
 mod roots;
 mod rust;
 mod stamp;
+mod store;
 mod watch;
 mod windows;
 
@@ -41,6 +42,7 @@ use shikumi_state::{Database, StateError};
 use shikumi_transport::{CliStore, Endpoint, StoreTransport, TransportError, WorkerStore};
 
 use crate::report::Report;
+use crate::store::Store;
 use crate::watch::Watched;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -356,18 +358,20 @@ async fn run_child(args: Args, mode: engine::Child) -> Result<(), HarnessError> 
     };
     match args.transport {
         Transport::Cli => {
-            let store = Arc::new(CliStore::connect(dir.clone(), &args.work_dir).await?);
+            let store = Arc::new(Store::Cli(
+                CliStore::connect(dir.clone(), &args.work_dir).await?,
+            ));
             as_child(mode, store, &context, &args, &dir, false).await
         }
         Transport::Socket | Transport::Ssh => {
-            let store = Arc::new(
+            let store = Arc::new(Store::Worker(
                 WorkerStore::connect(
                     Endpoint::Socket(args.socket.clone()),
                     dir.clone(),
                     NonZeroUsize::new(4).expect("four isn't zero"),
                 )
                 .await?,
-            );
+            ));
             as_child(mode, store, &context, &args, &dir, true).await
         }
     }
@@ -375,9 +379,9 @@ async fn run_child(args: Args, mode: engine::Child) -> Result<(), HarnessError> 
 
 /// runs as the child `mode`, through `store`, which is the daemon's socket if `on_socket` says
 /// so: the memory child builds through the Rust backend, which talks to the socket itself.
-async fn as_child<T: StoreTransport + Send + Sync + 'static>(
+async fn as_child(
     mode: engine::Child,
-    store: Arc<T>,
+    store: Arc<Store>,
     context: &engine::Context<'_>,
     args: &Args,
     dir: &StoreDir,
@@ -450,9 +454,9 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
     match args.transport {
         Transport::Cli => {
             common(&cli, &dir, &salt, &args, report).await?;
-            let store = Arc::new(Watched::new(
+            let store = Arc::new(Watched::new(Store::Cli(
                 CliStore::connect(dir.clone(), &args.work_dir).await?,
-            ));
+            )));
             watch::step("engine");
             engine::run(store.clone(), &context, report).await?;
             watch::step("rust");
@@ -504,10 +508,17 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             common(&store, &dir, &salt, &args, report).await?;
             // the engine's own store, closed before the collection like this one: a daemon
             // worker it left open would keep what it held.
-            let engines = Arc::new(Watched::new(
+            let engines = Arc::new(Watched::new(Store::Worker(
                 WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?,
-            ));
-            watch::watch_adds("engine", engines.inner().watching());
+            )));
+            watch::watch_adds(
+                "engine",
+                engines
+                    .inner()
+                    .worker()
+                    .expect("the engine's store is the daemon's")
+                    .watching(),
+            );
             watch::step("engine");
             engine::run(engines.clone(), &context, report).await?;
             if engines.local() {
@@ -531,10 +542,10 @@ async fn run(args: Args, report: &mut Report) -> Result<(), HarnessError> {
             // the owned sandbox and the delete both need the store on this machine.
             if local {
                 watch::step("net-zero");
-                let builds = Arc::new(Watched::new(
+                let builds = Arc::new(Watched::new(Store::Worker(
                     WorkerStore::connect(endpoint.clone(), dir.clone(), connections).await?,
-                ));
-                let close = |builds: Arc<Watched<WorkerStore>>| async move {
+                )));
+                let close = |builds: Arc<Watched<Store>>| async move {
                     Arc::try_unwrap(builds)
                         .expect("the net-zero builds have dropped their engines")
                         .into_inner()
