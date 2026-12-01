@@ -11,7 +11,7 @@ shares, so its lines are described here.
 | Evaluation answer `shikumi.evaluation` | JSON with a schema, `evaluation.schema.json` version 1.0 | the declaration layer's `produce.nix`, for each evaluation | the producer, which assembles the serialized declarations from the answers | Current |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep | Current |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist | Current |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 13.7, which reads 13.0, each minor additive | core | benchmarks, profiling tools | Current |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 13.8, which reads 13.0, each minor additive | core | benchmarks, profiling tools | Current |
 | Cache manifest | JSON with a schema | core | core on other machines | Accepted target |
 | Benchmark record | JSON lines with a schema, `record.schema.json` version 17.3, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims | Current |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.2, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work | Current |
@@ -29,8 +29,8 @@ Eleven contracts are current:
 
 ## The build trace
 
-A trace is a header line, then a line per run of a step, then a line per unit, then lock wait lines,
-then wake lines, and it ends with a build line. Every time is on the monotonic clock from the trace's
+A trace is a header line, then a line per run of a step, then a line per unit, then wait lines, then
+wake lines, and it ends with a build line. Every time is on the monotonic clock from the trace's
 start.
 
 ### The header
@@ -79,12 +79,21 @@ says so on its line, with how that was found: a rebuild of it met an earlier bui
 the push's check built it twice and got other bytes. That's why it got no cutoff or cache hit though
 nothing it reads changed.
 
-### Lock wait lines
+### Wait lines
 
-A lock wait line is written for each time the build found a lock file's lock held by another holder:
-the lock's path, when the taker found it held and when it held it. It's recorded by the hook the taker
-gives the lock's one taking function, from inside the blocking job that waited. A lock taken at once
-has none.
+A wait line is written for each stretch something on Shikumi's side waited, in the order the waits
+ended. It says what was waited on, where in the code the wait came from, what it waited for where
+that has a name, and when it was asked for, began and ended. Only a job begins after its ask, when
+a pool thread takes it up.
+
+| Kind | Written for | Recorded by |
+| --- | --- | --- |
+| `job` | a blocking or data-parallel job one of the build's watched tasks awaited, named by the call that started it | the wake that hands the job's result over, on the job's thread |
+| `lock` | every take of a lock file's lock, from the ask to the hold, whether another holder had it or not | the hook the taker gives the lock's one taking function |
+| `database` | each sleep of the state database's busy handler retrying a statement another connection held up | the observer the build opens the database with |
+
+A job awaited by a task nothing watches is recorded by no one. A lock wait line, which traces before
+13.8 wrote for a take another holder held up, reads as a `lock` wait line.
 
 ### Wake lines
 

@@ -238,10 +238,24 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                 Step::State,
                 None,
                 &[Release::Start],
-                shikumi_parallel::start_blocking(|| {
-                    let state = StateDir::for_user()?;
-                    let database = Database::open(&state.database())?;
-                    Ok::<_, shikumi_state::StateError>((state, database))
+                shikumi_parallel::start_blocking({
+                    // each sleep the database's busy handler takes is a wait of this build's.
+                    let waits = trace.waits().clone();
+                    let contention: shikumi_state::Contention = Arc::new(move |busy| {
+                        if let shikumi_state::Busy::Slept { from_ns, to_ns } = busy {
+                            waits.record(
+                                shikumi_trace::WaitKind::Database,
+                                None,
+                                Some("the state database's write lock"),
+                                (from_ns, from_ns, to_ns),
+                            );
+                        }
+                    });
+                    move || {
+                        let state = StateDir::for_user()?;
+                        let database = Database::open_with(&state.database(), Some(contention))?;
+                        Ok::<_, shikumi_state::StateError>((state, database))
+                    }
                 }),
             )
             .await;
@@ -286,7 +300,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     let memory = building.0.clone();
     let sessions = sessions_dir(plan.root());
     let placing = async {
-        let placed = place(building, state, sessions.clone(), trace.lock_waits()).await?;
+        let placed = place(building, state, sessions.clone(), trace.waits()).await?;
         let engine = Engine::new(
             store.clone(),
             database.clone(),
@@ -1217,7 +1231,7 @@ async fn place(
     ),
     state: StateDir,
     sessions: PathBuf,
-    waits: &shikumi_trace::LockWaits,
+    waits: &shikumi_trace::Waits,
 ) -> Result<shikumi_state::memory::Placed, RustError> {
     let (at, on_wait) = (sessions.clone(), waits.on_wait());
     shikumi_parallel::blocking(move || {

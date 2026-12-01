@@ -371,7 +371,7 @@
       ]
     },
     {
-      "description": "a wait for a lock file's lock that another holder had, in the order the waits ended, before\nthe wake lines. a lock taken at once has none, and a trace written before waits said has\nnone at all.",
+      "description": "a wait for a lock file's lock that another holder had, as a trace before 13.8 wrote it; a\ntrace now writes it as a [`Line::Wait`] of [`WaitKind::Lock`], and reading one gives that.",
       "type": "object",
       "properties": {
         "asked_ns": {
@@ -401,6 +401,70 @@
         "held_ns",
         "kind",
         "path"
+      ]
+    },
+    {
+      "description": "a stretch something on Shikumi's side waited, with what it waited on and where, in the\norder the waits ended, before the wake lines.",
+      "type": "object",
+      "properties": {
+        "asked_ns": {
+          "description": "when it was asked, in nanoseconds after the trace started.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "began_ns": {
+          "description": "when it began, a job's take by a pool thread or every other wait's ask, as asked_ns is.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ended_ns": {
+          "description": "when it ended, as asked_ns is.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string",
+          "const": "wait"
+        },
+        "on": {
+          "description": "what was waited on; named apart from the line's own `kind`, which is `wait`.",
+          "$ref": "#/$defs/WaitKind"
+        },
+        "site": {
+          "description": "the code the wait came from; null where nothing named it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WakeSite"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "what": {
+          "description": "what was waited on, a lock file or a statement; null for a wait with no such name.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "asked_ns",
+        "began_ns",
+        "ended_ns",
+        "kind",
+        "on",
+        "site",
+        "what"
       ]
     }
   ],
@@ -1226,7 +1290,7 @@
         },
         "minor": {
           "type": "integer",
-          "maximum": 7,
+          "maximum": 8,
           "minimum": 0
         }
       },
@@ -1255,6 +1319,17 @@
       "required": [
         "cpu_ns",
         "entries"
+      ]
+    },
+    "WaitKind": {
+      "description": "what a wait line waited on.",
+      "type": "string",
+      "enum": [
+        "job",
+        "lock",
+        "database",
+        "sleep",
+        "busy"
       ]
     },
     "WakeSite": {

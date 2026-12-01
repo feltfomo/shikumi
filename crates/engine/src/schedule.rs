@@ -730,7 +730,7 @@ where
             local,
             rooting.cached,
             (outputs, &snapshot_names, &copies),
-            trace.lock_waits().on_wait(),
+            trace.waits().on_wait(),
         );
         let guard = match trace
             .time_step(&mut chain, Step::State, None, guarding)
@@ -1396,7 +1396,7 @@ where
                         &core.dir,
                         &live,
                         shikumi_outputs::Asking::<T>::Files,
-                        trace.lock_waits().on_wait(),
+                        trace.waits().on_wait(),
                     ),
                 )
                 .await?

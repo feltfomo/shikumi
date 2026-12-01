@@ -37,9 +37,20 @@ const WAIT: Duration = Duration::from_secs(60);
 /// a build reads while its compilers run, and opening one then is file work beside them.
 const IDLE: usize = 8;
 
-/// called when a transaction finds another command holding the write lock and starts to wait,
-/// once per wait, so a command can say why it's paused.
-pub type Contention = Arc<dyn Fn() + Send + Sync>;
+/// what the busy handler tells a [`Contention`] observer while a transaction waits for another
+/// command's write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    /// the wait started, once per wait, so a command can say why it's paused.
+    Waiting,
+    /// one of its sleeps between retries, between two `shikumi_parallel::monotonic_ns` readings,
+    /// so a trace can time the wait.
+    Slept { from_ns: u64, to_ns: u64 },
+}
+
+/// called as a transaction waits for another command holding the write lock: as the wait starts
+/// and after each sleep in it.
+pub type Contention = Arc<dyn Fn(Busy) + Send + Sync>;
 
 /// the per-user state database. cloning it shares the same connections and committer.
 #[derive(Clone)]
@@ -325,7 +336,7 @@ fn connect(path: &Path, on_contention: Option<Contention>) -> Result<Connection,
             if count == 0 {
                 started = Instant::now();
                 if let Some(observer) = &on_contention {
-                    observer();
+                    observer(Busy::Waiting);
                 }
             }
             if started.elapsed() >= WAIT {
@@ -333,7 +344,14 @@ fn connect(path: &Path, on_contention: Option<Contention>) -> Result<Connection,
             }
             // short sleeps first, since most writes finish in a millisecond or two, doubling
             // to no more than 32 ms so a long write isn't followed by a long idle wait.
+            let from_ns = shikumi_parallel::monotonic_ns();
             std::thread::sleep(Duration::from_millis(1 << count.clamp(0, 5)));
+            if let Some(observer) = &on_contention {
+                observer(Busy::Slept {
+                    from_ns,
+                    to_ns: shikumi_parallel::monotonic_ns(),
+                });
+            }
             true
         }))
         .map_err(failure(path, "set its busy handler"))?;
@@ -443,6 +461,47 @@ mod tests {
             .unwrap()
     }
 
+    // a write held up by another command's says the wait once as it starts, and each sleep of it
+    // with its two clock readings, which together cover most of the hold.
+    #[test]
+    fn a_write_held_up_by_another_s_names_each_sleep_of_its_wait() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.sqlite");
+        let holder = Database::open(&path).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        let observer: Contention = Arc::new(move |busy| seen.lock().unwrap().push(busy));
+        let waiter = Database::open_with(&path, Some(observer)).unwrap();
+        let hold = Duration::from_millis(40);
+        std::thread::scope(|scope| {
+            let (holding, held) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                holder
+                    .write(move |_| {
+                        holding.send(()).unwrap();
+                        std::thread::sleep(hold);
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            held.recv().unwrap();
+            waiter.write(|_| Ok(())).unwrap();
+        });
+        let events = events.lock().unwrap();
+        assert_eq!(events.first(), Some(&Busy::Waiting), "{events:?}");
+        let slept: u64 = events
+            .iter()
+            .filter_map(|busy| match *busy {
+                Busy::Slept { from_ns, to_ns } => Some(to_ns - from_ns),
+                Busy::Waiting => None,
+            })
+            .sum();
+        assert!(
+            slept >= 20_000_000,
+            "the sleeps came to {slept} ns of a {hold:?} hold: {events:?}"
+        );
+    }
+
     /// one command's read-modify-write of a counter, run in its own process by the test below:
     /// it reads the counter, says so, waits for a line on stdin, then writes the value plus one.
     /// it says when it has to wait for the lock, and when it's done.
@@ -458,7 +517,11 @@ mod tests {
             writeln!(out, "{SAYS}{line}").unwrap();
             out.flush().unwrap();
         };
-        let waiting: Contention = Arc::new(move || say("waiting".to_owned()));
+        let waiting: Contention = Arc::new(move |busy| {
+            if busy == Busy::Waiting {
+                say("waiting".to_owned());
+            }
+        });
         let database = Database::open_with(Path::new(&path), Some(waiting)).unwrap();
         database
             .write(move |write| {

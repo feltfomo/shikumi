@@ -11,6 +11,7 @@ use std::cell::Cell;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, Location, catch_unwind, resume_unwind};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
@@ -69,12 +70,17 @@ pub fn run<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = T> + Send + 'static {
     let site = Location::caller();
+    let times = Times::handed_now();
     let (sender, receiver) = tokio::sync::oneshot::channel();
     rayon::spawn(move || {
-        // the send is the wake the batch ends with, so it goes out while the site is the
-        // thread's.
-        let _site = Named::to(site);
-        let _ = sender.send(catch_unwind(AssertUnwindSafe(work)));
+        let done = {
+            let _site = Named::to(site);
+            times.around(|| catch_unwind(AssertUnwindSafe(work)))
+        };
+        // the send is the wake the batch ends with, so it goes out while the site and the batch's
+        // times are the thread's.
+        let _site = Named::to_job(site, Some(times.read()));
+        let _ = sender.send(done);
     });
     async move {
         match receiver
@@ -100,14 +106,80 @@ pub fn free<T: Send + 'static>(value: T) -> impl Future<Output = ()> + Send + 's
     run(move || drop(value))
 }
 
+/// nanoseconds on the monotonic clock. it's shared by every process on the machine, so a child can
+/// report readings a parent's trace accepts, which `Instant` can't carry across a process.
+/// hand-written, since one call isn't worth a dependency.
+pub fn monotonic_ns() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one timespec into the pointer, which points at a live local.
+    // CLOCK_MONOTONIC exists on every platform Shikumi builds for, so it can't fail.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    debug_assert_eq!(status, 0, "CLOCK_MONOTONIC is always readable");
+    u64::try_from(now.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap_or(0)
+}
+
+/// when a job was handed to its pool, taken up by one of the pool's threads, and ended, each a
+/// [`monotonic_ns`] reading: what an awaiter waited for the pool and for the job's own work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobTimes {
+    pub handed_ns: u64,
+    pub taken_ns: u64,
+    pub ended_ns: u64,
+}
+
+/// a job's times as its pool thread writes them and its wake reads them, on two threads.
+#[derive(Debug, Default)]
+struct Times {
+    handed: AtomicU64,
+    taken: AtomicU64,
+    ended: AtomicU64,
+}
+
+impl Times {
+    fn handed_now() -> Arc<Self> {
+        let times = Self::default();
+        times.handed.store(monotonic_ns(), Ordering::Relaxed);
+        Arc::new(times)
+    }
+
+    /// the times so far; the job's thread wrote them before the wake that reads them, which the
+    /// wake's own synchronization orders.
+    fn read(&self) -> JobTimes {
+        JobTimes {
+            handed_ns: self.handed.load(Ordering::Relaxed),
+            taken_ns: self.taken.load(Ordering::Relaxed),
+            ended_ns: self.ended.load(Ordering::Relaxed),
+        }
+    }
+
+    /// `work`, with its take and end written around it.
+    fn around<R>(&self, work: impl FnOnce() -> R) -> R {
+        self.taken.store(monotonic_ns(), Ordering::Relaxed);
+        let done = work();
+        self.ended.store(monotonic_ns(), Ordering::Relaxed);
+        done
+    }
+}
+
 thread_local! {
     static SITE: Cell<Option<&'static Location<'static>>> = const { Cell::new(None) };
+    static JOB: Cell<Option<JobTimes>> = const { Cell::new(None) };
 }
 
 /// the file and line of the call that started the job this thread runs, or whose result's wake
 /// this thread fires: none anywhere else.
 pub fn site() -> Option<&'static Location<'static>> {
     SITE.try_with(Cell::get).ok().flatten()
+}
+
+/// the times of the job whose result's wake this thread fires, read only where [`site`] names
+/// one too: a blocking thread keeps its last job's times until its next job, while its site goes
+/// with the wake. none on a running job's own thread, since its end isn't known until it returns.
+pub fn job() -> Option<JobTimes> {
+    JOB.try_with(Cell::get).ok().flatten()
 }
 
 /// names a thread Shikumi starts outside its pools by the call that makes this, the thread's first
@@ -134,21 +206,29 @@ pub struct ThreadSite {
 #[derive(Debug)]
 struct Named {
     outer: Option<&'static Location<'static>>,
+    outer_job: Option<JobTimes>,
 }
 
 impl Named {
     fn to(site: &'static Location<'static>) -> Self {
+        Self::to_job(site, None)
+    }
+
+    /// names `site` and, for a job's result's wake, the job's `times`.
+    fn to_job(site: &'static Location<'static>, times: Option<JobTimes>) -> Self {
         let outer = SITE
             .try_with(|cell| cell.replace(Some(site)))
             .ok()
             .flatten();
-        Self { outer }
+        let outer_job = JOB.try_with(|cell| cell.replace(times)).ok().flatten();
+        Self { outer, outer_job }
     }
 }
 
 impl Drop for Named {
     fn drop(&mut self) {
         let _ = SITE.try_with(|cell| cell.set(self.outer));
+        let _ = JOB.try_with(|cell| cell.set(self.outer_job));
     }
 }
 
@@ -177,7 +257,9 @@ impl Wake for Naming {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some(latest) = latest {
-            let _site = Named::to(self.site);
+            // the job's times are already the thread's, `sited` left them there, so naming the
+            // site leaves them as they are.
+            let _site = Named::to_job(self.site, job());
             latest.wake();
         }
     }
@@ -258,14 +340,23 @@ fn start_blocking_threads(handle: &tokio::runtime::Handle, threads: usize) {
     }
 }
 
-/// `work`, made to name `site` as its thread's while it runs on the blocking pool.
+/// `work`, made to name `site` as its thread's while it runs on the blocking pool, its take and
+/// end written into `times`. the times stay on the thread once it returns: Tokio fires the wake
+/// that hands its result over on this thread right after (tokio 1.54.1, runtime/task/harness.rs,
+/// `Harness::complete`), and the next job clears them as it starts. a wake fired here later, by a job Tokio started itself, names no site, which is what
+/// keeps a reader from taking these times for that job's.
 fn sited<R: Send + 'static>(
     site: &'static Location<'static>,
+    times: Arc<Times>,
     work: impl FnOnce() -> R + Send + 'static,
 ) -> impl FnOnce() -> R + Send + 'static {
     move || {
-        let _site = Named::to(site);
-        work()
+        let done = {
+            let _site = Named::to(site);
+            times.around(work)
+        };
+        let _ = JOB.try_with(|cell| cell.set(Some(times.read())));
+        done
     }
 }
 
@@ -300,7 +391,7 @@ fn start<R: Send + 'static>(
     work: impl FnOnce() -> R + Send + 'static,
 ) -> Started<R> {
     Started {
-        handle: tokio::task::spawn_blocking(sited(site, work)),
+        handle: tokio::task::spawn_blocking(sited(site, Times::handed_now(), work)),
         waker: NamingWaker::new(site),
     }
 }

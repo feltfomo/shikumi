@@ -143,13 +143,11 @@ fn observed_of(build: &Traced, capture: Option<&Capture>) -> Observed {
     let locks: Vec<(u64, u64, String)> = build
         .lines
         .iter()
-        .filter_map(|line| match line {
-            Line::LockWait(wait) => Some((
-                wait.asked_ns(),
-                wait.held_ns(),
-                wait.path().as_str().to_owned(),
-            )),
-            _ => None,
+        .filter_map(Line::wait)
+        .filter(|wait| wait.kind() == shikumi_trace::WaitKind::Lock)
+        .filter_map(|wait| {
+            let path = wait.what()?.as_str().to_owned();
+            Some((wait.asked_ns(), wait.ended_ns(), path))
         })
         .collect();
     let Some(capture) = capture else {

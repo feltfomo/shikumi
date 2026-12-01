@@ -30,7 +30,7 @@ mod warm;
 use std::path::{Path, PathBuf};
 
 pub use cache::{CacheDir, Cached, CachedCopy, CachedKind, CopyStats, Homed, cache_home};
-pub use database::{Contention, Database, Read, Write};
+pub use database::{Busy, Contention, Database, Read, Write};
 pub use error::StateError;
 pub use provenance::{Confirmation, Facts, Home, OutputRecord, Redistribution};
 pub use reads::{Recorded, SourceReads};

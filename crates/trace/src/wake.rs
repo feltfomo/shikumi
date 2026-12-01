@@ -1,6 +1,7 @@
 //! the build's runtime thread's parks and unparks as wake lines of its trace, and what woke each:
 //! the runtime's hooks, which record them on the thread a [`Waking`] names, and the [`Watched`]
-//! wrapper, whose wakers mark where each wake was fired.
+//! wrapper, whose wakers mark where each wake was fired. the wrapper also records each job its
+//! task awaited as a wait.
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -252,6 +253,7 @@ pub struct Watched<F> {
     // boxed once, so the wrapper is `Unpin` and polling it needs no unsafe projection.
     future: Pin<Box<F>>,
     woken: Arc<Woken>,
+    waits: crate::Waits,
     /// the waker the future was last polled with, wrapped, made again only when that changes:
     /// a Tokio task's waker is the same at every poll, so a wake costs no allocation.
     waker: Option<(Arc<Watch>, Waker)>,
@@ -274,6 +276,7 @@ impl<F: Future> Future for Watched<F> {
                 let watch = Arc::new(Watch {
                     inner: cx.waker().clone(),
                     woken: Arc::clone(&this.woken),
+                    waits: this.waits.clone(),
                 });
                 let waker = Waker::from(Arc::clone(&watch));
                 &this.waker.insert((watch, waker)).1
@@ -286,6 +289,7 @@ impl<F: Future> Future for Watched<F> {
 struct Watch {
     inner: Waker,
     woken: Arc<Woken>,
+    waits: crate::Waits,
 }
 
 impl Wake for Watch {
@@ -293,14 +297,26 @@ impl Wake for Watch {
         self.wake_by_ref();
     }
 
-    // marked before the wake it passes on, which is what unparks the runtime thread.
+    // marked before the wake it passes on, which is what unparks the runtime thread. a job's
+    // result's wake carries the job's site and times, so the job is a wait of this build's,
+    // whether or not the wake ends a park.
     fn wake_by_ref(self: &Arc<Self>) {
         let here = WAKING
             .try_with(|waking| waking.here.get())
             .unwrap_or(Here::Elsewhere);
+        let site = shikumi_parallel::site();
         if let Some(by) = here.woken_by() {
-            self.woken
-                .mark(by, shikumi_parallel::site().filter(|_| by.sited()));
+            self.woken.mark(by, site.filter(|_| by.sited()));
+        }
+        if let Some(site) = site
+            && let Some(job) = shikumi_parallel::job()
+        {
+            self.waits.record(
+                crate::WaitKind::Job,
+                Some(site),
+                None,
+                (job.handed_ns, job.taken_ns, job.ended_ns),
+            );
         }
         self.inner.wake_by_ref();
     }
@@ -326,6 +342,7 @@ impl Trace {
         Watched {
             future: Box::pin(future),
             woken: Arc::clone(&self.woken),
+            waits: self.waits.clone(),
             waker: None,
         }
     }
@@ -686,6 +703,67 @@ mod tests {
         assert_eq!(
             unparks(&trace),
             [(WakeSource::Ready, Some(WokenBy::Unseen))]
+        );
+    }
+
+    /// holds the thread for `held`, as a task working without yielding does.
+    fn spin(held: std::time::Duration) {
+        let until = crate::monotonic_ns() + held.as_nanos() as u64;
+        while crate::monotonic_ns() < until {
+            std::hint::spin_loop();
+        }
+    }
+
+    // two jobs on a pool of one thread, each awaited by a step of its own task, end one right
+    // after the other: each step's job wait names its own job's call and times, the second taken
+    // up only once the first ended. it holds the reliance on Tokio firing a job's result's wake
+    // on the job's thread before that thread takes its next job up (tokio 1.54.1,
+    // runtime/task/harness.rs, `Harness::complete`): a wake fired later would read the next
+    // job's times, or none.
+    #[test]
+    fn two_jobs_back_to_back_on_one_thread_are_each_their_own_step_s_wait() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let trace = Arc::new(Trace::start());
+        let held = std::time::Duration::from_millis(10);
+        let (first_at, second_at) = (line!() + 3, line!() + 7);
+        runtime.block_on(async {
+            let first = tokio::spawn(trace.watched(async move {
+                shikumi_parallel::blocking(move || spin(held)).await;
+            }));
+            tokio::task::yield_now().await;
+            let second = tokio::spawn(trace.watched(async move {
+                shikumi_parallel::blocking(move || spin(held)).await;
+            }));
+            first.await.unwrap();
+            second.await.unwrap();
+        });
+        let waits = trace.finish().unwrap().waits;
+        let job = |line: u32| {
+            let jobs: Vec<&crate::WaitLine> = waits
+                .iter()
+                .filter(|wait| {
+                    wait.kind() == crate::WaitKind::Job
+                        && wait.site().is_some_and(|site| site.line.get() == line)
+                })
+                .collect();
+            let [job] = jobs[..] else {
+                panic!("the job from line {line} isn't one wait: {waits:?}");
+            };
+            job.clone()
+        };
+        let (first, second) = (job(first_at), job(second_at));
+        for job in [&first, &second] {
+            assert!(
+                job.ended_ns() - job.began_ns() >= 10_000_000,
+                "a job's run is shorter than its work: {job:?}"
+            );
+        }
+        assert!(
+            first.ended_ns() <= second.began_ns(),
+            "the second job was taken up before the first ended: {first:?} {second:?}"
         );
     }
 

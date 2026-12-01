@@ -138,7 +138,9 @@ where
             move |at, running| {
                 let item = items[at].take().expect("the batch starts each item once");
                 let place = place.clone();
-                running.spawn_blocking(crate::sited(site, move || (at, place(item))));
+                running.spawn_blocking(crate::sited(site, crate::Times::handed_now(), move || {
+                    (at, place(item))
+                }));
             },
             Ok::<T, Cycle>,
         )

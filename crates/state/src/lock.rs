@@ -38,8 +38,8 @@ pub fn try_take(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// what a taker does once it holds a lock it waited for: nothing, or what its `on_wait` returned
-/// to call, such as a trace's record of the wait.
+/// what a taker does once it holds a lock: nothing, or what its `on_wait` returned to call, such
+/// as a trace's record of the take.
 pub trait Held {
     fn held(self);
 }
@@ -54,21 +54,19 @@ impl<F: FnOnce()> Held for F {
     }
 }
 
-/// the lock at `path`, waiting for whoever holds it. if anyone does, `on_wait` is called with
-/// `path` as the wait starts, and what it returns once the lock is held, so a taker with a trace
-/// records which lock it waited for and how long. it blocks, so async code calls it off the
-/// runtime's workers.
+/// the lock at `path`, waiting for whoever holds it. `on_wait` is called with `path` as the take
+/// starts, and what it returns once the lock is held, whether anyone held it or not: a take no one
+/// contends still costs its open and its lock, so a taker with a trace records every take, which
+/// lock and how long. it blocks, so async code calls it off the runtime's workers.
 pub fn take<H: Held>(path: &Path, on_wait: impl FnOnce(&Path) -> H) -> io::Result<File> {
+    let waiting = on_wait(path);
     let file = open(path)?;
     match file.try_lock() {
         Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            let waiting = on_wait(path);
-            file.lock()?;
-            waiting.held();
-        }
+        Err(std::fs::TryLockError::WouldBlock) => file.lock()?,
         Err(std::fs::TryLockError::Error(error)) => return Err(error),
     }
+    waiting.held();
     Ok(file)
 }
 
@@ -112,11 +110,18 @@ mod tests {
             taking.join().unwrap().unwrap()
         });
         assert!(held_after, "the taker didn't say it held the lock");
-        // a lock taken at once calls no hook.
+        // a lock taken at once calls the hook all the same, and says it's held.
         drop(taker);
-        let mut waited_on_free = false;
-        let taker = take(&path, |_| waited_on_free = true).unwrap();
-        assert!(!waited_on_free, "a free lock was waited for");
+        let (mut asked, mut held) = (false, false);
+        let taker = take(&path, |_| {
+            asked = true;
+            || held = true
+        })
+        .unwrap();
+        assert!(
+            asked && held,
+            "a free lock's take wasn't told: {asked} {held}"
+        );
         drop(taker);
         assert!(try_take(&path).unwrap().is_some());
     }

@@ -1348,7 +1348,11 @@ fn rebuild(
                 }
             }
             Line::Header(_) => return Err("the trace has a second header".to_owned()),
-            Line::Build(_) | Line::Failed(_) | Line::Wake(_) | Line::LockWait(_) => {}
+            Line::Build(_)
+            | Line::Failed(_)
+            | Line::Wake(_)
+            | Line::LockWait(_)
+            | Line::Wait(_) => {}
         }
     }
     Ok((trace, ran, late))

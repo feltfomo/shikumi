@@ -6,6 +6,7 @@
 
 mod release;
 mod sched;
+mod stage;
 mod step;
 mod wake;
 
@@ -22,9 +23,11 @@ use shikumi_contract::{ContractError, Text, contract_version};
 pub use release::{
     Activity, Chain, Counted, Critical, Late, Lateness, Leg, Release, Resource,
     SCHEDULING_BOUND_NS, SpanId, Tail, Unread, Wait, critical, is_late, late, past_bound, path,
+    ready_ns,
 };
 pub use sched::{Moment, Schedstat, Scheduling};
 pub use shikumi_contract::Provenance;
+pub use stage::{Stage, quiet_ns, stage};
 pub use step::Step;
 pub use wake::{Waking, Watched, watch_wakes, watch_wakes_then};
 
@@ -32,27 +35,16 @@ contract_version!(
     /// the trace contract's version.
     TraceVersion,
     13,
-    7,
+    8,
     reads_minors_from = 0
 );
 
 /// where the trace's schema is tracked, from the repository's root.
 pub const SCHEMA_PATH: &str = "crates/trace/schema/trace.schema.json";
 
-/// nanoseconds on the monotonic clock. it's shared by every process on the machine, so a child can
-/// report readings a parent's trace accepts, which `Instant` can't carry across a process.
-/// hand-written, since one call isn't worth a dependency in a contract crate.
-pub fn monotonic_ns() -> u64 {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: clock_gettime writes one timespec into the pointer, which points at a live local.
-    // CLOCK_MONOTONIC exists on every platform Shikumi builds for, so it can't fail.
-    let status = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
-    debug_assert_eq!(status, 0, "CLOCK_MONOTONIC is always readable");
-    u64::try_from(now.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap_or(0)
-}
+/// the monotonic clock every trace reading is taken on, shikumi-parallel's, whose jobs' times a
+/// trace takes as they are.
+pub use shikumi_parallel::monotonic_ns;
 
 /// milliseconds since the Unix epoch, for when a trace or a record started.
 pub fn unix_ms() -> u64 {
@@ -135,10 +127,168 @@ pub enum Line {
     /// a moment the build's runtime thread parked or came back, and what woke it, or its gatherer
     /// took an input, in the order they happened, before the build or failed line.
     Wake(WakeLine),
-    /// a wait for a lock file's lock that another holder had, in the order the waits ended, before
-    /// the wake lines. a lock taken at once has none, and a trace written before waits said has
-    /// none at all.
+    /// a wait for a lock file's lock that another holder had, as a trace before 13.8 wrote it; a
+    /// trace now writes it as a [`Line::Wait`] of [`WaitKind::Lock`], and reading one gives that.
     LockWait(LockWaitLine),
+    /// a stretch something on Shikumi's side waited, with what it waited on and where, in the
+    /// order the waits ended, before the wake lines.
+    Wait(WaitLine),
+}
+
+impl Line {
+    /// the wait the line says, as a trace now writes it: a wait line as it is, and a lock wait
+    /// line written before 13.8 as the lock wait it was.
+    pub fn wait(&self) -> Option<WaitLine> {
+        match self {
+            Self::Wait(wait) => Some(wait.clone()),
+            Self::LockWait(wait) => Some(WaitLine::from(wait.clone())),
+            _ => None,
+        }
+    }
+}
+
+shikumi_contract::closed_set! {
+    /// what a wait line waited on.
+    WaitKind {
+        Job = "job": "a job a pool ran for one of the build's tasks: handed to the pool, taken up by a pool thread, and ended",
+        Lock = "lock": "a lock file's take, from the ask to the hold, whether another holder had it or not",
+        Database = "database": "the state database's busy handler retrying a statement another connection held up",
+        Sleep = "sleep": "a wait the build makes on purpose: a sleep, or a look at a lock between steps",
+        Busy = "busy": "a poll of one of the build's tasks that held the runtime thread past the busy bound",
+    }
+}
+
+/// a wait line: what was waited on and where, and when it was asked, begun and ended, each no
+/// earlier than the one before, as reading one checks. only a job's begins after its ask, when a
+/// pool thread takes it up; every other wait begins as it's asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawWaitLine", into = "RawWaitLine")]
+pub struct WaitLine {
+    kind: WaitKind,
+    site: Option<WakeSite>,
+    what: Option<Text>,
+    asked_ns: u64,
+    began_ns: u64,
+    ended_ns: u64,
+}
+
+impl WaitLine {
+    pub fn new(
+        kind: WaitKind,
+        site: Option<WakeSite>,
+        what: Option<Text>,
+        (asked_ns, began_ns, ended_ns): (u64, u64, u64),
+    ) -> Result<Self, ContractError> {
+        Self::try_from(RawWaitLine {
+            on: kind,
+            site,
+            what,
+            asked_ns,
+            began_ns,
+            ended_ns,
+        })
+    }
+
+    pub fn kind(&self) -> WaitKind {
+        self.kind
+    }
+
+    /// the code the wait came from, where it's known: a job's start, a sleep's or a task's.
+    pub fn site(&self) -> Option<&WakeSite> {
+        self.site.as_ref()
+    }
+
+    /// what was waited on, where it has a name: a lock file, or a database's statement.
+    pub fn what(&self) -> Option<&Text> {
+        self.what.as_ref()
+    }
+
+    pub fn asked_ns(&self) -> u64 {
+        self.asked_ns
+    }
+
+    /// when it began: a job's take by a pool thread, and every other wait's ask.
+    pub fn began_ns(&self) -> u64 {
+        self.began_ns
+    }
+
+    pub fn ended_ns(&self) -> u64 {
+        self.ended_ns
+    }
+}
+
+impl From<LockWaitLine> for WaitLine {
+    fn from(line: LockWaitLine) -> Self {
+        Self {
+            kind: WaitKind::Lock,
+            site: None,
+            what: Some(line.path),
+            asked_ns: line.asked_ns,
+            began_ns: line.asked_ns,
+            ended_ns: line.held_ns,
+        }
+    }
+}
+
+/// a wait line as written, before its rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+struct RawWaitLine {
+    /// what was waited on; named apart from the line's own `kind`, which is `wait`.
+    on: WaitKind,
+    /// the code the wait came from; null where nothing named it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    site: Option<WakeSite>,
+    /// what was waited on, a lock file or a statement; null for a wait with no such name.
+    #[serde(deserialize_with = "Option::deserialize")]
+    what: Option<Text>,
+    /// when it was asked, in nanoseconds after the trace started.
+    asked_ns: u64,
+    /// when it began, a job's take by a pool thread or every other wait's ask, as asked_ns is.
+    began_ns: u64,
+    /// when it ended, as asked_ns is.
+    ended_ns: u64,
+}
+
+impl TryFrom<RawWaitLine> for WaitLine {
+    type Error = ContractError;
+
+    fn try_from(raw: RawWaitLine) -> Result<Self, Self::Error> {
+        if !(raw.asked_ns <= raw.began_ns && raw.began_ns <= raw.ended_ns) {
+            return Err(ContractError::new(format!(
+                "a {} wait was asked at {} ns, began at {} ns and ended at {} ns, out of order",
+                raw.on, raw.asked_ns, raw.began_ns, raw.ended_ns
+            )));
+        }
+        if raw.on != WaitKind::Job && raw.began_ns != raw.asked_ns {
+            return Err(ContractError::new(format!(
+                "a {} wait began at {} ns, after its ask at {} ns, which only a job's does",
+                raw.on, raw.began_ns, raw.asked_ns
+            )));
+        }
+        Ok(Self {
+            kind: raw.on,
+            site: raw.site,
+            what: raw.what,
+            asked_ns: raw.asked_ns,
+            began_ns: raw.began_ns,
+            ended_ns: raw.ended_ns,
+        })
+    }
+}
+
+impl From<WaitLine> for RawWaitLine {
+    fn from(line: WaitLine) -> Self {
+        Self {
+            on: line.kind,
+            site: line.site,
+            what: line.what,
+            asked_ns: line.asked_ns,
+            began_ns: line.began_ns,
+            ended_ns: line.ended_ns,
+        }
+    }
 }
 
 shikumi_contract::closed_set! {
@@ -360,42 +510,53 @@ impl From<LockWaitLine> for RawLockWaitLine {
     }
 }
 
-/// where a build's lock waits are recorded from, on any thread, a blocking job's included, apart
-/// from the trace's own lock so a job holds no reference to the trace. a wait recorded after the
-/// trace is finished isn't the build's, so it's left out, as a wake is.
+/// where a build's waits are recorded from, on any thread, a blocking job's included, apart from
+/// the trace's own lock so a job holds no reference to the trace. a wait recorded after the trace
+/// is finished isn't the build's, so it's left out, as a wake is.
 #[derive(Debug, Clone)]
-pub struct LockWaits {
+pub struct Waits {
     start_ns: u64,
-    log: Arc<Mutex<LockLog>>,
+    log: Arc<Mutex<WaitLog>>,
 }
 
 #[derive(Debug, Default)]
-struct LockLog {
-    waits: Vec<LockWaitLine>,
+struct WaitLog {
+    waits: Vec<WaitLine>,
     closed: bool,
 }
 
-impl LockWaits {
-    fn log(&self) -> std::sync::MutexGuard<'_, LockLog> {
-        self.log
-            .lock()
-            .expect("no panic holds a trace's lock waits")
+impl Waits {
+    fn log(&self) -> std::sync::MutexGuard<'_, WaitLog> {
+        self.log.lock().expect("no panic holds a trace's waits")
     }
 
-    /// records a wait for the lock file at `path`, between two monotonic-clock readings: when its
-    /// taker found it held and when it held it. one from before the trace's start is left out, as
-    /// a tool's is.
-    pub fn record(&self, path: &std::path::Path, asked_ns: u64, held_ns: u64) {
-        let (Some(asked), Some(held)) = (
+    /// records a wait of `kind` from `site` on `what`, between three monotonic-clock readings: its
+    /// ask, its begin and its end, taken no earlier than each other. one from before the trace's
+    /// start is left out, as a tool's is, and a wait isn't worth failing the build over.
+    pub fn record(
+        &self,
+        kind: WaitKind,
+        site: Option<&'static std::panic::Location<'static>>,
+        what: Option<&str>,
+        (asked_ns, began_ns, ended_ns): (u64, u64, u64),
+    ) {
+        let began_ns = began_ns.max(asked_ns);
+        let ended_ns = ended_ns.max(began_ns);
+        let (Some(asked), Some(began), Some(ended)) = (
             asked_ns.checked_sub(self.start_ns),
-            held_ns.max(asked_ns).checked_sub(self.start_ns),
+            began_ns.checked_sub(self.start_ns),
+            ended_ns.checked_sub(self.start_ns),
         ) else {
             return;
         };
-        // a lock's path is never blank, and a wait isn't worth failing the build over.
-        let Ok(line) =
-            Text::new(path.to_string_lossy()).and_then(|path| LockWaitLine::new(path, asked, held))
-        else {
+        let site = site.and_then(|site| {
+            Some(WakeSite {
+                file: Cow::Borrowed(site.file()),
+                line: NonZeroU32::new(site.line())?,
+            })
+        });
+        let what = what.and_then(|what| Text::new(what).ok());
+        let Ok(line) = WaitLine::new(kind, site, what, (asked, began, ended)) else {
             return;
         };
         let mut log = self.log();
@@ -404,17 +565,28 @@ impl LockWaits {
         }
     }
 
-    /// `shikumi_state::lock::take`'s `on_wait`, which records the wait for the lock it's given: it
-    /// reads the clock as the wait starts, and what it returns reads it again and records the wait
-    /// once the lock is held. boxed, since a closure can't name the closure it returns; it's made
-    /// only on a wait.
+    /// records a take of the lock file at `path`, between when its taker asked for it and when
+    /// it held it, whether another holder had it or not.
+    pub fn record_lock(&self, path: &std::path::Path, asked_ns: u64, held_ns: u64) {
+        let held_ns = held_ns.max(asked_ns);
+        self.record(
+            WaitKind::Lock,
+            None,
+            Some(&path.to_string_lossy()),
+            (asked_ns, asked_ns, held_ns),
+        );
+    }
+
+    /// `shikumi_state::lock::take`'s `on_wait`, which records the take of the lock it's given: it
+    /// reads the clock as the take starts, and what it returns reads it again and records the
+    /// take once the lock is held. boxed, since a closure can't name the closure it returns.
     pub fn on_wait(
         &self,
     ) -> impl FnOnce(&std::path::Path) -> Box<dyn FnOnce() + Send> + Clone + Send + 'static {
         let waits = self.clone();
         move |path| {
             let (path, asked_ns) = (path.to_owned(), monotonic_ns());
-            Box::new(move || waits.record(&path, asked_ns, monotonic_ns()))
+            Box::new(move || waits.record_lock(&path, asked_ns, monotonic_ns()))
         }
     }
 }
@@ -1182,7 +1354,7 @@ pub struct Trace {
     /// a pool thread descheduled while it holds `recorded` for a hold or a span would hold the
     /// runtime thread there with it.
     wakes: Mutex<WakeLog>,
-    locks: LockWaits,
+    waits: Waits,
 }
 
 #[derive(Debug, Default)]
@@ -1266,7 +1438,7 @@ pub struct Finished {
     pub spans: Vec<Span>,
     pub units: Vec<UnitLine>,
     pub wakes: Vec<WakeLine>,
-    pub lock_waits: Vec<LockWaitLine>,
+    pub waits: Vec<WaitLine>,
     /// none for a trace whose recorder had no whole build to say it of, such as an engine's own.
     pub end: Option<End>,
 }
@@ -1310,16 +1482,16 @@ impl Trace {
             recorded: Mutex::default(),
             woken: Arc::default(),
             wakes: Mutex::default(),
-            locks: LockWaits {
+            waits: Waits {
                 start_ns,
                 log: Arc::default(),
             },
         }
     }
 
-    /// where the build's lock waits are recorded from.
-    pub fn lock_waits(&self) -> &LockWaits {
-        &self.locks
+    /// where the build's waits are recorded from.
+    pub fn waits(&self) -> &Waits {
+        &self.waits
     }
 
     fn recorded(&self) -> std::sync::MutexGuard<'_, Recorded> {
@@ -1632,8 +1804,8 @@ impl Trace {
             log.closed = true;
             std::mem::take(&mut log.wakes)
         };
-        let lock_waits = {
-            let mut log = self.locks.log();
+        let waits = {
+            let mut log = self.waits.log();
             log.closed = true;
             std::mem::take(&mut log.waits)
         };
@@ -1715,7 +1887,7 @@ impl Trace {
                 })
                 .collect(),
             wakes,
-            lock_waits,
+            waits,
             end: match (recorded.failed, recorded.build) {
                 (true, _) => Some(End::Failed(FailedLine {
                     added: recorded.added.into_iter().collect(),
@@ -1769,7 +1941,7 @@ impl Finished {
         for chunk in chunked(&self.units, |unit| Line::Unit(unit.clone()))? {
             out.write_all(&chunk)?;
         }
-        for chunk in chunked(&self.lock_waits, |wait| Line::LockWait(wait.clone()))? {
+        for chunk in chunked(&self.waits, |wait| Line::Wait(wait.clone()))? {
             out.write_all(&chunk)?;
         }
         for chunk in chunked(&self.wakes, |wake| Line::Wake(wake.clone()))? {
@@ -1966,43 +2138,108 @@ mod tests {
             Line::LockWait(
                 LockWaitLine::new(Text::new("/run/user/1/shikumi/lock").unwrap(), 2, 5).unwrap(),
             ),
+            Line::Wait(
+                WaitLine::new(
+                    WaitKind::Job,
+                    Some(WakeSite {
+                        file: "crates/a/src/lib.rs".into(),
+                        line: NonZeroU32::MIN,
+                    }),
+                    None,
+                    (2, 4, 9),
+                )
+                .unwrap(),
+            ),
         ]
     }
 
-    // a wait recorded through `on_wait` names the lock it was given and runs from the hook's call
-    // to the lock being held, and reads back as written; one recorded after the trace is finished
-    // isn't the build's, and isn't written.
+    // a take recorded through `on_wait` names the lock it was given and runs from the hook's call
+    // to the lock being held, and reads back as a lock wait; one recorded after the trace is
+    // finished isn't the build's, and isn't written.
     #[test]
     fn a_lock_wait_names_its_lock_and_runs_from_its_wait_to_its_hold() {
         let trace = Trace::start();
         let before = monotonic_ns() - trace.start_ns;
-        let held = (trace.lock_waits().on_wait())(std::path::Path::new("/state/ingest.lock"));
+        let held = (trace.waits().on_wait())(std::path::Path::new("/state/ingest.lock"));
         std::thread::sleep(std::time::Duration::from_millis(2));
         held();
         let after = monotonic_ns() - trace.start_ns;
         let finished = trace.finish().unwrap();
-        (trace.lock_waits().on_wait())(std::path::Path::new("/late.lock"))();
-        assert_eq!(trace.finish().unwrap().lock_waits, Vec::new());
+        (trace.waits().on_wait())(std::path::Path::new("/late.lock"))();
+        assert_eq!(trace.finish().unwrap().waits, Vec::new());
         let mut bytes = Vec::new();
         finished.write(&mut bytes).unwrap();
         let lines = read(std::str::from_utf8(&bytes).unwrap()).unwrap();
-        let waits: Vec<&LockWaitLine> = lines
-            .iter()
-            .filter_map(|line| match line {
-                Line::LockWait(wait) => Some(wait),
-                _ => None,
-            })
-            .collect();
+        let waits: Vec<WaitLine> = lines.iter().filter_map(Line::wait).collect();
         let [wait] = waits.as_slice() else {
             panic!("one wait was recorded: {waits:?}");
         };
-        assert_eq!(wait.path().as_str(), "/state/ingest.lock");
+        assert_eq!(wait.kind(), WaitKind::Lock);
+        assert_eq!(wait.what().map(Text::as_str), Some("/state/ingest.lock"));
         assert!(
             before <= wait.asked_ns()
-                && wait.asked_ns() + 2_000_000 <= wait.held_ns()
-                && wait.held_ns() <= after,
+                && wait.asked_ns() + 2_000_000 <= wait.ended_ns()
+                && wait.ended_ns() <= after,
             "{wait:?} isn't the wait from {before} ns to {after} ns"
         );
+    }
+
+    // a blocking job one of the build's watched tasks awaits is a job wait of its trace, named by
+    // the call that started it: with the pool's one thread held by a job ahead of it, its hop,
+    // handed to taken, is that job's time, and its own work is its own.
+    #[test]
+    fn a_job_held_up_by_a_busy_pool_is_a_job_wait_with_its_hop() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let trace = Arc::new(Trace::start());
+        let hold = std::time::Duration::from_millis(30);
+        runtime.block_on(trace.watched(async move {
+            let ahead = shikumi_parallel::start_blocking(move || std::thread::sleep(hold));
+            let behind = shikumi_parallel::blocking(move || std::thread::sleep(hold / 3));
+            let ((), ahead) = tokio::join!(behind, ahead);
+            ahead.unwrap();
+        }));
+        let waits = trace.finish().unwrap().waits;
+        let jobs: Vec<&WaitLine> = waits
+            .iter()
+            .filter(|wait| wait.kind() == WaitKind::Job)
+            .collect();
+        assert_eq!(jobs.len(), 2, "{waits:?}");
+        assert!(jobs.iter().all(|job| {
+            job.site()
+                .is_some_and(|site| site.file.ends_with("crates/trace/src/lib.rs"))
+        }));
+        let behind = jobs
+            .iter()
+            .find(|job| job.ended_ns() - job.began_ns() < 25_000_000)
+            .expect("the job behind ran 10 ms of its own");
+        assert!(
+            behind.began_ns() - behind.asked_ns() >= 20_000_000,
+            "the job behind waited no hop for the pool's one thread: {behind:?}"
+        );
+    }
+
+    // a lock wait line a trace before 13.8 wrote reads as the lock wait it was; a wait line's
+    // times run in order, and only a job's begins after its ask.
+    #[test]
+    fn an_older_lock_wait_reads_as_a_wait_and_a_wait_s_times_are_checked() {
+        let older = Line::LockWait(LockWaitLine::new(Text::new("/a.lock").unwrap(), 2, 5).unwrap());
+        let wait = older.wait().unwrap();
+        assert_eq!(
+            (
+                wait.kind(),
+                wait.asked_ns(),
+                wait.began_ns(),
+                wait.ended_ns()
+            ),
+            (WaitKind::Lock, 2, 2, 5)
+        );
+        assert!(WaitLine::new(WaitKind::Job, None, None, (2, 4, 9)).is_ok());
+        assert!(WaitLine::new(WaitKind::Job, None, None, (5, 4, 9)).is_err());
+        assert!(WaitLine::new(WaitKind::Lock, None, None, (2, 4, 9)).is_err());
+        assert!(WaitLine::new(WaitKind::Sleep, None, None, (2, 2, 1)).is_err());
     }
 
     // a lock wait held before it was asked for is refused, and a 12.2 trace, which says nothing of

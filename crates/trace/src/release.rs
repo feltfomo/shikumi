@@ -374,17 +374,7 @@ pub fn late(spans: &[Span]) -> Vec<Late> {
 pub fn past_bound(spans: &[Span]) -> Vec<Late> {
     let mut late = Vec::new();
     for (index, span) in spans.iter().enumerate() {
-        let data = span
-            .released()
-            .iter()
-            .filter_map(|release| match release {
-                Release::Start => Some(0),
-                Release::After { span } => Some(spans[span.index()].end_ns()),
-                Release::Partway { at_ns, .. } => Some(*at_ns),
-                Release::Queued { .. } | Release::HeldBy { .. } => None,
-            })
-            .max()
-            .unwrap_or(0);
+        let data = data_ns(spans, span);
         // resources taken in turn, as a slot and then a token, are released in that order: each
         // is asked for once the data exists and every resource before it was granted.
         let mut allowed = data;
@@ -433,6 +423,33 @@ pub fn past_bound(spans: &[Span]) -> Vec<Late> {
         }
     }
     late
+}
+
+/// when the last of the data `span` needed existed: the latest end, partway write or start its
+/// releases name. `spans` are the trace's, whose releases name earlier spans.
+fn data_ns(spans: &[Span], span: &Span) -> u64 {
+    span.released()
+        .iter()
+        .filter_map(|release| match release {
+            Release::Start => Some(0),
+            Release::After { span } => Some(spans[span.index()].end_ns()),
+            Release::Partway { at_ns, .. } => Some(*at_ns),
+            Release::Queued { .. } | Release::HeldBy { .. } => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// when `span` was ready to start: its data existed and every resource it queued for was
+/// granted. its lateness is its start less this, as [`past_bound`] judges it.
+pub fn ready_ns(spans: &[Span], span: &Span) -> u64 {
+    span.released()
+        .iter()
+        .filter_map(|release| match *release {
+            Release::Queued { granted_ns, .. } => Some(granted_ns),
+            _ => None,
+        })
+        .fold(data_ns(spans, span), u64::max)
 }
 
 /// what a late stretch began at: its data's last arrival, or the grant that came after it.

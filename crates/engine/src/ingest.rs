@@ -90,7 +90,7 @@ impl Handing {
             .begun
             .get_or_try_init(|| async {
                 let generations = self.generations.clone();
-                let on_wait = trace.lock_waits().on_wait();
+                let on_wait = trace.waits().on_wait();
                 blocking(move || {
                     std::fs::create_dir_all(generations.dir())?;
                     let ingest = lock::take(&generations.dir().join(LOCK), on_wait)?;
@@ -146,7 +146,7 @@ pub(crate) async fn write_generation<T: StoreTransport>(
             dir,
             &rooted,
             shikumi_outputs::Asking::Store { store, hold, valid },
-            trace.lock_waits().on_wait(),
+            trace.waits().on_wait(),
         )
         .await;
     // a write that failed may have asked the store before it did.
@@ -182,7 +182,7 @@ pub(crate) async fn ingest_lock(
     (trace, chain): (&Trace, &mut Chain),
 ) -> Result<File, EngineError> {
     let path = generations.dir().join(LOCK);
-    let (at, on_wait) = (path.clone(), trace.lock_waits().on_wait());
+    let (at, on_wait) = (path.clone(), trace.waits().on_wait());
     let (file, waited) = blocking(move || {
         if let Some(dir) = at.parent() {
             std::fs::create_dir_all(dir)?;
@@ -650,12 +650,15 @@ mod tests {
             Chain::start().released(),
             "a begin after the grant named a wait"
         );
-        let waits = trace.finish().unwrap().lock_waits;
+        let waits = trace.finish().unwrap().waits;
         assert!(
             waits
                 .iter()
-                .any(|wait| wait.path().as_str().ends_with(LOCK)),
-            "the ingest lock's wait left the trace's lock-wait lines"
+                .any(|wait| wait.kind() == shikumi_trace::WaitKind::Lock
+                    && wait
+                        .what()
+                        .is_some_and(|what| what.as_str().ends_with(LOCK))),
+            "the ingest lock's wait left the trace's wait lines"
         );
     }
 
