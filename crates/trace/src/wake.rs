@@ -748,20 +748,10 @@ mod tests {
     /// whether the thread `tid` of this process sleeps in a futex wait on a word inside `lock`.
     #[cfg(target_os = "linux")]
     fn waits_on<T>(tid: &str, lock: &Mutex<T>) -> bool {
-        let Ok(syscall) = std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall")) else {
-            return false;
-        };
-        let mut fields = syscall.split_whitespace();
-        let (Some(number), Some(word)) = (fields.next(), fields.next()) else {
-            return false;
-        };
         let start = std::ptr::from_ref(lock).addr();
         let end = start + std::mem::size_of_val(lock);
-        number.parse::<libc::c_long>().ok() == Some(libc::SYS_futex)
-            && word
-                .strip_prefix("0x")
-                .and_then(|word| usize::from_str_radix(word, 16).ok())
-                .is_some_and(|word| (start..end).contains(&word))
+        shikumi_testing::futex_word(format!("/proc/self/task/{tid}"))
+            .is_some_and(|word| (start..end).contains(&word))
     }
 
     // the park hook waits for the trace's wakes' lock, held by another thread, and the park

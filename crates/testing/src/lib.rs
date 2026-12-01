@@ -2,7 +2,7 @@
 //! runtime to drive async code with, a way to tell that every process a test started is gone,
 //! bounded waits, a test binary run again as one of its own ignored tests and what it printed, a
 //! command run with a memory filesystem of its own size, the process's peak memory, a process's or
-//! thread's scheduler state, and a file's mtime set by hand.
+//! thread's scheduler state and the futex word it sleeps on, and a file's mtime set by hand.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -396,6 +396,19 @@ pub fn scheduler_state(dir: impl AsRef<Path>) -> char {
     stat.rsplit_once(')')
         .and_then(|(_, after)| after.trim_start().chars().next())
         .unwrap_or_else(|| panic!("{} holds no state after its name: {stat}", path.display()))
+}
+
+/// the futex word the thread whose /proc directory is `dir` sleeps on, when it's in a futex wait:
+/// proc(5)'s `syscall`, whose first field is the call's number and whose second its first
+/// argument, the word's address. none for a thread in any other call, or running.
+pub fn futex_word(dir: impl AsRef<Path>) -> Option<usize> {
+    let syscall = std::fs::read_to_string(dir.as_ref().join("syscall")).ok()?;
+    let mut fields = syscall.split_whitespace();
+    let number = fields.next()?.parse::<libc::c_long>().ok()?;
+    let word = fields.next()?.strip_prefix("0x")?;
+    (number == libc::SYS_futex)
+        .then(|| usize::from_str_radix(word, 16).ok())
+        .flatten()
 }
 
 /// sets the mtime of the file at `path` to `at`. its ctime becomes now, which no test can set.

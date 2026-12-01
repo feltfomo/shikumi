@@ -1013,6 +1013,7 @@ dependencies = [
  "serde_json",
  "shikumi-contract",
  "shikumi-parallel",
+ "shikumi-testing",
  "tokio",
 ]
 

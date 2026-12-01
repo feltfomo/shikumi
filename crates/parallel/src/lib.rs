@@ -699,7 +699,7 @@ mod tests {
     // reason the test isn't about. a thread takes its name only once it first runs, so the names
     // are counted after the hooks, not as the runtime returns. the runtime's threads carry a name
     // of their own, so the count is of them alone whatever other tests run beside it. only Linux
-    // lists a process's threads and their states.
+    // lists a process's threads, their states and the futex words they sleep on.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_blocking_pool_s_threads_exist_before_the_first_job() {
@@ -731,11 +731,8 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             let started = started.lock().unwrap().clone();
-            if started.len() == cores
-                && started.iter().all(|tid| {
-                    shikumi_testing::scheduler_state(format!("/proc/self/task/{tid}")) == 'S'
-                })
-            {
+            let seen: Vec<Seen> = started.iter().map(|tid| Seen::of(tid)).collect();
+            if idle(&seen, cores) {
                 break;
             }
             assert!(
@@ -769,6 +766,67 @@ mod tests {
             cores,
             "a burst of one job per core started a thread"
         );
+    }
+
+    /// a blocking-pool thread as the pool's readiness check reads it: its scheduler state and the
+    /// futex word it sleeps on, if it sleeps in a futex wait.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Seen {
+        state: char,
+        futex: Option<usize>,
+    }
+
+    impl Seen {
+        #[cfg(target_os = "linux")]
+        fn of(tid: &str) -> Self {
+            let dir = format!("/proc/self/task/{tid}");
+            Self {
+                state: shikumi_testing::scheduler_state(&dir),
+                futex: shikumi_testing::futex_word(&dir),
+            }
+        }
+    }
+
+    /// whether `threads` are the pool's `cores` threads, each asleep in Tokio's wait for a job. a
+    /// worker counts itself idle just before it waits on the pool's condvar, but before that it
+    /// takes the pool's mutex, and a thread asleep there is in state `S` too (tokio 1.54.1,
+    /// runtime/blocking/pool.rs, `run_worker`). std's condvar and mutex each sleep on a futex word
+    /// of their own (rust 1.99.0, library/std/src/sys/sync/condvar/futex.rs and mutex/futex.rs),
+    /// and the mutex's holder isn't asleep on it, so threads all asleep on one word are all in
+    /// the condvar's wait, counted idle.
+    fn idle(threads: &[Seen], cores: usize) -> bool {
+        let Some(word) = threads.first().and_then(|thread| thread.futex) else {
+            return false;
+        };
+        threads.len() == cores
+            && threads
+                .iter()
+                .all(|thread| thread.state == 'S' && thread.futex == Some(word))
+    }
+
+    // a pool whose threads all sleep on one futex word is idle; one with a thread asleep on
+    // another word, as a worker waits on the pool's mutex before it counts itself idle, isn't, and
+    // neither is one with a thread running or one short of its count.
+    #[test]
+    fn a_pool_is_idle_only_with_every_thread_asleep_on_one_word() {
+        let on = |word: usize| Seen {
+            state: 'S',
+            futex: Some(word),
+        };
+        assert!(idle(&[on(0x10), on(0x10), on(0x10)], 3));
+        assert!(!idle(&[on(0x10), on(0x20), on(0x10)], 3));
+        assert!(!idle(
+            &[
+                on(0x10),
+                Seen {
+                    state: 'R',
+                    futex: None
+                },
+                on(0x10)
+            ],
+            3
+        ));
+        assert!(!idle(&[on(0x10), on(0x10)], 3));
     }
 
     /// a waker that keeps the site its thread names at each wake, then wakes `inner`.
