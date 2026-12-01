@@ -473,12 +473,16 @@ fn give_back_slot(sessions: &Path, slot: &Path) -> io::Result<()> {
 }
 
 impl WarmStore {
-    pub(crate) fn new(sessions: Option<PathBuf>, own: PathBuf) -> Self {
-        let slots = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    /// the warm store of a build that may use `cores`, which is how many publishes run at once.
+    pub(crate) fn new(
+        sessions: Option<PathBuf>,
+        own: PathBuf,
+        cores: std::num::NonZeroUsize,
+    ) -> Self {
         Self {
             sessions,
             own: crate::WorkPlace::on_disk(own),
-            publishing: Semaphore::new(slots),
+            publishing: Semaphore::new(cores.get()),
             clock: std::sync::OnceLock::new(),
         }
     }
@@ -1870,6 +1874,9 @@ mod tests {
 
     use super::*;
 
+    /// the cores a test's warm store is given, whatever the machine has.
+    const FOUR: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4).unwrap();
+
     /// a plan of one unit that's never asked for an action.
     struct Seeding {
         units: Vec<crate::Unit>,
@@ -1900,6 +1907,7 @@ mod tests {
             dir: store.dir().clone(),
             work_dir: crate::WorkPlace::on_disk(directory.path().join("work")),
             slots: std::num::NonZeroUsize::MIN,
+            cores: FOUR,
             choice: crate::Choice::Derivations,
             cache: crate::Cache {
                 dir: shikumi_state::CacheDir::new(directory.path().join("cache")),
@@ -1915,7 +1923,7 @@ mod tests {
                 inputs: Vec::new(),
             }],
         };
-        let warm_store = WarmStore::new(None, directory.path().join("own"));
+        let warm_store = WarmStore::new(None, directory.path().join("own"), FOUR);
         let unit = UnitName::new("seeded").unwrap();
         let trace = Trace::start();
         let (warnings, leftovers, counts) =
@@ -2261,7 +2269,11 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - UNUSED - Duration::from_secs(60))
             .unwrap();
-        let warm = WarmStore::new(Some(sessions.clone()), directory.path().join("scratch"));
+        let warm = WarmStore::new(
+            Some(sessions.clone()),
+            directory.path().join("scratch"),
+            FOUR,
+        );
         runtime().block_on(warm.tidy(false)).unwrap();
         assert!(sessions.join(&key).exists());
         runtime().block_on(warm.tidy(true)).unwrap();
@@ -2303,8 +2315,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let sessions = directory.path().join("sessions");
         let (a, b) = (
-            WarmStore::new(Some(sessions.clone()), directory.path().join("a")),
-            WarmStore::new(Some(sessions), directory.path().join("a")),
+            WarmStore::new(Some(sessions.clone()), directory.path().join("a"), FOUR),
+            WarmStore::new(Some(sessions), directory.path().join("a"), FOUR),
         );
         let work = crate::owned::Placement::Work;
         assert_ne!(a.own_dir(work), b.own_dir(work));

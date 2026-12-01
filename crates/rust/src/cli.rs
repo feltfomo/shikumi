@@ -608,10 +608,10 @@ fn begin(cores: NonZeroUsize) -> Result<Room, RustError> {
 /// `bin|test <package> <target> <path> <package directory>`, tab-separated, and what happened to
 /// `err`.
 pub fn run(args: BuildArgs, out: &mut impl Write, err: &mut impl Write) -> Result<(), RustError> {
+    // the one read of the machine's cores a build makes: everything after is given it.
     let machine = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-    begin(args.cores.unwrap_or(machine))?
-        .say(err)
-        .map_err(RustError::Print)?;
+    let cores = args.cores.unwrap_or(machine);
+    begin(cores)?.say(err).map_err(RustError::Print)?;
     let toolchain = Toolchain::from_links(&args.toolchain, &StoreDir::default())?;
     let request = Request {
         manifest: args.manifest_path,
@@ -627,6 +627,7 @@ pub fn run(args: BuildArgs, out: &mut impl Write, err: &mut impl Write) -> Resul
             Asked::Derivations => Choice::Derivations,
         },
         slots: args.slots.unwrap_or(machine),
+        cores,
         keep: args.keep,
         trace: args.trace,
         rust_project: args.rust_project,

@@ -361,6 +361,7 @@ pub(crate) async fn engine<T: StoreTransport + Send + Sync + 'static>(
             // implementation's command and its output are exercised here.
             sessions: None,
             machine: None,
+            cores: NonZeroUsize::new(4).expect("four isn't zero"),
         },
     )
     .await

@@ -248,6 +248,7 @@ impl World {
                 },
                 sessions,
                 machine: machine.map(shikumi_state::memory::Machine::at),
+                cores: NonZeroUsize::new(4).unwrap(),
             },
         )
         .await

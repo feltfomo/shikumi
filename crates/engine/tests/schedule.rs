@@ -225,6 +225,7 @@ impl World {
                 },
                 sessions: sessions.then(|| self.directory.path().join("sessions")),
                 machine: None,
+                cores: NonZeroUsize::new(4).unwrap(),
             },
         )
         .await

@@ -433,6 +433,8 @@ async fn command(
                 dir: dir.clone(),
                 work_dir: shikumi_engine::WorkPlace::on_disk(work.join("engine")),
                 slots: overhead.slots,
+                // the measurement's own read of the machine, as a `shikumi build` makes its one.
+                cores: std::thread::available_parallelism().unwrap_or(std::num::NonZeroUsize::MIN),
                 choice: setup.choice,
                 cache: shikumi_engine::Cache {
                     dir: shikumi_state::CacheDir::new(work.join("cache")),

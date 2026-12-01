@@ -16,6 +16,9 @@ use shikumi_transport::{MemoryStore, Operation, Told};
 
 const PROGRAM: &str = "0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-program";
 
+/// the cores every engine here is given, whatever the machine has.
+const CORES: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+
 /// a chain of units, each taking the one before it, run by a program the store holds.
 struct Chain {
     units: Vec<Unit>,
@@ -58,6 +61,39 @@ impl Plan for Chain {
     }
 }
 
+// the cores a build may use reach the engine through its config, read once by whoever starts it:
+// an engine given a count no machine has tells its units their share of that count, not of the
+// machine's, so nothing in the engine reads the machine for it.
+#[test]
+fn the_cores_a_build_is_given_are_what_its_units_share() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+    let store = Arc::new(MemoryStore::default());
+    runtime().block_on(async {
+        let (engine, _) = Engine::new(
+            store,
+            database,
+            Config {
+                dir: StoreDir::default(),
+                work_dir: WorkPlace::on_disk(directory.path().join("work")),
+                slots: NonZeroUsize::new(2).unwrap(),
+                choice: Choice::Derivations,
+                cache: cache_beside(directory.path()),
+                sessions: None,
+                machine: None,
+                cores: NonZeroUsize::new(2026).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            engine.cores().get(),
+            1013,
+            "a unit's share came from the machine's cores, not the 2026 the build was given"
+        );
+    });
+}
+
 /// what a build of a chain this long cost: state writes asked for, and path-info queries sent.
 fn cost(length: usize) -> (u64, usize) {
     let directory = tempfile::tempdir().unwrap();
@@ -80,6 +116,7 @@ fn cost(length: usize) -> (u64, usize) {
                 cache: cache_beside(directory.path()),
                 sessions: None,
                 machine: None,
+                cores: CORES,
             },
         )
         .await
@@ -171,6 +208,7 @@ fn late_steps(blocked: Option<std::time::Duration>) -> Vec<shikumi_trace::Late> 
                 cache: cache_beside(directory.path()),
                 sessions: None,
                 machine: None,
+                cores: CORES,
             },
         )
         .await
@@ -242,6 +280,7 @@ fn a_collection_between_a_unit_s_steps_takes_nothing_the_unit_needs() {
                 cache: cache_beside(directory.path()),
                 sessions: None,
                 machine: None,
+                cores: CORES,
             },
         )
         .await
@@ -300,6 +339,7 @@ fn built_with(slots: usize, store: MemoryStore) -> (BTreeSet<StorePath>, BTreeSe
                 cache: cache_beside(directory.path()),
                 sessions: None,
                 machine: None,
+                cores: CORES,
             },
         )
         .await
@@ -317,14 +357,14 @@ fn built_with(slots: usize, store: MemoryStore) -> (BTreeSet<StorePath>, BTreeSe
 }
 
 // a derivation's path is its identity in the action index and in every binary cache, so it has to
-// be the same on every machine. the cores a build may use differ with the machine and the slots,
-// and reach the builder only through what the store is told beside the build: two engines that
-// split this machine differently tell their builds different cores and add the same derivations.
+// be the same on every machine. the cores a build may use differ with what it's given and its
+// slots, and reach the builder only through what the store is told beside the build: two engines
+// that split their cores differently tell their builds different cores and add the same
+// derivations.
 #[test]
 fn the_cores_a_build_is_told_never_reach_a_derivation_s_hash() {
-    let machine = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let (whole, whole_told) = built_with(1, MemoryStore::default());
-    let (split, split_told) = built_with(machine.max(2), MemoryStore::default());
+    let (split, split_told) = built_with(CORES.get(), MemoryStore::default());
     assert_eq!(
         whole, split,
         "a derivation's path changed with the cores it may use"
@@ -338,13 +378,13 @@ fn the_cores_a_build_is_told_never_reach_a_derivation_s_hash() {
     };
     assert_eq!(
         whole_told,
-        told(machine),
-        "a build wasn't told the machine's cores"
+        told(CORES.get()),
+        "a build wasn't told the cores it was given"
     );
     assert_eq!(
         split_told,
         told(1),
-        "a build wasn't told its share of the machine"
+        "a build wasn't told its share of the cores it was given"
     );
 }
 
@@ -375,6 +415,7 @@ fn a_second_build_on_one_engine_reads_no_span_of_the_first_s_trace() {
                 cache: cache_beside(directory.path()),
                 sessions: None,
                 machine: None,
+                cores: CORES,
             },
         )
         .await
@@ -453,6 +494,7 @@ fn confirmations_side_by_side_take_a_build_slot_each() {
                 cache: cache_beside(directory.path()),
                 sessions: None,
                 machine: None,
+                cores: CORES,
             },
         )
         .await
@@ -507,6 +549,7 @@ fn added_by(store: &Arc<MemoryStore>) -> Vec<String> {
                 cache: cache_beside(directory.path()),
                 sessions: None,
                 machine: None,
+                cores: CORES,
             },
         )
         .await
@@ -592,6 +635,7 @@ fn a_unit_whose_rebuild_gave_other_bytes_says_why_it_got_no_cutoff() {
                 cache: cache_beside(directory.path()),
                 sessions: None,
                 machine: None,
+                cores: CORES,
             },
         )
         .await

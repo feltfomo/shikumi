@@ -176,6 +176,9 @@ impl Shells {
 
 const RELEASED: &str = "metadata written";
 
+/// the cores every engine here is given, whatever the machine has: the jobserver's tokens.
+const CORES: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+
 /// the line a test's program prints to say its tool ran; the plan reads it as having run for the
 /// last millisecond, which is after the build's trace began.
 const TOOL_RAN: &str = "tool ran";
@@ -387,6 +390,7 @@ impl World {
                 },
                 sessions: None,
                 machine: machine.map(shikumi_state::memory::Machine::at),
+                cores: CORES,
             },
         )
         .await
@@ -407,6 +411,7 @@ impl World {
                 cache: cache_beside(self.directory.path()),
                 sessions: None,
                 machine: None,
+                cores: CORES,
             },
         )
         .await
@@ -657,7 +662,7 @@ fn a_program_that_takes_its_own_token_starts_without_one() {
     let world = World::new();
     let script = "{bb} timeout 1 {bb} cat /.shikumi-jobserver > tokens; \
                   {bb} cat tokens > /.shikumi-jobserver; {bb} wc -c < tokens > $out";
-    let pool = std::thread::available_parallelism().unwrap().get();
+    let pool = CORES.get();
     let counted = |built: &shikumi_engine::Built<_>| -> usize {
         std::fs::read_to_string(world.copy_of(built, &built.units[0].output) + "/out")
             .unwrap()
@@ -2352,6 +2357,7 @@ fn unmountable_view() {
                 cache: cache_beside(world.directory.path()),
                 sessions: None,
                 machine: None,
+                cores: CORES,
             },
         )
         .await

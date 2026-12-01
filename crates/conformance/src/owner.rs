@@ -99,6 +99,7 @@ fn rust_build(
         socket: socket.to_owned(),
         choice,
         slots: NonZeroUsize::new(4).expect("four isn't zero"),
+        cores: NonZeroUsize::new(4).expect("four isn't zero"),
         keep: NonZeroUsize::new(2).expect("two isn't zero"),
         trace: Some(trace),
         rust_project: None,

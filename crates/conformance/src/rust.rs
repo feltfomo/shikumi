@@ -213,6 +213,7 @@ pub(crate) async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
             },
             sessions,
             machine: None,
+            cores: std::num::NonZeroUsize::new(4).expect("four isn't zero"),
         },
     )
     .await

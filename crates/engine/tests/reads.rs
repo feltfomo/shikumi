@@ -158,6 +158,7 @@ impl World {
                 cache: cache_beside(directory.path()),
                 sessions: None,
                 machine: None,
+                cores: NonZeroUsize::new(4).unwrap(),
             },
         )
         .await

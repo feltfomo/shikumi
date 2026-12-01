@@ -92,6 +92,10 @@ pub struct Config {
     pub work_dir: WorkPlace,
     /// how many units' processes run at once.
     pub slots: NonZeroUsize,
+    /// the cores the build may use: the jobserver's tokens, which each unit's share is told from,
+    /// and the warm store's publishes at once. the command's entry reads it once, from the machine
+    /// or the person, and hands it here, so nothing in the engine reads the machine for it.
+    pub cores: NonZeroUsize,
     pub choice: Choice,
     /// where the owned sandbox's outputs go once a build is done with them.
     pub cache: Cache,
@@ -669,15 +673,18 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
                 path: root.clone(),
                 source,
             })?;
-        let available = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let available = config.cores.get();
         let (owned, fallback) = match config.choice {
             Choice::Derivations => (None, None),
             Choice::Edit => {
                 let sandbox = Sandbox::new(root);
                 match sandbox.probe().await {
                     Availability::Available => {
-                        let warm =
-                            warm::WarmStore::new(config.sessions, config.work_dir.dir.join("warm"));
+                        let warm = warm::WarmStore::new(
+                            config.sessions,
+                            config.work_dir.dir.join("warm"),
+                            config.cores,
+                        );
                         // the sweep of ended engines' leftovers is blocking file work.
                         let made = {
                             let (into, machine) = (config.work_dir.clone(), config.machine);

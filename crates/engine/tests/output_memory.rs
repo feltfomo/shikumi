@@ -122,6 +122,7 @@ fn an_output_is_addressed_and_handed_over_without_being_held_whole() {
                 cache: cache_beside(directory.path()),
                 sessions: None,
                 machine: None,
+                cores: NonZeroUsize::new(4).unwrap(),
             },
         )
         .await

@@ -213,6 +213,7 @@ async fn fall_back(
             socket: socket.to_owned(),
             choice: Choice::Edit,
             slots: SLOTS,
+            cores: NonZeroUsize::new(4).expect("four isn't zero"),
             keep: NonZeroUsize::new(2).expect("two isn't zero"),
             trace: Some(trace.clone()),
             rust_project: None,
@@ -327,6 +328,7 @@ async fn rustc_fills<T: StoreTransport + Send + Sync + 'static>(
                     cache: shikumi_engine::Cache { dir: cache, handed },
                     sessions: None,
                     machine: None,
+                    cores: NonZeroUsize::new(4).expect("four isn't zero"),
                 },
             )
             .await

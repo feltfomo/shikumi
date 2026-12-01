@@ -148,6 +148,7 @@ fn issued(units: usize) -> Issued {
                 },
                 sessions: None::<PathBuf>,
                 machine: None,
+                cores: NonZeroUsize::new(4).unwrap(),
             },
         )
         .await

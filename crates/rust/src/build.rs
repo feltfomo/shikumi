@@ -35,6 +35,8 @@ pub struct Request {
     pub choice: Choice,
     /// how many units run at once.
     pub slots: NonZeroUsize,
+    /// the cores the build may use, read once by whoever starts it, as the engine's `Config` says.
+    pub cores: NonZeroUsize,
     /// how many root generations the workspace keeps, this build's among them.
     pub keep: NonZeroUsize,
     /// where to write the build's trace, if anywhere.
@@ -292,6 +294,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                 dir: dir.clone(),
                 work_dir: work_place(&placed.work, |dirs| &dirs.engine),
                 slots: request.slots,
+                cores: request.cores,
                 choice: request.choice,
                 cache: shikumi_engine::Cache {
                     dir: cache.clone(),

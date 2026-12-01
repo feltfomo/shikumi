@@ -2185,9 +2185,9 @@ mod tests {
 
     // lld links on every core, so a link that came out other bytes with another thread count would
     // make a test harness's store path depend on the machine that built it. the same executable,
-    // linked on one thread and on every core, comes out byte for byte the same.
+    // linked on one thread and on several, comes out byte for byte the same.
     #[test]
-    fn an_executable_links_to_the_same_bytes_on_one_thread_and_on_every_core() {
+    fn an_executable_links_to_the_same_bytes_on_one_thread_and_on_several() {
         let variable = std::env::var_os(crate::TOOLCHAIN_VARIABLE)
             .expect("SHIKUMI_RUST_TOOLCHAIN isn't set; run the tests in `nix develop`");
         let dir = StoreDir::default();
@@ -2209,7 +2209,9 @@ mod tests {
         }
         text.push_str(" }\n");
         std::fs::write(&source, text).unwrap();
-        let cores = std::thread::available_parallelism().unwrap().get().max(2);
+        // several threads whatever the machine has: what's held is that more than one gives the
+        // bytes one does.
+        let cores = 8;
         let link = |threads: usize| {
             let out = work.path().join(format!("main-{threads}"));
             let status = std::process::Command::new(toolchain.rustc_program(&dir))
