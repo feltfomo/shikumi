@@ -1,9 +1,9 @@
 //! the machine's reserve while a build's runs write in memory: which of its runs are in memory,
-//! the readings of the machine's available memory at each run's placement and end and on a timer
-//! while any run is in memory, and the stop of runs in memory once a reading nears the reserve. a
-//! memory filesystem's pages can only be swapped, and nothing bounds what a run writes once it's
-//! placed, so only a reading of what the machine has left can hold the reserve, as
-//! docs/architecture/memory-root.md says.
+//! whether a run placed on a reading of the machine's available memory keeps the reserve, the
+//! readings at each run's end and on a timer while any run is in memory, and the stop of runs in
+//! memory once a reading nears the reserve. a memory filesystem's pages can only be swapped, and
+//! nothing bounds what a run writes once it's placed, so only a reading of what the machine has
+//! left can hold the reserve, as docs/architecture/memory-root.md says.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -144,10 +144,17 @@ impl Reserve {
         }
     }
 
+    /// the machine a placement reads for [`Self::admits`], none once the build has drained, since
+    /// a drained build places no run in memory whatever a reading says.
+    pub(crate) fn to_read(&self) -> Option<Machine> {
+        (!self.drained()).then(|| self.machine.clone())
+    }
+
     /// whether a run placed now keeps the reserve, with [`MARGIN`] above it, while it and every
-    /// run in memory write their whole room. one that doesn't drains the build, and so does a
-    /// machine that can't be read, since nothing then holds the reserve.
-    pub(crate) fn admits(&self) -> bool {
+    /// run in memory write their whole room, by `available`, the reading its placement took of
+    /// [`Self::to_read`]'s machine on the blocking pool. one that doesn't drains the build, and so
+    /// does a machine that can't be read, since nothing then holds the reserve.
+    pub(crate) fn admits(&self, available: Option<u64>) -> bool {
         if self.drained() {
             return false;
         }
@@ -160,7 +167,7 @@ impl Reserve {
         let needed = (counted + 1)
             .saturating_mul(self.room)
             .saturating_add(RESERVE + MARGIN);
-        match self.machine.available() {
+        match available {
             Some(available) if available >= needed => true,
             Some(_) => {
                 self.drain();
@@ -286,6 +293,11 @@ mod tests {
         .unwrap();
     }
 
+    /// whether `reserve` admits a run on a reading taken as a placement takes it.
+    fn admitted(reserve: &Reserve) -> bool {
+        reserve.admits(reserve.to_read().and_then(|machine| machine.available()))
+    }
+
     // nothing bounds what a run in memory writes once it's placed, so a run placed now is counted
     // with every run already in memory, each at its whole room: the run that would take the
     // machine under the reserve and its margin goes to disk, and the build goes to disk from it.
@@ -295,12 +307,12 @@ mod tests {
         let (reserve, _directory) = planted(room, RESERVE + MARGIN + 3 * room);
         let (first, second) = (reserve.enter(), reserve.enter());
         assert!(
-            reserve.admits(),
+            admitted(&reserve),
             "a third run fits with two in memory, each at its room"
         );
         let third = reserve.enter();
         assert!(
-            !reserve.admits(),
+            !admitted(&reserve),
             "a fourth run was placed in memory though the three there could take the machine \
              under its reserve"
         );
@@ -310,7 +322,7 @@ mod tests {
         );
         drop((first, second, third));
         assert!(
-            !reserve.admits(),
+            !admitted(&reserve),
             "a drained build placed a run in memory again"
         );
     }
@@ -354,7 +366,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let reserve = Reserve::new(Machine::at(&directory.path().join("missing")), MIB);
         assert!(
-            !reserve.admits(),
+            !admitted(&reserve),
             "a run was placed in memory on a machine that couldn't be read"
         );
         assert!(

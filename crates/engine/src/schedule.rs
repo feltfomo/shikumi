@@ -3079,7 +3079,7 @@ where
                 };
                 let sessions_in_memory = owned.warm.sessions_in_memory();
                 let (staged, seeded) = loop {
-                    let placement = self.staging.placement();
+                    let placement = self.staging.placement().await;
                     // once the machine's memory has neared its reserve, a session in memory
                     // would grow there too, so the run takes one of its own on disk from its
                     // start, as one whose session ran out of room there does.

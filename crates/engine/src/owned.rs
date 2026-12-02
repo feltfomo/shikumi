@@ -748,16 +748,38 @@ impl Staging {
     /// has less free than a run's room, or once the machine's reserve wouldn't hold with the run
     /// in memory, each of which fills it for the rest of the build; in the work directory
     /// otherwise, and always for a build whose work directory isn't in memory. the reserve's
-    /// reading is taken for a build on disk too, whose runs' sessions may be in memory.
-    pub(crate) fn placement(&self) -> Placement {
-        let admitted = self.reserve.as_ref().is_none_or(Reserve::admits);
-        let Some(work) = self.in_memory() else {
-            return Placement::Work;
+    /// reading is taken for a build on disk too, whose runs' sessions may be in memory. both
+    /// readings are file reads, taken in one job on the blocking pool, so a slow `/proc` or
+    /// filesystem holds this placement and never the runtime's thread.
+    pub(crate) async fn placement(&self) -> Placement {
+        let machine = self.reserve.as_ref().and_then(Reserve::to_read);
+        let work = self
+            .in_memory()
+            .filter(|_| !self.filled())
+            .map(Path::to_owned);
+        let (available, short) = match (machine, work) {
+            (None, None) => (None, None),
+            (machine, work) => {
+                blocking(move || {
+                    (
+                        machine.and_then(|machine| machine.available()),
+                        work.and_then(|work| short_of_room(&work)),
+                    )
+                })
+                .await
+            }
         };
+        let admitted = self
+            .reserve
+            .as_ref()
+            .is_none_or(|reserve| reserve.admits(available));
+        if self.in_memory().is_none() {
+            return Placement::Work;
+        }
         if self.filled() {
             return Placement::Disk;
         }
-        if short_of_room(work) == Some(true) || !admitted {
+        if short == Some(true) || !admitted {
             self.fill();
             return Placement::Disk;
         }
@@ -1141,7 +1163,7 @@ impl Owned {
         files: &[String],
     ) -> Result<(u64, PathBuf), crate::Unreleased> {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
-        let dir = staging.begin(number, staging.placement());
+        let dir = staging.begin(number, staging.placement().await);
         let (released, files, written) = (dir.join(RELEASED), files.to_vec(), from.dir);
         let copied = blocking(move || {
             use std::os::fd::AsFd;
@@ -1639,7 +1661,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         written: &crate::schedule::Written,
     ) -> Result<Staged, EngineError> {
         let number = owned.next.fetch_add(1, Ordering::Relaxed);
-        let run_dir = staging.begin(number, staging.placement());
+        let run_dir = staging.begin(number, staging.placement().await);
         let file = run_dir.join("node");
         let (node, at) = (Arc::clone(&written.node), file.clone());
         let wrote = blocking(move || {
@@ -2252,6 +2274,79 @@ mod tests {
         assert!(crate::aside::has_set_aside(work.path()));
         assert_eq!(crate::aside::remove_set_aside(work.path()).unwrap(), 1);
         assert!(!crate::aside::has_set_aside(work.path()));
+    }
+
+    // a placement reads the machine's memory through a file, which can wait on a busy machine. it
+    // reads off the runtime's thread, so the runtime runs its other tasks meanwhile. the planted
+    // meminfo is a FIFO that gives its text only once another task on the runtime has run.
+    #[test]
+    fn a_placement_reads_the_machine_off_the_runtime_s_thread() {
+        use std::sync::atomic::AtomicBool;
+        let directory = tempfile::tempdir().unwrap();
+        let meminfo = directory.path().join("meminfo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &meminfo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        let mut staging = Staging::new(
+            None,
+            Arc::default(),
+            Arc::new(crate::cache::Leasing::new(shikumi_state::CacheDir::new(""))),
+        );
+        staging.dirs = Some(crate::WorkPlace::on_disk(BuildDir {
+            dir: directory.path().join("build"),
+            root: directory.path().to_owned(),
+        }));
+        staging.reserve = Some(crate::reserve::Reserve::new(
+            shikumi_state::memory::Machine::at(&meminfo),
+            1 << 20,
+        ));
+        let staging = Arc::new(staging);
+        // the writer gives the reading its text once the other task says it ran, or after five
+        // seconds without that, so a held runtime ends the test as a failure, not a hang.
+        let (ran, told) = std::sync::mpsc::channel::<()>();
+        let written = Arc::new(AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let (meminfo, written) = (meminfo.clone(), Arc::clone(&written));
+            move || {
+                let _ = told.recv_timeout(std::time::Duration::from_secs(5));
+                written.store(true, Ordering::SeqCst);
+                std::fs::write(
+                    &meminfo,
+                    "MemTotal: 67108864 kB\nMemAvailable: 33554432 kB\n",
+                )
+                .unwrap();
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (placement, ran_while_reading) = runtime.block_on(async {
+            let placing = tokio::spawn({
+                let staging = Arc::clone(&staging);
+                async move { staging.placement().await }
+            });
+            let other = tokio::spawn({
+                let written = Arc::clone(&written);
+                async move {
+                    let reading = !written.load(Ordering::SeqCst);
+                    let _ = ran.send(());
+                    reading
+                }
+            });
+            (placing.await.unwrap(), other.await.unwrap())
+        });
+        writer.join().unwrap();
+        assert!(matches!(placement, Placement::Work));
+        assert!(
+            ran_while_reading,
+            "the placement read the machine on the runtime's thread, so no other task ran until \
+             the reading ended"
+        );
     }
 
     // a program that fills its view is told which of the view's bounds it reached, and that its

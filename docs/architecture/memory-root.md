@@ -127,6 +127,8 @@ the readings.
 - At each run's placement, the run goes to memory only if `MemAvailable` covers the reserve, a margin
   above it, and a run's room for this run and for each run already in memory. Otherwise, or when
   the machine can't be read, it goes to disk, and the build fills, as a full filesystem fills it.
+  The placement takes that reading, and the memory filesystem's room, as file reads on the blocking
+  pool, never on the runtime's thread.
 - While any run is in memory, the build reads again at each run's end and every 100 ms between. A
   reading under the reserve and its margin, or one that fails, drains the build: no run starts in
   memory again, and it stops the newest run in memory, one a reading, until a reading is back over.
