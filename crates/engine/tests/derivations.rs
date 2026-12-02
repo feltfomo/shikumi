@@ -154,12 +154,14 @@ fn a_derivation_unit_writes_its_state_once_and_asks_for_its_path_info_once() {
     );
 }
 
-/// a chain whose unit `at` tells `told` once its synthesis has begun, then holds that synthesis
-/// long enough for whatever `told` wakes to be running before it ends.
+/// a chain whose unit `at` tells `told` once its synthesis has begun, then holds that synthesis,
+/// off the runtime, until whatever `told` wakes says on `holding` that it's under way, so the step
+/// after synthesis is ready while it runs, however late that work starts.
 struct Telling {
     chain: Chain,
     at: usize,
     told: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    holding: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl Plan for Telling {
@@ -172,7 +174,11 @@ impl Plan for Telling {
             && let Some(told) = self.told.lock().unwrap().take()
         {
             let _ = told.send(());
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            self.holding
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .map_err(|_| "what synthesis told never said it was under way".to_owned())?;
         }
         self.chain.action(unit, inputs)
     }
@@ -181,6 +187,8 @@ impl Plan for Telling {
 /// the late steps of a chain's build in the derivation executor. with `blocked`, a task beside the
 /// build holds the runtime's one thread for that long once unit 1's synthesis has begun, as work
 /// the engine runs there and records no step for would, such as freeing what it no longer reads.
+/// the task starts 50 ms after it's told, as a loaded machine can start it, and synthesis waits for
+/// it either way.
 fn late_steps(blocked: Option<std::time::Duration>) -> Vec<shikumi_trace::Late> {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
@@ -191,10 +199,12 @@ fn late_steps(blocked: Option<std::time::Duration>) -> Vec<shikumi_trace::Late> 
         b"program".to_vec(),
     );
     let (told, telling) = tokio::sync::oneshot::channel();
+    let (under_way, holding) = std::sync::mpsc::channel();
     let plan = Arc::new(Telling {
         chain: Chain::new(3),
         at: 1,
         told: std::sync::Mutex::new(Some(told)),
+        holding: std::sync::Mutex::new(holding),
     });
     let trace = runtime().block_on(async {
         let (engine, _) = Engine::new(
@@ -214,8 +224,12 @@ fn late_steps(blocked: Option<std::time::Duration>) -> Vec<shikumi_trace::Late> 
         .await
         .unwrap();
         let blocking = tokio::spawn(async move {
-            if let (Ok(()), Some(blocked)) = (telling.await, blocked) {
-                std::thread::sleep(blocked);
+            if telling.await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let _ = under_way.send(());
+                if let Some(blocked) = blocked {
+                    std::thread::sleep(blocked);
+                }
             }
         });
         let trace = Arc::new(Trace::start());
