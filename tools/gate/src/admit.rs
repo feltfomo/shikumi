@@ -2,9 +2,10 @@
 //! set, as `nix/conformance.nix` does for its VM tests) runs in a Nix build of its own, admitted
 //! while it fits the room the machine had as the gate started beside the declared checks already
 //! running, and while the memory available now covers it, which sees what the undeclared checks'
-//! build actually holds. every other check runs in one build from the start. a check above all
-//! the gate may use is refused by name; one above the room but within that waits until nothing
-//! else of the gate's runs.
+//! build actually holds. every other check, and every derivation a declared check needs before
+//! its own, runs in one build from the start. a check above all the gate may use is refused by
+//! name; one above the room but within that waits until nothing else of the gate's runs. every
+//! build names derivations the listing evaluated once, so none evaluates the flake again.
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader};
@@ -16,56 +17,123 @@ use std::time::{Duration, Instant};
 
 use crate::memory::{Machine, mib};
 
-/// a check that declares its memory, in bytes.
+/// a check the flake defines, by its name and its derivation's store path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Check {
+    pub(crate) name: String,
+    pub(crate) derivation: String,
+}
+
+/// a check that declares its memory, in bytes, with the derivations its own needs, which build
+/// with the undeclared checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Declared {
     pub(crate) name: String,
+    pub(crate) derivation: String,
     pub(crate) memory: u64,
+    pub(crate) prerequisites: Vec<String>,
 }
 
 /// the flake's checks as the gate runs them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Checks {
-    pub(crate) undeclared: Vec<String>,
+    pub(crate) undeclared: Vec<Check>,
     pub(crate) declared: Vec<Declared>,
 }
 
 impl Checks {
-    /// the checks from [`LISTING`]'s output, a `<name> <MiB>` line each, 0 for none declared.
+    /// the checks from [`LISTING`]'s output, a `<name> <MiB> <derivation>` line each, 0 for none
+    /// declared. a declared check's prerequisites are read after, by [`Checks::needing`].
     pub(crate) fn parse(listing: &str) -> Result<Checks, String> {
         let mut checks = Checks::default();
         for line in listing.lines().filter(|line| !line.is_empty()) {
-            let (name, memory) = line
-                .split_once(' ')
-                .and_then(|(name, memory)| Some((name, memory.parse::<u64>().ok()?)))
-                .ok_or_else(|| {
-                    format!("the checks' listing has a line that isn't `<name> <MiB>`: {line}")
-                })?;
+            let mut fields = line.split(' ');
+            let (name, memory, derivation) = match (
+                fields.next(),
+                fields.next().and_then(|memory| memory.parse::<u64>().ok()),
+                fields.next(),
+                fields.next(),
+            ) {
+                (Some(name), Some(memory), Some(derivation), None)
+                    if derivation.ends_with(".drv") =>
+                {
+                    (name, memory, derivation)
+                }
+                _ => {
+                    return Err(format!(
+                        "the checks' listing has a line that isn't `<name> <MiB> <derivation>`: \
+                         {line}"
+                    ));
+                }
+            };
+            let (name, derivation) = (name.to_owned(), derivation.to_owned());
             if memory == 0 {
-                checks.undeclared.push(name.to_owned());
+                checks.undeclared.push(Check { name, derivation });
             } else {
                 checks.declared.push(Declared {
-                    name: name.to_owned(),
+                    name,
+                    derivation,
                     memory: memory * 1024 * 1024,
+                    prerequisites: Vec::new(),
                 });
             }
         }
         Ok(checks)
     }
+
+    /// gives each declared check the input derivations `inputs` reads from its derivation: every
+    /// derivation its own build needs, which build with the undeclared checks, so the check starts
+    /// on its own build once it's admitted.
+    pub(crate) fn needing(
+        mut self,
+        inputs: impl Fn(&str) -> Result<Vec<String>, String>,
+    ) -> Result<Checks, String> {
+        for declared in &mut self.declared {
+            declared.prerequisites = inputs(&declared.derivation)?
+                .into_iter()
+                .filter(|path| path.ends_with(".drv"))
+                .collect();
+        }
+        Ok(self)
+    }
 }
 
-/// applied to the current system's checks, prints each one's name and declared memory in MiB.
+/// applied to the current system's checks, prints each one's name, its declared memory in MiB and
+/// its derivation, whose context is dropped as it's printed: the gate builds it by its path.
 pub(crate) const LISTING: &str = "checks: builtins.concatStringsSep \"\" (builtins.attrValues \
-    (builtins.mapAttrs (name: check: \"${name} ${toString (check.memory or 0)}\\n\") checks))";
+    (builtins.mapAttrs (name: check: builtins.unsafeDiscardStringContext \
+    \"${name} ${toString (check.memory or 0)} ${check.drvPath}\\n\") checks))";
 
 /// one Nix the gate runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Job {
     /// every output evaluated and checked, nothing built.
     Evaluate,
-    /// the checks that declare no memory, in one build.
+    /// the derivations of the checks that declare no memory, and of everything the admitted
+    /// declared checks need before their own, in one build.
     Undeclared(Vec<String>),
     Declared(Declared),
+}
+
+/// the undeclared job's derivations: the undeclared checks', then each admitted declared check's
+/// prerequisites, each once. a refused check's aren't built.
+fn undeclared_job(undeclared: &[Check], admitted: &VecDeque<Declared>) -> Vec<String> {
+    let mut derivations: Vec<String> = undeclared
+        .iter()
+        .map(|check| check.derivation.clone())
+        .collect();
+    let mut seen: std::collections::BTreeSet<&str> =
+        derivations.iter().map(String::as_str).collect();
+    let mut prerequisites = Vec::new();
+    for declared in admitted {
+        for path in &declared.prerequisites {
+            if seen.insert(path) {
+                prerequisites.push(path.clone());
+            }
+        }
+    }
+    derivations.extend(prerequisites);
+    derivations
 }
 
 /// the room the declared checks are admitted into: the machine as the gate read it at its start,
@@ -170,7 +238,7 @@ const TICK: Duration = Duration::from_secs(1);
 /// check leaves the rest to run, so a red gate names every check that fails; only a failed
 /// evaluation, which leaves nothing to build, or a signal starts nothing more.
 pub(crate) fn run(
-    checks: Checks,
+    listing: impl FnOnce() -> Result<Checks, String> + Send,
     room: Room,
     runner: &impl Runner,
     started: Instant,
@@ -180,102 +248,126 @@ pub(crate) fn run(
     let (tx, rx) = mpsc::channel();
     let mut failed: Option<ExitStatus> = None;
     let mut open = 0usize;
-    let evaluated = start(runner, &Job::Evaluate, &tx, started)?;
-    open += 1;
-    let mut running = vec![(evaluated, 0u64)];
-    let mut evaluation = Some(Instant::now());
     let total = match room {
         Room::Read(machine) => machine.total,
         Room::Unread => u64::MAX,
     };
-    let (refused, mut queue): (Vec<Declared>, VecDeque<Declared>) = {
-        let (refused, admitted) = checks
-            .declared
-            .into_iter()
-            .partition(|check| check.memory > total);
-        (refused, admitted.into_iter().collect())
-    };
-    for check in &refused {
-        say(&format!(
-            "gate: {} declares {} MiB, more than the {} MiB this gate may use, so it's refused",
-            check.name,
-            mib(check.memory),
-            mib(total)
-        ));
-    }
-    let mut undeclared = (!checks.undeclared.is_empty()).then_some(checks.undeclared);
-    let mut last_wait: Option<(String, Wait)> = None;
-    let mut unevaluated = false;
-    loop {
-        let stopped = unevaluated || crate::signals::received();
-        if evaluation.is_none() && !stopped {
-            if let Some(names) = undeclared.take() {
-                let child = start(runner, &Job::Undeclared(names), &tx, started)?;
-                open += 1;
-                running.push((child, 0));
-            }
-            while let Some(check) = queue.front() {
-                let held = running.iter().map(|(_, memory)| memory).sum();
-                match admits(
-                    check.memory,
-                    held,
-                    !running.is_empty(),
-                    room,
-                    runner.available(),
-                ) {
-                    None => {
-                        let check = queue.pop_front().expect("the front was just read");
-                        let child = start(runner, &Job::Declared(check.clone()), &tx, started)?;
-                        open += 1;
-                        running.push((child, check.memory));
-                        last_wait = None;
+    thread::scope(|scope| {
+        let evaluated = start(runner, &Job::Evaluate, &tx, started)?;
+        open += 1;
+        // the listing evaluates every check's derivation, as the evaluation does, so beside it its
+        // time hides in the evaluation's rather than holding every core idle at the gate's start.
+        // nothing is built before the evaluation ends, so that's when its result is needed.
+        let mut listing = Some(scope.spawn(listing));
+        let mut running = vec![(evaluated, 0u64)];
+        let mut evaluation = Some(Instant::now());
+        let mut refused: Vec<Declared> = Vec::new();
+        let mut queue: VecDeque<Declared> = VecDeque::new();
+        let mut undeclared: Option<Vec<String>> = None;
+        let mut last_wait: Option<(String, Wait)> = None;
+        let mut unevaluated = false;
+        loop {
+            let stopped = unevaluated || crate::signals::received();
+            if evaluation.is_none() && !stopped {
+                if let Some(listed) = listing.take() {
+                    let checks = listed
+                        .join()
+                        .map_err(|_| listing_failed("the listing panicked"))?
+                        .map_err(|error| listing_failed(&error))?;
+                    let admitted;
+                    (refused, admitted) = checks
+                        .declared
+                        .into_iter()
+                        .partition(|check| check.memory > total);
+                    queue = admitted.into_iter().collect();
+                    for check in &refused {
+                        say(&format!(
+                            "gate: {} declares {} MiB, more than the {} MiB this gate may use, so \
+                         it's refused",
+                            check.name,
+                            mib(check.memory),
+                            mib(total)
+                        ));
                     }
-                    Some(wait) => {
-                        if last_wait.as_ref() != Some(&(check.name.clone(), wait)) {
-                            say(&said(check, wait, room));
-                            last_wait = Some((check.name.clone(), wait));
+                    undeclared = Some(undeclared_job(&checks.undeclared, &queue))
+                        .filter(|derivations| !derivations.is_empty());
+                }
+                if let Some(names) = undeclared.take() {
+                    let child = start(runner, &Job::Undeclared(names), &tx, started)?;
+                    open += 1;
+                    running.push((child, 0));
+                }
+                while let Some(check) = queue.front() {
+                    let held = running.iter().map(|(_, memory)| memory).sum();
+                    match admits(
+                        check.memory,
+                        held,
+                        !running.is_empty(),
+                        room,
+                        runner.available(),
+                    ) {
+                        None => {
+                            let check = queue.pop_front().expect("the front was just read");
+                            let child = start(runner, &Job::Declared(check.clone()), &tx, started)?;
+                            open += 1;
+                            running.push((child, check.memory));
+                            last_wait = None;
                         }
-                        break;
+                        Some(wait) => {
+                            if last_wait.as_ref() != Some(&(check.name.clone(), wait)) {
+                                say(&said(check, wait, room));
+                                last_wait = Some((check.name.clone(), wait));
+                            }
+                            break;
+                        }
                     }
                 }
             }
-        }
-        let stopped = unevaluated || crate::signals::received();
-        if running.is_empty() && open == 0 && (queue.is_empty() && undeclared.is_none() || stopped)
-        {
-            break;
-        }
-        match rx.recv_timeout(TICK) {
-            Ok(Heard::Line(bytes, at)) => line(&bytes, at),
-            Ok(Heard::Closed) => open -= 1,
-            Ok(Heard::Exited(pid, status)) => {
-                crate::signals::reaped(pid);
-                running.retain(|(child, _)| *child != pid);
-                let status = status?;
-                if let Some(at) = evaluation.take() {
-                    unevaluated = !status.success();
-                    let seconds = at.elapsed().as_secs_f64();
-                    say(&if unevaluated {
-                        format!(
-                            "gate: the evaluation failed in {seconds:.1} s, so nothing is built"
-                        )
-                    } else {
-                        format!("gate: every output evaluated in {seconds:.1} s")
-                    });
+            let stopped = unevaluated || crate::signals::received();
+            if running.is_empty()
+                && open == 0
+                && (queue.is_empty() && undeclared.is_none() || stopped)
+            {
+                break;
+            }
+            match rx.recv_timeout(TICK) {
+                Ok(Heard::Line(bytes, at)) => line(&bytes, at),
+                Ok(Heard::Closed) => open -= 1,
+                Ok(Heard::Exited(pid, status)) => {
+                    crate::signals::reaped(pid);
+                    running.retain(|(child, _)| *child != pid);
+                    let status = status?;
+                    if let Some(at) = evaluation.take() {
+                        unevaluated = !status.success();
+                        let seconds = at.elapsed().as_secs_f64();
+                        say(&if unevaluated {
+                            format!(
+                                "gate: the evaluation failed in {seconds:.1} s, so nothing is built"
+                            )
+                        } else {
+                            format!("gate: every output evaluated in {seconds:.1} s")
+                        });
+                    }
+                    if !status.success() && failed.is_none() {
+                        failed = Some(status);
+                    }
                 }
-                if !status.success() && failed.is_none() {
-                    failed = Some(status);
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    unreachable!("the loop holds a sender")
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => unreachable!("the loop holds a sender"),
         }
-    }
-    Ok(match failed {
-        Some(status) => status,
-        None if !refused.is_empty() || !queue.is_empty() => ExitStatus::from_raw(1 << 8),
-        None => ExitStatus::from_raw(0),
+        Ok(match failed {
+            Some(status) => status,
+            None if !refused.is_empty() || !queue.is_empty() => ExitStatus::from_raw(1 << 8),
+            None => ExitStatus::from_raw(0),
+        })
     })
+}
+
+fn listing_failed(error: &str) -> io::Error {
+    io::Error::other(format!("listing the flake's checks: {error}"))
 }
 
 /// starts `job`, relaying its stderr and its exit to the loop; gives its pid.
@@ -285,7 +377,9 @@ fn start(
     tx: &mpsc::Sender<Heard>,
     started: Instant,
 ) -> io::Result<u32> {
-    let mut child = runner.start(job)?;
+    let mut child = runner
+        .start(job)
+        .map_err(|error| io::Error::new(error.kind(), format!("running nix: {error}")))?;
     let pid = child.id();
     crate::signals::started(pid);
     let stderr = child.stderr.take().expect("a job's stderr is piped");
@@ -331,12 +425,15 @@ mod tests {
     /// the machine's MemAvailable sees what a build holds. the undeclared build holds `holding`
     /// MiB and ends after `sleeps`; a declared check holds what it declares for three times that.
     /// a machine that isn't read reads nothing available either. a check whose name starts with
-    /// `failing` fails, as a red build does.
+    /// `failing` fails, as a red build does. every job started is kept in `jobs`.
     struct Planted {
         dir: PathBuf,
         room: Room,
         holding: u64,
         sleeps: f64,
+        /// how long the evaluation runs.
+        evaluates: f64,
+        jobs: std::sync::Mutex<Vec<Job>>,
     }
 
     impl Planted {
@@ -347,8 +444,9 @@ mod tests {
 
     impl Runner for Planted {
         fn start(&self, job: &Job) -> io::Result<Child> {
+            self.jobs.lock().unwrap().push(job.clone());
             let (name, hold, sleep) = match job {
-                Job::Evaluate => ("evaluate".to_owned(), 0, 0.0),
+                Job::Evaluate => ("evaluate".to_owned(), 0, self.evaluates),
                 Job::Undeclared(_) => ("undeclared".to_owned(), self.holding, self.sleeps),
                 Job::Declared(check) => (check.name.clone(), check.memory / MIB, self.sleeps * 3.0),
             };
@@ -389,7 +487,16 @@ mod tests {
     fn declared(name: &str, mib: u64) -> Declared {
         Declared {
             name: name.to_owned(),
+            derivation: format!("/nix/store/{name}.drv"),
             memory: mib * MIB,
+            prerequisites: Vec::new(),
+        }
+    }
+
+    fn check(name: &str) -> Check {
+        Check {
+            name: name.to_owned(),
+            derivation: format!("/nix/store/{name}.drv"),
         }
     }
 
@@ -418,7 +525,7 @@ mod tests {
         let mut said = Vec::new();
         let mut lines = Vec::new();
         let status = run(
-            checks,
+            || Ok(checks),
             planted.room,
             planted,
             Instant::now(),
@@ -447,12 +554,14 @@ mod tests {
             }),
             holding: 8_000,
             sleeps: 0.3,
+            evaluates: 0.0,
+            jobs: Default::default(),
         };
         let sizes: Vec<Declared> = ["a", "b", "c", "d"]
             .map(|name| declared(name, 10_240))
             .into();
         let checks = Checks {
-            undeclared: vec!["format".to_owned()],
+            undeclared: vec![check("format")],
             declared: sizes.clone(),
         };
         let (status, said, lines) = ran(&planted, checks);
@@ -506,6 +615,8 @@ mod tests {
             }),
             holding: 0,
             sleeps: 0.2,
+            evaluates: 0.0,
+            jobs: Default::default(),
         };
         let sizes = vec![
             declared("big", 30_000),
@@ -513,7 +624,7 @@ mod tests {
             declared("small", 2_000),
         ];
         let checks = Checks {
-            undeclared: vec!["format".to_owned()],
+            undeclared: vec![check("format")],
             declared: sizes.clone(),
         };
         let (status, said, _) = ran(&planted, checks);
@@ -551,10 +662,12 @@ mod tests {
             room: Room::Unread,
             holding: 0,
             sleeps: 0.1,
+            evaluates: 0.0,
+            jobs: Default::default(),
         };
         let sizes: Vec<Declared> = ["a", "b", "c"].map(|name| declared(name, 10_240)).into();
         let checks = Checks {
-            undeclared: vec!["format".to_owned()],
+            undeclared: vec![check("format")],
             declared: sizes.clone(),
         };
         let (status, said, _) = ran(&planted, checks);
@@ -581,6 +694,8 @@ mod tests {
             }),
             holding: 0,
             sleeps: 0.1,
+            evaluates: 0.0,
+            jobs: Default::default(),
         };
         let sizes = vec![
             declared("failing-a", 10_240),
@@ -589,7 +704,7 @@ mod tests {
             declared("d", 10_240),
         ];
         let checks = Checks {
-            undeclared: vec!["format".to_owned()],
+            undeclared: vec![check("format")],
             declared: sizes.clone(),
         };
         let (status, _, _) = ran(&planted, checks);
@@ -604,10 +719,123 @@ mod tests {
     }
 
     #[test]
-    fn the_listing_reads_each_check_s_declared_memory() {
-        let checks = Checks::parse("conformance-x 10240\nformat 0\n").unwrap();
-        assert_eq!(checks.undeclared, ["format"]);
+    fn the_listing_reads_each_check_s_declared_memory_and_derivation() {
+        let checks = Checks::parse(
+            "conformance-x 10240 /nix/store/conformance-x.drv\nformat 0 /nix/store/format.drv\n",
+        )
+        .unwrap();
+        assert_eq!(checks.undeclared, [check("format")]);
         assert_eq!(checks.declared, [declared("conformance-x", 10_240)]);
-        assert!(Checks::parse("format\n").is_err());
+        for line in [
+            "format\n",
+            "format 0\n",
+            "format 0 /nix/store/format\n",
+            "format 0 /a.drv more\n",
+        ] {
+            assert!(Checks::parse(line).is_err(), "{line:?} was read");
+        }
+    }
+
+    // a declared check's prerequisites build with the undeclared checks from the start, each once,
+    // and its own build is the one derivation left, so once it's admitted it starts on its VM test
+    // rather than on what the VM test needs. a refused check's aren't built.
+    #[test]
+    fn a_declared_check_s_prerequisites_build_with_the_undeclared_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let planted = Planted {
+            dir: dir.path().to_owned(),
+            room: Room::Read(Machine {
+                memory: 24_000 * MIB,
+                total: 31_744 * MIB,
+            }),
+            holding: 0,
+            sleeps: 0.05,
+            evaluates: 0.0,
+            jobs: Default::default(),
+        };
+        let inputs = |derivation: &str| -> Result<Vec<String>, String> {
+            Ok(match derivation {
+                "/nix/store/a.drv" => vec![
+                    "/nix/store/driver-a.drv".to_owned(),
+                    "/nix/store/shared.drv".to_owned(),
+                    "/nix/store/source".to_owned(),
+                ],
+                "/nix/store/b.drv" => vec!["/nix/store/shared.drv".to_owned()],
+                _ => vec!["/nix/store/driver-huge.drv".to_owned()],
+            })
+        };
+        let checks = Checks {
+            undeclared: vec![check("format")],
+            declared: vec![
+                declared("a", 10_240),
+                declared("b", 10_240),
+                declared("huge", 40_000),
+            ],
+        }
+        .needing(inputs)
+        .unwrap();
+        let (status, _, _) = ran(&planted, checks);
+        assert!(!status.success(), "the refused check left the gate green");
+        let jobs = planted.jobs.into_inner().unwrap();
+        let undeclared: Vec<&Vec<String>> = jobs
+            .iter()
+            .filter_map(|job| match job {
+                Job::Undeclared(derivations) => Some(derivations),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            undeclared,
+            [&vec![
+                "/nix/store/format.drv".to_owned(),
+                "/nix/store/driver-a.drv".to_owned(),
+                "/nix/store/shared.drv".to_owned(),
+            ]]
+        );
+        let declared: Vec<&str> = jobs
+            .iter()
+            .filter_map(|job| match job {
+                Job::Declared(check) => Some(check.derivation.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(declared, ["/nix/store/a.drv", "/nix/store/b.drv"]);
+    }
+
+    // the listing runs beside the evaluation, not before it: both evaluate every check, and a
+    // listing the evaluation waits on held every core idle at the gate's start. the listing here
+    // waits a moment, then finds the evaluation started and not yet ended.
+    #[test]
+    fn the_listing_runs_while_the_evaluation_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let planted = Planted {
+            dir: dir.path().to_owned(),
+            room: Room::Unread,
+            holding: 0,
+            sleeps: 0.0,
+            evaluates: 2.0,
+            jobs: Default::default(),
+        };
+        let log = planted.log();
+        let mut seen = String::new();
+        let status = run(
+            || {
+                let waited = Command::new("sleep").arg("0.3").status();
+                assert!(waited.is_ok_and(|status| status.success()));
+                seen = fs::read_to_string(&log).unwrap_or_default();
+                Ok(Checks::default())
+            },
+            planted.room,
+            &planted,
+            Instant::now(),
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(status.success());
+        assert!(
+            seen.contains("start evaluate") && !seen.contains("end evaluate"),
+            "the listing didn't run while the evaluation did; it saw: {seen:?}"
+        );
     }
 }

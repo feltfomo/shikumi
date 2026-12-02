@@ -45,13 +45,15 @@ sentence per change. No attribution trailers. Stage by name.
 
 The gate is `nix run .#gate` from the repository root. It evaluates every output with `nix flake
 check --no-build`, then builds the checks with `nix build -L --keep-going --log-format
-internal-json`, each with `--max-jobs` and `--cores` set to the cores the machine gives the
+internal-json`, naming each check's derivation as one evaluation listed it so no build evaluates
+the flake again, each with `--max-jobs` and `--cores` set to the cores the machine gives the
 process, read by Rust's `available_parallelism`, which follows CPU affinity and cgroup limits,
 rather than whatever the host's Nix sets for every other build. A check that declares `memory`, in
 MiB on its attribute set, as each conformance check does from its VMs' table, builds alone in a
 Nix of its own, started while the declared checks running fit the memory available as the gate
 started and the memory available now covers it. Both figures are read from `/proc/meminfo`, bounded
-by the gate's cgroup. Every other check builds in one Nix from the start. A check that waits says
+by the gate's cgroup. Every other check, and every derivation a declared check needs before its
+own, builds in one Nix from the start. A check that waits says
 what it waits on; one above all the gate may use is refused by name, and the gate fails. It times
 each build from the logs, and when the builds end it prints its wall against the last green gate's,
 kept in `.runtime/gate/last-green`, and names every part that grew by more than 10% and more than a

@@ -74,13 +74,6 @@ fn main() -> ExitCode {
         eprintln!("gate: installing its signal handlers: {error}");
         return ExitCode::from(2);
     }
-    let checks = match listed(&tools) {
-        Ok(checks) => checks,
-        Err(error) => {
-            eprintln!("gate: listing the flake's checks: {error}");
-            return ExitCode::from(2);
-        }
-    };
     let nix = Nix {
         tools: tools.clone(),
         cores,
@@ -89,16 +82,16 @@ fn main() -> ExitCode {
     };
     let mut relay = Relay::new(shown);
     let status = match admit::run(
-        checks.1,
+        || listed(&tools),
         room,
-        &nix.with_system(&checks.0),
+        &nix,
         started,
         &mut |line, at| relay.line(line, at),
         &mut |said| eprintln!("{said}"),
     ) {
         Ok(status) => status,
         Err(error) => {
-            eprintln!("gate: running nix: {error}");
+            eprintln!("gate: {error}");
             return ExitCode::from(2);
         }
     };
@@ -124,8 +117,9 @@ fn main() -> ExitCode {
     exit_code(status)
 }
 
-/// the system Nix builds for and the checks the flake defines for it, with what each declares.
-fn listed(tools: &keep::Tools) -> Result<(String, Checks), String> {
+/// the checks the flake defines for the system Nix builds for, each with its derivation and what
+/// it declares, and each declared check's prerequisites, read from its derivation's references.
+fn listed(tools: &keep::Tools) -> Result<Checks, String> {
     let system = keep::run(Command::new(&tools.nix).args([
         "eval",
         "--raw",
@@ -141,7 +135,15 @@ fn listed(tools: &keep::Tools) -> Result<(String, Checks), String> {
             .args(["--apply", admit::LISTING]),
     )
     .map_err(|error| error.to_string())?;
-    Ok((system, Checks::parse(&listing)?))
+    Checks::parse(&listing)?.needing(|derivation| {
+        keep::run(
+            keep::nix_store(tools)
+                .args(["--query", "--references"])
+                .arg(derivation),
+        )
+        .map(|listed| listed.lines().map(str::to_owned).collect())
+        .map_err(|error| error.to_string())
+    })
 }
 
 /// `gate release` and `gate released`: the paths let go on stdout, for the store-delete tool.
@@ -172,33 +174,20 @@ struct Nix {
     sources: Sources,
 }
 
-impl Nix {
-    fn with_system<'a>(&'a self, system: &'a str) -> ForSystem<'a> {
-        ForSystem { nix: self, system }
-    }
-}
-
-/// [`Nix`] for the system whose checks the gate builds.
-struct ForSystem<'a> {
-    nix: &'a Nix,
-    system: &'a str,
-}
-
-impl admit::Runner for ForSystem<'_> {
+impl admit::Runner for Nix {
     fn start(&self, job: &Job) -> io::Result<Child> {
         command(
-            &self.nix.tools.nix,
+            &self.tools.nix,
             job,
-            self.system,
-            self.nix.cores,
-            self.nix.forwarded.iter().cloned(),
+            self.cores,
+            self.forwarded.iter().cloned(),
         )
         .stderr(Stdio::piped())
         .spawn()
     }
 
     fn available(&self) -> Option<u64> {
-        self.nix.sources.available().ok()
+        self.sources.available().ok()
     }
 }
 
@@ -220,23 +209,23 @@ impl admit::Runner for ForSystem<'_> {
 fn command(
     nix: &OsString,
     job: &Job,
-    system: &str,
     cores: NonZeroUsize,
     forwarded: impl IntoIterator<Item = OsString>,
 ) -> Command {
     let mut command = Command::new(nix);
-    let check = |name: &str| format!(".#checks.{system}.{name}");
+    // a derivation's outputs, which Nix builds from its store path without evaluating the flake.
+    let outputs = |derivation: &str| format!("{derivation}^*");
     match job {
         Job::Evaluate => {
             command.args(["flake", "check", "--no-build"]);
         }
-        Job::Undeclared(names) => {
+        Job::Undeclared(derivations) => {
             command
                 .args(["build", "--no-link"])
-                .args(names.iter().map(|name| check(name)));
+                .args(derivations.iter().map(|derivation| outputs(derivation)));
         }
         Job::Declared(declared) => {
-            command.args(["build", "--no-link", &check(&declared.name)]);
+            command.args(["build", "--no-link", &outputs(&declared.derivation)]);
         }
     }
     command
@@ -411,17 +400,18 @@ mod tests {
         let forwarded = ["--max-jobs", "1", "--log-format", "bar"].map(OsString::from);
         let declared = admit::Declared {
             name: "conformance-x".to_owned(),
+            derivation: "/nix/store/conformance-x.drv".to_owned(),
             memory: 1,
+            prerequisites: Vec::new(),
         };
         for job in [
             Job::Evaluate,
-            Job::Undeclared(vec!["format".to_owned()]),
+            Job::Undeclared(vec!["/nix/store/format.drv".to_owned()]),
             Job::Declared(declared),
         ] {
             let command = command(
                 &"nix".into(),
                 &job,
-                "x86_64-linux",
                 NonZeroUsize::new(16).unwrap(),
                 forwarded.clone(),
             );
@@ -431,6 +421,43 @@ mod tests {
                 "{job:?}: the caller's arguments aren't last: {args:?}"
             );
         }
+    }
+
+    // every build names the derivations the listing evaluated, so no build fetches and evaluates
+    // the flake again before its own build starts, which a declared check's Nix did on the gate's
+    // critical path.
+    #[test]
+    fn a_build_names_derivations_and_never_the_flake() {
+        let declared = admit::Declared {
+            name: "conformance-x".to_owned(),
+            derivation: "/nix/store/conformance-x.drv".to_owned(),
+            memory: 1,
+            prerequisites: Vec::new(),
+        };
+        let undeclared = vec![
+            "/nix/store/format.drv".to_owned(),
+            "/nix/store/driver.drv".to_owned(),
+        ];
+        let built = |job: Job| -> Vec<String> {
+            command(
+                &"nix".into(),
+                &job,
+                NonZeroUsize::new(16).unwrap(),
+                Vec::new(),
+            )
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .filter(|arg| arg.starts_with('/') || arg.starts_with(".#"))
+            .collect()
+        };
+        assert_eq!(
+            built(Job::Declared(declared)),
+            ["/nix/store/conformance-x.drv^*"]
+        );
+        assert_eq!(
+            built(Job::Undeclared(undeclared)),
+            ["/nix/store/format.drv^*", "/nix/store/driver.drv^*"]
+        );
     }
 
     // a caller that picks the log's format gets Nix's lines as they came, in either spelling.
