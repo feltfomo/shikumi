@@ -1,8 +1,8 @@
 //! the structural reading of a job's Shikumi builds, from their records and their kept traces,
 //! their leads' and their owners': each of [`Check`]'s checks, and beside them whether an owner
 //! was at work as each led build started and each build's owners' landing of its sessions'
-//! snapshots, timed from the owners' own spans. each check reads only what a trace carries, and one a build's
-//! traces give nothing to judge by is said as not observed for it, never passed.
+//! snapshots, timed from the owners' own spans. each check reads only what a trace carries, and
+//! one a build's traces give nothing to judge by is said as not observed for it, never passed.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -13,10 +13,7 @@ use shikumi_trace::Line;
 use crate::record::{Record, Scenario};
 
 shikumi_contract::closed_set! {
-    /// one structural check of a build. that a short-memory row's outputs landed on disk is what
-    /// its build line's `short` says, of its run directories and the copies it handed the cache
-    /// alike, which `seeded-under-reserve` reads: a handed copy's store path doesn't say where
-    /// its bytes were.
+    /// one structural check of a build, whose meaning [`render`] prints beside its counts.
     Check {
         NoOutputBytes = "no-output-bytes": "the build sent the store no NAR bytes of a unit output",
         NoCachedAdded = "no-cached-added": "no store path the build or its owner added is an output any build of the job handed Shikumi's cache",
@@ -24,7 +21,7 @@ shikumi_contract::closed_set! {
         NoCachedRooted = "no-cached-rooted": "no store path a generation write of the build or its owner rooted is an output any build of the job handed Shikumi's cache",
         LinkedWhereRunnable = "linked-where-runnable": "no executable was placed by copy where the memory root's filesystem runs programs",
         BesideOwnerCopy = "beside-owner-copy": "an edit-beside-owner-copy row's build started while an owner of its worktree was at work, as its record says",
-        SeededUnderReserve = "seeded-under-reserve": "a short-memory row's build worked on disk as it started under the reserve, every unit it ran a tool for seeded from its session, and its sessions were in memory as it returned and once its owner was done, as the memory root recorded them",
+        SessionsKeptUnderReserve = "sessions-kept-under-reserve": "a short-memory row's build worked on disk as it started under the reserve, and the worktree's sessions were in memory as it returned and once its owner was done, as the memory root recorded them",
     }
 }
 
@@ -126,9 +123,6 @@ struct Read {
     handed: Vec<String>,
     installed: Option<shikumi_trace::Installed>,
     memory: Option<shikumi_trace::Memory>,
-    /// whether each unit the build ran a tool for started from a session. a fused pair's
-    /// metadata half runs no tool of its own and seeds through its partner, so it isn't one.
-    seeded: Vec<bool>,
     snapshots: Option<Snapshots>,
     /// what the untimed builds that led to the build, kept as its leads, handed the cache.
     leads_handed: Vec<String>,
@@ -155,15 +149,6 @@ impl Read {
                     .unwrap_or_default();
                 self.installed = build.installed;
                 self.memory = build.memory;
-            }
-            if let (Line::Unit(unit), false) = (line, owner)
-                && let shikumi_trace::Outcome::Ran { run, .. } = unit.outcome
-                && unit.tool.is_some()
-            {
-                self.seeded.push(matches!(
-                    run,
-                    shikumi_trace::Run::OwnedSandbox { seeded: true, .. }
-                ));
             }
         }
     }
@@ -221,28 +206,21 @@ fn verdicts(
             (true, Some(true)) => Verdict::Held,
             (true, Some(false)) => Verdict::Broken("no owner was at work as it started".to_owned()),
         },
-        Check::SeededUnderReserve => match (short, read.memory, read.seeded.as_slice()) {
-            (None, _, _) => Verdict::NotObserved("not a short-memory row"),
-            (Some(_), None, _) => {
+        // the build line's `short` says the build worked on disk, of its run directories and the
+        // copies it handed the cache alike. a handed copy's store path doesn't say where its
+        // bytes were. a drained build runs its units unseeded, each with a session of its own on
+        // disk (docs/architecture/memory-root.md, "The machine's reserve"), so how its units
+        // seeded isn't held to anything.
+        Check::SessionsKeptUnderReserve => match (short, read.memory) {
+            (None, _) => Verdict::NotObserved("not a short-memory row"),
+            (Some(_), None) => {
                 Verdict::NotObserved("the trace says nothing of where the build worked")
             }
-            (Some(_), Some(shikumi_trace::Memory::Short), []) => {
-                Verdict::Broken("the build ran no unit to seed".to_owned())
-            }
-            (Some(in_memory), Some(shikumi_trace::Memory::Short), seeded) => {
-                match seeded.iter().filter(|seeded| !**seeded).count() {
-                    0 if in_memory => Verdict::Held,
-                    0 => Verdict::Broken(
-                        "its sessions were out of memory as it returned or after its owner"
-                            .to_owned(),
-                    ),
-                    unseeded => Verdict::Broken(format!(
-                        "{unseeded} of {} units ran unseeded",
-                        seeded.len()
-                    )),
-                }
-            }
-            (Some(_), Some(memory), _) => Verdict::Broken(format!("the build worked as {memory}")),
+            (Some(true), Some(shikumi_trace::Memory::Short)) => Verdict::Held,
+            (Some(false), Some(shikumi_trace::Memory::Short)) => Verdict::Broken(
+                "its sessions were out of memory as it returned or after its owner".to_owned(),
+            ),
+            (Some(_), Some(memory)) => Verdict::Broken(format!("the build worked as {memory}")),
         },
     })
 }
@@ -451,7 +429,6 @@ mod tests {
             handed: Vec::new(),
             installed,
             memory: None,
-            seeded: Vec::new(),
             snapshots: None,
             ..Read::default()
         }
@@ -519,7 +496,10 @@ mod tests {
         let clean = verdicts(&clean, &cached, None, (false, None));
         for check in Check::ALL {
             // each row-only check has nothing to judge outside its row.
-            let short = matches!(check, Check::SeededUnderReserve | Check::BesideOwnerCopy);
+            let short = matches!(
+                check,
+                Check::SessionsKeptUnderReserve | Check::BesideOwnerCopy
+            );
             assert_eq!(
                 matches!(clean[check.index()], Verdict::Held),
                 !short,
@@ -554,53 +534,11 @@ mod tests {
         }
     }
 
-    // a short-memory row's build holds only when it worked short of the reserve, every unit it
-    // ran seeded, and its record says its sessions were in memory after it; an unseeded unit,
-    // work in memory or sessions out of memory breaks it by name, and any other row's build
-    // isn't judged.
+    // a short-memory build that worked on disk and kept the worktree's sessions in memory holds
+    // with two of its three units unseeded. sessions out of memory, or work in memory, break it by
+    // name, and any other row's build isn't judged.
     #[test]
-    fn a_short_memory_build_holds_only_seeded_on_disk_with_its_sessions_in_memory() {
-        let cached = BTreeSet::new();
-        let short = |memory, seeded: &[bool]| Read {
-            output_bytes_sent: Some(0),
-            memory: Some(memory),
-            seeded: seeded.to_vec(),
-            ..Read::default()
-        };
-        let at = |read: &Read, in_memory: bool| {
-            verdicts(read, &cached, Some(in_memory), (false, None))
-                [Check::SeededUnderReserve.index()]
-            .clone()
-        };
-        let held = short(shikumi_trace::Memory::Short, &[true, true]);
-        assert_eq!(at(&held, true), Verdict::Held);
-        assert_eq!(
-            at(&held, false),
-            Verdict::Broken(
-                "its sessions were out of memory as it returned or after its owner".to_owned()
-            )
-        );
-        let unseeded = short(shikumi_trace::Memory::Short, &[true, false]);
-        assert_eq!(
-            at(&unseeded, true),
-            Verdict::Broken("1 of 2 units ran unseeded".to_owned())
-        );
-        let in_memory = short(shikumi_trace::Memory::Used, &[true]);
-        assert_eq!(
-            at(&in_memory, true),
-            Verdict::Broken("the build worked as used".to_owned())
-        );
-        assert!(matches!(
-            verdicts(&held, &cached, None, (false, None))[Check::SeededUnderReserve.index()],
-            Verdict::NotObserved(_)
-        ));
-    }
-
-    // a fused pair's metadata half runs no tool and never seeds on its own, so a build whose
-    // every unit with a tool seeded holds, whatever its metadata halves say; one with a tool
-    // that ran unseeded breaks it.
-    #[test]
-    fn only_a_unit_that_ran_a_tool_is_held_to_its_seed() {
+    fn a_short_memory_build_holds_on_disk_with_its_sessions_kept_however_its_units_seeded() {
         let unit = |name: &str, seeded: bool, tool: bool| {
             let tool = match tool {
                 true => r#"{"start_ns":1,"end_ns":2}"#,
@@ -626,25 +564,37 @@ mod tests {
             })
         };
         let cached = BTreeSet::new();
-        let checked = |lines: &[Line]| {
+        let checked = |lines: &[Line], kept: Option<bool>| {
             let mut read = Read::default();
             read.of(lines, false);
-            verdicts(&read, &cached, Some(true), (false, None))[Check::SeededUnderReserve.index()]
+            verdicts(&read, &cached, kept, (false, None))[Check::SessionsKeptUnderReserve.index()]
                 .clone()
         };
         let short = build(shikumi_trace::Memory::Short);
+        let drained = [
+            unit("a-codegen", true, true),
+            unit("b-codegen", false, true),
+            unit("c-test-lib", false, true),
+            short.clone(),
+        ];
+        assert_eq!(checked(&drained, Some(true)), Verdict::Held);
         assert_eq!(
-            checked(&[
-                unit("a-codegen", true, true),
-                unit("a-metadata", false, false),
-                short.clone()
-            ]),
-            Verdict::Held
+            checked(&drained, Some(false)),
+            Verdict::Broken(
+                "its sessions were out of memory as it returned or after its owner".to_owned()
+            )
         );
         assert_eq!(
-            checked(&[unit("a-codegen", false, true), short]),
-            Verdict::Broken("1 of 1 units ran unseeded".to_owned())
+            checked(
+                &[
+                    unit("a-codegen", true, true),
+                    build(shikumi_trace::Memory::Used)
+                ],
+                Some(true)
+            ),
+            Verdict::Broken("the build worked as used".to_owned())
         );
+        assert!(matches!(checked(&drained, None), Verdict::NotObserved(_)));
     }
 
     // an owner's publishes are each unit's second span, after its keep: their window runs from

@@ -147,10 +147,12 @@ printed a different number of than the file holds, is refused.
 - it placed no executable by copy where the memory root's filesystem runs programs.
 
 A short-memory row's build also worked on disk as it started short of the reserve. Its build line's
-`short` says so of its run directories and the copies it handed alike, with every unit it ran a tool
-for seeded from its session. Its record says its sessions were in memory, by their link and by the
-memory root's record, as it returned and once its owner was done. An edit-beside-owner-copy row's
-build started while an owner of its worktree was at work, as its record says.
+`short` says so of its run directories and the copies it handed alike. Its record says the worktree's
+sessions were in memory, by their link and by the memory root's record, as it returned and once its
+owner was done. How its units seeded isn't held to anything, since a build that drains under the
+reserve runs them unseeded by design, as [the machine's reserve](../architecture/memory-root.md#the-machines-reserve)
+says. An edit-beside-owner-copy row's build started while an owner of its worktree was at work, as
+its record says.
 
 It prints each check's builds held, broken and not observed, names every broken one, and fails when
 one is. Beside the checks it prints, for each build untimed builds came before, whether an owner was

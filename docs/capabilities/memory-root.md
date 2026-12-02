@@ -22,9 +22,18 @@ which keep their path in the worktree as a link.
 | past the bound | the least recently built go to disk, and come back once they fit |
 
 A build that starts under the reserve keeps the worktree's sessions there, and puts its run
-directories and the outputs it hands over on disk. The moving, measuring and sweeping is the
-worktree's owner's last work, and it runs only while none of the user's builds does. A build that
-dies leaves its run directories in memory until the next sweep, whichever worktree's owner runs it.
+directories and the outputs it hands over on disk. Its runs reuse those sessions only while the
+machine keeps room above the reserve. Once it doesn't, each later unit compiles from scratch with a
+session of its own on disk, so that build runs slower, and the worktree's sessions in memory stay as
+they were for the next build. A session in memory grows as its run writes, and would carry the machine
+under its reserve.
+
+Copying a run's session from memory to disk once, and running seeded from the copy, would keep that
+reuse without growing memory. Shikumi doesn't do that.
+
+The moving, measuring and sweeping is the worktree's owner's last work, and it runs only while none of
+the user's builds does. A build that dies leaves its run directories in memory until the next sweep,
+whichever worktree's owner runs it.
 
 ## When it doesn't fit
 

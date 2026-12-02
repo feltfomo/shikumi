@@ -58,8 +58,12 @@ filesystem's room, and the machine as [the machine's reserve](#the-machines-rese
 
 A worktree in memory whose build starts under the reserve keeps its sessions there, within the bound
 below, and the build works on disk from its first run. Its run directories, and so the outputs it
-hands the cache, go to the state directory's directories on disk, and each run reaches its session in
-memory through its bind.
+hands the cache, go to the state directory's directories on disk. While each placement still reads
+a run's room above the reserve and its margin, a run reaches its session in memory through its bind.
+Once one reads under it, the build drains, as [the machine's reserve](#the-machines-reserve) says,
+and each later run takes a session of its own on disk, unseeded, leaving the worktree's sessions in
+memory as they were. Those units give up the work their sessions would have saved, since a session in
+memory grows as its run writes and would carry the machine under its reserve.
 
 Each build writes when it started into its worktree's record in the root. The build's trace says where
 its work was in its build line's `memory`: `used`, `filled`, `drained`, `unread`, `short`, `bound`
