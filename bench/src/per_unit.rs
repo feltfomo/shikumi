@@ -712,6 +712,7 @@ pub fn render(comparison: &Comparison, walls: &[Walls]) -> String {
             out.push_str(&format!("  {var}\n"));
         }
     }
+    out.push_str(&crate::table::Terms::Comparison.line());
     out
 }
 
@@ -1177,6 +1178,10 @@ mod tests {
         assert!(
             words(&render(&comparison, &[])).contains("hold no round of the cold row"),
             "a job with no walls to set against each other doesn't say so"
+        );
+        assert!(
+            shown.ends_with(&crate::table::Terms::Comparison.line()),
+            "the comparison doesn't say where its terms are defined"
         );
         assert!(
             shown.contains(&format!(

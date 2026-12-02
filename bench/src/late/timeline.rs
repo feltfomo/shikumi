@@ -309,6 +309,7 @@ pub fn render(builds: &[Named<'_>]) -> String {
         table.row(row);
     }
     out.push_str(&table.render());
+    out.push_str(&crate::table::Terms::Timeline.line());
     out
 }
 
@@ -618,6 +619,10 @@ mod tests {
                 timeline: &quick,
             },
         ]);
+        assert!(
+            report.ends_with(&crate::table::Terms::Timeline.line()),
+            "the timeline doesn't say where its terms are defined"
+        );
         let summary = opening(&report);
         for expected in [
             "Across 2 Shikumi build(s), 1 step(s) started late: 20.0 ms from ready to start in \

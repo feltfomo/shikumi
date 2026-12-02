@@ -14,13 +14,11 @@ a CPU is taken off. Its stretch from ready to start is placed on what the trace 
 over it, and what no line covers is unaccounted, so the parts always add up to the stretch.
 
 ```text
-| stage | workspace | builds | steps | late | late ms | longest ms | most of it | ms |
-| start | cold | 1 | 2 | 1 | 20.000 | 20.000 | lock: /state/ingest.lock, from an unnamed call | 10.000 |
-
-cold c round 0, start: state ready at 10.000 ms, started at 30.000 ms, 20.000 ms late
-        10.000 ms  lock: /state/ingest.lock, from an unnamed call
-         5.000 ms  job: running, from crates/engine/src/ingest.rs:312
-         5.000 ms  unaccounted
+cold c round 0, start: state
+    ready at 10.0 ms, started at 30.0 ms: 20.0 ms late
+        10.0 ms  lock: /state/ingest.lock, from an unnamed call
+         5.0 ms  job: running, from crates/engine/src/ingest.rs:312
+         5.0 ms  unaccounted
 ```
 
 ### What a stretch is placed on
@@ -56,9 +54,10 @@ times to the tenth of a millisecond or the hundredth of a second.
    each part.
 3. How many steps were past the bound but not late once their wait for a CPU is taken off.
 4. Each build's cores, as its record's build slots give them, how many core-seconds a program ran
-   on, and every idle core-second split by why: nothing was ready, the plan's shape, or a ready step
-   hadn't started, the build's own overhead, with the part on the critical path apart. A build whose
-   record names no slots says its cores aren't recorded.
+   on, and every idle core-second split by why: nothing was ready (`idle, none ready`), the plan's
+   shape, or a ready step hadn't started (`idle, work waiting`), the build's own overhead, with the
+   part on the critical path apart (`on the path`). A build whose record names no slots says its
+   cores aren't recorded.
 5. Per build, the ten steps that waited longest while cores sat idle, each with its idle core-time,
    whether it's on the critical path, and its wait placed as a late step's is.
 6. Per build, how it went against Cargo's build in the same row and round, slower or faster by how

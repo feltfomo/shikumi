@@ -1056,6 +1056,7 @@ pub fn render(rows: &[Row]) -> String {
         );
         out.push_str(&spreads);
     }
+    out.push_str(&crate::table::Terms::Verdict.line());
     out
 }
 
@@ -1813,6 +1814,10 @@ mod tests {
             .skip_while(|line| !line.starts_with("row "))
             .take_while(|line| !line.is_empty())
             .collect();
+        assert!(
+            shown.ends_with(&crate::table::Terms::Verdict.line()),
+            "the verdict doesn't say where its terms are defined"
+        );
         let column = table[0].find("verdict");
         assert!(
             table[2..]

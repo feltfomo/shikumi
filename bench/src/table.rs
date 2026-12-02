@@ -98,6 +98,45 @@ pub fn seconds(ns: u64) -> String {
     format!("{:.2}", ns as f64 / 1e9)
 }
 
+/// where each report's terms are defined, which the report names at its foot so a reader can find
+/// what a word it prints counts from the output itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Terms {
+    Timeline,
+    Comparison,
+    Verdict,
+}
+
+impl Terms {
+    pub const ALL: [Self; 3] = [Self::Timeline, Self::Comparison, Self::Verdict];
+
+    /// the page under the repository's root that defines them.
+    pub fn page(self) -> &'static str {
+        match self {
+            Self::Timeline | Self::Comparison => "docs/bench/readings.md",
+            Self::Verdict => "docs/bench/bar.md",
+        }
+    }
+
+    /// the heading of the page's section that defines them.
+    pub fn section(self) -> &'static str {
+        match self {
+            Self::Timeline => "A build's timeline",
+            Self::Comparison => "Each unit's compiler against Cargo's",
+            Self::Verdict => "The verdict",
+        }
+    }
+
+    /// the line a report ends with.
+    pub fn line(self) -> String {
+        format!(
+            "\nWhat each term here counts is defined in {}, under \"{}\".\n",
+            self.page(),
+            self.section()
+        )
+    }
+}
+
 /// the width prose wraps to: inside the 100 columns a terminal is commonly given, with room for a
 /// pager's margin.
 pub const WIDTH: usize = 96;
@@ -176,6 +215,28 @@ mod tests {
         );
         assert!(wrapped.contains("\n\nthen\n"), "{wrapped}");
         assert!(wrapped.lines().any(|line| line == path), "{wrapped}");
+    }
+
+    // every section a report names for its terms is a heading on the page it names, so a heading
+    // renamed or moved fails here rather than sending a reader nowhere.
+    #[test]
+    fn every_report_s_terms_name_a_section_that_exists() {
+        for terms in Terms::ALL {
+            let page = match terms.page() {
+                "docs/bench/readings.md" => include_str!("../../docs/bench/readings.md"),
+                "docs/bench/bar.md" => include_str!("../../docs/bench/bar.md"),
+                other => panic!("{terms:?} names {other}, which this test doesn't read"),
+            };
+            assert!(
+                page.lines().any(
+                    |line| line.trim_start_matches('#').trim() == terms.section()
+                        && line.starts_with('#')
+                ),
+                "{} has no heading {:?}",
+                terms.page(),
+                terms.section()
+            );
+        }
     }
 
     #[test]

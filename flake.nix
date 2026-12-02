@@ -42,6 +42,9 @@
         fileset = lib.fileset.unions [
           # the registry's tests hold the page's bounds to the constants.
           ./docs/architecture/context-cache.md
+          # the bench's tests hold each report's named sections to these pages' headings.
+          ./docs/bench/readings.md
+          ./docs/bench/bar.md
           ./nix/declarations/tests/fixtures
           ./.config/nextest.toml
           ./Cargo.toml
