@@ -179,6 +179,7 @@ mod tests {
     fn target(kind: &str, name: &str) -> GraphTarget {
         serde_json::from_value(serde_json::json!({
             "kind": [kind],
+            "crate_types": [kind],
             "name": name,
             "src_path": "/w/src/lib.rs",
             "edition": "2024",

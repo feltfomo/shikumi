@@ -692,6 +692,97 @@ fn a_test_without_the_harness_builds_its_own_main_as_cargo_builds_it() {
     assert_eq!(shikumi, cargo_profiled(&root));
 }
 
+/// a compile by its crate name, its crate type (none for a test), whether it's a test and its root
+/// file's name, which tells a library's tests from its binary's, from rustc's arguments: Cargo
+/// writes `--crate-type bin` and Shikumi `--crate-type=bin`.
+fn compile_of(args: &[&str]) -> Option<(String, Option<String>, bool, String)> {
+    let after = |flag: &str| {
+        args.iter().enumerate().find_map(|(at, arg)| {
+            arg.strip_prefix(&format!("{flag}="))
+                .or_else(|| (*arg == flag).then(|| args.get(at + 1).copied()).flatten())
+        })
+    };
+    let root = args.iter().find(|arg| arg.ends_with(".rs"))?;
+    Some((
+        after("--crate-name")?.to_owned(),
+        after("--crate-type").map(str::to_owned),
+        args.contains(&"--test"),
+        Path::new(root).file_name()?.to_string_lossy().into_owned(),
+    ))
+}
+
+type BinNames = BTreeMap<(String, Option<String>, bool, String), Option<String>>;
+
+/// each compile of `cargo test --no-run -vv` in `root`, as [`compile_of`] keys it, with the
+/// `CARGO_BIN_NAME` its printed environment gives it, if any.
+fn cargo_bin_names(root: &Path) -> BinNames {
+    let built = std::process::Command::new("cargo")
+        .args(["test", "--no-run", "-vv", "--offline"])
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", root.join("cargo-target"))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&built.stderr);
+    assert!(built.status.success(), "cargo failed: {said}");
+    said.lines()
+        .filter_map(|line| line.trim_start().strip_prefix("Running `"))
+        .filter_map(|command| {
+            let words: Vec<&str> = command.trim_end_matches('`').split(' ').collect();
+            let rustc = words.iter().position(|word| word.ends_with("rustc"))?;
+            let bin_name = words[..rustc]
+                .iter()
+                .find_map(|word| word.strip_prefix("CARGO_BIN_NAME="))
+                .map(|value| value.trim_matches('\'').to_owned());
+            Some((compile_of(&words[rustc + 1..])?, bin_name))
+        })
+        .collect()
+}
+
+// Cargo names every compile of an executable target with `CARGO_BIN_NAME`: a binary built as
+// itself and as a test, and an example, which `cargo test` builds. an example whose source reads
+// `env!("CARGO_BIN_NAME")` builds under Cargo, so it has to under Shikumi; jj's examples were
+// given it by Cargo and not by Shikumi.
+#[test]
+fn every_executable_s_compile_is_named_as_cargo_names_it() {
+    let world = World::new();
+    let root = world.directory.path().join("ws");
+    write(
+        &root,
+        &[(
+            "app/examples/named.rs",
+            "fn main() {\n    assert_eq!(env!(\"CARGO_BIN_NAME\"), \"named\");\n}\n",
+        )],
+    );
+    let plan = runtime().block_on(world.plan());
+    let dir = StoreDir::default();
+    let mut shikumi = BinNames::new();
+    for unit in (0..plan.units().len()).filter(|&unit| runs(&plan, unit)) {
+        let action = plan.action(unit, &built(&plan, unit)).unwrap();
+        let args = action.args("/out");
+        let Some(rustc) = args.iter().position(|arg| arg == "--") else {
+            continue;
+        };
+        let args: Vec<&str> = args[rustc + 1..].iter().map(String::as_str).collect();
+        let Some(compile) = compile_of(&args) else {
+            continue;
+        };
+        let env = action.environment(&dir, "/out", 1);
+        shikumi.insert(compile, env.get("CARGO_BIN_NAME").cloned());
+    }
+    let cargo = cargo_bin_names(&root);
+    assert_eq!(
+        cargo.get(&(
+            "named".to_owned(),
+            Some("bin".to_owned()),
+            false,
+            "named.rs".to_owned()
+        )),
+        Some(&Some("named".to_owned())),
+        "Cargo's own run doesn't name the example: {cargo:?}"
+    );
+    assert_eq!(shikumi, cargo);
+}
+
 // a proc macro's test links std dynamically, as `-C prefer-dynamic` has it, so it runs only where
 // it finds the standard library's shared object: its rpath names the sysroot's library
 // directory, which Cargo puts on the path of every test of a proc macro's package it runs. a test

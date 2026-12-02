@@ -53,6 +53,10 @@ pub(crate) enum Mode {
 #[derive(Debug, Deserialize)]
 pub(crate) struct GraphTarget {
     pub(crate) kind: Vec<TargetKind>,
+    /// what rustc makes of it, `bin` for an executable: an example's kind is `example` whether it's
+    /// an executable or a library (Cargo 0.100.0 `TargetKind`'s `Serialize`,
+    /// src/workspace/manifest.rs).
+    pub(crate) crate_types: Vec<String>,
     pub(crate) name: String,
     pub(crate) src_path: std::path::PathBuf,
     pub(crate) edition: String,

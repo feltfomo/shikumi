@@ -136,9 +136,11 @@ pub(crate) struct TargetInfo {
     /// the target's root file, from the package's directory.
     pub(crate) root: String,
     pub(crate) edition: String,
-    /// whether it's a binary target, which Cargo names to its compile with `CARGO_BIN_NAME`. an
-    /// example links the same way and isn't named so.
-    pub(crate) binary: bool,
+    /// whether it's an executable, a binary or an example that builds one, which Cargo names to
+    /// every compile of it with `CARGO_BIN_NAME`, as a test too: Cargo 0.100.0
+    /// `fill_rustc_tool_env` (src/compiler/compilation.rs) sets it for any unit whose target
+    /// `is_executable` (src/workspace/manifest.rs).
+    pub(crate) executable: bool,
     /// whether it's built for the host, a proc macro's library whether compiled or tested, which
     /// Cargo gives `prefer-dynamic`: Cargo 1.99.0 sets `for_host` from a target's `proc-macro`
     /// (`configure` in src/workspace/parser/targets.rs).
@@ -505,7 +507,9 @@ impl Making<'_> {
             crate_name: unit.target.crate_name(),
             root: root.to_string_lossy().into_owned(),
             edition: unit.target.edition.clone(),
-            binary: unit.target.is(TargetKind::Bin),
+            executable: unit.target.is(TargetKind::Bin)
+                || (unit.target.is(TargetKind::Example)
+                    && unit.target.crate_types.iter().any(|kind| kind == "bin")),
             for_host: unit.target.is(TargetKind::ProcMacro),
             harness: pkg.manifest.harness(&unit.target),
         })
@@ -1970,7 +1974,7 @@ impl RustPlan {
         if pkg.member {
             env.insert("CARGO_PRIMARY_PACKAGE".to_owned(), "1".to_owned());
         }
-        if kind == Kind::Bin && target.binary {
+        if target.executable {
             env.insert("CARGO_BIN_NAME".to_owned(), target.name.clone());
         }
         for (unit, input, _) in named {
