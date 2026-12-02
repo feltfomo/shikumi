@@ -625,6 +625,40 @@ fn a_profile_s_package_overrides_reach_each_unit_as_cargo_gives_them() {
     assert_eq!(shikumi, cargo);
 }
 
+// a profile setting Shikumi doesn't give a unit's command line is refused when planning, naming
+// the setting, a unit that has it and its value, rather than built as Cargo's default: `panic =
+// "abort"` and `strip` would make Cargo's program another than Shikumi's.
+#[test]
+fn a_profile_setting_shikumi_doesn_t_apply_is_refused_by_name() {
+    let world = World::new();
+    let root = world.directory.path().join("ws");
+    let workspace = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        format!("{workspace}\n[profile.dev]\npanic = \"abort\"\nstrip = \"symbols\"\n"),
+    )
+    .unwrap();
+    let planned = runtime().block_on(shikumi_rust::plan(
+        &StoreDir::default(),
+        &world.toolchain,
+        &root.join("Cargo.toml"),
+        Selection::Default,
+        Choice::Edit,
+        &Trace::start(),
+    ));
+    let Err(refused) = planned else {
+        panic!("a profile with `panic = \"abort\"` planned");
+    };
+    let refused = refused.to_string();
+    for named in [
+        "`panic = \"abort\"`",
+        "`strip = \"symbols\"`",
+        "ws/app#0.1.0's lib target `app` (Build)",
+    ] {
+        assert!(refused.contains(named), "{named} isn't named in: {refused}");
+    }
+}
+
 // a test target that turns the harness off is its own program: Cargo compiles it with `--cfg
 // test` and without `--test`, which would give it a harness's `main` in place of its own.
 // neither `cargo metadata` nor the unit graph says so, so it's read from the member's manifest.

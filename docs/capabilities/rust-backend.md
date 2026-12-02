@@ -52,7 +52,8 @@ there, so run tests through Shikumi.
 | A plan taken from the plan cache when nothing Cargo's planning reads has changed | Current |
 | A workspace member's `[lints]`, given to its units as Cargo gives them | Current |
 | The dev profile's `opt-level`, `debug`, `debug-assertions`, `overflow-checks` and `codegen-units`, its per-package overrides included, given to each unit as Cargo gives them | Current |
-| The dev profile's `lto`, `panic`, `strip`, `split-debuginfo`, `rpath` and `incremental` | Not supported: Shikumi builds as Cargo's defaults have them |
+| The dev profile's `lto`, `panic`, `strip`, `split-debuginfo`, `rpath`, `codegen-backend` and Cargo's unstable settings at any value but Cargo's default | Not supported: the plan is refused, naming each setting, its value and a unit that has it |
+| The dev profile's `incremental` | Not supported: whether a package keeps incremental state is Shikumi's choice, above, which changes how rustc caches a crate, not the program |
 | A test or bench that sets `harness = false`, built as its own program with `cfg(test)` | Current |
 | What a unit's compiler printed, such as its warnings, shown with the build | Current for the owned sandbox |
 

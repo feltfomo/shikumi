@@ -74,7 +74,9 @@ pub(crate) enum TargetKind {
     Other,
 }
 
-/// the profile settings that reach rustc's command line in a dev build.
+/// a unit's profile, every setting Cargo 1.99.0 writes of it (`Profile` in
+/// src/workspace/profiles.rs) but its name and `incremental`: those a unit's command line takes,
+/// and those it doesn't, which [`Profile::unapplied`] names where they aren't Cargo's default.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Profile {
     pub(crate) opt_level: String,
@@ -82,9 +84,92 @@ pub(crate) struct Profile {
     pub(crate) debuginfo: serde_json::Value,
     pub(crate) debug_assertions: bool,
     pub(crate) overflow_checks: bool,
-    /// none for rustc's default, as Cargo writes it (`Profile` in Cargo 1.99.0's
-    /// src/workspace/profiles.rs).
+    /// none for rustc's default.
     pub(crate) codegen_units: Option<u32>,
+    /// `"false"`, `"true"`, `"off"` or a named setting.
+    lto: String,
+    panic: Panic,
+    rpath: bool,
+    strip: Strip,
+    split_debuginfo: Option<String>,
+    codegen_backend: Option<String>,
+    // `incremental` isn't read: a package's family decides whether its compiles keep an
+    // incremental session, which changes how rustc caches a crate, not the program it builds.
+    /// the unstable settings, which Cargo writes only when a profile sets them.
+    #[serde(default)]
+    rustflags: Option<serde_json::Value>,
+    #[serde(default)]
+    trim_paths: Option<serde_json::Value>,
+    #[serde(default)]
+    hint_mostly_unused: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Panic {
+    Unwind,
+    Abort,
+    ImmediateAbort,
+}
+
+/// a strip setting: one a profile set, or Cargo's default, which it may resolve itself.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Strip {
+    Resolved(StripInner),
+    Deferred(StripInner),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+enum StripInner {
+    None,
+    Named(String),
+}
+
+impl Profile {
+    /// each setting this profile has that a unit's command line doesn't take, as `key = value`
+    /// in the manifest's spelling: any but Cargo's default, which gives rustc no flag. on a host
+    /// whose triple names Apple, Cargo 1.99.0 defaults `split-debuginfo` to `"unpacked"` where
+    /// debug info is on (`get_profile` in src/workspace/profiles.rs), so that value is its default
+    /// there.
+    pub(crate) fn unapplied(&self, host: &str) -> Vec<String> {
+        let mut unapplied = Vec::new();
+        if self.lto != "false" {
+            unapplied.push(format!("lto = \"{}\"", self.lto));
+        }
+        match self.panic {
+            Panic::Unwind => {}
+            Panic::Abort => unapplied.push("panic = \"abort\"".to_owned()),
+            Panic::ImmediateAbort => unapplied.push("panic = \"immediate-abort\"".to_owned()),
+        }
+        if self.rpath {
+            unapplied.push("rpath = true".to_owned());
+        }
+        if let Strip::Resolved(StripInner::Named(named))
+        | Strip::Deferred(StripInner::Named(named)) = &self.strip
+        {
+            unapplied.push(format!("strip = \"{named}\""));
+        }
+        let debug_info = !matches!(&self.debuginfo, serde_json::Value::Number(level) if level.as_u64() == Some(0));
+        match self.split_debuginfo.as_deref() {
+            None => {}
+            Some("unpacked") if host.contains("-apple-") && debug_info => {}
+            Some(split) => unapplied.push(format!("split-debuginfo = \"{split}\"")),
+        }
+        if let Some(backend) = &self.codegen_backend {
+            unapplied.push(format!("codegen-backend = \"{backend}\""));
+        }
+        if let Some(flags) = &self.rustflags {
+            unapplied.push(format!("rustflags = {flags}"));
+        }
+        if let Some(trim) = &self.trim_paths {
+            unapplied.push(format!("trim-paths = {trim}"));
+        }
+        if let Some(hint) = self.hint_mostly_unused {
+            unapplied.push(format!("hint-mostly-unused = {hint}"));
+        }
+        unapplied
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -305,6 +390,63 @@ mod tests {
         assert!(
             takes_extra(&control),
             "the control didn't take the dependency, so this test can't tell the cfg apart"
+        );
+    }
+
+    /// a dev profile as Cargo 1.99.0 writes it, with `changed` over its defaults.
+    fn profile(changed: serde_json::Value) -> Profile {
+        let mut profile = serde_json::json!({
+            "name": "dev", "opt_level": "0", "lto": "false", "codegen_backend": null,
+            "codegen_units": null, "debuginfo": 2, "split_debuginfo": null,
+            "debug_assertions": true, "overflow_checks": true, "rpath": false,
+            "incremental": true, "panic": "unwind", "strip": {"deferred": "None"},
+        });
+        for (key, value) in changed.as_object().unwrap() {
+            profile[key] = value.clone();
+        }
+        serde_json::from_value(profile).unwrap()
+    }
+
+    // Cargo's defaults give rustc no flag, so they're applied; every other value of a setting a
+    // unit's command line doesn't take is named. `split-debuginfo = "unpacked"` is Cargo's own
+    // default on an Apple host where debug info is on, and only there.
+    #[test]
+    fn only_cargo_s_default_of_a_setting_a_unit_doesn_t_take_is_applied() {
+        let linux = "x86_64-unknown-linux-gnu";
+        let apple = "aarch64-apple-darwin";
+        assert!(profile(serde_json::json!({})).unapplied(linux).is_empty());
+        let resolved_none = serde_json::json!({"strip": {"resolved": "None"}});
+        assert!(profile(resolved_none).unapplied(linux).is_empty());
+        let unpacked = serde_json::json!({"split_debuginfo": "unpacked"});
+        assert!(profile(unpacked.clone()).unapplied(apple).is_empty());
+        assert_eq!(
+            profile(unpacked).unapplied(linux),
+            ["split-debuginfo = \"unpacked\""]
+        );
+        let undebugged = serde_json::json!({"split_debuginfo": "unpacked", "debuginfo": 0});
+        assert_eq!(
+            profile(undebugged).unapplied(apple),
+            ["split-debuginfo = \"unpacked\""]
+        );
+        let everything = serde_json::json!({
+            "lto": "thin", "panic": "abort", "rpath": true,
+            "strip": {"resolved": {"Named": "symbols"}}, "split_debuginfo": "packed",
+            "codegen_backend": "cranelift", "rustflags": ["-Zx"], "trim_paths": "all",
+            "hint_mostly_unused": true,
+        });
+        assert_eq!(
+            profile(everything).unapplied(linux),
+            [
+                "lto = \"thin\"",
+                "panic = \"abort\"",
+                "rpath = true",
+                "strip = \"symbols\"",
+                "split-debuginfo = \"packed\"",
+                "codegen-backend = \"cranelift\"",
+                "rustflags = [\"-Zx\"]",
+                "trim-paths = \"all\"",
+                "hint-mostly-unused = true",
+            ]
         );
     }
 

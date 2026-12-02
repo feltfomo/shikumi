@@ -392,6 +392,44 @@ fn shape(unit: &GraphUnit) -> Result<Shape, RustError> {
     })
 }
 
+/// the plan's refusal of a graph whose units' profiles set what Shikumi doesn't give a unit's
+/// command line, so it would build another program than Cargo's: each setting once, with the
+/// first unit that has it and how many more do. a doctest isn't built, so its profile isn't read.
+fn unapplied(graph: &UnitGraph, host: &str) -> Result<(), RustError> {
+    let mut found: BTreeMap<String, (&GraphUnit, usize)> = BTreeMap::new();
+    for unit in graph.units.iter().filter(|unit| unit.mode != Mode::Doctest) {
+        for setting in unit.profile.unapplied(host) {
+            found
+                .entry(setting)
+                .and_modify(|(_, more)| *more += 1)
+                .or_insert((unit, 0));
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let lines: Vec<String> = found
+        .iter()
+        .map(|(setting, (unit, more))| {
+            format!(
+                "`{setting}`, in the profile of {}'s {} target `{}` ({:?}) and {more} more units",
+                unit.pkg_id,
+                unit.target.kind.first().map_or_else(
+                    || "unnamed".to_owned(),
+                    |kind| format!("{kind:?}").to_lowercase()
+                ),
+                unit.target.name,
+                unit.mode,
+            )
+        })
+        .collect();
+    Err(RustError::Workspace(format!(
+        "Shikumi doesn't apply these profile settings as Cargo does, so it would build another \
+         program than Cargo's:\n- {}",
+        lines.join("\n- ")
+    )))
+}
+
 /// whether a compile links, needing rlibs and a linker.
 fn links(kind: Kind) -> bool {
     kind != Kind::Lib
@@ -878,6 +916,7 @@ impl RustPlan {
             ..
         } = asked;
         let (metadata, graph) = (&metadata, &graph);
+        unapplied(graph, &host.triple)?;
         let members: BTreeSet<&str> = metadata
             .workspace_members
             .iter()

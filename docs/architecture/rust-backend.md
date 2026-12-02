@@ -152,7 +152,9 @@ profile's per-package overrides: the opt-level, debug info, the two checks and, 
 sets them, the codegen units. A proc macro's compile and its test also get `-C prefer-dynamic`, as
 Cargo gives every target built for the host that isn't a build script. The test then links std
 dynamically, so its rpath names the sysroot's library directory, which Cargo puts on the path of
-the tests it runs.
+the tests it runs. A profile setting at any
+other value than Cargo's default, which gives rustc no flag, refuses the plan, naming it, since the
+program built wouldn't be Cargo's; `incremental` is left to the [families](#families).
 
 On Linux rustc reads a package's source through a link the builder makes at `/build/source`, the same
 path under either executor and after every edit, since rustc hashes a source's path into its
