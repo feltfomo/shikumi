@@ -698,6 +698,11 @@ enum BarCommand {
     )]
     Compared {
         #[arg(
+            help = "The job's records file, as the bar wrote it, which holds each build's wall",
+            long
+        )]
+        records: PathBuf,
+        #[arg(
             help = "The directory the job kept its builds' traces and Cargo's stderr in, its --traces",
             long
         )]
@@ -1429,7 +1434,9 @@ fn late(
 ) -> Result<(), String> {
     let records = read_records(records)?;
     let started = std::time::Instant::now();
-    let (builds, capture) = shikumi_bench::late::read_job(&records, traces, files.as_ref())?;
+    let (builds, capture) = shikumi_bench::progress::reading("bar late", || {
+        shikumi_bench::late::read_job(&records, traces, files.as_ref())
+    })?;
     // on stderr, so the breakdown on stdout stays the same for the same job however long it took.
     eprintln!(
         "bar late: read in {:.3} s on {} threads",
@@ -1701,11 +1708,20 @@ fn bar(command: BarCommand) -> Result<(), String> {
         print!("{}", shikumi_bench::units::render(&builds));
         return Ok(());
     }
-    if let BarCommand::Compared { traces, candidate } = command {
-        let rounds = shikumi_bench::per_unit::rounds_in(&traces, &candidate)?;
+    if let BarCommand::Compared {
+        records,
+        traces,
+        candidate,
+    } = command
+    {
+        let records = read_records(&records)?;
+        let walls = shikumi_bench::per_unit::walls_in(&records, &candidate);
+        let rounds = shikumi_bench::progress::reading("bar compared", || {
+            shikumi_bench::per_unit::rounds_in(&traces, &candidate)
+        })?;
         print!(
             "{}",
-            shikumi_bench::per_unit::render(&shikumi_bench::per_unit::compare(&rounds))
+            shikumi_bench::per_unit::render(&shikumi_bench::per_unit::compare(&rounds), &walls)
         );
         return Ok(());
     }

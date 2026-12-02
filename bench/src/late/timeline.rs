@@ -1,12 +1,15 @@
 //! each build's timeline as `bar late` prints it, from the trace's lines alone: per stage, side by
 //! side across the job's workspaces, how many steps ran, how many were late, by how much and on
 //! what; then every late step with what its stretch from ready to start was spent on, as
-//! [`shikumi_trace::place`] places it. it's meant to be read by a person with no tool between.
+//! [`shikumi_trace::place`] places it. it's meant to be read by a person with no tool between, so
+//! it opens by saying which stage was late, by how much and on what.
 
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
 
 use shikumi_trace::{Cause, Handoff, Idle, Lateness, Line, Placed, Span, Stage, WaitKind, Written};
+
+use crate::table::{Align, Table, seconds, wrap};
 
 /// one build's timeline: its steps per stage, the stretches past the late bound with their parts,
 /// and how many lines of each kind its trace has, which the recording's cost is counted by.
@@ -80,76 +83,178 @@ pub struct Named<'a> {
     pub timeline: &'a Timeline,
 }
 
-fn ms(ns: u64) -> String {
-    format!("{:.3}", ns as f64 / 1e6)
+impl Named<'_> {
+    fn name(&self) -> String {
+        format!("{} {} round {}", self.row, self.candidate, self.round)
+    }
 }
 
-/// the timeline report: the stage table, then the late steps, then each build's lines.
-pub fn render(builds: &[Named<'_>]) -> String {
-    let mut out = String::new();
-    let late = |placed: &&Placed| placed.late.is_late();
-    let all: Vec<&Placed> = builds
-        .iter()
-        .flat_map(|build| &build.timeline.placed)
-        .filter(late)
-        .collect();
-    let past: u64 = all.iter().map(|placed| placed.late.past_ns()).sum();
-    let unaccounted: u64 = all.iter().map(|placed| placed.unaccounted_ns()).sum();
-    let _ = writeln!(
-        out,
-        "the timeline: {} late steps in {} Shikumi builds, {} ms from ready to start in all, \
-         {} ms of it unaccounted",
-        all.len(),
-        builds.len(),
-        ms(past),
-        ms(unaccounted)
-    );
-    out.push_str(
-        "\nper stage and workspace: the steps its builds ran, the late ones, their time from \
-         ready to start, the longest, and what most of it went to\n\n",
-    );
-    out.push_str(
-        "| stage | workspace | builds | steps | late | late ms | longest ms | most of it | ms |\n\
-         | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
-    );
+/// a stretch in milliseconds, to the tenth a reader needs.
+fn ms(ns: u64) -> String {
+    format!("{:.1}", ns as f64 / 1e6)
+}
+
+/// Shikumi's time less Cargo's as a reader says it: which way, and by how much.
+fn against_cargo(gap_ns: i128) -> String {
+    let abs = u64::try_from(gap_ns.unsigned_abs()).unwrap_or(u64::MAX);
+    // past a second, seconds read at a glance where thousands of milliseconds don't.
+    let by = if abs >= 1_000_000_000 {
+        format!("{} s", seconds(abs))
+    } else {
+        format!("{} ms", ms(abs))
+    };
+    match gap_ns {
+        0 => "the same".to_owned(),
+        gap if gap > 0 => format!("slower by {by}"),
+        _ => format!("faster by {by}"),
+    }
+}
+
+/// one stage's late steps in one workspace's builds: the builds, the steps they ran, the late
+/// ones, their time from ready to start, the longest, and the part most of it went to.
+struct StageRow {
+    stage: Stage,
+    workspace: String,
+    builds: usize,
+    steps: usize,
+    late: usize,
+    total_ns: u64,
+    longest_ns: u64,
+    most: Option<(Cause, u64)>,
+}
+
+fn stage_rows(builds: &[Named<'_>]) -> Vec<StageRow> {
     let mut workspaces: Vec<&str> = Vec::new();
     for build in builds {
         if !workspaces.contains(&build.row) {
             workspaces.push(build.row);
         }
     }
+    let mut rows = Vec::new();
     for &stage in Stage::ALL {
         for &workspace in &workspaces {
             let of: Vec<&Named<'_>> = builds.iter().filter(|b| b.row == workspace).collect();
-            let steps: usize = of.iter().map(|b| b.timeline.steps[stage as usize]).sum();
             let placed: Vec<&Placed> = of
                 .iter()
                 .flat_map(|b| &b.timeline.placed)
-                .filter(|placed| placed.stage == stage)
-                .filter(late)
+                .filter(|placed| placed.stage == stage && placed.late.is_late())
                 .collect();
-            let total: u64 = placed.iter().map(|p| p.late.past_ns()).sum();
-            let longest = placed.iter().map(|p| p.late.past_ns()).max().unwrap_or(0);
-            let (most, most_ns) = match summed(&placed).into_iter().next() {
-                Some((cause, ns)) => (cause.to_string(), ms(ns)),
-                None => ("-".to_owned(), "-".to_owned()),
-            };
-            let _ = writeln!(
-                out,
-                "| {stage} | {workspace} | {} | {steps} | {} | {} | {} | {most} | {most_ns} |",
-                of.len(),
-                placed.len(),
-                ms(total),
-                ms(longest)
-            );
+            rows.push(StageRow {
+                stage,
+                workspace: workspace.to_owned(),
+                builds: of.len(),
+                steps: of.iter().map(|b| b.timeline.steps[stage as usize]).sum(),
+                late: placed.len(),
+                total_ns: placed.iter().map(|p| p.late.past_ns()).sum(),
+                longest_ns: placed.iter().map(|p| p.late.past_ns()).max().unwrap_or(0),
+                most: summed(&placed).into_iter().next(),
+            });
         }
     }
-    out.push_str(
-        "\nevery late step, by workspace, round and stage, with what its stretch from ready to \
-         start was spent on:\n",
+    rows
+}
+
+/// the report's opening: how much was late in all, the stage and workspace most of it was in and
+/// what held it, and the build furthest from Cargo with what its handoffs account for.
+fn summary(builds: &[Named<'_>], rows: &[StageRow]) -> String {
+    let late: Vec<&Placed> = builds
+        .iter()
+        .flat_map(|build| &build.timeline.placed)
+        .filter(|placed| placed.late.is_late())
+        .collect();
+    let past: u64 = late.iter().map(|placed| placed.late.past_ns()).sum();
+    let unaccounted: u64 = late.iter().map(|placed| placed.unaccounted_ns()).sum();
+    let mut out = format!(
+        "Across {} Shikumi build(s), {} step(s) started late: {} ms from ready to start in all, {} \
+         ms of it with no trace line to place it.",
+        builds.len(),
+        late.len(),
+        ms(past),
+        ms(unaccounted)
     );
+    if let Some(worst) = rows
+        .iter()
+        .filter(|row| row.late > 0)
+        .max_by_key(|row| row.total_ns)
+    {
+        let _ = write!(
+            out,
+            " The latest stage was {} in the {} workspace: {} late step(s), {} ms, the longest {} ms.",
+            worst.stage,
+            worst.workspace,
+            worst.late,
+            ms(worst.total_ns),
+            ms(worst.longest_ns)
+        );
+        if let Some((cause, ns)) = &worst.most {
+            let _ = write!(out, " Most of it, {} ms, went to {cause}.", ms(*ns));
+        }
+    }
+    let gaps = builds.iter().filter_map(|build| {
+        let timeline = build.timeline;
+        let gap = i128::from(timeline.wall_ns?) - i128::from(timeline.cargo_ns?);
+        Some((build, gap))
+    });
+    if let Some((build, gap)) = gaps.max_by_key(|(_, gap)| gap.unsigned_abs()) {
+        let sum: u64 = build.timeline.handoffs.iter().map(Handoff::ns).sum();
+        let _ = write!(
+            out,
+            " Against Cargo, the {} build was {}; the {} handoff(s) on its critical path took {} ms.",
+            build.name(),
+            against_cargo(gap),
+            build.timeline.handoffs.len(),
+            ms(sum)
+        );
+    }
+    wrap(&out)
+}
+
+/// the timeline report: a few sentences that say what was late, then the stage table, the late
+/// steps, the builds' cores, their handoffs, and each build's lines.
+pub fn render(builds: &[Named<'_>]) -> String {
+    let rows = stage_rows(builds);
+    let mut out = summary(builds, &rows);
+    out.push_str(&wrap(
+        "\nPer stage and workspace: the steps its builds ran, the late ones, their time from ready \
+         to start, the longest, and what most of it went to.\n\n",
+    ));
+    let mut table = Table::new(&[
+        ("stage", Align::Left),
+        ("workspace", Align::Left),
+        ("builds", Align::Right),
+        ("steps", Align::Right),
+        ("late", Align::Right),
+        ("late (ms)", Align::Right),
+        ("longest (ms)", Align::Right),
+        ("most of it went to", Align::Left),
+        ("of it (ms)", Align::Right),
+    ]);
+    for row in &rows {
+        let (most, most_ns) = match &row.most {
+            Some((cause, ns)) => (cause.to_string(), ms(*ns)),
+            None => ("-".to_owned(), "-".to_owned()),
+        };
+        table.row(vec![
+            row.stage.to_string(),
+            row.workspace.clone(),
+            row.builds.to_string(),
+            row.steps.to_string(),
+            row.late.to_string(),
+            ms(row.total_ns),
+            ms(row.longest_ns),
+            most,
+            most_ns,
+        ]);
+    }
+    out.push_str(&table.render());
+    out.push_str(&wrap(
+        "\nEvery late step, by workspace, round and stage, with what its stretch from ready to \
+         start was spent on:\n",
+    ));
+    let mut any = false;
     for build in builds {
-        for placed in build.timeline.placed.iter().filter(late) {
+        for placed in build.timeline.placed.iter().filter(|p| p.late.is_late()) {
+            any = true;
             let late = &placed.late;
             let whose = match &late.unit {
                 Some(unit) => format!(" of {unit}"),
@@ -165,10 +270,8 @@ pub fn render(builds: &[Named<'_>]) -> String {
             };
             let _ = writeln!(
                 out,
-                "\n{} {} round {}, {}: {}{whose} ready at {} ms, {what} at {} ms, {} ms late{cpu}",
-                build.row,
-                build.candidate,
-                build.round,
+                "\n{}, {}: {}{whose}\n    ready at {} ms, {what} at {} ms: {} ms late{cpu}",
+                build.name(),
                 placed.stage,
                 late.step,
                 ms(late.allowed_ns),
@@ -176,9 +279,12 @@ pub fn render(builds: &[Named<'_>]) -> String {
                 ms(late.past_ns())
             );
             for (cause, ns) in &placed.parts {
-                let _ = writeln!(out, "    {:>10} ms  {cause}", ms(*ns));
+                let _ = writeln!(out, "  {:>10} ms  {cause}", ms(*ns));
             }
         }
+    }
+    if !any {
+        out.push_str("\nNone.\n");
     }
     let before = builds
         .iter()
@@ -187,64 +293,62 @@ pub fn render(builds: &[Named<'_>]) -> String {
         .count();
     let _ = writeln!(
         out,
-        "\n{before} more steps were past the bound, but not late once their wait for a CPU is \
-         taken off"
+        "\n{before} more step(s) were past the bound, but not late once their wait for a CPU is \
+         taken off."
     );
     render_idle(&mut out, builds);
     render_handoffs(&mut out, builds);
-    out.push_str("\neach build's trace lines, and its wait lines by kind:\n\n| build | lines |");
-    for kind in WaitKind::ALL {
-        let _ = write!(out, " {kind} |");
-    }
-    out.push_str("\n| --- | --- |");
-    for _ in WaitKind::ALL {
-        out.push_str(" --- |");
-    }
-    out.push('\n');
+    out.push_str("\nEach build's trace lines, and its wait lines by kind:\n\n");
+    let titles: Vec<String> = WaitKind::ALL.iter().map(ToString::to_string).collect();
+    let mut columns = vec![("build", Align::Left), ("lines", Align::Right)];
+    columns.extend(titles.iter().map(|title| (title.as_str(), Align::Right)));
+    let mut table = Table::new(&columns);
     for build in builds {
-        let _ = write!(
-            out,
-            "| {} {} round {} | {} |",
-            build.row, build.candidate, build.round, build.timeline.lines
-        );
-        for count in build.timeline.waits {
-            let _ = write!(out, " {count} |");
-        }
-        out.push('\n');
+        let mut row = vec![build.name(), build.timeline.lines.to_string()];
+        row.extend(build.timeline.waits.iter().map(ToString::to_string));
+        table.row(row);
     }
+    out.push_str(&table.render());
     out
 }
 
+/// core-nanoseconds as core-seconds.
 fn core_s(core_ns: u128) -> String {
-    format!("{:.3}", core_ns as f64 / 1e9)
+    format!("{:.2}", core_ns as f64 / 1e9)
 }
 
 /// the cores each build was given and where they sat idle, then the steps that waited while they
 /// did, with what held each.
 fn render_idle(out: &mut String, builds: &[Named<'_>]) {
-    out.push_str(
-        "\nthe cores each build was given, and why the idle ones were: idle with nothing ready is \
+    out.push_str(&wrap(
+        "\nThe cores each build was given, and why the idle ones were: idle with nothing ready is \
          the plan's shape, which Cargo pays too; idle while a ready step hadn't started is the \
-         build's own overhead, and the part of it on the critical path costs wall time\n\n\
-         | build | cores | wall s | busy core-s | idle, nothing ready | idle, ready work waiting \
-         | of it on the path |\n| --- | --- | --- | --- | --- | --- | --- |\n",
-    );
+         build's own overhead, and the part of it on the critical path costs wall time.\n\n",
+    ));
+    let mut table = Table::new(&[
+        ("build", Align::Left),
+        ("cores", Align::Right),
+        ("wall (s)", Align::Right),
+        ("busy (core-s)", Align::Right),
+        ("idle, none ready (core-s)", Align::Right),
+        ("idle, work waiting (core-s)", Align::Right),
+        ("on the path (core-s)", Align::Right),
+    ]);
     for build in builds {
-        let name = format!("{} {} round {}", build.row, build.candidate, build.round);
-        let _ = match &build.timeline.idle {
-            Some(idle) => writeln!(
-                out,
-                "| {name} | {} | {} | {} | {} | {} | {} |",
-                idle.cores,
-                ms(idle.wall_ns / 1000),
+        table.row(match &build.timeline.idle {
+            Some(idle) => vec![
+                build.name(),
+                idle.cores.to_string(),
+                seconds(idle.wall_ns),
                 core_s(idle.busy_ns),
                 core_s(idle.shape_ns),
                 core_s(idle.waiting_ns),
-                core_s(idle.waiting_on_path_ns)
-            ),
-            None => writeln!(out, "| {name} | not recorded | - | - | - | - | - |"),
-        };
+                core_s(idle.waiting_on_path_ns),
+            ],
+            None => vec![build.name(), "not recorded".to_owned()],
+        });
     }
+    out.push_str(&table.render());
     for build in builds {
         let Some(idle) = build
             .timeline
@@ -256,8 +360,8 @@ fn render_idle(out: &mut String, builds: &[Named<'_>]) {
         };
         let _ = writeln!(
             out,
-            "\n{} {} round {}: the steps that waited longest while cores sat idle",
-            build.row, build.candidate, build.round
+            "\n{}: the steps that waited longest while cores sat idle",
+            build.name()
         );
         for waiting in &idle.waiting {
             let whose = match &waiting.unit {
@@ -271,33 +375,54 @@ fn render_idle(out: &mut String, builds: &[Named<'_>]) {
             };
             let _ = writeln!(
                 out,
-                "  {}{whose}: ready at {} ms, started at {} ms, {} idle core-ms over its wait{path}",
+                "  {}{whose}{path}\n    ready at {} ms, started at {} ms: {} idle core-ms over its \
+                 wait",
                 waiting.step,
                 ms(waiting.ready_ns),
                 ms(waiting.start_ns),
                 ms(u64::try_from(waiting.idle_ns).unwrap_or(u64::MAX))
             );
             for (cause, ns) in &waiting.parts {
-                let _ = writeln!(out, "    {:>10} ms  {cause}", ms(*ns));
+                let _ = writeln!(out, "  {:>10} ms  {cause}", ms(*ns));
             }
         }
     }
 }
 
-fn signed_ms(ns: i128) -> String {
-    format!("{:.3}", ns as f64 / 1e6)
-}
-
 /// each build's gap to Cargo set against the handoffs on its critical path, then each handoff's
 /// stretches with what held each.
 fn render_handoffs(out: &mut String, builds: &[Named<'_>]) {
-    out.push_str(
-        "\neach build's gap to Cargo beside the handoffs on its critical path: the gap per handoff \
+    out.push_str(&wrap(
+        "\nEach build against Cargo, beside the handoffs on its critical path: the gap per handoff \
          against Shikumi's own time per handoff, from the program saying its output is written to \
-         the dependent's start; what the handoffs don't cover is left to place elsewhere\n\n\
-         | build | gap to Cargo ms | handoffs | gap per handoff ms | handoff median ms | spread ms \
-         | handoffs' sum ms | left to place ms |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n",
-    );
+         the dependent's start. What the handoffs don't cover is left to place elsewhere.\n\n",
+    ));
+    let gap = |timeline: &Timeline| {
+        timeline
+            .wall_ns
+            .zip(timeline.cargo_ns)
+            .map(|(wall, cargo)| i128::from(wall) - i128::from(cargo))
+    };
+    // a gap is only there to place where Shikumi was slower, so with no build slower than Cargo
+    // the two columns that place it would hold nothing.
+    let placed = builds
+        .iter()
+        .any(|build| gap(build.timeline).is_some_and(|gap| gap > 0));
+    let mut columns = vec![
+        ("build", Align::Left),
+        ("against Cargo", Align::Left),
+        ("handoffs", Align::Right),
+        ("handoff median (ms)", Align::Right),
+        ("shortest-longest (ms)", Align::Right),
+        ("handoffs' sum (ms)", Align::Right),
+    ];
+    if placed {
+        columns.extend([
+            ("gap per handoff (ms)", Align::Right),
+            ("left to place (ms)", Align::Right),
+        ]);
+    }
+    let mut table = Table::new(&columns);
     for build in builds {
         let timeline = build.timeline;
         let mut each: Vec<u64> = timeline.handoffs.iter().map(Handoff::ns).collect();
@@ -309,38 +434,48 @@ fn render_handoffs(out: &mut String, builds: &[Named<'_>]) {
             (Some(low), Some(high)) => format!("{}-{}", ms(*low), ms(*high)),
             _ => "-".to_owned(),
         };
-        let gap = timeline
-            .wall_ns
-            .zip(timeline.cargo_ns)
-            .map(|(wall, cargo)| i128::from(wall) - i128::from(cargo));
-        let (gap_ms, per, left) = match gap {
-            Some(gap) => (
-                signed_ms(gap),
-                match count {
-                    0 => "-".to_owned(),
-                    count => signed_ms(gap / count as i128),
-                },
-                signed_ms(gap - i128::from(sum)),
-            ),
+        // a faster build has nothing to spread over its handoffs or leave over.
+        let (against, per, left) = match gap(timeline) {
+            Some(gap) if gap > 0 => {
+                let left = gap - i128::from(sum);
+                (
+                    against_cargo(gap),
+                    match count {
+                        0 => "-".to_owned(),
+                        count => ms(u64::try_from(gap / count as i128).unwrap_or(u64::MAX)),
+                    },
+                    if left >= 0 {
+                        ms(u64::try_from(left).unwrap_or(u64::MAX))
+                    } else {
+                        "none".to_owned()
+                    },
+                )
+            }
+            Some(gap) => (against_cargo(gap), "-".to_owned(), "-".to_owned()),
             None => ("not known".to_owned(), "-".to_owned(), "-".to_owned()),
         };
-        let _ = writeln!(
-            out,
-            "| {} {} round {} | {gap_ms} | {count} | {per} | {median} | {spread} | {} | {left} |",
-            build.row,
-            build.candidate,
-            build.round,
-            ms(sum)
-        );
+        let mut row = vec![
+            build.name(),
+            against,
+            count.to_string(),
+            median,
+            spread,
+            ms(sum),
+        ];
+        if placed {
+            row.extend([per, left]);
+        }
+        table.row(row);
     }
+    out.push_str(&table.render());
     for build in builds
         .iter()
         .filter(|build| !build.timeline.handoffs.is_empty())
     {
         let _ = writeln!(
             out,
-            "\n{} {} round {}: the handoffs on its critical path, in order",
-            build.row, build.candidate, build.round
+            "\n{}: the handoffs on its critical path, in order",
+            build.name()
         );
         for handoff in &build.timeline.handoffs {
             let written = match handoff.written {
@@ -353,8 +488,8 @@ fn render_handoffs(out: &mut String, builds: &[Named<'_>]) {
             };
             let _ = writeln!(
                 out,
-                "  {} to {}: {written} at {} ms; released {} ms after, ready {} ms after that, \
-                 started {} ms after that",
+                "  {} to {}\n    {written} at {} ms\n    released {} ms after, ready {} ms after \
+                 that, started {} ms after that",
                 handoff.from,
                 handoff.to,
                 ms(handoff.written_ns),
@@ -365,18 +500,18 @@ fn render_handoffs(out: &mut String, builds: &[Named<'_>]) {
             if let Some((read, said)) = handoff.release {
                 let _ = writeln!(
                     out,
-                    "    {:>10} ms  the builder's release: copying the metadata and what rustc read",
+                    "  {:>10} ms  the builder's release: copying the metadata and what rustc read",
                     ms(said - read)
                 );
             }
             for (step, ns) in &handoff.after_written {
-                let _ = writeln!(out, "    {:>10} ms  before the release: {step}", ms(*ns));
+                let _ = writeln!(out, "  {:>10} ms  before the release: {step}", ms(*ns));
             }
             for (resource, ns) in &handoff.queued {
-                let _ = writeln!(out, "    {:>10} ms  queued for {resource}", ms(*ns));
+                let _ = writeln!(out, "  {:>10} ms  queued for {resource}", ms(*ns));
             }
             for (cause, ns) in &handoff.before_start {
-                let _ = writeln!(out, "    {:>10} ms  before the start: {cause}", ms(*ns));
+                let _ = writeln!(out, "  {:>10} ms  before the start: {cause}", ms(*ns));
             }
         }
     }
@@ -430,9 +565,34 @@ mod tests {
         Timeline::of(lines, &crate::steps::spans(lines))
     }
 
-    // a person reads, from the trace's lines alone: each workspace's late step in its stage
-    // beside the other workspace's row, its time placed on the lock and the job it was spent on
-    // with the rest unaccounted, and the build's lines counted by kind.
+    /// the report's opening paragraph as its words with one space between, after checking it's
+    /// wrapped to a terminal's width.
+    fn opening(report: &str) -> String {
+        let paragraph = report.split("\n\n").next().unwrap();
+        assert!(
+            paragraph
+                .lines()
+                .all(|line| line.chars().count() <= crate::table::WIDTH),
+            "the opening isn't wrapped to the terminal's width:\n{paragraph}"
+        );
+        paragraph.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// whether `report` has a table row whose cells, split where two or more spaces part them,
+    /// are `cells`.
+    fn has_row(report: &str, cells: &[&str]) -> bool {
+        report.lines().any(|line| {
+            line.split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .eq(cells.iter().copied())
+        })
+    }
+
+    // a person reads, from the trace's lines alone: a summary naming the late stage, the time and
+    // what held it, each workspace's late step in its stage beside the other workspace's row, its
+    // time placed on the lock and the job it was spent on with the rest unaccounted, and the
+    // build's lines counted by kind.
     #[test]
     fn a_late_step_reads_by_stage_and_workspace_with_its_parts() {
         let held = trace(
@@ -458,17 +618,49 @@ mod tests {
                 timeline: &quick,
             },
         ]);
+        let summary = opening(&report);
         for expected in [
-            "the timeline: 1 late steps in 2 Shikumi builds, 20.000 ms from ready to start in all, \
-             5.000 ms of it unaccounted",
-            "| start | cold | 1 | 2 | 1 | 20.000 | 20.000 | lock: /state/ingest.lock, from an \
-             unnamed call | 10.000 |",
-            "| start | no-op | 1 | 2 | 0 | 0.000 | 0.000 | - | - |",
-            "cold c round 0, start: state ready at 10.000 ms, started at 30.000 ms, 20.000 ms late",
-            "    10.000 ms  lock: /state/ingest.lock, from an unnamed call",
-            "     5.000 ms  job: running, from crates/engine/src/ingest.rs:312",
-            "     5.000 ms  unaccounted",
-            "| cold c round 0 | 5 | 1 | 1 | 0 | 0 | 0 |",
+            "Across 2 Shikumi build(s), 1 step(s) started late: 20.0 ms from ready to start in \
+             all, 5.0 ms of it with no trace line to place it.",
+            "The latest stage was start in the cold workspace: 1 late step(s), 20.0 ms, the \
+             longest 20.0 ms.",
+            "Most of it, 10.0 ms, went to lock: /state/ingest.lock, from an unnamed call.",
+        ] {
+            assert!(summary.contains(expected), "no {expected:?} in:\n{summary}");
+        }
+        assert!(
+            has_row(
+                &report,
+                &[
+                    "start",
+                    "cold",
+                    "1",
+                    "2",
+                    "1",
+                    "20.0",
+                    "20.0",
+                    "lock: /state/ingest.lock, from an unnamed call",
+                    "10.0"
+                ]
+            ),
+            "{report}"
+        );
+        assert!(
+            has_row(
+                &report,
+                &["start", "no-op", "1", "2", "0", "0.0", "0.0", "-", "-"]
+            ),
+            "{report}"
+        );
+        assert!(
+            has_row(&report, &["cold c round 0", "5", "1", "1", "0", "0", "0"]),
+            "{report}"
+        );
+        for expected in [
+            "cold c round 0, start: state\n    ready at 10.0 ms, started at 30.0 ms: 20.0 ms late\n",
+            "        10.0 ms  lock: /state/ingest.lock, from an unnamed call",
+            "         5.0 ms  job: running, from crates/engine/src/ingest.rs:312",
+            "         5.0 ms  unaccounted",
         ] {
             assert!(report.contains(expected), "no {expected:?} in:\n{report}");
         }
@@ -510,21 +702,45 @@ mod tests {
                 timeline: &unknown,
             },
         ]);
+        assert!(
+            has_row(
+                &report,
+                &["no-op c round 0", "not known", "0", "-", "-", "0.0"]
+            ),
+            "{report}"
+        );
+        assert!(
+            has_row(
+                &report,
+                &[
+                    "cold c round 0",
+                    "2",
+                    "0.02",
+                    "0.02",
+                    "0.01",
+                    "0.01",
+                    "0.01"
+                ]
+            ),
+            "{report}"
+        );
+        assert!(
+            has_row(&report, &["no-op c round 0", "not recorded"]),
+            "{report}"
+        );
         for expected in [
-            "| no-op c round 0 | not known | 0 | - | - | - | 0.000 | - |",
-            "| cold c round 0 | 2 | 0.016 | 0.020 | 0.006 | 0.006 | 0.006 |",
-            "| no-op c round 0 | not recorded | - | - | - | - | - |",
-            "  compile of b: ready at 0.000 ms, started at 6.000 ms, 6.000 idle core-ms over its \
-             wait, on the critical path",
-            "     6.000 ms  unaccounted",
+            "  compile of b, on the critical path\n    ready at 0.0 ms, started at 6.0 ms: 6.0 idle \
+             core-ms over its wait\n",
+            "         6.0 ms  unaccounted",
         ] {
             assert!(report.contains(expected), "no {expected:?} in:\n{report}");
         }
     }
 
-    // a person reads a build's gap to Cargo beside its handoffs: a's tool exits at 8 ms, its
-    // output is added by 10 and b starts at 13; the build took 5 ms longer than Cargo's, which the
-    // one handoff's 5 ms accounts for, with nothing left to place.
+    // a person reads a build's gap to Cargo beside its handoffs, its direction in words: a's tool
+    // exits at 8 ms, its output is added by 10 and b starts at 13; the build took 5 ms longer
+    // than Cargo's, which the one handoff's 5 ms accounts for, with nothing left to place. the
+    // summary says the same.
     #[test]
     fn a_build_s_gap_reads_beside_its_handoffs_and_their_stretches() {
         let header = Line::Header(shikumi_trace::Header {
@@ -563,14 +779,75 @@ mod tests {
             round: 0,
             timeline: &timeline,
         }]);
+        assert!(
+            opening(&report).contains(
+                "Against Cargo, the cold c round 0 build was slower by 5.0 ms; the 1 handoff(s) \
+                 on its critical path took 5.0 ms."
+            ),
+            "{report}"
+        );
+        assert!(
+            has_row(
+                &report,
+                &[
+                    "cold c round 0",
+                    "slower by 5.0 ms",
+                    "1",
+                    "5.0",
+                    "5.0-5.0",
+                    "5.0",
+                    "5.0",
+                    "0.0"
+                ]
+            ),
+            "{report}"
+        );
         for expected in [
-            "| cold c round 0 | 5.000 | 1 | 5.000 | 5.000 | 5.000-5.000 | 5.000 | 0.000 |",
-            "  a to b: its tool exited at 8.000 ms; released 2.000 ms after, ready 0.000 ms after \
-             that, started 3.000 ms after that",
-            "         2.000 ms  before the release: output-add",
-            "         3.000 ms  before the start: unaccounted",
+            "  a to b\n    its tool exited at 8.0 ms\n    released 2.0 ms after, ready 0.0 ms after \
+             that, started 3.0 ms after that\n",
+            "         2.0 ms  before the release: output-add",
+            "         3.0 ms  before the start: unaccounted",
         ] {
             assert!(report.contains(expected), "no {expected:?} in:\n{report}");
         }
+        let words = report.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("from ready to start was spent on: None."),
+            "{report}"
+        );
+        let handoffs = report
+            .split("the handoffs on its critical path, in order")
+            .nth(1)
+            .unwrap();
+        assert!(
+            handoffs
+                .lines()
+                .take_while(|line| !line.is_empty())
+                .all(|line| line.chars().count() <= crate::table::WIDTH),
+            "a handoff's line runs past the terminal's width:\n{handoffs}"
+        );
+        // a build faster than Cargo by more than a second says so in seconds, and has no gap to
+        // spread over its handoffs or leave over.
+        timeline.cargo_ns = Some(1030 * MS);
+        let report = render(&[Named {
+            row: "cold",
+            candidate: "c",
+            round: 0,
+            timeline: &timeline,
+        }]);
+        assert!(
+            has_row(
+                &report,
+                &[
+                    "cold c round 0",
+                    "faster by 1.00 s",
+                    "1",
+                    "5.0",
+                    "5.0-5.0",
+                    "5.0"
+                ]
+            ),
+            "{report}"
+        );
     }
 }

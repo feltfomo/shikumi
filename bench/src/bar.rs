@@ -751,9 +751,13 @@ pub async fn measure(
             )
         }
     };
-    let isolation = Isolation::new(&bar.work_dir, shikumi[0].cargo_home.as_deref())
-        .map_err(|e| e.to_string())?
-        .with_rustc(bar.cargo_rustc.clone());
+    let isolation = Isolation::new(
+        &bar.work_dir,
+        shikumi[0].cargo_home.as_deref(),
+        std::env::vars_os(),
+    )
+    .map_err(|e| e.to_string())?
+    .with_rustc(bar.cargo_rustc.clone());
     let cargo = Candidate::cargo(baseline::cargo_version(&bar.cargo).map_err(|e| e.to_string())?);
     // each build plans with its own toolchain, so each locks its copy with its own session.
     let mut sessions = Vec::new();

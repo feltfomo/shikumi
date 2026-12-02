@@ -42,6 +42,14 @@ to the first in this table, so a job's time is split by what it did.
 
 ### What it prints
 
+It opens with a few sentences: how many steps started late across the builds and their time from
+ready to start, how much of it no trace line places, and the stage and workspace most of it was in.
+They name the part most of that went to, which names the call site where the trace has one. Where a
+build's gap to Cargo is known, they also give the widest gap, slower or faster in words, and what the
+handoffs on its critical path took. Its sentences wrap to a terminal's width, so a pager that cuts
+long lines cuts none of them. Every table after lines up in a terminal, its units in its headers,
+times to the tenth of a millisecond or the hundredth of a second.
+
 1. Per stage and workspace, side by side: the steps its builds ran, the late ones, their time from
    ready to start, the longest, and the part most of it went to.
 2. Every late step with its stage, when it was ready and when it started, its wait for a CPU, and
@@ -53,15 +61,18 @@ to the first in this table, so a job's time is split by what it did.
    record names no slots says its cores aren't recorded.
 5. Per build, the ten steps that waited longest while cores sat idle, each with its idle core-time,
    whether it's on the critical path, and its wait placed as a late step's is.
-6. Per build, its gap to Cargo's build in the same row and round beside the handoffs on its critical
-   path: their count, the gap per handoff, the handoffs' median and spread, their sum, and the gap
-   they leave to place elsewhere.
+6. Per build, how it went against Cargo's build in the same row and round, slower or faster by how
+   much, beside the handoffs on its critical path: their count, the handoffs' median, shortest and
+   longest, and their sum. Once any build was slower than Cargo's, it adds the gap per handoff and
+   the gap the handoffs leave to place elsewhere; a faster build has no gap to place.
 7. Each handoff on the critical path, cut where the program said its output was written, where the
    output released the dependent, where the dependent was ready and where it started, each stretch
    with what held it. A fused pair's handoff starts where Shikumi read rustc's metadata line; the time
    from rustc writing the line to the read isn't in the trace.
 8. Each build's trace lines, and its wait lines by kind, which the recording's cost is counted by.
-9. On stderr, how long its reads took.
+9. On stderr, how long its reads took. A read that runs past a second also says, each second while
+   it runs, that it's still reading, so a long read never looks like a hang. The report on stdout is
+   the same whether or not that shows.
 
 ## A late step's kernel side
 
@@ -171,7 +182,7 @@ through Cargo as text, and `--traces` keeps each tool's stderr per round. The co
 are its own, never the timed bar's.
 
 ```sh
-shikumi-bench bar compared --traces <dir> --candidate <shikumi build>
+shikumi-bench bar compared --records <file> --traces <dir> --candidate <shikumi build>
 ```
 
 `bar compared` joins the two tools' runs by crate, version, crate type and test flag, a fused pair's
@@ -180,12 +191,36 @@ the rounds, and a unit differs only where the medians differ by more than both s
 differs at equal CPU reads as the slower tool waiting inside rustc, and a CPU that differs as
 different work; a spread much wider under one tool is named. Below five rounds no unit gets a reading.
 
-Units rank by the milliseconds Shikumi lost on them, each marked on or off its critical path. A run
-is on it where the path's spans name its package and version and most of its wall falls inside the
-path's stretches. The report sums the loss over every unit and over the path's alone, and gives the
-five largest losses' share beside how many units lost anything. A unit only one tool built is a
-finding. Per unit it lists the arguments only one tool gave and the variables that differ, paths and
-hashes cut to names, a variable only one side has named without its value.
+A run is on Shikumi's critical path where the path's spans name its package and version and most of
+its wall falls inside the path's stretches.
+
+It opens with a few sentences, wrapped to a terminal's width. The first says how much slower or
+faster Shikumi's cold build was than Cargo's, in words and seconds, from the job's records: the
+median over the rounds that hold both. Then, summed over every unit both tools built, how much
+slower or faster Shikumi's rustc was, and the same over the critical path's units alone. Those are
+rustc's own walls added up, which overlap across cores, so they say where the build's time went
+rather than how long it took.
+
+The opening then gives how many units were slower under Shikumi, the five slowest's share, and the
+three units that carry most of the path's difference. Each of those comes
+with its two walls, its two CPU times, its reading, and the flags and variables that differ for it
+alone, the first eight named.
+
+Below that, every unit both tools built sits in a table lined up for a terminal, the most Shikumi
+lost first: whether it's on the path, which way it went and by how much, each tool's wall and CPU in
+seconds, and its reading. Each wall's spread is a column of its own once there's more than one
+round, and the reading once any unit has one. Then come the units only one tool built or ran twice
+in a round, and the arguments only one tool gave and the variables that differ, first those alike
+for every unit, then each unit's own.
+
+Only what the tools asked rustc for differently counts as a difference. Paths and hashes are cut to
+names, and a variable only one side has is named without its value. `CARGO_MANIFEST_DIR` and
+`CARGO_MANIFEST_PATH` compare as the package they name, since Shikumi's are in the store and Cargo's
+in a checkout. A `-C` flag that spells out rustc's default reads the same as leaving it off:
+`opt-level=0`, debug assertions on at opt-level 0, and overflow checks as debug assertions have them.
+
+While it reads the kept traces, a read that runs past a second says on stderr, each second, that
+it's still reading. The report on stdout is the same whether or not that shows.
 
 ## The reserve's margin
 

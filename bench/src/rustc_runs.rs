@@ -252,7 +252,7 @@ impl RustcRun {
     /// flags alone. each flag stays with its value, as one entry, sorted, since the tools give
     /// them in different orders.
     pub fn normalized_args(&self) -> Vec<String> {
-        let mut out: Vec<String> = flags(&self.args)
+        let out: Vec<String> = flags(&self.args)
             .map(|(flag, value)| match (flag, value) {
                 ("--extern", Some(value)) => {
                     format!("--extern {}", value.split('=').next().unwrap_or(value))
@@ -270,17 +270,73 @@ impl RustcRun {
                 (flag, None) => named(flag).to_owned(),
             })
             .collect();
+        let mut out = without_defaults(out);
         out.sort();
         out
     }
 
-    /// the run's environment, each value a path is cut to its file's name, by name.
+    /// the run's environment, each value a path is cut to its file's name, by name, and each
+    /// variable that says where the package is as the package it names.
     pub fn normalized_env(&self) -> BTreeMap<String, String> {
+        let get = |wanted: &str| {
+            self.env
+                .iter()
+                .find(|(name, _)| name == wanted)
+                .map_or("", |(_, value)| value.as_str())
+        };
+        let package = format!("{} {}", get("CARGO_PKG_NAME"), get("CARGO_PKG_VERSION"));
         self.env
             .iter()
-            .map(|(name, value)| (name.clone(), named(value).to_owned()))
+            .map(|(name, value)| {
+                let value = if LOCATING.contains(&name.as_str()) {
+                    package.clone()
+                } else {
+                    named(value).to_owned()
+                };
+                (name.clone(), value)
+            })
             .collect()
     }
+}
+
+/// the variables that say where a package's files are, which name the same package from a store
+/// path under Shikumi and from a checkout or registry directory under Cargo.
+const LOCATING: &[&str] = &["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"];
+
+/// normalized `-C` arguments with each that says what rustc would do without it left out, so a
+/// tool that spells a default out reads the same as one that doesn't. rustc 1.99.0's defaults,
+/// from `src/doc/rustc/src/codegen-options/index.md` and `compiler/rustc_session/src/config.rs`
+/// (`cg.debug_assertions.unwrap_or(opt_level == OptLevel::No)`): `opt-level` is 0, `-O` is
+/// `opt-level=3`, debug assertions are on exactly at opt-level 0, and overflow checks follow debug
+/// assertions. a switch's value is on unless it's `n`, `no`, `off` or `false`.
+fn without_defaults(args: Vec<String>) -> Vec<String> {
+    fn setting(arg: &str) -> Option<(&str, &str)> {
+        let value = arg.strip_prefix("-C ")?;
+        Some(value.split_once('=').unwrap_or((value, "")))
+    }
+    let last = |key: &str| {
+        args.iter()
+            .rev()
+            .filter_map(|arg| setting(arg))
+            .find(|(found, _)| *found == key)
+            .map(|(_, value)| value)
+    };
+    let on = |value: &str| !matches!(value, "n" | "no" | "off" | "false");
+    let unoptimized = if args.iter().any(|arg| arg == "-O") {
+        false
+    } else {
+        last("opt-level").is_none_or(|level| level == "0")
+    };
+    let assertions = last("debug-assertions").map_or(unoptimized, on);
+    args.iter()
+        .filter(|arg| match setting(arg) {
+            Some(("opt-level", level)) => level != "0",
+            Some(("debug-assertions", value)) => on(value) != unoptimized,
+            Some(("overflow-checks", value)) => on(value) != assertions,
+            _ => true,
+        })
+        .cloned()
+        .collect()
 }
 
 /// rustc's options that take a value as the next argument when it isn't joined by `=`.
@@ -575,7 +631,7 @@ mod tests {
             "b=/home/u/ws/target/debug/deps/libb-aaaa.rlib",
             "--emit=dep-info,metadata,link",
             "-C",
-            "opt-level=0",
+            "opt-level=2",
         ]);
         let shikumi = run(&[
             "--crate-name",
@@ -602,7 +658,7 @@ mod tests {
         let only = |a: &[String], b: &[String]| -> Vec<String> {
             a.iter().filter(|x| !b.contains(x)).cloned().collect()
         };
-        assert_eq!(only(&c, &s), ["-C incremental", "-C opt-level=0"]);
+        assert_eq!(only(&c, &s), ["-C incremental", "-C opt-level=2"]);
         assert_eq!(only(&s, &c), ["--remap-path-prefix", "-C opt-level=1"]);
     }
 }

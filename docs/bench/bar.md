@@ -25,6 +25,11 @@ Cargo extracted into the home and gives Shikumi's store each downloaded `.crate`
 the path Shikumi's download of it names. Cargo then extracts what it reads, as Shikumi unpacks its
 own. A Shikumi cold row whose trace still shows a fetch is refused, naming the row.
 
+Cargo runs under a stated environment. Of the environment the bench was started in it takes only
+`PATH`, `HOME` and `TMPDIR`; its Cargo home, its target directory, empty flags and, for the per-unit
+comparison, the timer as `RUSTC` are set by the row. A variable of whoever started the bench never
+reaches a Cargo build, so it can't change the build or show as a difference between the tools.
+
 A Shikumi cold row also has to add its workspace's member sources, so its start is refused, before
 the timer, when the store already holds any of them, naming each. The bar finds them by planning a
 copy of the row's tree in a child of itself, given the row's Cargo home, and removes the copy after.
@@ -127,12 +132,20 @@ The cold runs and the overhead measurements do the same for each iteration.
 
 ## The verdict
 
-`shikumi-bench verdict` reads the bar's records and gives a row for the cold build and each edit:
+`shikumi-bench verdict` reads the bar's records and gives a row for the cold build and each edit.
+It opens with a few sentences, wrapped to a terminal's width: how many rows met the bar, failed and
+tied, then for each row that failed, why in words, both medians and whether Shikumi was slower or
+faster in its typical round.
 
-- the medians and ranges of wall time for both candidates;
+A table lined up for a terminal follows, the one the verdict is read by: each row's medians in
+seconds, how it went against Cargo in words, how many of the rounds Shikumi won, and its verdict.
+A second table holds each row's other figures:
+
+- the ranges of wall time for both candidates;
 - both sides' CPU as the machine's;
-- how many of the rounds Shikumi won;
-- the same row from the last campaign's records, which `--baseline` names.
+- the floor and what ran around the tools;
+- the same row from the last campaign's records, which `--baseline` names;
+- the range of the paired differences.
 
 A fixture names its row by its shape, not its seed or salt, so the rows line up across campaigns.
 

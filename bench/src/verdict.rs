@@ -454,24 +454,26 @@ pub fn render_conditions(measured: &[Measured]) -> String {
             .or_default()
             .push(one);
     }
-    let mut out = format!(
-        "| records | job | round | builds | {} |\n| --- | --- | --- | --- |{}\n",
-        COLUMNS
-            .iter()
-            .map(|column| column.heading)
-            .collect::<Vec<_>>()
-            .join(" | "),
-        " --- |".repeat(COLUMNS.len())
-    );
+    use crate::table::{Align, Table};
+    let mut columns = vec![
+        ("records", Align::Left),
+        ("job", Align::Right),
+        ("round", Align::Right),
+        ("builds", Align::Right),
+    ];
+    columns.extend(COLUMNS.iter().map(|column| (column.heading, Align::Right)));
+    let mut table = Table::new(&columns);
     for ((records, job, round), builds) in &rounds {
-        let cells: Vec<String> = COLUMNS.iter().map(|column| (column.cell)(builds)).collect();
-        out.push_str(&format!(
-            "| {records} | {job} | {round} | {} | {} |\n",
-            builds.len(),
-            cells.join(" | ")
-        ));
+        let mut row = vec![
+            (*records).to_owned(),
+            job.to_string(),
+            round.to_string(),
+            builds.len().to_string(),
+        ];
+        row.extend(COLUMNS.iter().map(|column| (column.cell)(builds)));
+        table.row(row);
     }
-    out
+    table.render()
 }
 
 /// one column of [`render_conditions`]' table: its heading, and its cell for a round's builds,
@@ -618,27 +620,37 @@ pub fn between(measured: &[Measured]) -> Vec<Between> {
 
 /// [`between`]'s comparisons as a table.
 pub fn render_between(between: &[Between]) -> String {
-    let signed = |ns: i64| format!("{:+.3}", ns as f64 / 1e9);
-    let mut out = String::from(
-        "| records | fixture | selection | scenario | first | second | first minus second, \
-         paired median (min-max) s | rounds |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n",
-    );
+    use crate::table::{Align, Table};
+    let signed = |ns: i64| format!("{:+.2}", ns as f64 / 1e9);
+    let mut table = Table::new(&[
+        ("row", Align::Left),
+        ("first", Align::Left),
+        ("second", Align::Left),
+        ("first against second, paired", Align::Left),
+        ("paired min to max (s)", Align::Right),
+        ("rounds", Align::Right),
+    ]);
     for one in between {
-        out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} ({} to {}) | {} |\n",
-            one.records,
-            one.fixture,
-            one.selection,
-            one.scenario.name(),
-            one.first,
-            one.second,
-            signed(one.paired.median_ns),
-            signed(one.paired.min_ns),
-            signed(one.paired.max_ns),
-            one.pairs,
-        ));
+        table.row(vec![
+            format!(
+                "{} {} {} {}",
+                one.records,
+                one.fixture,
+                one.selection,
+                one.scenario.name()
+            ),
+            one.first.clone(),
+            one.second.clone(),
+            against(Some(&one.paired)),
+            format!(
+                "{} to {}",
+                signed(one.paired.min_ns),
+                signed(one.paired.max_ns)
+            ),
+            one.pairs.to_string(),
+        ]);
     }
-    out
+    table.render()
 }
 
 /// the round whose wall time is the side's median, as [`median`] takes it.
@@ -739,21 +751,121 @@ fn named(stretch: &Stretch) -> String {
 }
 
 /// a verdict as its row's cell shows it.
+impl Failure {
+    /// the reason in a few words, as a table cell names it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::SlowerThanCargo => "slower than Cargo",
+            Self::Unpaired => "unpaired",
+            Self::SlowerThanLast => "slower than last",
+            Self::Late => "late",
+            Self::Unmeasured => "unmeasured",
+        }
+    }
+
+    /// the reason as a sentence says it.
+    fn words(self) -> &'static str {
+        match self {
+            Self::SlowerThanCargo => "Shikumi was slower than Cargo in its typical round",
+            Self::Unpaired => "no round had both tools' builds to pair",
+            Self::SlowerThanLast => "Shikumi's median was slower than the last campaign's",
+            Self::Late => "a step of Shikumi's started late with nothing in its trace to say why",
+            Self::Unmeasured => {
+                "a record of Shikumi's doesn't say what its build waited on, so its floor can't be \
+                 told from its own work"
+            }
+        }
+    }
+}
+
 fn shown(verdict: &Verdict) -> String {
     match verdict {
         Verdict::Failed(first, rest) => {
-            let all: Vec<&Failure> = std::iter::once(first).chain(rest).collect();
-            format!("Failed {all:?}")
+            let all: Vec<&str> = std::iter::once(first)
+                .chain(rest)
+                .map(|failure| failure.name())
+                .collect();
+            format!("failed: {}", all.join(", "))
         }
         Verdict::Diagnostic { placed, measured } => {
             format!(
-                "Diagnostic, {placed} placed; as measured: {}",
+                "diagnostic, {placed} placed; as measured: {}",
                 shown(measured)
             )
         }
-        Verdict::Met => "Met".to_owned(),
-        Verdict::Tie => "Tie".to_owned(),
+        Verdict::Met => "met".to_owned(),
+        Verdict::Tie => "tie".to_owned(),
     }
+}
+
+/// a row as the verdict's tables and sentences name it.
+fn row_name(row: &Row) -> String {
+    format!(
+        "{} {} {} {}",
+        row.records,
+        row.fixture,
+        row.selection,
+        row.scenario.name()
+    )
+}
+
+/// Shikumi's paired difference from Cargo, as a reader says it: which way, and by how much.
+fn against(paired: Option<&Paired>) -> String {
+    match paired {
+        None => "not paired".to_owned(),
+        Some(paired) if paired.median_ns == 0 => "the same".to_owned(),
+        Some(paired) => {
+            let by = crate::table::seconds(paired.median_ns.unsigned_abs());
+            match paired.median_ns > 0 {
+                true => format!("slower by {by} s"),
+                false => format!("faster by {by} s"),
+            }
+        }
+    }
+}
+
+/// the verdict's opening: how many rows met the bar, failed and tied, then each row that failed,
+/// why and by how much.
+fn opening(rows: &[Row]) -> String {
+    use crate::table::seconds;
+    let judged = |row: &&Row| !matches!(row.verdict, Verdict::Diagnostic { .. });
+    let count = |wanted: fn(&Verdict) -> bool| {
+        rows.iter()
+            .filter(judged)
+            .filter(|row| wanted(&row.verdict))
+            .count()
+    };
+    let diagnostic = rows.len() - rows.iter().filter(judged).count();
+    let mut out = format!(
+        "The verdict over {} row(s): {} met the bar, {} failed and {} tied{}.",
+        rows.len() - diagnostic,
+        count(|verdict| matches!(verdict, Verdict::Met)),
+        count(|verdict| matches!(verdict, Verdict::Failed(..))),
+        count(|verdict| matches!(verdict, Verdict::Tie)),
+        match diagnostic {
+            0 => String::new(),
+            n => format!("; {n} more placed Shikumi's own directories, so judge nothing"),
+        }
+    );
+    for row in rows {
+        let Verdict::Failed(first, rest) = &row.verdict else {
+            continue;
+        };
+        let why: Vec<&str> = std::iter::once(first)
+            .chain(rest)
+            .map(|failure| failure.words())
+            .collect();
+        out.push_str(&format!(
+            "\n\n{} failed: {}. Shikumi's median was {} s against Cargo's {} s, {} in its \
+             typical round.",
+            row_name(row),
+            why.join("; "),
+            seconds(row.shikumi.median_ns),
+            seconds(row.cargo.median_ns),
+            against(row.paired.as_ref())
+        ));
+    }
+    crate::table::wrap(&out)
 }
 
 /// the rows as a markdown table, then each row's steps past the late bound: how many are late by
@@ -761,15 +873,32 @@ fn shown(verdict: &Verdict) -> String {
 /// across them on its own line, and each step, marked where its wait for a CPU kept it from
 /// being late; then each row's gap above its floor by what it was spent on, its findings named.
 pub fn render(rows: &[Row]) -> String {
-    let seconds = |ns: u64| format!("{:.3}", ns as f64 / 1e9);
+    use crate::table::{Align, Table};
+    let seconds = crate::table::seconds;
     let cpu_seconds = |ns: Option<u64>| ns.map_or_else(|| "not measured".to_owned(), seconds);
-    let mut out = String::from(
-        "| records | candidate | fixture | selection | scenario | shikumi median (min-max) s | \
-         cpu s | floor s | around the tools s | cargo median (min-max) s | cpu s | last median s | \
-         last cpu s | paired difference median (min-max) s | rounds won | verdict |\n\
-         | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | \
-         --- | --- |\n",
-    );
+    // the table a person reads the verdict by, then every other figure of each row in a second.
+    let mut verdicts = Table::new(&[
+        ("row", Align::Left),
+        ("candidate", Align::Left),
+        ("Shikumi (s)", Align::Right),
+        ("Cargo (s)", Align::Right),
+        ("against Cargo, paired", Align::Left),
+        ("rounds won", Align::Right),
+        ("verdict", Align::Left),
+    ]);
+    let mut figures = Table::new(&[
+        ("row", Align::Left),
+        ("candidate", Align::Left),
+        ("Shikumi min-max (s)", Align::Right),
+        ("Shikumi CPU (s)", Align::Right),
+        ("floor (s)", Align::Right),
+        ("around the tools (s)", Align::Right),
+        ("Cargo min-max (s)", Align::Right),
+        ("Cargo CPU (s)", Align::Right),
+        ("last median (s)", Align::Right),
+        ("last CPU (s)", Align::Right),
+        ("paired min to max (s)", Align::Right),
+    ]);
     let mut failed = String::new();
     let mut gaps = String::new();
     let mut controls = String::new();
@@ -785,36 +914,33 @@ pub fn render(rows: &[Row]) -> String {
             Some(last) => (seconds(last.median_ns), cpu_seconds(last.cpu_median_ns)),
             None => ("not measured".to_owned(), "not measured".to_owned()),
         };
-        let verdict = shown(&row.verdict);
-        let signed = |ns: i64| format!("{:+.3}", ns as f64 / 1e9);
-        let paired = match &row.paired {
-            Some(paired) => format!(
-                "{} ({} to {})",
-                signed(paired.median_ns),
-                signed(paired.min_ns),
-                signed(paired.max_ns)
-            ),
-            None => "none".to_owned(),
-        };
-        out.push_str(&format!(
-            "| {} | {candidate} | {} | {} | {scenario} | {} ({}-{}) | {} | {} | {} | {} ({}-{}) | {} \
-             | {last} | {last_cpu} | {paired} | {} of {} | {verdict} |\n",
-            row.records,
-            row.fixture,
-            row.selection,
+        let signed = |ns: i64| format!("{:+.2}", ns as f64 / 1e9);
+        let range = |side: &Side| format!("{}-{}", seconds(side.min_ns), seconds(side.max_ns));
+        verdicts.row(vec![
+            row_name(row),
+            candidate.to_owned(),
             seconds(row.shikumi.median_ns),
-            seconds(row.shikumi.min_ns),
-            seconds(row.shikumi.max_ns),
+            seconds(row.cargo.median_ns),
+            against(row.paired.as_ref()),
+            format!("{} of {}", row.wins, row.pairs),
+            shown(&row.verdict),
+        ]);
+        figures.row(vec![
+            row_name(row),
+            candidate.to_owned(),
+            range(&row.shikumi),
             cpu_seconds(row.shikumi.cpu_median_ns),
             seconds(row.floor_ns()),
             seconds(row.around_tools_ns()),
-            seconds(row.cargo.median_ns),
-            seconds(row.cargo.min_ns),
-            seconds(row.cargo.max_ns),
+            range(&row.cargo),
             cpu_seconds(row.cargo.cpu_median_ns),
-            row.wins,
-            row.pairs,
-        ));
+            last,
+            last_cpu,
+            row.paired.as_ref().map_or_else(
+                || "none".to_owned(),
+                |paired| format!("{} to {}", signed(paired.min_ns), signed(paired.max_ns)),
+            ),
+        ]);
         if let Some(control) = row.scenario.control() {
             let worst = |side: &Side| {
                 format!(
@@ -903,6 +1029,11 @@ pub fn render(rows: &[Row]) -> String {
             ));
         }
     }
+    let mut out = opening(rows);
+    out.push_str("\nEach row's verdict, against Cargo's medians in the same rounds:\n\n");
+    out.push_str(&verdicts.render());
+    out.push_str("\nEach row's other figures:\n\n");
+    out.push_str(&figures.render());
     if !failed.is_empty() {
         out.push_str(
             "\nsteps past the late bound, late where what's left once their wait for a CPU is \
@@ -989,10 +1120,16 @@ pub fn render_counts(counted: &[CountedBuild]) -> String {
                 .push(build),
         }
     }
-    let mut out = String::from(
-        "| records | candidate | fixture | selection | scenario | operation | cargo | per crate | \
-         shikumi | per crate |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
-    );
+    use crate::table::{Align, Table};
+    let mut table = Table::new(&[
+        ("row", Align::Left),
+        ("candidate", Align::Left),
+        ("operation", Align::Left),
+        ("Cargo", Align::Right),
+        ("per crate", Align::Right),
+        ("Shikumi", Align::Right),
+        ("per crate", Align::Right),
+    ]);
     let side = |builds: &[&CountedBuild], operation: Operation| -> Option<(u64, String)> {
         let mut counts: Vec<u64> = builds
             .iter()
@@ -1025,22 +1162,28 @@ pub fn render_counts(counted: &[CountedBuild]) -> String {
                     })
                 };
                 let ((cargo, cargo_per), (ours, ours_per)) = (shown(cargo), shown(shikumi));
-                out.push_str(&format!(
-                    "| {} | {} | {} | {} | {} | {operation} | {cargo} | {cargo_per} | {ours} | \
-                 {ours_per} |\n",
-                    match &key.placed {
-                        Some(placed) => format!("{} (diagnostic, {placed} placed)", key.records),
-                        None => key.records.clone(),
-                    },
-                    candidate.map_or("unnamed", String::as_str),
-                    key.fixture,
-                    key.selection,
-                    key.scenario.name(),
-                ));
+                let records = match &key.placed {
+                    Some(placed) => format!("{} (diagnostic, {placed} placed)", key.records),
+                    None => key.records.clone(),
+                };
+                table.row(vec![
+                    format!(
+                        "{records} {} {} {}",
+                        key.fixture,
+                        key.selection,
+                        key.scenario.name()
+                    ),
+                    candidate.map_or("unnamed", String::as_str).to_owned(),
+                    operation.to_string(),
+                    cargo,
+                    cargo_per,
+                    ours,
+                    ours_per,
+                ]);
             }
         }
     }
-    out
+    table.render()
 }
 
 #[cfg(test)]
@@ -1048,6 +1191,19 @@ mod tests {
     use shikumi_trace::{Critical, Resource, Step};
 
     use super::*;
+
+    /// whether a line of `text` holds `cells` side by side, each cell where two or more spaces
+    /// part it from the next, as [`crate::table::Table`] lays a row out.
+    fn row_has(text: &str, cells: &[&str]) -> bool {
+        text.lines().any(|line| {
+            let row: Vec<&str> = line
+                .split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .collect();
+            row.windows(cells.len()).any(|window| window == cells)
+        })
+    }
 
     fn stretch(on: Critical, ms: u64) -> Stretch {
         Stretch {
@@ -1118,7 +1274,10 @@ mod tests {
         );
         assert_eq!(diagnostic.last, None);
         let rendered = render(&rows);
-        assert!(rendered.contains("Diagnostic, run-directories placed; as measured: Met"));
+        assert!(
+            rendered.contains("diagnostic, run-directories placed; as measured: met"),
+            "{rendered}"
+        );
         assert!(
             rows.iter()
                 .filter(|row| row.shikumi.median_ns == 30)
@@ -1187,12 +1346,12 @@ mod tests {
         let lines: Vec<&str> = shown.lines().skip(2).collect();
         assert_eq!(lines.len(), 1, "{shown}");
         assert!(
-            lines[0].ends_with("| fsyncs | 0 | 0.0 | 20 | 5.0 |"),
+            row_has(lines[0], &["fsyncs", "0", "0.0", "20", "5.0"]),
             "{shown}"
         );
         let none = render_counts(&[build(true, 0, 1), build(false, 0, 2)]);
         assert!(
-            none.contains("| 1 | none built | 2 | none built |"),
+            row_has(&none, &["1", "none built", "2", "none built"]),
             "{none}"
         );
     }
@@ -1233,7 +1392,11 @@ mod tests {
                 max_ns: 1
             })
         );
-        assert!(render(std::slice::from_ref(row)).contains("+0.000 (-0.000 to +0.000)"));
+        let shown = render(std::slice::from_ref(row));
+        assert!(
+            row_has(&shown, &["slower by 0.00 s"]) && row_has(&shown, &["-0.00 to +0.00"]),
+            "{shown}"
+        );
         let mut unpaired = vec![measured(false, 0, 10, Vec::new())];
         unpaired.push(measured(true, 1, 20, Vec::new()));
         assert_eq!(
@@ -1273,7 +1436,10 @@ mod tests {
         let rows: Vec<&str> = table.lines().skip(2).collect();
         assert_eq!(rows.len(), 1, "{table}");
         assert!(
-            rows[0].ends_with("| 0 | 2 | 1.50 | 18.0 | 4.0 | 2/4 | 0.750 | not read |"),
+            row_has(
+                rows[0],
+                &["0", "2", "1.50", "18.0", "4.0", "2/4", "0.750", "not read"]
+            ),
             "{table}"
         );
     }
@@ -1300,12 +1466,12 @@ mod tests {
         ours.conditions = Some(at(23, Some(3)));
         let table = render_conditions(&[cargo.clone(), ours]);
         let row = table.lines().nth(2).unwrap();
-        assert!(row.contains("| 3.0 | 4.0 |"), "{table}");
+        assert!(row_has(row, &["3.0", "4.0"]), "{table}");
         let mut older = measured(false, 0, 2_000_000_000, Vec::new());
         older.conditions = Some(at(23, None));
         let table = render_conditions(&[cargo, older]);
         let row = table.lines().nth(2).unwrap();
-        assert!(row.contains("| not read | 4.0 |"), "{table}");
+        assert!(row_has(row, &["not read", "4.0"]), "{table}");
     }
 
     // the cold build is a judged row, as every edit is.
@@ -1339,7 +1505,10 @@ mod tests {
         assert_eq!(slower[0].last.as_ref().unwrap().median_ns, 20);
         assert_eq!(rows(&now, &last(21))[0].verdict, Verdict::Met);
         assert_eq!(rows(&now, &[])[0].last, None);
-        assert!(render(&rows(&now, &[])).contains("| not measured | not measured |"));
+        assert!(row_has(
+            &render(&rows(&now, &[])),
+            &["not measured", "not measured"]
+        ));
     }
 
     // two Shikumi builds timed in the same rounds beside one Cargo are two rows, each paired with
@@ -1538,7 +1707,7 @@ mod tests {
         assert_eq!(split[0].around_tools_ns(), 7_000_000);
         assert_eq!(split[0].findings().collect::<Vec<_>>(), [&around]);
         assert!(
-            render(&split).contains("| 0.060 | 0.007 |"),
+            row_has(&render(&split), &["0.06", "0.01"]),
             "{}",
             render(&split)
         );
@@ -1610,7 +1779,48 @@ mod tests {
         let rows = rows(&all, &[]);
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].wins, rows[0].pairs), (2, 3));
-        assert!(render(&rows).contains("| 2 of 3 |"), "{}", render(&rows));
+        assert!(row_has(&render(&rows), &["2 of 3"]), "{}", render(&rows));
+    }
+
+    // the verdict opens by saying it in words: how many rows met the bar and failed, and for a
+    // failing row why, its medians and which way it went. its table lines up, the verdict column
+    // under its header.
+    #[test]
+    fn the_verdict_opens_with_its_result_and_a_failing_row_s_cause() {
+        let rows = rows(&paired(&[3_000_000_000; 3], &[2_000_000_000; 3]), &[]);
+        assert_eq!(
+            rows[0].verdict,
+            Verdict::Failed(Failure::SlowerThanCargo, Vec::new())
+        );
+        let shown = render(&rows);
+        let opening = shown.split("\nEach row's verdict").next().unwrap();
+        let words = opening.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "The verdict over 1 row(s): 0 met the bar, 1 failed and 0 tied.",
+            "failed: Shikumi was slower than Cargo in its typical round.",
+            "Shikumi's median was 3.00 s against Cargo's 2.00 s, slower by 1.00 s",
+        ] {
+            assert!(words.contains(expected), "no {expected:?} in:\n{opening}");
+        }
+        assert!(
+            opening
+                .lines()
+                .all(|line| line.chars().count() <= crate::table::WIDTH),
+            "{opening}"
+        );
+        let table: Vec<&str> = shown
+            .lines()
+            .skip_while(|line| !line.starts_with("row "))
+            .take_while(|line| !line.is_empty())
+            .collect();
+        let column = table[0].find("verdict");
+        assert!(
+            table[2..]
+                .iter()
+                .all(|line| line.find("failed: slower than Cargo") == column),
+            "the verdict column doesn't line up:\n{}",
+            table.join("\n")
+        );
     }
 
     // a build that waited for what its trace didn't say fails its row, however fast it was, and

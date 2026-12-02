@@ -53,7 +53,7 @@ pub async fn compare(comparing: &Comparing) -> Result<String, String> {
     let shikumi_root = shikumi_parallel::blocking(move || std::fs::canonicalize(canonical))
         .await
         .map_err(|e| e.to_string())?;
-    let isolation = Isolation::new(dir, None).map_err(|e| e.to_string())?;
+    let isolation = Isolation::new(dir, None, std::env::vars_os()).map_err(|e| e.to_string())?;
     let selection = comparing.shikumi.selection;
     let state = dir.join("state");
     let (cold_trace, edit_trace) = (dir.join("cold.jsonl"), dir.join("edit.jsonl"));

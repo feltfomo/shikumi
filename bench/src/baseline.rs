@@ -90,20 +90,13 @@ fn io_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> BaselineErr
     }
 }
 
-/// environment that would change what Cargo does without the record saying so: a redirected target
-/// directory, extra compiler flags, another rustc or a caching wrapper would each make the baseline
-/// something else. every `CARGO_PROFILE_` variable goes too.
-const SCRUBBED_ENV: &[&str] = &[
-    "CARGO_TARGET_DIR",
-    "CARGO_BUILD_TARGET_DIR",
-    "CARGO_BUILD_RUSTFLAGS",
-    "RUSTFLAGS",
-    "RUSTC_WRAPPER",
-    "RUSTC_WORKSPACE_WRAPPER",
-    "CARGO_BUILD_RUSTC_WRAPPER",
-    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
-    "RUSTC",
-];
+/// all a Cargo row takes from the environment the bench was started in: where its programs are, a
+/// home and a temporary directory. everything else Cargo or rustc reads is set by the row or left
+/// unset, so a build is the same whoever starts the bench. a redirected target directory, extra
+/// flags, a profile, another rustc or a wrapper would each make the baseline something else
+/// without the record saying so, and a session's own variables would reach every rustc Cargo
+/// runs, which the per-unit comparison then reads as a difference between the tools.
+const KEPT_ENV: &[&str] = &["PATH", "HOME", "TMPDIR"];
 
 /// the same for configuration files: the user's own is left out by giving Cargo a home of its
 /// own, flags and the target directory are overridden, and an ancestor of the work directory
@@ -114,28 +107,32 @@ const SCRUBBED_ENV: &[&str] = &[
 /// build pay probes plain Cargo doesn't.
 #[derive(Debug, Clone)]
 pub(crate) struct Isolation {
-    /// every `CARGO_PROFILE_` variable in this process's environment, read once per run.
-    profile_vars: Vec<OsString>,
+    /// what a build takes from the environment the bench was started in.
+    launched: Vec<(OsString, OsString)>,
     /// the Cargo home every build shares, when the fixture brings one: a checkout's, which holds
     /// the registry crates it resolves offline. without one, each build directory has its own.
     home: Option<PathBuf>,
-    /// the rustc every build is given as `RUSTC`, the scrubbed one put back on purpose, such as
-    /// the per-unit comparison's timer; without one, Cargo finds rustc as it would for a user.
+    /// the rustc every build is given as `RUSTC`, such as the per-unit comparison's timer; without
+    /// one, Cargo finds rustc on the stated `PATH` as it would for a user.
     rustc: Option<PathBuf>,
 }
 
 impl Isolation {
     /// a home's Cargo config is held to the same rules as one above the work directory, since
     /// every build reads it.
-    pub(crate) fn new(work_dir: &Path, home: Option<&Path>) -> Result<Self, BaselineError> {
+    pub(crate) fn new(
+        work_dir: &Path,
+        home: Option<&Path>,
+        launching: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Result<Self, BaselineError> {
         refuse_configs(work_dir)?;
         if let Some(home) = home {
             refuse_config_in(home)?;
         }
         Ok(Self {
-            profile_vars: std::env::vars_os()
-                .map(|(name, _)| name)
-                .filter(|name| name.to_string_lossy().starts_with("CARGO_PROFILE_"))
+            launched: launching
+                .into_iter()
+                .filter(|(name, _)| KEPT_ENV.iter().any(|kept| name == kept))
                 .collect(),
             home: home.map(Path::to_owned),
             rustc: None,
@@ -147,17 +144,15 @@ impl Isolation {
         Self { rustc, ..self }
     }
 
+    /// gives `command` these rules, starting its environment afresh, so whatever else a row sets
+    /// goes after.
     fn apply(&self, command: &mut Command, dir: &Path) {
         let home = self.home.clone().unwrap_or_else(|| dir.join(".cargo-home"));
         command
+            .env_clear()
+            .envs(self.launched.iter().map(|(name, value)| (name, value)))
             .args(["--target-dir", "target"])
             .env("CARGO_HOME", home);
-        for name in SCRUBBED_ENV {
-            command.env_remove(name);
-        }
-        for name in &self.profile_vars {
-            command.env_remove(name);
-        }
         if let Some(rustc) = &self.rustc {
             command.env("RUSTC", rustc);
         }
@@ -290,7 +285,7 @@ pub fn run(
     sink: &mut dyn FnMut(&Record) -> io::Result<()>,
 ) -> Result<(), BaselineError> {
     let candidate = Candidate::cargo(cargo_version(&config.cargo)?);
-    let isolation = Isolation::new(&config.work_dir, None)?;
+    let isolation = Isolation::new(&config.work_dir, None, std::env::vars_os())?;
     let workspace = &config.workspace;
     let base = workspace.render();
     let fixture = Fixture::RustWorkspace {
@@ -473,12 +468,13 @@ fn command(
     command
         .args(selection.cargo())
         .args(["--offline", "--workspace"])
-        .current_dir(dir)
+        .current_dir(dir);
+    isolation.apply(&mut command, dir);
+    command
         .env("CARGO_INCREMENTAL", if incremental { "1" } else { "0" })
         .env("CARGO_TERM_COLOR", "never")
         .env("CARGO_TERM_QUIET", "false")
         .env("CARGO_TERM_VERBOSE", "false");
-    isolation.apply(&mut command, dir);
     command
 }
 
@@ -599,6 +595,44 @@ mod tests {
     use crate::measure::machine;
     use shikumi_fixtures::rust_workspace::{LargeCrateParams, Percent, RustWorkspaceParams};
     use std::num::NonZeroU32;
+
+    // a Cargo row runs under a stated environment: a variable of the session that started the
+    // bench never reaches it, as an agent's own did, and showed in the per-unit comparison as a
+    // difference between the tools. the row still finds its programs and gets the home it's
+    // given.
+    #[test]
+    fn a_cargo_row_takes_only_the_stated_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let launching = [
+            ("PATH".into(), path.clone()),
+            ("SHIKUMI_PLANTED_SESSION".into(), "agent".into()),
+            ("CARGO_PROFILE_DEV_OPT_LEVEL".into(), "3".into()),
+        ];
+        let isolation = Isolation::new(dir.path(), None, launching).unwrap();
+        // `sh -c env` takes the arguments the row adds after it as its own `$0` and `$1`.
+        let mut command = Command::new("sh");
+        command.args(["-c", "env"]);
+        isolation.apply(&mut command, dir.path());
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        let seen = String::from_utf8_lossy(&output.stdout);
+        let names: Vec<&str> = seen
+            .lines()
+            .filter_map(|line| line.split('=').next())
+            .collect();
+        assert!(
+            !names.contains(&"SHIKUMI_PLANTED_SESSION")
+                && !names.contains(&"CARGO_PROFILE_DEV_OPT_LEVEL"),
+            "the launching environment reached the row: {names:?}"
+        );
+        assert!(
+            seen.lines()
+                .any(|line| line == format!("PATH={}", path.to_string_lossy()))
+                && names.contains(&"CARGO_HOME"),
+            "{seen}"
+        );
+    }
 
     // runs real Cargo builds of a tiny workspace, so it proves the scenario order, the edit
     // detection and the records end to end rather than any one piece, for the default selection
