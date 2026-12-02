@@ -47,6 +47,19 @@ libmimalloc-sys's does, gives the same bytes each time. That's the one differenc
 program sees: its embedded build date is the constant, not the wall clock. A script that reads the
 system clock itself still sees the wall clock, and its unit is marked as not reproducible.
 
+## What a build script sees
+
+A build script runs in its package's source, as [the source](#the-source) has it, with the
+variables Cargo gives a script and its dependencies' outputs. Nothing of the repository around the
+package reaches it: not a sibling directory, and not the repository's `.git` or `.jj`. A script that
+stamps a version from the commit it was built at, as jj's `cli/build.rs` does from `../.git/HEAD`,
+finds nothing there and gives its version without the stamp, where Cargo, building in the checkout,
+gives it with one.
+
+A project that wants the stamp reads a variable first, as jj's script reads `NIX_JJ_GIT_HASH` before
+it looks for a repository. A project's declared variables don't reach a unit's build yet, so that
+route waits on them; see [variables](rust-backend.md#variables).
+
 ## Rebuilt for what it read
 
 A README or a file under `tests/` is in the package's source, and an edit to one rebuilds only the
