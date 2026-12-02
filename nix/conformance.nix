@@ -195,6 +195,11 @@ let
       '';
     };
 in
+# `memory`, in MiB, is what the gate admits each check by, since its VMs run at once: on the check's
+# attribute set, outside its derivation, so declaring it moves no build.
 lib.mapAttrs' (
-  name: value: lib.nameValuePair "conformance-${name}" (vmTest name value)
+  name: value:
+  lib.nameValuePair "conformance-${name}" (
+    vmTest name value // { memory = lib.foldl' builtins.add 0 (lib.attrValues transports); }
+  )
 ) implementations

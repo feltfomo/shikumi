@@ -1,23 +1,28 @@
-//! the repository's gate: `nix flake check` over every check the flake defines, with its build slots
-//! and each build's cores sized from the machine this process runs on, its time against the last
-//! green gate's, the dependency builds a green gate keeps for the next, and what each run built.
-//! the gate's entry is built from no crate outside this repository, as `flake.nix` says.
+//! the repository's gate: every output of the flake evaluated, then every check built, with its
+//! build slots and each build's cores sized from the machine this process runs on and the checks
+//! that declare memory admitted by what the machine has, its time against the last green gate's,
+//! the dependency builds a green gate keeps for the next, and what each run built. the gate's
+//! entry is built from no crate outside this repository, as `flake.nix` says.
 
 mod added;
+mod admit;
 mod keep;
+mod memory;
 mod signals;
 mod times;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus, Stdio};
-use std::time::{Instant, SystemTime};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, thread};
 
+use admit::{Checks, Job, Room};
+use memory::{Sources, mib};
 use nixlog::Event;
 use times::{Kept, Times, Timing};
 
@@ -41,6 +46,25 @@ fn main() -> ExitCode {
         return released(&tools, what);
     }
     eprintln!("gate: --max-jobs {cores} --cores {cores}, from the cores this process may use");
+    let sources = Sources::host();
+    let room = match sources.machine() {
+        Ok(machine) => {
+            eprintln!(
+                "gate: {} MiB of memory available and {} MiB in all, which the checks that \
+                 declare memory are admitted by",
+                mib(machine.memory),
+                mib(machine.total)
+            );
+            Room::Read(machine)
+        }
+        Err(error) => {
+            eprintln!(
+                "gate: reading the machine's memory: {error}; the checks that declare memory run \
+                 one at a time"
+            );
+            Room::Unread
+        }
+    };
     let shown = if sets_log_format(&forwarded) {
         Shown::AsNixWrote
     } else {
@@ -50,13 +74,35 @@ fn main() -> ExitCode {
         eprintln!("gate: installing its signal handlers: {error}");
         return ExitCode::from(2);
     }
-    let (status, times, built) = match run(command(cores, forwarded), shown, started) {
-        Ok(ran) => ran,
+    let checks = match listed(&tools) {
+        Ok(checks) => checks,
+        Err(error) => {
+            eprintln!("gate: listing the flake's checks: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let nix = Nix {
+        tools: tools.clone(),
+        cores,
+        forwarded,
+        sources,
+    };
+    let mut relay = Relay::new(shown);
+    let status = match admit::run(
+        checks.1,
+        room,
+        &nix.with_system(&checks.0),
+        started,
+        &mut |line, at| relay.line(line, at),
+        &mut |said| eprintln!("{said}"),
+    ) {
+        Ok(status) => status,
         Err(error) => {
             eprintln!("gate: running nix: {error}");
             return ExitCode::from(2);
         }
     };
+    let (times, built) = relay.finish(started.elapsed());
     match env::current_dir().ok().as_deref().and_then(checkout) {
         Some(root) => {
             match added::write(&tools, &root, &built) {
@@ -76,6 +122,26 @@ fn main() -> ExitCode {
         None => eprintln!("gate: no Git checkout holds this directory, so no green gate is kept"),
     }
     exit_code(status)
+}
+
+/// the system Nix builds for and the checks the flake defines for it, with what each declares.
+fn listed(tools: &keep::Tools) -> Result<(String, Checks), String> {
+    let system = keep::run(Command::new(&tools.nix).args([
+        "eval",
+        "--raw",
+        "--impure",
+        "--expr",
+        "builtins.currentSystem",
+    ]))
+    .map_err(|error| error.to_string())?;
+    let listing = keep::run(
+        Command::new(&tools.nix)
+            .args(["eval", "--raw"])
+            .arg(format!(".#checks.{system}"))
+            .args(["--apply", admit::LISTING]),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok((system, Checks::parse(&listing)?))
 }
 
 /// `gate release` and `gate released`: the paths let go on stdout, for the store-delete tool.
@@ -98,24 +164,89 @@ fn released(tools: &keep::Tools, what: keep::Release) -> ExitCode {
     }
 }
 
+/// how the gate runs Nix.
+struct Nix {
+    tools: keep::Tools,
+    cores: NonZeroUsize,
+    forwarded: Vec<OsString>,
+    sources: Sources,
+}
+
+impl Nix {
+    fn with_system<'a>(&'a self, system: &'a str) -> ForSystem<'a> {
+        ForSystem { nix: self, system }
+    }
+}
+
+/// [`Nix`] for the system whose checks the gate builds.
+struct ForSystem<'a> {
+    nix: &'a Nix,
+    system: &'a str,
+}
+
+impl admit::Runner for ForSystem<'_> {
+    fn start(&self, job: &Job) -> io::Result<Child> {
+        command(
+            &self.nix.tools.nix,
+            job,
+            self.system,
+            self.nix.cores,
+            self.nix.forwarded.iter().cloned(),
+        )
+        .stderr(Stdio::piped())
+        .spawn()
+    }
+
+    fn available(&self) -> Option<u64> {
+        self.nix.sources.available().ok()
+    }
+}
+
 /// the budget goes on the command line because the host's Nix configuration sets `max-jobs` and
 /// `cores` for everything else its daemon builds, and the flake's derivations honour the
 /// `NIX_BUILD_CORES` that follows from them.
 ///
-/// `cores` is both the slot count and each build's cores. every build may use every core: the
-/// cargo compiles overlap at the start and the kernel shares the cores between them, and the
-/// binaries' compile, which most checks wait on, gets every core once it's alone. a slot per core
-/// means a ready build waits for a slot only when it would have no core of its own anyway.
+/// `cores` is both the slot count and each build's cores, in each build the gate runs. every
+/// build may use every core: the cargo compiles overlap at the start and the kernel shares the
+/// cores between them, and the binaries' compile, which most checks wait on, gets every core once
+/// it's alone. a slot per core means a ready build waits for a slot only when it would have no
+/// core of its own anyway. a declared check's build holds one VM test, whose own cores are its
+/// VMs'.
 ///
 /// `--keep-going` so a red gate names every failing check rather than the first. internal-json
 /// so the gate can time each build. the caller's arguments, such as `--log-format
 /// internal-json`, come last, and Nix takes the last value a setting is given, so a caller can
 /// still narrow the budget or pick the log's format.
-fn command(cores: NonZeroUsize, forwarded: impl IntoIterator<Item = OsString>) -> Command {
-    let mut command = Command::new("nix");
+fn command(
+    nix: &OsString,
+    job: &Job,
+    system: &str,
+    cores: NonZeroUsize,
+    forwarded: impl IntoIterator<Item = OsString>,
+) -> Command {
+    let mut command = Command::new(nix);
+    let check = |name: &str| format!(".#checks.{system}.{name}");
+    match job {
+        Job::Evaluate => {
+            command.args(["flake", "check", "--no-build"]);
+        }
+        Job::Undeclared(names) => {
+            command
+                .args(["build", "--no-link"])
+                .args(names.iter().map(|name| check(name)));
+        }
+        Job::Declared(declared) => {
+            command.args(["build", "--no-link", &check(&declared.name)]);
+        }
+    }
     command
-        .args(["flake", "check", "-L", "--keep-going"])
-        .args(["--log-format", "internal-json", "--max-jobs"])
+        .args([
+            "-L",
+            "--keep-going",
+            "--log-format",
+            "internal-json",
+            "--max-jobs",
+        ])
         .arg(cores.to_string())
         .arg("--cores")
         .arg(cores.to_string())
@@ -141,64 +272,54 @@ fn sets_log_format(forwarded: &[OsString]) -> bool {
     })
 }
 
-/// runs Nix to its end, relaying its stderr and timing each build from it as it goes, and gives
-/// every derivation it started a build of. the times are measured from `started`, this process's
-/// start.
-fn run(
-    mut command: Command,
+/// every Nix's stderr, relayed as it comes and timed: each build from its start to its stop, and
+/// every derivation a build was started of. Nix's activity ids carry its pid, so the ids of the
+/// gate's several Nix processes don't collide.
+struct Relay {
     shown: Shown,
-    started: Instant,
-) -> io::Result<(ExitStatus, Times, BTreeSet<String>)> {
-    let mut child = command.stderr(Stdio::piped()).spawn()?;
-    signals::started(child.id());
-    let stderr = child.stderr.take().expect("stderr is piped above");
-    let relayed = relay(BufReader::new(stderr), shown, started);
-    // Nix is waited for even when its log can't be read, so it isn't left running unreaped.
-    let status = child.wait();
-    signals::reaped();
-    let (timing, built) = relayed?;
-    Ok((status?, timing.finish(started.elapsed()), built))
+    timing: Timing,
+    built: BTreeSet<String>,
+    out: Vec<u8>,
 }
 
-/// reads Nix's stderr to its end, which comes when every process holding the pipe has closed it.
-fn relay(
-    mut reader: impl BufRead,
-    shown: Shown,
-    started: Instant,
-) -> io::Result<(Timing, BTreeSet<String>)> {
-    let mut timing = Timing::default();
-    let mut built = BTreeSet::new();
-    let mut terminal = io::stderr().lock();
-    let mut line = Vec::new();
-    let mut out = Vec::new();
-    loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            return Ok((timing, built));
+impl Relay {
+    fn new(shown: Shown) -> Relay {
+        Relay {
+            shown,
+            timing: Timing::default(),
+            built: BTreeSet::new(),
+            out: Vec::new(),
         }
-        let at = started.elapsed();
-        let event = nixlog::event(&line);
-        out.clear();
+    }
+
+    /// one line a Nix wrote, which came `at` after the gate started.
+    fn line(&mut self, line: &[u8], at: Duration) {
+        let event = nixlog::event(line);
+        self.out.clear();
         match &event {
-            None => out.extend_from_slice(&line),
-            Some(_) if shown == Shown::AsNixWrote => out.extend_from_slice(&line),
+            None => self.out.extend_from_slice(line),
+            Some(_) if self.shown == Shown::AsNixWrote => self.out.extend_from_slice(line),
             Some(event) => {
-                if let Some(text) = nixlog::shown(event, |id| timing.running_name(id)) {
-                    out.extend_from_slice(text.as_bytes());
+                if let Some(text) = nixlog::shown(event, |id| self.timing.running_name(id)) {
+                    self.out.extend_from_slice(text.as_bytes());
                 }
             }
         }
         // a terminal that went away mustn't end the timing, or leave Nix blocked on a full pipe
         // nobody reads.
-        let _ = terminal.write_all(&out);
+        let _ = io::stderr().lock().write_all(&self.out);
         match event {
             Some(Event::BuildStart { id, derivation }) => {
-                timing.start(id, &derivation, at);
-                built.insert(derivation);
+                self.timing.start(id, &derivation, at);
+                self.built.insert(derivation);
             }
-            Some(Event::Stop { id }) => timing.stop(id, at),
+            Some(Event::Stop { id }) => self.timing.stop(id, at),
             _ => {}
         }
+    }
+
+    fn finish(self, wall: Duration) -> (Times, BTreeSet<String>) {
+        (self.timing.finish(wall), self.built)
     }
 }
 
@@ -284,16 +405,32 @@ mod tests {
     use super::*;
 
     // Nix takes a setting's last value, so the caller's arguments have to come after the gate's
-    // own for a caller to narrow the budget or pick the log's format.
+    // own for a caller to narrow the budget or pick the log's format, in every Nix the gate runs.
     #[test]
     fn the_callers_arguments_come_last() {
         let forwarded = ["--max-jobs", "1", "--log-format", "bar"].map(OsString::from);
-        let command = command(NonZeroUsize::new(16).unwrap(), forwarded.clone());
-        let args: Vec<_> = command.get_args().collect();
-        assert!(
-            args.ends_with(&forwarded.each_ref().map(OsString::as_os_str)),
-            "the caller's arguments aren't last: {args:?}"
-        );
+        let declared = admit::Declared {
+            name: "conformance-x".to_owned(),
+            memory: 1,
+        };
+        for job in [
+            Job::Evaluate,
+            Job::Undeclared(vec!["format".to_owned()]),
+            Job::Declared(declared),
+        ] {
+            let command = command(
+                &"nix".into(),
+                &job,
+                "x86_64-linux",
+                NonZeroUsize::new(16).unwrap(),
+                forwarded.clone(),
+            );
+            let args: Vec<_> = command.get_args().collect();
+            assert!(
+                args.ends_with(&forwarded.each_ref().map(OsString::as_os_str)),
+                "{job:?}: the caller's arguments aren't last: {args:?}"
+            );
+        }
     }
 
     // a caller that picks the log's format gets Nix's lines as they came, in either spelling.
@@ -305,36 +442,43 @@ mod tests {
         assert!(!sets_log_format(&args(&["--max-jobs", "1"])));
     }
 
-    // a stand-in for Nix writes two builds' lines and fails: its exit code comes back as it was,
-    // and the builds are timed from its log. the line shown for each is checked by `log`'s tests.
+    // two builds' lines are timed, and what a run built is the derivations its streams started,
+    // so a run that frees what it added can name them. the line shown for each is checked by
+    // `log`'s tests.
     #[test]
-    fn a_run_times_its_builds_and_keeps_nix_s_exit_code() {
-        let script = r#"
-            echo '@nix {"action":"start","id":1,"type":105,"fields":["/nix/store/a-clippy.drv"]}' >&2
-            echo '@nix {"action":"result","id":1,"type":101,"fields":["warning: x"]}' >&2
-            echo '@nix {"action":"stop","id":1}' >&2
-            echo '@nix {"action":"start","id":2,"type":105,"fields":["/nix/store/b-nextest.drv"]}' >&2
-            echo '@nix {"action":"stop","id":2}' >&2
-            echo 'plain line' >&2
-            exit 3
-        "#;
-        let mut stand_in = Command::new("sh");
-        stand_in.args(["-c", script]);
-        let started = Instant::now();
-        let (status, times, built) = run(stand_in, Shown::Rendered, started).unwrap();
-        assert_eq!(status.code(), Some(3));
-        assert_eq!(exit_code(status), ExitCode::from(3));
+    fn the_relay_times_its_builds_and_names_what_they_built() {
+        let lines = [
+            r#"@nix {"action":"start","id":1,"type":105,"fields":["/nix/store/a-clippy.drv"]}"#,
+            r#"@nix {"action":"result","id":1,"type":101,"fields":["warning: x"]}"#,
+            r#"@nix {"action":"start","id":2,"type":105,"fields":["/nix/store/b-nextest.drv"]}"#,
+            r#"@nix {"action":"stop","id":1}"#,
+            r#"@nix {"action":"stop","id":2}"#,
+            "plain line",
+        ];
+        let mut relay = Relay::new(Shown::Rendered);
+        for (at, line) in lines.iter().enumerate() {
+            relay.line(
+                format!("{line}\n").as_bytes(),
+                Duration::from_secs(at as u64 + 1),
+            );
+        }
+        let (times, built) = relay.finish(Duration::from_secs(10));
         assert_eq!(
             times.builds.keys().collect::<Vec<_>>(),
             ["clippy", "nextest"]
         );
-        // what a run built is the derivations its stream started, so a run that frees what it
-        // added can name them.
         assert_eq!(
             built.into_iter().collect::<Vec<_>>(),
             ["/nix/store/a-clippy.drv", "/nix/store/b-nextest.drv"]
         );
         assert!(times.before_first_build.is_some_and(|at| at <= times.wall));
+    }
+
+    // a failing Nix's exit code is the gate's.
+    #[test]
+    fn a_nix_s_exit_code_is_the_gate_s() {
+        assert_eq!(exit_code(ExitStatus::from_raw(3 << 8)), ExitCode::from(3));
+        assert_eq!(exit_code(ExitStatus::from_raw(15)), ExitCode::from(143));
     }
 
     // a green run that built something replaces the kept times; a red run, or one that built

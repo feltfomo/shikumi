@@ -43,15 +43,22 @@ sentence per change. No attribution trailers. Stage by name.
 
 ## Gates
 
-The gate is `nix run .#gate` from the repository root. It runs `nix flake check -L --keep-going
---log-format internal-json` with `--max-jobs` and `--cores` both set to the cores the machine gives
-the process, read by Rust's `available_parallelism`, which follows CPU affinity and cgroup limits,
-rather than whatever the host's Nix sets for every other build. It times each build from that log,
-and when Nix ends it prints its wall against the last green gate's, kept in `.runtime/gate/last-green`,
-and names every part that grew by more than 10% and more than a second. A caller that passes
-`--log-format` gets Nix's lines exactly as Nix wrote them. Arguments after `--` go to `nix flake check`, such as
-`nix run .#gate -- --log-format internal-json`. `tools/gate` says why each size is what it is. It
-builds every check in the flake's `checks` output for the current system:
+The gate is `nix run .#gate` from the repository root. It evaluates every output with `nix flake
+check --no-build`, then builds the checks with `nix build -L --keep-going --log-format
+internal-json`, each with `--max-jobs` and `--cores` set to the cores the machine gives the
+process, read by Rust's `available_parallelism`, which follows CPU affinity and cgroup limits,
+rather than whatever the host's Nix sets for every other build. A check that declares `memory`, in
+MiB on its attribute set, as each conformance check does from its VMs' table, builds alone in a
+Nix of its own, started while the declared checks running fit the memory available as the gate
+started and the memory available now covers it. Both figures are read from `/proc/meminfo`, bounded
+by the gate's cgroup. Every other check builds in one Nix from the start. A check that waits says
+what it waits on; one above all the gate may use is refused by name, and the gate fails. It times
+each build from the logs, and when the builds end it prints its wall against the last green gate's,
+kept in `.runtime/gate/last-green`, and names every part that grew by more than 10% and more than a
+second. A caller that passes `--log-format` gets Nix's lines exactly as Nix wrote them. Arguments
+after `--` go to every Nix the gate runs, such as `nix run .#gate -- --log-format internal-json`.
+`tools/gate` says why each size is what it is. It builds every check in the flake's `checks` output
+for the current system:
 
 - `format`: `cargo fmt --check` over the workspace and `nixfmt --check` over every `.nix` file.
 - `nix-lint`: statix and deadnix over every `.nix` file.

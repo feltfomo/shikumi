@@ -36,7 +36,8 @@ nothing here is a pattern for how a consuming repository will use it.
 ## The gate
 
 The gate runs every flake check from the repository root, with build slots and cores sized from the
-machine rather than from the host's Nix settings.
+machine rather than from the host's Nix settings, and the checks that declare memory admitted by
+what the machine has.
 
 ```fish
 nix run .#gate
