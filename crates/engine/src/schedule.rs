@@ -3106,16 +3106,24 @@ where
                         to.place.as_deref_mut(),
                         &mut *admitted,
                     );
-                    let running =
-                        self.owned_run(owned, made, inputs, claimed, (placement, session), chain);
-                    // a run that writes in memory is counted against the machine's reserve, which
-                    // stops it, newest first, once a reading nears the reserve: it fails as a run
-                    // that ran out of room there, and runs again on disk.
-                    let in_memory = self
+                    // a run that writes in memory is counted against the machine's reserve while
+                    // its process runs, and the reserve stops it, newest first, once a reading
+                    // nears the reserve: it fails as a run that ran out of room there, and runs
+                    // again on disk.
+                    let counted = self
                         .staging
                         .reserve()
-                        .filter(|_| self.staging.writes_in_memory(placement) || session_in_memory);
-                    let attempt = match in_memory.map(crate::reserve::Reserve::enter) {
+                        .filter(|_| self.staging.writes_in_memory(placement) || session_in_memory)
+                        .map(crate::reserve::Reserve::enter);
+                    let running = self.owned_run(
+                        owned,
+                        made,
+                        inputs,
+                        claimed,
+                        (placement, session, counted.as_ref()),
+                        chain,
+                    );
+                    let attempt = match &counted {
                         Some(counted) => tokio::select! {
                             attempt = running => attempt,
                             () = counted.stop().stopped() => Err(Failed {
@@ -3310,9 +3318,10 @@ where
     }
 
     /// one run of an owned unit, placed where `placement` says with its session where `session`
-    /// says, with a fused pair's `release`, its claim on a build slot, its place for unit work and
-    /// its admission: what it staged and whether it was seeded. a run that fails gives back the
-    /// session it took, which is still the worktree's latest.
+    /// says and, for a run that writes in memory, `counted` against the machine's reserve while
+    /// its process runs, with a fused pair's `release`, its claim on a build slot, its place for
+    /// unit work and its admission: what it staged and whether it was seeded. a run that fails
+    /// gives back the session it took, which is still the worktree's latest.
     async fn owned_run<'p>(
         self: &Arc<Self>,
         owned: &crate::owned::Owned,
@@ -3324,7 +3333,11 @@ where
             Option<&mut Place<'p>>,
             &mut crate::queue::Admission<'p>,
         ),
-        (placement, session): (crate::owned::Placement, crate::warm::Session),
+        (placement, session, counted): (
+            crate::owned::Placement,
+            crate::warm::Session,
+            Option<&crate::reserve::InMemory<'_>>,
+        ),
         chain: &mut Chain,
     ) -> Result<(crate::owned::Staged, bool), Failed> {
         let Made {
@@ -3410,6 +3423,7 @@ where
                         build_slot,
                         place,
                         admitted,
+                        counted,
                     },
                     running,
                     release,

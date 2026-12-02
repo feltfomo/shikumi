@@ -60,7 +60,7 @@ pub(crate) struct Reserve {
 #[derive(Debug, Default)]
 struct Runs {
     next: u64,
-    /// the runs in memory, oldest first, each with its stop.
+    /// the runs in memory whose processes are running, oldest first, each with its stop.
     live: Vec<(u64, Arc<Stop>)>,
 }
 
@@ -86,21 +86,51 @@ impl Stop {
     }
 }
 
-/// a run in memory, from its placement until it's dropped as its run ends.
+/// a run that writes in memory, from its placement until it's dropped as its run ends: its stop,
+/// and through [`Self::writing`] its count against the reserve.
 #[derive(Debug)]
 pub(crate) struct InMemory<'a> {
     reserve: &'a Reserve,
-    at: u64,
     stop: Arc<Stop>,
 }
 
-impl InMemory<'_> {
+impl<'a> InMemory<'a> {
     pub(crate) fn stop(&self) -> &Stop {
         &self.stop
     }
+
+    /// counts the run against the reserve, at its whole room, until what's returned is dropped.
+    /// only a run's process writes, so its count runs from the build slot the process takes to
+    /// its exit: a run admitted and waiting for a slot writes nothing, and counting it would
+    /// drain a build whose machine has room.
+    pub(crate) fn writing(&self) -> Writing<'a> {
+        let at = {
+            let mut runs = self
+                .reserve
+                .runs
+                .lock()
+                .expect("no panic holds the runs in memory");
+            let at = runs.next;
+            runs.next += 1;
+            runs.live.push((at, self.stop.clone()));
+            at
+        };
+        self.reserve.changed.notify_one();
+        Writing {
+            reserve: self.reserve,
+            at,
+        }
+    }
 }
 
-impl Drop for InMemory<'_> {
+/// a run's count against the reserve while its process may write.
+#[derive(Debug)]
+pub(crate) struct Writing<'a> {
+    reserve: &'a Reserve,
+    at: u64,
+}
+
+impl Drop for Writing<'_> {
     fn drop(&mut self) {
         self.reserve
             .runs
@@ -180,21 +210,11 @@ impl Reserve {
         }
     }
 
-    /// counts a run in memory until what's returned is dropped.
+    /// a run placed to write in memory, not counted until its process starts.
     pub(crate) fn enter(&self) -> InMemory<'_> {
-        let stop = Arc::new(Stop::default());
-        let at = {
-            let mut runs = self.runs.lock().expect("no panic holds the runs in memory");
-            let at = runs.next;
-            runs.next += 1;
-            runs.live.push((at, stop.clone()));
-            at
-        };
-        self.changed.notify_one();
         InMemory {
             reserve: self,
-            at,
-            stop,
+            stop: Arc::new(Stop::default()),
         }
     }
 
@@ -306,11 +326,13 @@ mod tests {
         let room = 64 * MIB;
         let (reserve, _directory) = planted(room, RESERVE + MARGIN + 3 * room);
         let (first, second) = (reserve.enter(), reserve.enter());
+        let (_first, _second) = (first.writing(), second.writing());
         assert!(
             admitted(&reserve),
             "a third run fits with two in memory, each at its room"
         );
         let third = reserve.enter();
+        let _third = third.writing();
         assert!(
             !admitted(&reserve),
             "a fourth run was placed in memory though the three there could take the machine \
@@ -320,7 +342,7 @@ mod tests {
             reserve.drained(),
             "the short reading didn't drain the build"
         );
-        drop((first, second, third));
+        drop((first, second, third, _first, _second, _third));
         assert!(
             !admitted(&reserve),
             "a drained build placed a run in memory again"
@@ -338,6 +360,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let (older, newer) = (reserve.enter(), reserve.enter());
+            let _writing = (older.writing(), newer.writing());
             plant(&directory.path().join("meminfo"), RESERVE + MARGIN / 2);
             let stopped = async {
                 tokio::time::timeout(Duration::from_secs(5), newer.stop().stopped())
@@ -386,6 +409,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let newer = reserve.enter();
+            let _writing = newer.writing();
             std::fs::remove_file(directory.path().join("meminfo")).unwrap();
             let stopped = async {
                 tokio::time::timeout(Duration::from_secs(5), newer.stop().stopped())

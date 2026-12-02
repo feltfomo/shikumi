@@ -292,6 +292,9 @@ pub(crate) struct Lending<'a, 'p> {
     pub(crate) place: Option<&'a mut crate::queue::Place<'p>>,
     /// the unit's admission, given back as its process exits.
     pub(crate) admitted: &'a mut crate::queue::Admission<'p>,
+    /// the run's place against the machine's reserve, for a run that writes in memory: counted
+    /// while its process holds the build slot.
+    pub(crate) counted: Option<&'a crate::reserve::InMemory<'a>>,
 }
 
 /// `closures` ordered by how many paths each differs from `closure` by, fewest first: the bind and
@@ -1235,6 +1238,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             build_slot,
             mut place,
             admitted,
+            counted,
         } = lent;
         let dir = &self.dir;
         let path = drv
@@ -1359,6 +1363,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             place.give_back();
         }
         let build_slot = build_slot.take(Resource::BuildSlot, chain, holder).await;
+        let writing = counted.map(crate::reserve::InMemory::writing);
         let token = if tool.takes_tokens() {
             None
         } else {
@@ -1481,6 +1486,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             }
         };
         drop(token);
+        drop(writing);
         drop(build_slot);
         // admission bounds the units starting and running, so it goes back as the process exits.
         admitted.give_back();

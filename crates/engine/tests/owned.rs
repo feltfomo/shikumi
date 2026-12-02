@@ -3284,6 +3284,59 @@ fn a_build_started_at_the_near_reserve_line_places_in_memory_then_drains_inside(
     });
 }
 
+// a run counts against the reserve while its process runs, not while it waits for a build slot.
+// admission lets four times the slots' runs wait, and the machine here has room for both slots'
+// runs and one more being placed, so a build that counted the waiting ones would drain at its
+// fourth placement; one that counts what can write keeps every run in memory.
+#[test]
+fn runs_waiting_for_a_slot_take_nothing_of_the_reserve() {
+    in_memory(
+        "runs_waiting_for_a_slot_take_nothing_of_the_reserve_inside",
+        512 << 20,
+    );
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by runs_waiting_for_a_slot_take_nothing_of_the_reserve"]
+fn runs_waiting_for_a_slot_take_nothing_of_the_reserve_inside() {
+    shikumi_testing::in_memory_of_its_own();
+    let world = World::new();
+    let work = Path::new(MEMORY).join("work");
+    let meminfo = world.directory.path().join("meminfo");
+    // the engine here runs 2 slots, as `engine_reading` makes it: a placement sees at most both
+    // slots' runs counted, and asks room for one more.
+    plant_meminfo(&meminfo, shikumi_engine::near_reserve(3));
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let scripts: Vec<String> = names
+        .iter()
+        .map(|name| format!("{{bb}} sleep 0.3; echo {name} > $out"))
+        .collect();
+    let units: Vec<(&str, &[usize], &str)> = names
+        .iter()
+        .zip(&scripts)
+        .map(|(name, script)| (*name, &[][..], script.as_str()))
+        .collect();
+    let plan = Arc::new(world.shells(&units));
+    runtime().block_on(async {
+        let engine = world.engine_reading(&work, Some(&meminfo)).await;
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(plan, &trace, shikumi_trace::Chain::start())
+            .await
+            .expect("a build with runs waiting for a slot failed");
+        assert_eq!(
+            built.drained, None,
+            "the build drained with room for every run that could write, so it counted runs \
+             waiting for a slot"
+        );
+        assert!(!built.filled, "the build went to disk");
+        let lines = lines(trace);
+        for name in names {
+            assert_eq!(unit_line(&lines, name).ran_out, None, "{name} ran out");
+        }
+    });
+}
+
 // nothing bounds what a run writes in memory once it's placed. a run that has written past a
 // run's room is stopped once the machine's available memory nears its reserve, while it's still
 // over it, its memory given back, and it runs again on disk; the build goes on there.

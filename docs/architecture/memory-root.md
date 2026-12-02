@@ -125,13 +125,15 @@ reserve by reading `MemAvailable` through its root's one source, the engine's `r
 the readings.
 
 - At each run's placement, the run goes to memory only if `MemAvailable` covers the reserve, a margin
-  above it, and a run's room for this run and for each run already in memory. Otherwise, or when
-  the machine can't be read, it goes to disk, and the build fills, as a full filesystem fills it.
-  The placement takes that reading, and the memory filesystem's room, as file reads on the blocking
-  pool, never on the runtime's thread.
-- While any run is in memory, the build reads again at each run's end and every 100 ms between. A
-  reading under the reserve and its margin, or one that fails, drains the build: no run starts in
-  memory again, and it stops the newest run in memory, one a reading, until a reading is back over.
+  above it, and a run's room for this run and for each run whose process is running in memory. A
+  run counts from its process taking a build slot to its exit, since a run waiting for a slot writes
+  nothing. Otherwise, or when the machine can't be read, it goes to disk, and the build fills, as a
+  full filesystem fills it. The placement takes that reading, and the memory filesystem's room, as
+  file reads on the blocking pool, never on the runtime's thread.
+- While any run's process is running in memory, the build reads again at each run's end and every
+  100 ms between. A reading under the reserve and its margin, or one that fails, drains the build:
+  no run starts in memory again, and it stops the newest run in memory, one a reading, until a
+  reading is back over.
 - A stopped run takes the ran-out path above: it runs again on disk, once, its unit's `ran_out` saying
   `memory`, and its directory in memory goes at once, which is what gives the memory back.
 - Once drained, a run whose session is in memory takes a session of its own on disk from its start,
