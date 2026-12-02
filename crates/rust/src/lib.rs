@@ -15,6 +15,7 @@ pub mod cli;
 mod crate_id;
 mod lints;
 mod lock;
+mod manifests;
 mod metadata;
 mod plan;
 mod project;

@@ -1,22 +1,20 @@
-//! a workspace member's `[lints]` as the lint flags Cargo gives each of its units, which neither
-//! `cargo metadata` nor the unit graph carries, so they're read from the manifests. the reading
-//! and the flags follow Cargo 1.99.0 (rust-lang/rust b940084d7 `src/tools/cargo`):
-//! `lints_to_rustflags` and `lints_inherit_with` in `src/workspace/parser/mod.rs` and the
-//! `TomlLint` types in `crates/cargo-util-schemas/src/manifest/mod.rs`. a package outside the
-//! workspace gets none, since its lints are capped.
+//! a workspace member's `[lints]` as the lint flags Cargo gives each of its units, from its
+//! manifest as [`crate::manifests`] reads it. the reading and the flags follow Cargo 1.99.0
+//! (rust-lang/rust b940084d7 `src/tools/cargo`): `lints_to_rustflags` and `lints_inherit_with` in
+//! `src/workspace/parser/mod.rs` and the `TomlLint` types in
+//! `crates/cargo-util-schemas/src/manifest/mod.rs`.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::Deserialize;
-use shikumi_parallel::rayon::prelude::*;
 
 use crate::RustError;
 
 /// a manifest's `[lints]`: its own table of tools, or `workspace = true` to take the root's.
 #[derive(Debug, Default, Deserialize)]
-struct Inheritable {
+pub(crate) struct Inheritable {
     #[serde(default)]
     workspace: bool,
     #[serde(flatten)]
@@ -24,11 +22,11 @@ struct Inheritable {
 }
 
 /// lint levels by tool, then by lint.
-type Lints = BTreeMap<String, BTreeMap<String, Lint>>;
+pub(crate) type Lints = BTreeMap<String, BTreeMap<String, Lint>>;
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum Lint {
+pub(crate) enum Lint {
     Level(Level),
     Config {
         level: Level,
@@ -41,7 +39,7 @@ enum Lint {
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-enum Level {
+pub(crate) enum Level {
     Forbid,
     Deny,
     Warn,
@@ -74,88 +72,35 @@ impl Lint {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct Manifest {
-    #[serde(default)]
-    lints: Option<Inheritable>,
-    #[serde(default)]
-    workspace: Option<Workspace>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct Workspace {
-    #[serde(default)]
-    lints: Option<Lints>,
-}
-
-/// the lint flags for each member, by its package id, with its manifest, in the workspace whose
-/// root manifest is `root`. a member's flags are each level as `--<level>=<lint>`, a tool's lint
-/// as `<tool>::<lint>`, by priority, then by lint name from the end of the alphabet, then by
-/// flag, and after them each `check-cfg` that `rust.unexpected_cfgs` names. Cargo's own lints
-/// aren't rustc's, and are left out.
+/// the lint flags of a member whose manifest at `manifest` has the table `own`, in the workspace
+/// whose root manifest at `root` defines `inherited`. they're each level as `--<level>=<lint>`, a
+/// tool's lint as `<tool>::<lint>`, by priority, then by lint name from the end of the alphabet,
+/// then by flag, and after them each `check-cfg` that `rust.unexpected_cfgs` names. Cargo's own
+/// lints aren't rustc's, and are left out.
 pub(crate) fn flags(
-    members: Vec<(String, PathBuf)>,
+    own: &Inheritable,
+    inherited: Option<&Lints>,
     root: &Path,
-) -> Result<BTreeMap<String, Vec<String>>, RustError> {
-    flags_read(members, root, &|path| std::fs::read_to_string(path))
-}
-
-/// [`flags`], with each manifest's text from `read`. every manifest, the root's among them, is
-/// read and parsed once, side by side, however many members inherit the root's table: the root
-/// is the largest manifest, and a workspace can have thousands of members.
-fn flags_read(
-    members: Vec<(String, PathBuf)>,
-    root: &Path,
-    read: &(dyn Fn(&Path) -> std::io::Result<String> + Sync),
-) -> Result<BTreeMap<String, Vec<String>>, RustError> {
-    let mut paths: Vec<&Path> = members
-        .iter()
-        .map(|(_, manifest)| manifest.as_path())
-        .collect();
-    paths.push(root);
-    paths.sort_unstable();
-    paths.dedup();
-    let parsed: HashMap<&Path, Manifest> = paths
-        .into_par_iter()
-        .map(|path| {
-            let text = read(path).map_err(RustError::io(path))?;
-            let manifest = toml::from_str(&text).map_err(|error| {
-                RustError::Workspace(format!("{}'s lints: {error}", path.display()))
-            })?;
-            Ok((path, manifest))
-        })
-        .collect::<Result<_, RustError>>()?;
-    let inherited = parsed[root]
-        .workspace
-        .as_ref()
-        .and_then(|workspace| workspace.lints.as_ref());
-    members
-        .par_iter()
-        .map(|(id, manifest)| {
-            let Some(own) = &parsed[manifest.as_path()].lints else {
-                return Ok((id.clone(), Vec::new()));
-            };
-            let lints = if own.workspace {
-                if !own.lints.is_empty() {
-                    return Err(RustError::Workspace(format!(
-                        "{} sets `lints.workspace = true` and lints of its own, which Cargo \
-                         refuses",
-                        manifest.display()
-                    )));
-                }
-                inherited.ok_or_else(|| {
-                    RustError::Workspace(format!(
-                        "{} inherits `workspace.lints`, which {} doesn't define",
-                        manifest.display(),
-                        root.display()
-                    ))
-                })?
-            } else {
-                &own.lints
-            };
-            Ok((id.clone(), to_flags(lints, manifest)?))
-        })
-        .collect()
+    manifest: &Path,
+) -> Result<Vec<String>, RustError> {
+    let lints = if own.workspace {
+        if !own.lints.is_empty() {
+            return Err(RustError::Workspace(format!(
+                "{} sets `lints.workspace = true` and lints of its own, which Cargo refuses",
+                manifest.display()
+            )));
+        }
+        inherited.ok_or_else(|| {
+            RustError::Workspace(format!(
+                "{} inherits `workspace.lints`, which {} doesn't define",
+                manifest.display(),
+                root.display()
+            ))
+        })?
+    } else {
+        &own.lints
+    };
+    to_flags(lints, manifest)
 }
 
 fn to_flags(lints: &Lints, manifest: &Path) -> Result<Vec<String>, RustError> {
@@ -205,14 +150,30 @@ fn to_flags(lints: &Lints, manifest: &Path) -> Result<Vec<String>, RustError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::PathBuf;
 
-    fn written(root: &Path, files: &[(&str, &str)]) {
+    fn written(root: &std::path::Path, files: &[(&str, &str)]) {
         for (path, text) in files {
             let path = root.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
+    }
+
+    /// each member's lint flags, by its name, in the workspace written at `root`.
+    fn flags(
+        root: &std::path::Path,
+        members: &[&str],
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>, crate::RustError> {
+        let members: Vec<(String, PathBuf)> = members
+            .iter()
+            .map(|member| ((*member).to_owned(), root.join(member).join("Cargo.toml")))
+            .collect();
+        let read = crate::manifests::read(members, &root.join("Cargo.toml"))?;
+        Ok(read
+            .into_iter()
+            .map(|(id, member)| (id, member.lints))
+            .collect())
     }
 
     // the flags and their order are Cargo 1.99.0's for the same table: priority first, then the
@@ -238,11 +199,7 @@ mod tests {
                 ),
             ],
         );
-        let flags = flags(
-            vec![("a".to_owned(), root.path().join("a/Cargo.toml"))],
-            &root.path().join("Cargo.toml"),
-        )
-        .unwrap();
+        let flags = flags(root.path(), &["a"]).unwrap();
         assert_eq!(
             flags["a"],
             [
@@ -274,48 +231,9 @@ mod tests {
                 ),
             ],
         );
-        let members = ["a", "b"].map(|member| {
-            (
-                member.to_owned(),
-                root.path().join(member).join("Cargo.toml"),
-            )
-        });
-        let flags = flags(members.to_vec(), &root.path().join("Cargo.toml")).unwrap();
+        let flags = flags(root.path(), &["a", "b"]).unwrap();
         assert_eq!(flags["a"], Vec::<String>::new());
         assert_eq!(flags["b"], ["--forbid=unused"]);
-    }
-
-    // the root's table is read once for a workspace whose every member inherits it, and so is a
-    // root that's a member itself: reading it once per member made planning grow with members
-    // times the largest manifest.
-    #[test]
-    fn every_manifest_is_read_once_however_many_members_inherit_the_root() {
-        let root = Path::new("/w/Cargo.toml");
-        let inheriting = "[package]\nname = \"m\"\n\n[lints]\nworkspace = true\n";
-        let mut members: Vec<(String, PathBuf)> = (0..64)
-            .map(|member| {
-                (
-                    format!("m{member}"),
-                    PathBuf::from(format!("/w/m{member}/Cargo.toml")),
-                )
-            })
-            .collect();
-        members.push(("root".to_owned(), root.to_owned()));
-        let reads = std::sync::Mutex::new(BTreeMap::<PathBuf, usize>::new());
-        let flags = flags_read(members, root, &|path| {
-            *reads.lock().unwrap().entry(path.to_owned()).or_default() += 1;
-            Ok(if path == root {
-                format!("{inheriting}\n[workspace.lints.rust]\nunused = \"deny\"\n")
-            } else {
-                inheriting.to_owned()
-            })
-        })
-        .unwrap();
-        assert_eq!(flags.len(), 65);
-        assert!(flags.values().all(|flags| flags == &["--deny=unused"]));
-        let reads = reads.into_inner().unwrap();
-        assert_eq!(reads.len(), 65);
-        assert!(reads.values().all(|&count| count == 1), "{reads:?}");
     }
 
     #[test]
@@ -336,11 +254,9 @@ mod tests {
                 ),
             ],
         );
-        let root_manifest = root.path().join("Cargo.toml");
         for member in ["a", "b"] {
-            let manifest = root.path().join(member).join("Cargo.toml");
             assert!(
-                flags(vec![(member.to_owned(), manifest)], &root_manifest).is_err(),
+                flags(root.path(), &[member]).is_err(),
                 "{member} was accepted"
             );
         }

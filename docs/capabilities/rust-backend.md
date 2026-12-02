@@ -53,6 +53,7 @@ there, so run tests through Shikumi.
 | A workspace member's `[lints]`, given to its units as Cargo gives them | Current |
 | The dev profile's `opt-level`, `debug`, `debug-assertions`, `overflow-checks` and `codegen-units`, its per-package overrides included, given to each unit as Cargo gives them | Current |
 | The dev profile's `lto`, `panic`, `strip`, `split-debuginfo`, `rpath` and `incremental` | Not supported: Shikumi builds as Cargo's defaults have them |
+| A test or bench that sets `harness = false`, built as its own program with `cfg(test)` | Current |
 | What a unit's compiler printed, such as its warnings, shown with the build | Current for the owned sandbox |
 
 ### Tests that use their checkout

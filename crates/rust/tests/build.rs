@@ -625,6 +625,39 @@ fn a_profile_s_package_overrides_reach_each_unit_as_cargo_gives_them() {
     assert_eq!(shikumi, cargo);
 }
 
+// a test target that turns the harness off is its own program: Cargo compiles it with `--cfg
+// test` and without `--test`, which would give it a harness's `main` in place of its own.
+// neither `cargo metadata` nor the unit graph says so, so it's read from the member's manifest.
+#[test]
+fn a_test_without_the_harness_builds_its_own_main_as_cargo_builds_it() {
+    let world = World::new();
+    let root = world.directory.path().join("ws");
+    let manifest = root.join("app/Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        &manifest,
+        format!("{text}\n[[test]]\nname = \"plain\"\nharness = false\n"),
+    )
+    .unwrap();
+    write(
+        &root,
+        &[(
+            "app/tests/plain.rs",
+            "fn main() {\n    assert!(cfg!(test));\n}\n",
+        )],
+    );
+    let plan = runtime().block_on(world.plan());
+    let shikumi = shikumi_profiled(&plan);
+    let plain = shikumi
+        .get(&("plain".to_owned(), true))
+        .unwrap_or_else(|| panic!("no test build of plain: {shikumi:?}"));
+    assert!(
+        plain.contains(&"--cfg test".to_owned()) && !plain.contains(&"--test".to_owned()),
+        "{plain:?}"
+    );
+    assert_eq!(shikumi, cargo_profiled(&root));
+}
+
 // a proc macro's test links std dynamically, as `-C prefer-dynamic` has it, so it runs only where
 // it finds the standard library's shared object: its rpath names the sysroot's library
 // directory, which Cargo puts on the path of every test of a proc macro's package it runs. a test

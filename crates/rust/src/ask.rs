@@ -75,8 +75,8 @@ pub(crate) struct Asked {
     pub(crate) metadata: metadata::Metadata,
     pub(crate) graph: unit_graph::UnitGraph,
     pub(crate) lock: lock::Lock,
-    /// each workspace member's lint flags, by package id.
-    pub(crate) lints: BTreeMap<String, Vec<String>>,
+    /// what each workspace member's manifest gives its units, by package id.
+    pub(crate) members: BTreeMap<String, crate::manifests::Member>,
 }
 
 /// how a build's plan was come by.
@@ -118,7 +118,7 @@ impl std::fmt::Display for Missed {
 
 /// the entry's format, which only this one reads: any change to what an entry holds or how its
 /// key is made changes it.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 
 /// an entry's first line: its format, and how many bytes each section after the line holds, the
 /// key, what was [`Told`], the metadata and the unit graph, in that order. an entry is that large
@@ -148,16 +148,16 @@ struct Printed {
     graph: Box<RawValue>,
 }
 
-/// what was printed beside Cargo's two documents, and the lint flags read from the manifests.
+/// what was printed beside Cargo's two documents, and what was read from the members' manifests.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Told {
     rustc_version: String,
     rustc_cfg: String,
     lock: String,
-    /// each workspace member's lint flags, by package id, read from the manifests Cargo read,
-    /// since nothing Cargo prints carries them.
-    lints: BTreeMap<String, Vec<String>>,
+    /// what each workspace member's manifest gives its units, by package id, since nothing Cargo
+    /// prints carries it.
+    members: BTreeMap<String, crate::manifests::Member>,
 }
 
 /// the part of what was printed that didn't read.
@@ -195,7 +195,7 @@ fn read(told: &Told, metadata: &[u8], graph: &[u8]) -> Result<Asked, Unreadable>
         metadata: metadata.map_err(Unreadable::Other)?,
         graph: graph.map_err(Unreadable::Graph)?,
         lock: lock.map_err(Unreadable::Other)?,
-        lints: told.lints.clone(),
+        members: told.members.clone(),
     })
 }
 
@@ -450,7 +450,7 @@ async fn fresh(
                 rustc_version,
                 rustc_cfg,
                 lock,
-                lints: BTreeMap::new(),
+                members: BTreeMap::new(),
             },
             metadata: raw(printed_metadata, "metadata")?,
             graph: raw(printed_graph, "--unit-graph")?,
@@ -461,13 +461,13 @@ async fn fresh(
     let (mut printed, read) = reading.await?;
     match read {
         Ok(mut asked) => {
-            let lints = {
+            let read = {
                 let members = members(&asked.metadata);
                 let root = root.join("Cargo.toml");
-                shikumi_parallel::run(move || crate::lints::flags(members, &root)).await?
+                shikumi_parallel::run(move || crate::manifests::read(members, &root)).await?
             };
-            printed.told.lints = lints.clone();
-            asked.lints = lints;
+            printed.told.members = read.clone();
+            asked.members = read;
             Ok((printed, asked))
         }
         Err(Unreadable::Graph(detail)) => {

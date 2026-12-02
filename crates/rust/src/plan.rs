@@ -101,9 +101,9 @@ pub(crate) struct Pkg {
     /// the path rustc names the package's directory by in what it writes: the same in any checkout.
     remap: String,
     declared: Vec<String>,
-    /// the lint flags Cargo gives each of its units: a member's own, none for a package outside
-    /// the workspace, whose lints are capped.
-    lints: Vec<String>,
+    /// what its manifest gives its units: a member's own, nothing for a package outside the
+    /// workspace, whose lints are capped and whose tests aren't built.
+    manifest: crate::manifests::Member,
     links: Option<String>,
     pub(crate) env: Vec<(String, String)>,
     /// the package's name, version and origin, which every one of its units' hashes start from.
@@ -143,6 +143,8 @@ pub(crate) struct TargetInfo {
     /// Cargo gives `prefer-dynamic`: Cargo 1.99.0 sets `for_host` from a target's `proc-macro`
     /// (`configure` in src/workspace/parser/targets.rs).
     pub(crate) for_host: bool,
+    /// whether, built as a test, it's built with the test harness.
+    pub(crate) harness: bool,
 }
 
 /// a crate rust-analyzer sees: a library, or a member's binary.
@@ -467,6 +469,7 @@ impl Making<'_> {
             edition: unit.target.edition.clone(),
             binary: unit.target.is(TargetKind::Bin),
             for_host: unit.target.is(TargetKind::ProcMacro),
+            harness: pkg.manifest.harness(&unit.target),
         })
     }
 
@@ -871,7 +874,7 @@ impl RustPlan {
             host,
             metadata,
             graph,
-            lints,
+            members: manifests,
             ..
         } = asked;
         let (metadata, graph) = (&metadata, &graph);
@@ -970,7 +973,7 @@ impl RustPlan {
                     .unwrap_or_else(|| format!("{}-{}", package.name, package.version)),
                 disk,
                 declared: package.features.keys().cloned().collect(),
-                lints: lints.get(id).cloned().unwrap_or_default(),
+                manifest: manifests.get(id).cloned().unwrap_or_default(),
                 links: package.links.clone(),
                 env: package_env(package),
                 identity: format!("{}\n{}\n{named}", package.name, package.version),
@@ -1838,7 +1841,11 @@ impl RustPlan {
             Kind::Lib => &["--crate-type=lib", "--emit=dep-info,metadata,link"],
             Kind::ProcMacro => &["--crate-type=proc-macro", "--emit=dep-info,link"],
             Kind::Bin | Kind::BuildScript => &["--crate-type=bin", "--emit=dep-info,link"],
-            Kind::Test => &["--test", "--emit=dep-info,link"],
+            Kind::Test if target.harness => &["--test", "--emit=dep-info,link"],
+            // a test without the harness is a program with its own `main`, which rustc builds
+            // as a binary with no crate type named, as Cargo 1.99.0's `build_base_args` names
+            // none for any test (src/compiler/mod.rs).
+            Kind::Test => &["--emit=dep-info,link"],
         };
         args.extend(shape.iter().map(|arg| (*arg).to_owned()));
         args.extend([
@@ -1859,6 +1866,11 @@ impl RustPlan {
         if let Some(units) = profile.codegen_units {
             args.push(format!("-Ccodegen-units={units}"));
         }
+        // the harness sets `cfg(test)` itself; a test without it gets the cfg from Cargo, after
+        // the codegen options.
+        if kind == Kind::Test && !target.harness {
+            args.extend(["--cfg".to_owned(), "test".to_owned()]);
+        }
         args.extend([
             "-Cembed-bitcode=no".to_owned(),
             format!("-Cmetadata={}", &metadata[..crate::crate_id::METADATA_LEN]),
@@ -1868,7 +1880,7 @@ impl RustPlan {
         // after the codegen options and before the cfgs, where Cargo 1.99.0 puts them
         // (`build_base_args` in `src/compiler/mod.rs`): rustc takes the last of the lint flags
         // that name a lint.
-        args.extend(pkg.lints.iter().cloned());
+        args.extend(pkg.manifest.lints.iter().cloned());
         for feature in features {
             args.push("--cfg".to_owned());
             args.push(format!("feature=\"{feature}\""));

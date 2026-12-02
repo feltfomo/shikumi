@@ -128,7 +128,8 @@ the metadata of every library it reaches; whatever links reads rlibs. Its unit n
 libraries, and finds the rest through their [reach nodes](#reach-nodes).
 
 A proc macro, a build script's compile and its run, and each workspace member's binaries, examples,
-tests and benches are units of their own, a test or bench as its harness. The owned sandbox runs a
+tests and benches are units of their own, a test or bench as its harness, or as its own program with
+`cfg(test)` where its manifest turns the harness off. The owned sandbox runs a
 library's two units as [one process](scheduling.md#fused-pairs).
 
 ### A unit's cost
@@ -265,14 +266,17 @@ here, and then checks rustc took the instance from the crate the ids put lowest.
 formula at run time, so a toolchain set through `SHIKUMI_RUST_TOOLCHAIN` whose formula differs builds
 correctly and loses only the saving.
 
-## Lints
+## What the manifests say
 
-A workspace member's units take the lint flags Cargo 1.99.0 gives them for its `[lints]` table, its
-own or the `[workspace.lints]` it inherits. They're read from the manifests Cargo read, each parsed
-once and side by side however many members inherit the root's table, since neither Cargo's metadata
-nor its unit graph carries them, and kept in the plan cache with what Cargo printed. They come after
-the codegen options and before the cfgs, where Cargo puts them. A package outside the workspace keeps
-`--cap-lints allow`.
+Two things a workspace member's units take from its manifest reach neither Cargo's metadata nor its
+unit graph, so they're read from the manifests Cargo read, each parsed once and side by side however
+many members inherit the root's table, and kept in the plan cache with what Cargo printed.
+
+- The lint flags Cargo 1.99.0 gives its units for its `[lints]` table, its own or the
+  `[workspace.lints]` it inherits. They come after the codegen options and before the cfgs, where
+  Cargo puts them. A package outside the workspace keeps `--cap-lints allow`.
+- Which of its targets set `harness = false`. Built as a test, such a target gets `--cfg test` in
+  place of `--test`, so its own `main` is the program.
 
 ## Families
 
