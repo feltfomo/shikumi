@@ -125,8 +125,9 @@ impl World {
 }
 
 // planning's program starts, its reading of what Cargo printed and its read set's cover each run
-// off the runtime's thread: a plan's trace has each as a job of the planning task from its own
-// call. the starts, which fork the whole process where a limit is given back, are one job each.
+// off the runtime's thread, each a job from its own call: the reading and the cover are made once,
+// so a plan's trace has at most one job from each. the starts, which fork the whole process where
+// a limit is given back, are one job a program, as many as planning runs.
 #[test]
 fn planning_s_starts_and_readings_are_jobs_off_the_runtime_s_thread() {
     let world = World::new();
@@ -142,13 +143,13 @@ fn planning_s_starts_and_readings_are_jobs_off_the_runtime_s_thread() {
     planned.unwrap();
     let waits = trace.finish().unwrap().waits;
     let source = include_str!("../src/ask.rs");
-    let mut missed = Vec::new();
-    for (what, call, least) in [
-        ("a program's start", "let starting =", 3),
-        ("the reading of what Cargo printed", "let reading =", 1),
-        ("the read set's cover", "let covering =", 1),
+    shikumi_testing::job_line_of(source, "let starting =");
+    let mut over = Vec::new();
+    for (what, call) in [
+        ("the reading of what Cargo printed", "let reading ="),
+        ("the read set's cover", "let covering ="),
     ] {
-        let line = shikumi_testing::line_of(source, call);
+        let line = shikumi_testing::job_line_of(source, call);
         let jobs = waits
             .iter()
             .filter(|wait| {
@@ -158,13 +159,13 @@ fn planning_s_starts_and_readings_are_jobs_off_the_runtime_s_thread() {
                     })
             })
             .count();
-        if jobs < least {
-            missed.push(format!(
-                "{what} made {jobs} jobs from ask.rs:{line}, not at least {least}"
+        if jobs > 1 {
+            over.push(format!(
+                "{what} made {jobs} jobs from ask.rs:{line}, more than its one call"
             ));
         }
     }
-    assert!(missed.is_empty(), "{missed:#?}");
+    assert!(over.is_empty(), "{over:#?}");
 }
 
 // only a library's metadata and codegen units pair: a proc macro's dependents need its built

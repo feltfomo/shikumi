@@ -422,6 +422,24 @@ pub fn line_of(source: &str, text: &str) -> u32 {
     u32::try_from(at + 1).expect("a source file has fewer lines than u32 holds")
 }
 
+/// [`line_of`] for a call that has to run off the runtime's thread, refused unless the line starts
+/// a job on shikumi-parallel's pools, whose own tests show such a job runs there under its site. a
+/// trace has a job's wait only where a task waited on it, and one that ends before its first poll
+/// leaves none, so a test reads the routing here and holds the trace to at most one job a call.
+pub fn job_line_of(source: &str, text: &str) -> u32 {
+    let line = line_of(source, text);
+    let starts = source.lines().nth(line as usize - 1).is_some_and(|code| {
+        ["shikumi_parallel::run(", "shikumi_parallel::blocking("]
+            .iter()
+            .any(|job| code.contains(job))
+    });
+    assert!(
+        starts,
+        "line {line}, starting {text:?}, starts no job on shikumi-parallel's pools"
+    );
+    line
+}
+
 /// sets the mtime of the file at `path` to `at`. its ctime becomes now, which no test can set.
 pub fn set_mtime(path: &Path, at: std::time::SystemTime) {
     std::fs::File::options()
@@ -502,5 +520,19 @@ mod tests {
             "a marker matched another run's marker it's a prefix of"
         );
         assert!(!carries(b"OTHER=owned-123\0", "owned-123"));
+    }
+
+    // a call is read as a job only where its line starts one on shikumi-parallel's pools: a call
+    // moved back onto the runtime's thread fails its test by name.
+    #[test]
+    fn a_job_line_is_one_that_starts_a_pool_job() {
+        let source =
+            "fn f() {\n    let a = shikumi_parallel::run(|| 1);\n    let b = inline(|| 2);\n}\n";
+        assert_eq!(job_line_of(source, "let a ="), 2);
+        let inline = std::panic::catch_unwind(|| job_line_of(source, "let b ="));
+        assert!(
+            inline.is_err(),
+            "a call that starts no pool job was read as one"
+        );
     }
 }
