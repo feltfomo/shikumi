@@ -139,6 +139,10 @@ pub(crate) struct TargetInfo {
     /// whether it's a binary target, which Cargo names to its compile with `CARGO_BIN_NAME`. an
     /// example links the same way and isn't named so.
     pub(crate) binary: bool,
+    /// whether it's built for the host, a proc macro's library whether compiled or tested, which
+    /// Cargo gives `prefer-dynamic`: Cargo 1.99.0 sets `for_host` from a target's `proc-macro`
+    /// (`configure` in src/workspace/parser/targets.rs).
+    pub(crate) for_host: bool,
 }
 
 /// a crate rust-analyzer sees: a library, or a member's binary.
@@ -462,6 +466,7 @@ impl Making<'_> {
             root: root.to_string_lossy().into_owned(),
             edition: unit.target.edition.clone(),
             binary: unit.target.is(TargetKind::Bin),
+            for_host: unit.target.is(TargetKind::ProcMacro),
         })
     }
 
@@ -1801,7 +1806,23 @@ impl RustPlan {
             nodes,
             rpath: links(kind)
                 .then(|| self.toolchain.link_rpath.clone())
-                .flatten(),
+                .flatten()
+                .map(|mut rpath| {
+                    // a host target's test links std dynamically, as `prefer-dynamic` below has
+                    // it, so it runs only where it finds the sysroot's shared std: Cargo 1.99.0
+                    // puts that directory on the path of every test of a proc macro's package it
+                    // runs (`fill_env`, src/compiler/compilation.rs). a test Shikumi built runs
+                    // outside Cargo, so the link names it. the proc macro's own library is loaded
+                    // by a rustc that has std already.
+                    if target.for_host && kind == Kind::Test {
+                        rpath.dirs.push(format!(
+                            "{}/lib/rustlib/{}/lib",
+                            self.dir.display(&self.toolchain.rustc),
+                            self.host.triple
+                        ));
+                    }
+                    rpath
+                }),
         });
         let on = |set: bool| if set { "on" } else { "off" };
         let mut args = command.args();
@@ -1827,6 +1848,18 @@ impl RustPlan {
             format!("-Cdebuginfo={}", debuginfo(&profile.debuginfo)),
             format!("-Cdebug-assertions={}", on(profile.debug_assertions)),
             format!("-Coverflow-checks={}", on(profile.overflow_checks)),
+        ]);
+        // what Cargo 1.99.0's `build_base_args` (src/compiler/mod.rs) gives a unit beside the
+        // settings above: `prefer-dynamic` to a target built for the host that isn't a build
+        // script, and the profile's codegen units where it sets them, as
+        // `[profile.dev.package."*"]` does.
+        if target.for_host && kind != Kind::BuildScript {
+            args.push("-Cprefer-dynamic".to_owned());
+        }
+        if let Some(units) = profile.codegen_units {
+            args.push(format!("-Ccodegen-units={units}"));
+        }
+        args.extend([
             "-Cembed-bitcode=no".to_owned(),
             format!("-Cmetadata={}", &metadata[..crate::crate_id::METADATA_LEN]),
             format!("--remap-path-prefix={from}={to}"),

@@ -7,8 +7,8 @@ for the files it read, from a source that holds what Git tracks and what its cod
 How it works: [the Rust backend](../architecture/rust-backend.md).
 
 Per crate is the baseline, and [Rust below the crate](rust-incremental.md) caches finer. A workspace
-builds from `cargo metadata` and `Cargo.lock`, with Cargo's dev profile at opt-level 0, incremental
-state for path packages on Linux, and lld as the linker there.
+builds from `cargo metadata` and `Cargo.lock`, with Cargo's dev profile as the workspace sets it,
+incremental state for path packages on Linux, and lld as the linker there.
 
 The units are the ones Cargo builds for the selection below, each with the features Cargo builds it
 with; doctests aren't built. Every Rust unit reads each library at a path named for the library's
@@ -51,6 +51,8 @@ there, so run tests through Shikumi.
 | --- | --- |
 | A plan taken from the plan cache when nothing Cargo's planning reads has changed | Current |
 | A workspace member's `[lints]`, given to its units as Cargo gives them | Current |
+| The dev profile's `opt-level`, `debug`, `debug-assertions`, `overflow-checks` and `codegen-units`, its per-package overrides included, given to each unit as Cargo gives them | Current |
+| The dev profile's `lto`, `panic`, `strip`, `split-debuginfo`, `rpath` and `incremental` | Not supported: Shikumi builds as Cargo's defaults have them |
 | What a unit's compiler printed, such as its warnings, shown with the build | Current for the owned sandbox |
 
 ### Tests that use their checkout

@@ -146,6 +146,13 @@ dependencies' hashes. A library's is the first hash, of that and then of it with
 its [crate id](#crate-ids) below every path package's for a registry or git package, and above
 every other's for a path package.
 
+A unit's codegen options are its profile's as the unit graph gives it, after Cargo has applied the
+profile's per-package overrides: the opt-level, debug info, the two checks and, where the profile
+sets them, the codegen units. A proc macro's compile and its test also get `-C prefer-dynamic`, as
+Cargo gives every target built for the host that isn't a build script. The test then links std
+dynamically, so its rpath names the sysroot's library directory, which Cargo puts on the path of
+the tests it runs.
+
 On Linux rustc reads a package's source through a link the builder makes at `/build/source`, the same
 path under either executor and after every edit, since rustc hashes a source's path into its
 incremental session through the remapping. The link's path is remapped to the source's place relative

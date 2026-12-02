@@ -450,6 +450,219 @@ fn a_members_units_carry_the_workspace_lints_and_a_changed_lint_plans_again() {
     flagged(&plan, "--warn=dead_code");
 }
 
+/// the profile and harness flags of each compile, by its crate's name and whether it's a test, as
+/// one string each: `-C` values joined to their flag, sorted. what's read is what Cargo 1.99.0's
+/// `build_base_args` (src/compiler/mod.rs, rust-lang/rust b940084d7 `src/tools/cargo`) sets from a
+/// unit's profile and target: `prefer-dynamic`, `opt-level`, `codegen-units`, `debuginfo` and the
+/// assertion and overflow checks, `--test` and `--cfg test`.
+type Profiled = BTreeMap<(String, bool), Vec<String>>;
+
+/// what's profiled of `args`, one rustc command line, Cargo's spelling (`-C x`) or Shikumi's
+/// (`-Cx`): none for a command that names no crate. Cargo leaves out a setting that's rustc's
+/// default, so each is written as rustc takes it: opt-level and debuginfo 0 left out, and the two
+/// checks always given, debug assertions on at opt-level 0 and overflow checks following them.
+fn profiled(args: &[String]) -> Option<((String, bool), Vec<String>)> {
+    let mut args = args.iter().map(String::as_str);
+    let (mut name, mut test, mut flags) = (None, false, Vec::new());
+    let (mut assertions, mut overflow) = (None, None);
+    while let Some(arg) = args.next() {
+        let codegen = match arg {
+            "--crate-name" => {
+                name = args.next().map(str::to_owned);
+                continue;
+            }
+            "--test" => {
+                test = true;
+                flags.push("--test".to_owned());
+                continue;
+            }
+            "--cfg" if args.clone().next() == Some("test") => {
+                args.next();
+                test = true;
+                flags.push("--cfg test".to_owned());
+                continue;
+            }
+            "-C" => args.next().unwrap_or_default(),
+            other => match other.strip_prefix("-C") {
+                Some(value) => value,
+                None => continue,
+            },
+        };
+        let (key, value) = codegen.split_once('=').unwrap_or((codegen, ""));
+        match key {
+            "prefer-dynamic" | "opt-level" | "codegen-units" | "debuginfo" => {
+                flags.push(format!("-C{codegen}"));
+            }
+            "debug-assertions" => assertions = Some(value == "on"),
+            "overflow-checks" => overflow = Some(value == "on"),
+            _ => {}
+        }
+    }
+    flags.retain(|flag| flag != "-Copt-level=0" && flag != "-Cdebuginfo=0");
+    let optimized = flags.iter().any(|flag| flag.starts_with("-Copt-level="));
+    let assertions = assertions.unwrap_or(!optimized);
+    let on = |set: bool| if set { "on" } else { "off" };
+    flags.push(format!("-Cdebug-assertions={}", on(assertions)));
+    flags.push(format!(
+        "-Coverflow-checks={}",
+        on(overflow.unwrap_or(assertions))
+    ));
+    flags.sort();
+    Some(((name?, test), flags))
+}
+
+/// each compile of the plan's, profiled.
+fn shikumi_profiled(plan: &RustPlan) -> Profiled {
+    let mut out = Profiled::new();
+    for unit in 0..plan.units().len() {
+        if !runs(plan, unit) {
+            continue;
+        }
+        let args = plan.action(unit, &built(plan, unit)).unwrap().args("/out");
+        let Some(rustc) = args.iter().position(|arg| arg == "--") else {
+            continue;
+        };
+        if let Some((key, flags)) = profiled(&args[rustc + 1..]) {
+            out.insert(key, flags);
+        }
+    }
+    out
+}
+
+/// each compile of `cargo build --tests -v` in `root`, profiled from the commands it prints.
+fn cargo_profiled(root: &Path) -> Profiled {
+    let built = std::process::Command::new("cargo")
+        .args(["build", "--tests", "-v", "--offline"])
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", root.join("cargo-target"))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&built.stderr);
+    assert!(built.status.success(), "cargo failed: {said}");
+    said.lines()
+        .filter_map(|line| line.trim_start().strip_prefix("Running `"))
+        .filter_map(|command| {
+            let words: Vec<String> = command
+                .trim_end_matches('`')
+                .split(' ')
+                .map(|word| word.trim_matches('\'').to_owned())
+                .collect();
+            let rustc = words.iter().position(|word| word.ends_with("rustc"))?;
+            profiled(&words[rustc + 1..])
+        })
+        .collect()
+}
+
+// a profile's per-package overrides reach each unit as Cargo gives them: `"*"` to a package
+// outside the workspace, a member's own by its name, and a proc macro `prefer-dynamic`. jj's
+// `[profile.dev.package."*"] codegen-units = 1` reached Cargo's units and not Shikumi's, so the
+// two built different programs.
+#[test]
+fn a_profile_s_package_overrides_reach_each_unit_as_cargo_gives_them() {
+    let world = World::new();
+    let root = world.directory.path().join("ws");
+    write(
+        world.directory.path(),
+        &[
+            (
+                "ext/Cargo.toml",
+                "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("ext/src/lib.rs", "pub fn one() -> u32 {\n    1\n}\n"),
+        ],
+    );
+    let manifest = root.join("app/Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        &manifest,
+        text.replace(
+            "[dependencies]\n",
+            "[dependencies]\next = { path = \"../../ext\" }\n",
+        ),
+    )
+    .unwrap();
+    let workspace = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        format!(
+            "{workspace}\n[profile.dev.package.\"*\"]\ncodegen-units = 1\ndebug = \"line-tables-only\"\n\
+             opt-level = 3\n\n[profile.dev.package.core-lib]\ncodegen-units = 4\ndebug-assertions = false\n\
+             opt-level = 1\noverflow-checks = true\n"
+        ),
+    )
+    .unwrap();
+    let locked = std::process::Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(&root)
+        .status()
+        .unwrap();
+    assert!(locked.success());
+    let plan = runtime().block_on(world.plan());
+    let shikumi = shikumi_profiled(&plan);
+    let cargo = cargo_profiled(&root);
+    assert_eq!(
+        shikumi.get(&("ext".to_owned(), false)),
+        Some(&vec![
+            "-Ccodegen-units=1".to_owned(),
+            "-Cdebug-assertions=on".to_owned(),
+            "-Cdebuginfo=line-tables-only".to_owned(),
+            "-Copt-level=3".to_owned(),
+            "-Coverflow-checks=on".to_owned(),
+        ]),
+        "{shikumi:?}"
+    );
+    assert_eq!(
+        shikumi.get(&("core_lib".to_owned(), false)),
+        Some(&vec![
+            "-Ccodegen-units=4".to_owned(),
+            "-Cdebug-assertions=off".to_owned(),
+            "-Cdebuginfo=2".to_owned(),
+            "-Copt-level=1".to_owned(),
+            "-Coverflow-checks=on".to_owned(),
+        ]),
+        "{shikumi:?}"
+    );
+    assert_eq!(shikumi, cargo);
+}
+
+// a proc macro's test links std dynamically, as `-C prefer-dynamic` has it, so it runs only where
+// it finds the standard library's shared object: its rpath names the sysroot's library
+// directory, which Cargo puts on the path of every test of a proc macro's package it runs. a test
+// of any other package links std statically and isn't given it.
+#[test]
+fn a_proc_macro_s_test_finds_the_standard_library_it_links() {
+    let world = World::new();
+    let plan = runtime().block_on(world.plan());
+    let rpaths = |prefix: &str| -> Vec<String> {
+        let unit = (0..plan.units().len())
+            .find(|&unit| {
+                let made = &plan.units()[unit];
+                made.name.starts_with(prefix)
+                    && runs(&plan, unit)
+                    && plan
+                        .action(unit, &built(&plan, unit))
+                        .unwrap()
+                        .args("/out")
+                        .iter()
+                        .any(|arg| arg == "--test")
+            })
+            .unwrap_or_else(|| panic!("no test unit of {prefix}"));
+        let args = plan.action(unit, &built(&plan, unit)).unwrap().args("/out");
+        args.windows(2)
+            .filter(|pair| pair[0] == "--rpath")
+            .map(|pair| pair[1].clone())
+            .collect()
+    };
+    let sysroot = |dirs: &[String]| dirs.iter().any(|dir| dir.contains("/lib/rustlib/"));
+    let derive = rpaths("derive-");
+    assert!(
+        sysroot(&derive),
+        "derive's test has no sysroot rpath: {derive:?}"
+    );
+    let app = rpaths("app-");
+    assert!(!app.is_empty() && !sysroot(&app), "{app:?}");
+}
+
 // RUSTC_BOOTSTRAP may reach the cargo that plans a build, never a unit: no action the plan makes
 // sets it, in its environment or as an argument.
 #[test]

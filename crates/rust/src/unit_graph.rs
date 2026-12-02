@@ -82,6 +82,9 @@ pub(crate) struct Profile {
     pub(crate) debuginfo: serde_json::Value,
     pub(crate) debug_assertions: bool,
     pub(crate) overflow_checks: bool,
+    /// none for rustc's default, as Cargo writes it (`Profile` in Cargo 1.99.0's
+    /// src/workspace/profiles.rs).
+    pub(crate) codegen_units: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
