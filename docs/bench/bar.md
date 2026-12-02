@@ -94,10 +94,15 @@ written only once the round is measured whole.
 ## The clean
 
 Once a round's records are written, the round's trees go, and so does what its builds put in the
-user's memory root. What they added to the store is gathered and, with every other round's, deleted in
-one `nix store delete --skip-live` call as the bar ends, however it ends, outside every timer. So a
-bar ends with the store and the memory root as they began; a path something else roots stays. Each
-round says on stderr how many store paths it added and the bytes they take.
+user's memory root. What they added to the store is gathered, listed as `round-<n>-added.txt` beside
+the traces (or in the work directory without them), and, with every other round's, deleted in one
+`nix store delete --skip-live` call as the bar ends, however it ends, outside every timer.
+
+The sessions close first, since a path a session holds stays live until its connection closes. The bar
+then checks that every gathered path is gone and fails naming each one that isn't, since the delete
+skips a live path without a word. So a bar ends with the store and the memory root as they began, or
+says which paths it couldn't free. Each round says on stderr how many store paths it added, the bytes
+they take and where they're listed.
 
 ### A disk stop
 

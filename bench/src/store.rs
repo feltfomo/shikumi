@@ -165,23 +165,46 @@ impl Gathered {
         &self.added
     }
 
-    /// deletes everything gathered, in one call, as a clean's store delete is marked.
-    pub(crate) async fn delete(self) -> Result<(), String> {
-        let _deleting = CleanPart::Delete.mark();
-        shikumi_cleanup::delete_added_by(self.added, shikumi_cleanup::delete_command(), delete_mark)
-            .await
+    /// deletes everything gathered, in one call, as a clean's store delete is marked, and says how
+    /// many paths it confirmed gone.
+    pub(crate) async fn delete(self) -> Result<usize, String> {
+        delete_gathered(self.added, shikumi_cleanup::delete_command()).await
     }
 
-    /// deletes everything gathered so far, in one call, and says how many paths that was, so the
-    /// rounds after it gather afresh.
+    /// deletes everything gathered so far, in one call, and says how many paths it confirmed gone,
+    /// so the rounds after it gather afresh.
     pub(crate) async fn flush(&mut self) -> Result<usize, String> {
-        let added = std::mem::take(&mut self.added);
-        let paths = added.len();
-        let _deleting = CleanPart::Delete.mark();
-        shikumi_cleanup::delete_added_by(added, shikumi_cleanup::delete_command(), delete_mark)
-            .await?;
-        Ok(paths)
+        delete_gathered(
+            std::mem::take(&mut self.added),
+            shikumi_cleanup::delete_command(),
+        )
+        .await
     }
+}
+
+/// deletes `added` with `command` and confirms every path is gone. the delete skips a path
+/// that's still live without a word (`--skip-live`), so a bar that took its exit for the paths'
+/// removal would say it freed what it left; each path still there fails it by name.
+async fn delete_gathered(added: Vec<String>, command: Command) -> Result<usize, String> {
+    let _deleting = CleanPart::Delete.mark();
+    let paths = added.len();
+    let checking = added.clone();
+    shikumi_cleanup::delete_added_by(added, command, delete_mark).await?;
+    let left = shikumi_parallel::blocking(move || {
+        checking
+            .into_iter()
+            .filter(|path| Path::new(path).exists())
+            .collect::<Vec<_>>()
+    })
+    .await;
+    if left.is_empty() {
+        return Ok(paths);
+    }
+    Err(format!(
+        "the store delete left {} of the {paths} store paths the rounds added: {}",
+        left.len(),
+        left.join(", ")
+    ))
 }
 
 /// a part of a clean, marked as a job step of its own: the tree's removal runs beside the
@@ -1479,6 +1502,26 @@ mod tests {
             );
             assert_eq!(beside, Vec::<PathBuf>::new(), "the clean left its tree");
         }
+    }
+
+    // a gathered path the delete leaves, as `--skip-live` leaves one a root or a session still
+    // holds without a word, fails the bar's delete by name: a bar once said it had deleted a
+    // round's paths that were all still there. the stand-in delete reads the names and deletes
+    // nothing; the path it's given that doesn't exist is no failure.
+    #[test]
+    fn a_gathered_path_the_delete_leaves_fails_it_by_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let held = directory.path().join("held");
+        std::fs::write(&held, "held").unwrap();
+        let held = held.to_string_lossy().into_owned();
+        let gone = directory.path().join("gone").to_string_lossy().into_owned();
+        let leaves = Command::new("cat");
+        let left = block_on(delete_gathered(vec![held.clone(), gone], leaves))
+            .expect_err("a delete that left a gathered path passed");
+        assert!(
+            left.contains(&held) && left.contains("left 1 of the 2 store paths"),
+            "{left}"
+        );
     }
 
     // a bar's rounds each hand what they added to the bar's one delete rather than deleting it:

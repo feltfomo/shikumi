@@ -861,33 +861,61 @@ pub async fn measure(
                 .map_err(|e| format!("removing round {round}'s placed directories: {e}"));
             drop(clean);
             let added = gathered.added()[before..].to_vec();
+            // the round's additions are kept beside its traces, so whatever the bar's delete
+            // leaves can be named and freed from a list after it.
+            let list = bar
+                .traces
+                .as_deref()
+                .unwrap_or(&bar.work_dir)
+                .join(format!("round-{round}-added.txt"));
+            let lines: String = added.iter().map(|path| format!("{path}\n")).collect();
+            let kept = std::fs::write(&list, lines).map_err(|e| {
+                format!(
+                    "keeping round {round}'s store paths in {}: {e}",
+                    list.display()
+                )
+            });
+            let paths = added.len();
             let bytes = shikumi_parallel::blocking(move || store_bytes(&added)).await;
             expected = expected.max(bytes);
             eprintln!(
-                "bar: round {round} added {} store paths, {bytes} bytes, deleted as the bar ends",
-                gathered.added().len() - before
+                "bar: round {round} added {paths} store paths, {bytes} bytes, listed in {}",
+                list.display()
             );
             ended?;
             placed?;
+            kept?;
         }
         Ok::<_, String>(())
     }
     .await;
+    // the sessions close before the delete: a session holds what it's asked to as temporary roots
+    // on its daemon connection (`WorkerStore::hold`), which keep a path live until the connection
+    // closes, and the delete skips a live path.
+    let closing = BarPart::Close.mark();
+    let mut closed = Ok(());
+    for session in sessions {
+        if let Err(error) = session.close().await {
+            closed = closed.and(Err(error));
+        }
+    }
+    drop(closing);
     let deleted = gathered.delete().await;
+    if let Ok(paths) = &deleted {
+        eprintln!("bar: deleted the {paths} store paths its rounds added, each confirmed gone");
+    }
     match (rounds, deleted) {
-        (Ok(()), deleted) => deleted?,
-        (Err(error), Ok(())) => return Err(error),
+        (Ok(()), deleted) => {
+            deleted?;
+        }
+        (Err(error), Ok(_)) => return Err(error),
         (Err(error), Err(deleting)) => {
             return Err(format!(
                 "{error}; and deleting what its rounds added: {deleting}"
             ));
         }
     }
-    let _closing = BarPart::Close.mark();
-    for session in sessions {
-        session.close().await?;
-    }
-    Ok(())
+    closed
 }
 
 /// writes round `number`'s copies, each a committed Git repository, and says what they hold.
