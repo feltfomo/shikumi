@@ -128,7 +128,10 @@ reserve by reading `MemAvailable` through its root's one source, the engine's `r
 the readings.
 
 - At each run's placement, the run goes to memory only if `MemAvailable` covers the reserve, a margin
-  above it, and a run's room for this run and for each run whose process is running in memory. A
+  above it, and a run's charge, 32 MiB, for this run and for each run whose process is running in
+  memory. The charge decides how many runs go to memory; a burst a large crate writes between two
+  readings can come to many runs' charge, and the margin holds it, as
+  [the reserve's charge](../bench/readings.md#the-reserves-charge) records. A
   run counts from its process taking a build slot to its exit, since a run waiting for a slot writes
   nothing. Otherwise, or when the machine can't be read, it goes to disk, and the build fills, as a
   full filesystem fills it. The placement takes that reading, and the memory filesystem's room, as

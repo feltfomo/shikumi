@@ -240,6 +240,25 @@ gave it, `MemAvailable` fell 10.8 GB while `Shmem` rose 10.3 GB and the root 10.
 moved 0.65 GB and the slab stayed near 1 GB. The root's pages, the runs' and sessions' files in the
 memory filesystem, are what a run in memory spends, and they're what the reserve's readings count.
 
+## The reserve's charge
+
+A run placed in memory is admitted only if the reading covers the reserve, the margin and 32 MiB for
+it and for each run of the build already writing there. So the charge decides how many runs go to
+memory before the readings have to hold the reserve. It doesn't bound what they write between two
+readings. The memory filesystem's use, which `cores record` samples every 100 ms, with 16 slots:
+
+| Build | Largest rise between two samples | 99th percentile |
+| --- | --- | --- |
+| the generated workspace's 13 rows, one round | 26.8 MiB, and 35.6 MiB in another round | 17.2 MiB, 19.2 MiB |
+| tree-sitter v0.27.2's cold build | 123.0 MiB | 20.3 MiB |
+| jj v0.47.1's cold build | 510.4 MiB | 22.3 MiB |
+
+One seeded run of the generated workspace's public-signature edit, alone, grew the filesystem by 9.9
+MiB at most. A large crate's run writes far more than its charge in a burst: jj's largest is sixteen
+runs' charge in one sample. What holds such a burst is the 1 GiB margin, about twice jj's, and the
+readings every 100 ms, which stop the newest run in memory whatever it was charged. No build above
+drained or had a run stopped.
+
 ## What the timeline costs
 
 `shikumi-bench trace-cost` times the recording path alone, on one thread, the way a build's runtime

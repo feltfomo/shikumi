@@ -22,6 +22,15 @@ const EVERY: Duration = Duration::from_millis(100);
 /// margin", records the readings it's held against.
 pub const MARGIN: u64 = 1 << 30;
 
+/// what each of a build's runs in memory is counted as still able to write there when another is
+/// placed: it decides how many runs a build places in memory before its readings have to hold the
+/// reserve. it doesn't bound what the runs write between two readings, which on a large crate's cold
+/// build has come to many runs' charge at once, as docs/bench/readings.md records under "The
+/// reserve's charge". [`MARGIN`] and the readings every [`EVERY`] hold such a burst, stopping the
+/// newest run whatever it was charged. it isn't a run's room, [`crate::owned::RUN_ROOM`], which
+/// bounds what one run may hold on a filesystem's free space.
+pub const RUN_CHARGE: u64 = 32 << 20;
+
 /// the available memory that leaves a build of `slots` just room enough to place a run in memory
 /// for each slot above the line a reading drains at: a machine held there drains as soon as the
 /// build's runs grow past their first wave. a measurement that holds the machine near the reserve
@@ -30,7 +39,7 @@ pub fn near_reserve(slots: usize) -> u64 {
     let slots = u64::try_from(slots).unwrap_or(u64::MAX);
     RESERVE
         .saturating_add(MARGIN)
-        .saturating_add(crate::owned::RUN_ROOM.saturating_mul(slots))
+        .saturating_add(RUN_CHARGE.saturating_mul(slots))
 }
 
 /// why a build stopped placing runs in memory.
@@ -143,6 +152,11 @@ impl Drop for Writing<'_> {
 }
 
 impl Reserve {
+    /// a build's reserve on `machine`, each of its runs in memory charged [`RUN_CHARGE`].
+    pub(crate) fn of_build(machine: Machine) -> Self {
+        Self::new(machine, RUN_CHARGE)
+    }
+
     /// the reserve of a build whose runs in memory are each counted as able to write `room` more.
     pub(crate) fn new(machine: Machine, room: u64) -> Self {
         Self {
@@ -347,6 +361,26 @@ mod tests {
             !admitted(&reserve),
             "a drained build placed a run in memory again"
         );
+    }
+
+    // a build's runs in memory are each charged what a run grows the memory filesystem by, not a
+    // run's whole room: with every one of 16 slots' runs writing there, a machine with 4 GiB
+    // available still keeps the reserve and its margin, since none of the runs measured grew the
+    // filesystem by more than a few MiB, and charging each one 256 MiB drained such a build with
+    // gigabytes left.
+    #[test]
+    fn a_build_charges_each_run_in_memory_its_measured_growth() {
+        let directory = tempfile::tempdir().unwrap();
+        let meminfo = directory.path().join("meminfo");
+        plant(&meminfo, 4 << 30);
+        let reserve = Reserve::of_build(Machine::at(&meminfo));
+        let placed: Vec<_> = (0..16).map(|_| reserve.enter()).collect();
+        let _writing: Vec<_> = placed.iter().map(InMemory::writing).collect();
+        assert!(
+            admitted(&reserve),
+            "a run was sent to disk with 16 runs in memory and 4 GiB available"
+        );
+        assert!(!reserve.drained(), "the build drained with 4 GiB available");
     }
 
     // a reading under the reserve and its margin, while the machine is still over the reserve,

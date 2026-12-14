@@ -73,7 +73,7 @@ pub struct Sized {
 }
 
 /// the available memory a load leaves for a build of `slots`: the engine's own line, the reserve,
-/// the margin above it a reading drains at and a run's room for each slot, so the first runs place
+/// the margin above it a reading drains at and a run's charge for each slot, so the first runs place
 /// in memory and the build's growth past them drains it while the machine is still over the
 /// reserve.
 pub fn target(slots: usize) -> u64 {
@@ -253,11 +253,11 @@ mod tests {
     }
 
     // a load is the reading less the target, and the target is the engine's reserve, margin and
-    // a run's room for each slot; a reading at the target or under it refuses the row.
+    // a run's charge for each slot; a reading at the target or under it refuses the row.
     #[test]
     fn a_load_leaves_the_engine_s_drain_line_and_a_low_reading_refuses_the_row() {
         let directory = tempfile::tempdir().unwrap();
-        let target = RESERVE + shikumi_engine::MARGIN + 4 * shikumi_engine::RUN_ROOM;
+        let target = RESERVE + shikumi_engine::MARGIN + 4 * shikumi_engine::RUN_CHARGE;
         assert_eq!(super::target(4), target);
         let sized = size(
             &planted(directory.path(), target + (5 << 30)),
