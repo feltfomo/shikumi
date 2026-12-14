@@ -1080,6 +1080,65 @@ fn a_drained_build_s_session_is_published_by_its_owner_after_the_build_inside() 
     });
 }
 
+// an owner's publishes land as one batch: each session's snapshot is written and synced on its
+// own, then the batch is named with one sync of the cache's names and recorded in one transaction,
+// a span of the owner's after every publish's, where each publish once synced and recorded alone.
+#[test]
+fn an_owner_s_publishes_land_with_one_sync_and_one_transaction() {
+    shikumi_testing::passes_with_memory(
+        "an_owner_s_publishes_land_with_one_sync_and_one_transaction_inside",
+        8 << 20,
+    );
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by an_owner_s_publishes_land_with_one_sync_and_one_transaction"]
+fn an_owner_s_publishes_land_with_one_sync_and_one_transaction_inside() {
+    shikumi_testing::in_memory_of_its_own();
+    let world = World::new();
+    let meminfo = world.directory.path().join("meminfo");
+    runtime().block_on(async {
+        let (keeps, _, generations) = a_drained_build_s_keeps(&world, &meminfo).await;
+        assert!(
+            !keeps.is_empty(),
+            "the drained build handed its owner nothing"
+        );
+        let mut owner = owner_of(&world, &generations).await;
+        let writes = world.database.writes();
+        let trace = Trace::start();
+        let kept = owner.keep_runs(keeps, None, &trace).await;
+        assert_eq!(kept.warnings, Vec::<String>::new());
+        assert_eq!(
+            world.database.writes() - writes,
+            1,
+            "the owner's publishes weren't recorded in one transaction"
+        );
+        let finished = trace.finish().unwrap();
+        let publishes_end = finished
+            .spans
+            .iter()
+            .filter(|span| span.step() == shikumi_trace::Step::IncrementalState)
+            .map(|span| span.end_ns())
+            .max()
+            .expect("the owner's trace has its keeps' and publishes' spans");
+        let landings: Vec<_> = finished
+            .spans
+            .iter()
+            .filter(|span| span.step() == shikumi_trace::Step::State)
+            .collect();
+        assert_eq!(
+            landings.len(),
+            1,
+            "the owner's publishes didn't land as one batch: {} landing spans",
+            landings.len()
+        );
+        assert!(
+            landings[0].start_ns() >= publishes_end,
+            "the batch landed before every publish was written"
+        );
+    });
+}
+
 // a build that starts before the owner's lane publishes a drained build's session pre-empts it:
 // the session is removed unpublished, and the owner counts it.
 #[test]

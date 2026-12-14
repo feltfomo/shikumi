@@ -1412,21 +1412,47 @@ struct Snapshotting {
     shareable: Shareable,
 }
 
-/// writes the NAR of the session at `session` into the cache's disk tier under a temporary name,
-/// hashing it on the way, names it for that hash, syncs it, renames it to its stable name and
-/// records it, its cache row before its snapshot record, so a recorded snapshot always has its
-/// file. a snapshot the cache holds already is recorded again for the key as it is. it blocks.
-/// returns the snapshot's path and the NAR bytes it wrote, none where the cache had it.
+fn io_error(path: &Path) -> impl FnOnce(io::Error) -> EngineError {
+    let path = path.to_owned();
+    move |source| EngineError::Io { path, source }
+}
+
+/// publishes the session at `session` as its key's snapshot, as [`write_snapshot`] and
+/// [`land_snapshots`] do for a batch of one. it blocks. returns the snapshot's path and the NAR
+/// bytes it wrote, none where the cache had it.
 fn cache_snapshot(
     database: &Database,
     (cache, dir): (&shikumi_state::CacheDir, &shikumi_derivation::StoreDir),
     snapshotting: Snapshotting,
     session: &Path,
 ) -> Result<(StorePath, u64), EngineError> {
-    let io_error = |path: &Path| {
-        let path = path.to_owned();
-        move |source| EngineError::Io { path, source }
-    };
+    let written = write_snapshot((cache, dir), snapshotting, session)?;
+    let mut landed = land_snapshots(database, cache, vec![written])?;
+    Ok(landed.pop().expect("a batch of one lands one snapshot"))
+}
+
+/// a session's snapshot whose NAR is written, hashed and synced under a temporary name in the
+/// cache's landing, not yet named or recorded: [`land_snapshots`] does both for a batch.
+pub(crate) struct Written {
+    /// the landing directory the temporary is in, held until it's named.
+    writing: crate::cache::Writing,
+    temporary: PathBuf,
+    hash: Sha256,
+    size: u64,
+    path: StorePath,
+    key: Sha256,
+    reads: String,
+    shareable: Shareable,
+}
+
+/// writes the NAR of the session at `session` into the cache's landing under a temporary name,
+/// hashing it on the way, and syncs that file: what each of a batch's publishes does on its own,
+/// side by side. it blocks.
+fn write_snapshot(
+    (cache, dir): (&shikumi_state::CacheDir, &shikumi_derivation::StoreDir),
+    snapshotting: Snapshotting,
+    session: &Path,
+) -> Result<Written, EngineError> {
     let Snapshotting {
         key,
         name,
@@ -1462,40 +1488,80 @@ fn cache_snapshot(
         .map_err(|error| EngineError::Plan(format!("a snapshot's address: {error}")))?
         .path()
         .clone();
-    let named = cache.named(&path);
-    let _locked = shikumi_state::lock::take(&cache.lock(&path), |_| {})
-        .map_err(io_error(&cache.lock(&path)))?;
-    let present = database
-        .read(|read| read.cached(std::iter::once(&path)))?
-        .remove(&path)
-        .is_some_and(|row| row.stats.hold(&row.copy(cache)));
-    let wrote = if present {
-        fs::remove_file(&temporary).map_err(io_error(&temporary))?;
-        0
-    } else {
-        crate::cache::put_named(&temporary, &named).map_err(io_error(&named))?;
-        crate::cache::sync_names(cache).map_err(io_error(&cache.names()))?;
-        let stats = shikumi_state::CopyStats::of(&named).map_err(io_error(&named))?;
-        let row = shikumi_state::Cached {
-            path: path.clone(),
-            kind: shikumi_state::CachedKind::Snapshot,
-            nar_hash: hash,
-            bytes: size,
-            references: Vec::new(),
-            stats,
-            front: None,
-        };
-        database.write(move |write| write.record_cached(std::slice::from_ref(&row)))?;
-        size
-    };
-    let snapshot = Snapshot {
+    Ok(Written {
+        writing,
+        temporary,
+        hash,
+        size,
+        path,
         key,
-        path: path.clone(),
         reads,
         shareable,
-    };
-    database.write(move |write| write.record_snapshot(&snapshot))?;
-    Ok((path, wrote))
+    })
+}
+
+/// names each of `written` for its hash in the cache's disk tier, then syncs the names once, then
+/// records every one in one transaction, each's cache row before its snapshot record, so a
+/// recorded snapshot always has its file, synced by [`write_snapshot`] and named here. a snapshot
+/// the cache holds already is recorded again for its key as it is. each one's path lock is held
+/// until the batch is recorded. it blocks. returns each snapshot's path and the NAR bytes it
+/// wrote, none where the cache had it, in `written`'s order.
+pub(crate) fn land_snapshots(
+    database: &Database,
+    cache: &shikumi_state::CacheDir,
+    written: Vec<Written>,
+) -> Result<Vec<(StorePath, u64)>, EngineError> {
+    let mut locks = Vec::with_capacity(written.len());
+    let mut rows = Vec::new();
+    let mut snapshots = Vec::with_capacity(written.len());
+    let mut landed = Vec::with_capacity(written.len());
+    for one in written {
+        let lock = cache.lock(&one.path);
+        locks.push(shikumi_state::lock::take(&lock, |_| {}).map_err(io_error(&lock))?);
+        let named = cache.named(&one.path);
+        let present = database
+            .read(|read| read.cached(std::iter::once(&one.path)))?
+            .remove(&one.path)
+            .is_some_and(|row| row.stats.hold(&row.copy(cache)));
+        let wrote = if present {
+            fs::remove_file(&one.temporary).map_err(io_error(&one.temporary))?;
+            0
+        } else {
+            crate::cache::put_named(&one.temporary, &named).map_err(io_error(&named))?;
+            let stats = shikumi_state::CopyStats::of(&named).map_err(io_error(&named))?;
+            rows.push(shikumi_state::Cached {
+                path: one.path.clone(),
+                kind: shikumi_state::CachedKind::Snapshot,
+                nar_hash: one.hash,
+                bytes: one.size,
+                references: Vec::new(),
+                stats,
+                front: None,
+            });
+            one.size
+        };
+        drop(one.writing);
+        snapshots.push(Snapshot {
+            key: one.key,
+            path: one.path.clone(),
+            reads: one.reads,
+            shareable: one.shareable,
+        });
+        landed.push((one.path, wrote));
+    }
+    if !rows.is_empty() {
+        crate::cache::sync_names(cache).map_err(io_error(&cache.names()))?;
+    }
+    if !snapshots.is_empty() {
+        database.write(move |write| {
+            write.record_cached(&rows)?;
+            snapshots
+                .iter()
+                .try_for_each(|snapshot| write.record_snapshot(snapshot))
+        })?;
+    }
+    drop(locks);
+    Ok(landed)
 }
 
 /// restores the NAR in the file `file` into `session`, hashing it as it's read: one whose bytes
@@ -1962,21 +2028,16 @@ impl Publish {
         matches!(self.from, PublishFrom::Own(_))
     }
 
-    /// publishes the session as [`cache_snapshot`] does: one kept in its slot under the key's
-    /// lock, taken again and held throughout, and only while the session holds to the stats its
-    /// keep recorded, none where a run holds the key now, since its run keeps the slot after it;
-    /// one in a run's own directory as it is, and the directory then goes. returns the snapshot's
-    /// path and the NAR bytes it wrote into the cache. it blocks, as a step of the owner's upkeep
-    /// lane.
-    pub(crate) fn publish(
+    /// writes the session's snapshot as [`write_snapshot`] does, for [`land_snapshots`] to name and
+    /// record with the rest of its batch: one kept in its slot under the key's lock, taken again
+    /// and held while it's read, and only while the session holds to the stats its keep recorded,
+    /// none where a run holds the key now, since its run keeps the slot after it; one in a run's
+    /// own directory as it is, and the directory then goes. it blocks, as a step of the owner's
+    /// upkeep lane.
+    pub(crate) fn write(
         self,
-        database: &Database,
         (cache, dir): (&shikumi_state::CacheDir, &shikumi_derivation::StoreDir),
-    ) -> Result<Option<(StorePath, u64)>, EngineError> {
-        let io_error = |path: &Path| {
-            let path = path.to_owned();
-            move |source| EngineError::Io { path, source }
-        };
+    ) -> Result<Option<Written>, EngineError> {
         let snapshotting = Snapshotting {
             key: self.key,
             name: self.name,
@@ -2003,13 +2064,13 @@ impl Publish {
                         "its session changed since it was kept",
                     )));
                 }
-                let published = cache_snapshot(database, (cache, dir), snapshotting, &session);
+                let written = write_snapshot((cache, dir), snapshotting, &session);
                 drop(lock);
-                published.map(Some)
+                written.map(Some)
             }
             PublishFrom::Own(handed) => {
                 let session = handed.dir.join(SESSION);
-                cache_snapshot(database, (cache, dir), snapshotting, &session).map(Some)
+                write_snapshot((cache, dir), snapshotting, &session).map(Some)
             }
         }
     }

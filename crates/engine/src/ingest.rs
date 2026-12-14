@@ -370,22 +370,24 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
         let own: Vec<bool> = publishes.iter().map(crate::warm::Publish::is_own).collect();
         kept.reused = reused;
         kept.warnings = warnings;
-        let (database, cache, dir) = (self.database.clone(), self.cache.clone(), self.dir.clone());
+        let (cache, dir) = (self.cache.clone(), self.dir.clone());
         let in_lane = blocking(move || {
             crate::upkeep::publish_in_lane(root.as_ref(), &cache, publishes, |publish| {
                 let name = publish.name().clone();
                 let start_ns = monotonic_ns();
-                let published = publish.publish(&database, (&cache, &dir));
-                (name, start_ns, monotonic_ns(), published)
+                let written = publish.write((&cache, &dir));
+                (name, start_ns, monotonic_ns(), written)
             })
         })
         .await;
-        // the keeps come first, then the publishes, which ran side by side after them.
+        // the keeps come first, then the publishes, which ran side by side after them, then the
+        // batch's landing after every publish.
         let mut chain = Chain::start();
         for (name, start_ns, end_ns) in &timed {
             run_span(trace, &mut chain, name, *start_ns, *end_ns);
         }
-        let kept_chain = chain.clone();
+        let mut landing = chain.clone();
+        let mut written = Vec::new();
         for (ran, own) in in_lane.ran.into_iter().zip(own) {
             let Some((name, start_ns, end_ns, published)) = ran else {
                 if own {
@@ -395,16 +397,36 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
                 }
                 continue;
             };
-            run_span(trace, &mut kept_chain.clone(), &name, start_ns, end_ns);
+            let mut publishing = chain.clone();
+            run_span(trace, &mut publishing, &name, start_ns, end_ns);
+            landing.join(&publishing);
             match published {
-                Ok(Some((path, bytes))) => {
-                    self.published.push(path);
-                    self.snapshot_bytes = self.snapshot_bytes.saturating_add(bytes);
-                }
+                Ok(Some(one)) => written.push(one),
                 Ok(None) => {}
                 Err(error) => kept
                     .warnings
                     .push(format!("publishing a kept session: {error}")),
+            }
+        }
+        // each snapshot's file is synced by its own publish; the batch is named with one sync of
+        // the cache's names and recorded in one transaction, so a snapshot is recorded only once
+        // its file is durable, and the batch pays the names' sync and the commit once.
+        if !written.is_empty() {
+            let (database, cache) = (self.database.clone(), self.cache.clone());
+            let start_ns = monotonic_ns();
+            let landed =
+                blocking(move || crate::warm::land_snapshots(&database, &cache, written)).await;
+            trace.step(&mut landing, Step::State, None, start_ns, monotonic_ns());
+            match landed {
+                Ok(landed) => {
+                    for (path, bytes) in landed {
+                        self.published.push(path);
+                        self.snapshot_bytes = self.snapshot_bytes.saturating_add(bytes);
+                    }
+                }
+                Err(error) => kept
+                    .warnings
+                    .push(format!("recording the published sessions: {error}")),
             }
         }
         if let Some(why) = in_lane.skipped {

@@ -123,9 +123,10 @@ longer. A restart in that stretch loses what hadn't landed, which costs those un
 ## Snapshots
 
 Snapshots are files in the disk tier. A run's session is written as a NAR under a temporary name,
-hashed as it's written, synced and renamed to its stable name, and its row goes in before its snapshot
-record, so a recorded snapshot always has its file. A seed reads it straight from there, with no daemon
-request.
+hashed as it's written, and synced, then renamed to its stable name, and its row goes in before its
+snapshot record, so a recorded snapshot always has its file. An owner publishing a batch writes and
+syncs each snapshot side by side, then names the batch with one sync of the disk tier's names and
+records it in one transaction. A seed reads a snapshot straight from there, with no daemon request.
 
 ## Eviction
 
