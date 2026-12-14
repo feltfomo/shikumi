@@ -81,8 +81,15 @@ fn main() -> ExitCode {
         sources,
     };
     let mut relay = Relay::new(shown);
+    let evaluated = std::sync::Mutex::new(Vec::new());
     let status = match admit::run(
-        || listed(&tools),
+        || {
+            let checks = listed(&tools)?;
+            *evaluated
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = checks.derivations();
+            Ok(checks)
+        },
         room,
         &nix,
         started,
@@ -98,7 +105,10 @@ fn main() -> ExitCode {
     let (times, built) = relay.finish(started.elapsed());
     match env::current_dir().ok().as_deref().and_then(checkout) {
         Some(root) => {
-            match added::write(&tools, &root, &built) {
+            let checks = evaluated
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match added::write(&tools, &root, &built, &checks) {
                 Ok(line) => eprintln!("{line}"),
                 Err(error) => eprintln!("gate: naming what it built: {error}"),
             }

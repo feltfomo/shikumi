@@ -192,9 +192,10 @@ lock's set go and prints each path; `nix run .#gate released` lists what's been 
 that let it go frees it with the store-delete tool, in the same call as its own paths. `nix run
 .#gate release` lets every kept set go and lists every path, so freeing them all is
 `nix run .#gate release | <store-delete> -`, where `<store-delete>` is the tool the standing
-instructions name. Each run, red or green, writes every derivation Nix built for it and each output
-they name to `.runtime/gate/added` in the checkout it ran in, which a run that frees its own store
-paths gives the standing instructions' recorder as its list of what it added.
+instructions name. Each run, red or green, writes every derivation Nix built for it, each output
+they name, and every derivation under the checks that needs one of them but wasn't built, such as a
+check a failed build stopped, to `.runtime/gate/added` in the checkout it ran in, which a run that
+frees its own store paths gives the standing instructions' recorder as its list of what it added.
 
 The checks, and the gate's entry, see only what Git tracks, so a new file needs
 `git add --intent-to-add` before the gate sees it. For quick passes while working, run the same tools

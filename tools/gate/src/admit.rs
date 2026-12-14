@@ -81,6 +81,15 @@ impl Checks {
         Ok(checks)
     }
 
+    /// every check's derivation, undeclared and declared.
+    pub(crate) fn derivations(&self) -> Vec<String> {
+        self.undeclared
+            .iter()
+            .map(|check| check.derivation.clone())
+            .chain(self.declared.iter().map(|check| check.derivation.clone()))
+            .collect()
+    }
+
     /// gives each declared check the input derivations `inputs` reads from its derivation: every
     /// derivation its own build needs, which build with the undeclared checks, so the check starts
     /// on its own build once it's admitted.
