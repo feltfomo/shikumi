@@ -29,6 +29,7 @@ use shikumi_trace::Executor;
 use crate::backend::{self, Job, Pending, RowError, Session, Shikumi};
 use crate::baseline::{self, BACK_TO_BACK, Isolation, Measured, SEQUENCE};
 use crate::cargo_path::CargoPath;
+use crate::cores::say;
 use crate::counts::Counted;
 use crate::fixture::checkout::{self, Checkout, EditFile, Graph, Snapshot};
 use crate::record::{
@@ -770,11 +771,14 @@ pub async fn measure(
     }
     let job = crate::cores::JobVar::from_env();
     if job.is_none() {
-        eprintln!("bar: not under `cores record`, so no build is counted in a cgroup of its own");
+        say(format_args!(
+            "bar: not under `cores record`, so no build is counted in a cgroup of its own"
+        ));
     }
     drop(opening);
-    // every round's store paths are deleted together once the rounds end, however they end,
-    // unless the disk stop needs them gone sooner.
+    // every round's store paths are deleted together once the rounds end, whether they finished
+    // or returned an error, unless the disk stop needs them gone sooner. a panic unwinds past the
+    // delete and leaves them.
     let mut gathered = crate::store::Gathered::default();
     // what the next round is expected to add to the store: the most any round before it did.
     let mut expected = 0;
@@ -788,7 +792,7 @@ pub async fn measure(
                     Ok((gathered.flush().await?, bytes))
                 };
                 if let Some(flush) = stop.before(round, expected, flushing).await? {
-                    eprintln!(
+                    say(format_args!(
                         "bar: before round {round}, {} had {} bytes in use with {expected} more \
                          expected, reaching the stop at {}: deleted the {} store paths the rounds \
                          before it added, {} bytes, leaving {} in use",
@@ -798,7 +802,7 @@ pub async fn measure(
                         flush.paths,
                         flush.bytes,
                         flush.used_after
-                    );
+                    ));
                 }
             }
             let counted = round >= bar.rounds;
@@ -886,10 +890,10 @@ pub async fn measure(
             let paths = added.len();
             let bytes = shikumi_parallel::blocking(move || store_bytes(&added)).await;
             expected = expected.max(bytes);
-            eprintln!(
+            say(format_args!(
                 "bar: round {round} added {paths} store paths, {bytes} bytes, listed in {}",
                 list.display()
-            );
+            ));
             ended?;
             placed?;
             kept?;
@@ -910,7 +914,9 @@ pub async fn measure(
     drop(closing);
     let deleted = gathered.delete().await;
     if let Ok(paths) = &deleted {
-        eprintln!("bar: deleted the {paths} store paths its rounds added, each confirmed gone");
+        say(format_args!(
+            "bar: deleted the {paths} store paths its rounds added, each confirmed gone"
+        ));
     }
     match (rounds, deleted) {
         (Ok(()), deleted) => {
@@ -2956,6 +2962,32 @@ mod tests {
     /// the rows a round times in the copies the round writes for every row, the bar's eight,
     /// which the planted rounds below walk.
     const IN_THE_ROUND_S_COPY: &[Scenario] = ROWS.split_at(SEQUENCE.len() + BACK_TO_BACK.len()).0;
+
+    // a bar piped into a reader that stops early writes its lines to a pipe no one reads: a line
+    // it can't write mustn't end it, since a bar that ends before its rounds' close leaves what
+    // they added in the store. the pipe's read end is closed before the bar starts, so its first
+    // line always fails to write.
+    #[test]
+    fn a_line_no_one_reads_leaves_the_bar_running() {
+        let (read, write) = rustix::pipe::pipe().unwrap();
+        drop(read);
+        let ran = shikumi_testing::rerun("bar::tests::a_line_no_one_reads_inside")
+            .stderr(std::process::Stdio::from(write))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&ran.stdout);
+        assert!(
+            ran.status.success() && stdout.contains("1 passed"),
+            "the bar ended at a line it couldn't write, {}:\n{stdout}",
+            ran.status
+        );
+    }
+
+    #[test]
+    #[ignore = "run with its stderr closed by a_line_no_one_reads_leaves_the_bar_running"]
+    fn a_line_no_one_reads_inside() {
+        say(format_args!("bar: a line no one reads"));
+    }
 
     // the references of a round share the cores: as many at once as there are, up to the cores,
     // each with an equal share, so their slots, and the daemon connections a build opens for

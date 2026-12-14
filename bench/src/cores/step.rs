@@ -238,7 +238,10 @@ fn close(name: &Text, counting: &Counting) -> StepCgroup {
         }
     );
     if emptied && let Err(e) = std::fs::remove_dir(&counting.step) {
-        eprintln!("cores step: {} stays: {e}", counting.step.display());
+        say(format_args!(
+            "cores step: {} stays: {e}",
+            counting.step.display()
+        ));
     }
     cgroup
 }
@@ -446,7 +449,19 @@ fn step_dir_name(pid: u32, number: u64, name: &str) -> String {
 /// writes `mark` on stderr in one write, so another thread's line can't land inside it. a mark
 /// that can't be written is lost rather than failing the work it marks.
 fn emit(mark: &StepMark) {
-    let _ = io::stderr().lock().write_all(mark.line().as_bytes());
+    to_stderr(&mark.line());
+}
+
+/// one line of a bar's or a step's own on stderr, written as its marks are.
+pub(crate) fn say(line: std::fmt::Arguments<'_>) {
+    to_stderr(&format!("{line}\n"));
+}
+
+/// writes `text` to stderr whether or not anything still reads it. `eprintln!` panics on a stderr
+/// whose reader is gone, as a bar piped into a reader that stopped early has, and a bar that
+/// panics mid-round ends before its rounds' close deletes what they added.
+fn to_stderr(text: &str) {
+    let _ = io::stderr().lock().write_all(text.as_bytes());
 }
 
 #[cfg(test)]
