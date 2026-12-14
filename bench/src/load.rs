@@ -1,8 +1,8 @@
 //! the load a row holds on the machine's memory so its Shikumi build starts near the reserve and
 //! the build's own growth drains it: one memfd's pages, sized from one reading of the machine's
-//! available memory, held across the build's timer and given back on every path. the kernel frees
-//! a memfd's pages with its last descriptor, which only the bench holds, so a bench that ends
-//! however it ends gives them back.
+//! available memory, written in full, held across the build's timer and given back on every path.
+//! the kernel frees a memfd's pages with its last descriptor, which only the bench holds, so a
+//! bench that ends however it ends gives them back.
 
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -17,6 +17,10 @@ const EVERY: Duration = Duration::from_millis(100);
 
 /// how many of the programs holding the most resident memory a load names.
 const PROGRAMS: usize = 8;
+
+/// the bytes a fill writes per call: one buffer of it is allocated per fill, and a 20 GB load
+/// takes about 1300 calls.
+const SLICE: usize = 16 << 20;
 
 /// a program's resident memory, summed over its processes, as a load names it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -170,7 +174,7 @@ impl Load {
     pub fn hold(sized: Sized, machine: Machine) -> std::io::Result<Self> {
         let fd: OwnedFd =
             rustix::fs::memfd_create("shikumi-bench-load", rustix::fs::MemfdFlags::CLOEXEC)?;
-        rustix::fs::fallocate(&fd, rustix::fs::FallocateFlags::empty(), 0, sized.bytes)?;
+        fill(&fd, sized.bytes)?;
         let available_after_bytes = machine.available().unwrap_or(0);
         let started = std::time::Instant::now();
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
@@ -224,6 +228,28 @@ impl Load {
         drop(self.stop.take());
         self.watch.take()?.join().ok().flatten()
     }
+}
+
+/// writes `bytes` zero bytes into `fd` from its start, a slice at a time.
+///
+/// the load is written rather than fallocated. shmem's fallocate leaves each page it makes
+/// uninitialized until the call returns, and quits with ENOMEM once reclaim has tried to swap
+/// more of those pages than it has made (mm/shmem.c at v7.3, `shmem_fallocate` and
+/// `shmem_writeout`). a load sized this close to available memory meets that whenever filling it
+/// needs swap. a written page is initialized, so reclaim swaps it as it would any other, and the
+/// watch gives the load back if the machine falls under the reserve.
+fn fill(fd: &OwnedFd, bytes: u64) -> std::io::Result<()> {
+    let slice = vec![0u8; SLICE];
+    let mut written = 0u64;
+    while written < bytes {
+        let left = usize::try_from(bytes - written).unwrap_or(usize::MAX);
+        match rustix::io::write(fd, &slice[..left.min(SLICE)]) {
+            Ok(n) => written += n as u64,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+    Ok(())
 }
 
 impl Drop for Load {
@@ -309,6 +335,23 @@ mod tests {
                 },
             ]
         );
+    }
+
+    // a fill leaves every byte of the load written. shmem answers SEEK_DATA with a hole for a page
+    // it hasn't initialized, as a fallocated one is until written (mm/filemap.c at v7.3,
+    // `folio_seek_hole_data`, for a mapping with no `is_partially_uptodate`, as shmem's has
+    // none). this pins that the fill writes. that a written fill holds where a fallocated one
+    // quits needs a fill that has to swap, which only a memory-capped scope makes, so that proof
+    // is the bench run in one, not a test.
+    #[test]
+    fn a_fill_writes_every_page_of_the_load() {
+        let fd = rustix::fs::memfd_create("load-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        // past several slices and into a partial one.
+        let bytes = 4 * SLICE as u64 + 4096;
+        fill(&fd, bytes).unwrap();
+        let seek = |whence| rustix::fs::seek(&fd, whence);
+        assert_eq!(seek(rustix::fs::SeekFrom::Data(0)), Ok(0));
+        assert_eq!(seek(rustix::fs::SeekFrom::Hole(0)), Ok(bytes));
     }
 
     // a load whose machine reads under the reserve while it's held is given back early, and says

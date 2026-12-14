@@ -81,8 +81,11 @@ The short-memory row's filesystem is a user and mount namespace's, mounted over 
 sized from what the round's cold build's sessions took, so the reserve holds as its cold build starts
 and doesn't as the edit's does; the row refuses to time otherwise.
 
-The row near the reserve holds a load of the bench's own across its Shikumi build's timer: one memfd
-filled with `fallocate`, so its pages are shared memory, as the memory root's are. It's sized from one
+The row near the reserve holds a load of the bench's own across its Shikumi build's timer: one memfd,
+so its pages are shared memory, as the memory root's are. Its bytes are written, not fallocated: shmem's
+fallocate gives up with ENOMEM once reclaim tries to swap the pages it hasn't finished making, which a
+load this close to available memory meets whenever filling it needs swap. A written page swaps like
+any other. It's sized from one
 reading of the machine's available memory, through the same source the engine reads, less the engine's
 `near_reserve` line for the build's slots. A reading already at that line refuses the row.
 
