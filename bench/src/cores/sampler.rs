@@ -139,16 +139,6 @@ fn record_on(out: &Path, command: &[String], host: &Host) -> Result<Recorded, St
         JobCgroupSource::CpuStat { path } => path.as_str(),
         JobCgroupSource::Unavailable { .. } => "",
     };
-    let before = own_cpu().map_err(|e| format!("reading the recorder's CPU: {e}"))?;
-    let started_at_ns = monotonic_ns();
-    let mut child = Command::new(program)
-        .args(args)
-        .env(JOB_CGROUP_VAR, job_var)
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("starting {program}: {e}"))?;
-    let child_pid = child.id();
-    let stderr = child.stderr.take().expect("the child's stderr was piped");
     let daemon = daemon_source(host);
     if let DaemonSource::Unavailable { why } = &daemon {
         eprintln!("cores record: the Nix daemon's connections aren't recorded: {why}");
@@ -160,6 +150,24 @@ fn record_on(out: &Path, command: &[String], host: &Host) -> Result<Recorded, St
         },
         daemon: matches!(daemon, DaemonSource::Units { .. }),
     };
+    // the first sample is taken before the command starts, so every step the command marks,
+    // from its first line on, has a sample before it to be read against, however late the
+    // sampler's thread would have started beside it.
+    let mut sampler =
+        Sampler::new(schedstat, cgroups, host).map_err(|e| format!("starting the sampler: {e}"))?;
+    let first = sampler
+        .line(monotonic_ns(), false)
+        .map_err(|e| format!("taking the first sample: {e}"))?;
+    let before = own_cpu().map_err(|e| format!("reading the recorder's CPU: {e}"))?;
+    let started_at_ns = monotonic_ns();
+    let mut child = Command::new(program)
+        .args(args)
+        .env(JOB_CGROUP_VAR, job_var)
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("starting {program}: {e}"))?;
+    let child_pid = child.id();
+    let stderr = child.stderr.take().expect("the child's stderr was piped");
     let header = write_line(
         &writer,
         &Line::Header(Header {
@@ -177,13 +185,13 @@ fn record_on(out: &Path, command: &[String], host: &Host) -> Result<Recorded, St
             delay_accounting: delay_accounting(host),
         }),
     );
+    let first = write_bytes(&writer, &first);
     let (stop, stopped) = mpsc::channel::<()>();
     let writing = &writer;
     // the command is waited for whatever went wrong here, so a failed record never leaves it
     // running unwatched; the first failure is reported once it has exited.
     let (sampled, relayed, exited) = std::thread::scope(|scope| {
-        let sampler =
-            scope.spawn(move || sample_until(writing, &stopped, schedstat, cgroups, host));
+        let sampler = scope.spawn(move || sample_until(writing, &stopped, sampler));
         let relay = scope.spawn(move || relay(writing, stderr));
         let exited = wait_exited(child_pid);
         drop(stop);
@@ -193,6 +201,7 @@ fn record_on(out: &Path, command: &[String], host: &Host) -> Result<Recorded, St
         .wait()
         .map_err(|e| format!("waiting for {program}: {e}"))?;
     header.map_err(|e| format!("writing {}: {e}", out.display()))?;
+    first.map_err(|e| format!("writing {}: {e}", out.display()))?;
     sampled.map_err(|e| format!("sampling into {}: {e}", out.display()))?;
     relayed.map_err(|e| format!("reading {program}'s stderr: {e}"))?;
     exited.map_err(|e| format!("waiting for {program} to exit: {e}"))?;
@@ -236,42 +245,46 @@ fn write_bytes(writer: &Mutex<BufWriter<File>>, text: &[u8]) -> io::Result<()> {
         .write_all(text)
 }
 
-/// samples every [`INTERVAL`] until `stop` is dropped, then once more: the command has exited
+/// samples with `sampler`, which took the record's first sample before the command started,
+/// every [`INTERVAL`] from then until `stop` is dropped, then once more: the command has exited
 /// by then but isn't reaped yet, so the last sample still reads what it used.
 fn sample_until(
     writer: &Mutex<BufWriter<File>>,
     stop: &mpsc::Receiver<()>,
-    schedstat: bool,
-    cgroups: Cgroups,
-    host: &Host,
+    mut sampler: Sampler,
 ) -> io::Result<()> {
-    let mut sampler = Sampler::new(schedstat, cgroups, host)?;
-    let mut text = Vec::new();
     let interval = u64::try_from(INTERVAL.as_nanos()).expect("the interval fits a u64");
     let mut next = monotonic_ns();
     let mut stopping = false;
     loop {
-        let at_ns = monotonic_ns();
-        sampler.take(at_ns, stopping)?;
-        let line = Line::Sample(std::mem::take(&mut sampler.sample));
-        text.clear();
-        serde_json::to_writer(&mut text, &line)?;
-        text.push(b'\n');
-        // the sample's buffers go back to the sampler, so the next sample reuses them.
-        let Line::Sample(sample) = line else {
-            unreachable!("the line was built as a sample")
-        };
-        sampler.sample = sample;
-        write_bytes(writer, &text)?;
-        if stopping {
-            return Ok(());
-        }
         next = (next + interval).max(monotonic_ns());
         let wait = Duration::from_nanos(next.saturating_sub(monotonic_ns()));
         match stop.recv_timeout(wait) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => stopping = true,
         }
+        let text = sampler.line(monotonic_ns(), stopping)?;
+        write_bytes(writer, &text)?;
+        if stopping {
+            return Ok(());
+        }
+    }
+}
+
+impl Sampler {
+    /// takes a sample at `at_ns`, the last where `last` says so, and gives it as a record line.
+    fn line(&mut self, at_ns: u64, last: bool) -> io::Result<Vec<u8>> {
+        self.take(at_ns, last)?;
+        let line = Line::Sample(std::mem::take(&mut self.sample));
+        let mut text = Vec::new();
+        serde_json::to_writer(&mut text, &line)?;
+        text.push(b'\n');
+        // the sample's buffers go back to the sampler, so the next sample reuses them.
+        let Line::Sample(sample) = line else {
+            unreachable!("the line was built as a sample")
+        };
+        self.sample = sample;
+        Ok(text)
     }
 }
 
@@ -1791,6 +1804,26 @@ mod tests {
     // whose sampled parents reach the command. a writer outside the command, this test's own
     // thread, writes 64 MiB inside the step, ordered there by files the two wait on, so a count
     // of every writer can't pass.
+    // the record's first sample is taken before the command starts, so a step the command marks
+    // as its first act has a sample before it, however late the sampler's thread would start
+    // beside the command on a loaded machine; a step with none before it is read as no step.
+    #[test]
+    fn the_first_sample_comes_before_the_command_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("record.jsonl");
+        let host = planted_host(dir.path(), None);
+        let command = ["sh".to_owned(), "-c".to_owned(), "true".to_owned()];
+        assert_eq!(record_on(&out, &command, &host).unwrap().exit.code(), 0);
+        let record = read(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let first = record.samples.first().expect("the record has a sample");
+        assert!(
+            first.at_ns < record.header.started_at_ns,
+            "the first sample, at {} ns, came after the command started, at {} ns",
+            first.at_ns,
+            record.header.started_at_ns
+        );
+    }
+
     #[test]
     fn a_real_writer_is_named_in_its_step_by_its_pid() {
         let dir = tempfile::tempdir().unwrap();
