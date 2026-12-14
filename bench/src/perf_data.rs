@@ -102,6 +102,7 @@ impl Kind {
 }
 
 /// `perf_event_attr`'s flag bits, by their place in its bitfield word at offset 40.
+const FREQ: u64 = 1 << 10;
 const SAMPLE_ID_ALL: u64 = 1 << 18;
 const USE_CLOCKID: u64 = 1 << 25;
 /// `CLOCK_MONOTONIC` as include/uapi/linux/time.h numbers it at linux-7.3.
@@ -307,6 +308,9 @@ struct Attr {
     ids: Vec<u64>,
     clock: Option<i32>,
     waking: Option<usize>,
+    /// the events between two samples, `sample_period`, for an event sampled at a fixed period;
+    /// none for one sampled at a frequency, whose period moves sample to sample.
+    period: Option<u64>,
 }
 
 /// what a perf.data file's header says: its events, and where its data section lies.
@@ -426,6 +430,37 @@ fn monotonic(attrs: &[Attr], path: &Path) -> Result<(), String> {
 pub fn check_clock(path: &Path) -> Result<(), String> {
     let file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
     monotonic(&header(&file, path)?.attrs, path)
+}
+
+/// the fixed period every event of `path` with call chains is sampled at: for a cpu-clock
+/// capture, the nanoseconds each sample stands for. refuses a capture sampled at a frequency,
+/// whose samples each stand for a different time, and one whose events disagree.
+pub fn sample_period(path: &Path) -> Result<u64, String> {
+    let file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+    let attrs = header(&file, path)?.attrs;
+    let mut periods = attrs
+        .iter()
+        .filter(|attr| attr.sample_type & CALLCHAIN != 0)
+        .map(|attr| {
+            attr.period.filter(|period| *period > 0).ok_or_else(|| {
+                format!(
+                    "{} is sampled at a frequency, not a fixed period: record it with -c",
+                    path.display()
+                )
+            })
+        });
+    let first = periods
+        .next()
+        .ok_or_else(|| format!("{} has no event with call chains", path.display()))??;
+    for period in periods {
+        if period? != first {
+            return Err(format!(
+                "{}'s events are sampled at different periods",
+                path.display()
+            ));
+        }
+    }
+    Ok(first)
 }
 
 /// the data section from `data_at` to `end` cut into at most `pieces` spans, each starting and
@@ -704,6 +739,8 @@ fn header(file: &File, path: &Path) -> Result<Header, String> {
                 true => waking.get(&u64_at(entry, 8)).copied(),
                 false => None,
             },
+            // `sample_period` and `sample_freq` share the word at offset 16; the flag says which.
+            period: (flags & FREQ == 0).then(|| u64_at(entry, 16)),
         });
     }
     if attrs.is_empty() {
@@ -1646,6 +1683,26 @@ pub(crate) mod tests {
                 "{clock:?}: {error}"
             );
         }
+    }
+
+    // a capture sampled at a fixed period gives that period, the time each of its samples stands
+    // for; one sampled at a frequency is refused by name, since its samples each stand for a
+    // different time.
+    #[test]
+    fn a_fixed_period_is_read_and_a_frequency_refused() {
+        // the first event's attribute, after the 104-byte header and the two events' ids.
+        const ATTR: usize = 104 + 2 * 8;
+        let mut bytes = file(&[switch(7, 0, 10, &[0xffff_0010])]);
+        bytes[ATTR + 16..ATTR + 24].copy_from_slice(&1_000_000u64.to_le_bytes());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cpu.data");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(sample_period(&path), Ok(1_000_000));
+        let flags = u64_at(&bytes, ATTR + 40) | FREQ;
+        bytes[ATTR + 40..ATTR + 48].copy_from_slice(&flags.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let error = sample_period(&path).unwrap_err();
+        assert!(error.contains("record it with -c"), "{error}");
     }
 
     // a compressed record holds events a read would otherwise pass over, so a read refuses it as

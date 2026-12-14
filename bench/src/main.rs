@@ -629,6 +629,11 @@ enum BarCommand {
             long
         )]
         wakes: Option<PathBuf>,
+        #[arg(
+            help = "A system-wide perf capture of cpu-clock at a fixed period (-c) with kernel chains, on the monotonic clock, naming what each late step's runtime thread ran: in the kernel by its innermost frames, or in the program",
+            long
+        )]
+        cpu: Option<PathBuf>,
     },
     #[command(
         about = concat!(
@@ -1439,11 +1444,12 @@ fn late(
     records: &Path,
     traces: &Path,
     files: Option<shikumi_bench::late::CaptureFiles>,
+    cpu: Option<&Path>,
 ) -> Result<(), String> {
     let records = read_records(records)?;
     let started = std::time::Instant::now();
     let (builds, capture) = shikumi_bench::progress::reading("bar late", || {
-        shikumi_bench::late::read_job(&records, traces, files.as_ref())
+        shikumi_bench::late::read_job(&records, traces, files.as_ref(), cpu)
     })?;
     // on stderr, so the breakdown on stdout stays the same for the same job however long it took.
     eprintln!(
@@ -1474,6 +1480,9 @@ fn late(
             "\n{}",
             shikumi_bench::late::render(&builds, capture.as_ref())
         );
+    }
+    if cpu.is_some() {
+        print!("{}", shikumi_bench::late::render_on_cpu(&builds));
     }
     Ok(())
 }
@@ -1750,11 +1759,12 @@ fn bar(command: BarCommand) -> Result<(), String> {
         traces,
         switches,
         wakes,
+        cpu,
     } = command
     {
         let given = switches.is_some() || wakes.is_some();
         let files = given.then_some(shikumi_bench::late::CaptureFiles { switches, wakes });
-        return late(&records, &traces, files);
+        return late(&records, &traces, files, cpu.as_deref());
     }
     if let BarCommand::Thread {
         capture,

@@ -94,6 +94,10 @@ or the grant after it, and where it ended, its own start or its ask. The parts a
 for a CPU, parked as the rest, and as remainder any growth past the lateness. A trace that records
 none, or a stretch without readings at both ends, says why.
 
+A cpu-clock capture is read the same way, within the late steps' stretches only, its period from the
+capture's header. Its runtime thread is the build's own process, the `shikumi` main thread whose
+name came last before the trace began, since no trace line names a thread id.
+
 ## Structure and units
 
 `bar structure` reads the same kept traces for what [Shikumi's cache](cache.md) promises a build. No

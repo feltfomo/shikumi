@@ -369,6 +369,7 @@ mod tests {
                 steps: broken,
                 admission: crate::late::Admission::default(),
                 timeline: crate::late::Timeline::of(&[], &[]),
+                on_cpu: None,
             }],
             None,
         );

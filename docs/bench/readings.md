@@ -106,6 +106,19 @@ switch-in is a part of its own, runnable and waiting for its CPU. A build the ca
 stretch has no wakeup of it says so. Recording it needs read access to the kernel's tracing
 directory, `/sys/kernel/tracing`.
 
+### What the thread ran
+
+With `--cpu`, a system-wide capture of `cpu-clock` at a fixed period with kernel chains, on the
+monotonic clock, `bar late` names what each late step's runtime thread ran, which a switch capture
+can't. Record it with `perf record -a -e cpu-clock -c <ns> -g --kernel-callchains -k
+CLOCK_MONOTONIC`. A capture sampled at a frequency is refused by name, since its samples stand for
+different times.
+
+Each sample inside the step is in the kernel, named by its innermost kernel frames,
+or in the program, and each stands for one period. The rest of the step, off its CPU or between two
+samples, is the remainder. The runtime thread is the `shikumi` main thread that took that name last
+before the build's trace began, so an owner started after it isn't read as the build.
+
 ### What the kernel side prints
 
 1. One table, by row and candidate and then by kind of step.

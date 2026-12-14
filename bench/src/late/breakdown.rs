@@ -363,6 +363,7 @@ mod tests {
                 steps: vec![broken.clone()],
                 admission: crate::late::Admission::default(),
                 timeline: crate::late::Timeline::of(&[], &[]),
+                on_cpu: None,
             }],
             None,
         );

@@ -1,6 +1,7 @@
 //! the late-step readers: each build's timeline from its trace alone, in `timeline`, and each late
 //! step's lateness split into what the build's runtime thread was doing over it, from the trace's
-//! wake lines and, when the job kept one, a system-wide capture; and beside them, any thread's
+//! wake lines and, when the job kept one, a system-wide capture; what that thread ran over each,
+//! from a cpu-clock capture, in `oncpu`; and beside them, any thread's
 //! whole window from a per-thread capture of its switch records, in `window`. how each reads a
 //! step is in docs/architecture/bench.md, under "A build's timeline" and "Breaking a late step
 //! down"; late steps are the trace crate's own rule, [`shikumi_trace::late`]. this file reads each
@@ -12,6 +13,7 @@ mod capture;
 mod cpu;
 #[cfg(test)]
 mod fixtures;
+mod oncpu;
 mod owner;
 mod parks;
 mod render;
@@ -32,6 +34,7 @@ pub use self::admission::{Admission, AdmissionWait, admission};
 pub use self::breakdown::{Broken, Observed, Part, Unobserved, break_down};
 pub use self::capture::{Capture, CaptureFiles, Timing, read_capture};
 pub use self::cpu::{Cpu, Split, Unsplit};
+pub use self::oncpu::{Ran, render_on_cpu};
 pub use self::owner::{DaemonSwitches, OwnerWait, daemon_switches, owner_waits, render_owner};
 pub use self::parks::Parks;
 pub use self::render::render;
@@ -53,6 +56,9 @@ pub struct Build {
     pub admission: Admission,
     /// its steps by stage, and each late stretch placed on the waits its trace recorded.
     pub timeline: Timeline,
+    /// what its runtime thread ran over each late step, from a cpu-clock capture; none when the
+    /// job gave none, or why it couldn't be read for this build.
+    pub on_cpu: Option<Result<Vec<Ran>, String>>,
 }
 
 impl Build {
@@ -83,13 +89,15 @@ struct Traced {
 }
 
 /// every Shikumi record of `records` whose trace the job kept in `traces`, its late steps broken
-/// down over its trace and, when `files` names one, the capture. the traces are read first, since
-/// their late steps say which windows of the capture the breakdown needs; every trace, every file
+/// down over its trace and, when `files` names one, the capture, and what its runtime thread ran
+/// over each from the cpu-clock capture `cpu`, when there's one. the traces are read first, since
+/// their late steps say which windows of the captures the breakdown needs; every trace, every file
 /// and every build is read on the pool, and the builds come back in `records`' order.
 pub fn read_job(
     records: &[Record],
     traces: &Path,
     files: Option<&CaptureFiles>,
+    cpu: Option<&Path>,
 ) -> Result<(Vec<Build>, Option<Capture>), String> {
     let traced: Vec<Traced> = records
         .par_iter()
@@ -101,6 +109,7 @@ pub fn read_job(
     let capture = files
         .map(|files| system::observe(&traced, files, Path::new("/proc/kallsyms")))
         .transpose()?;
+    let sampled = cpu.map(|file| oncpu::sampled(file, &traced, Path::new("/proc/kallsyms")));
     // Cargo's wall in each row and round, which a Shikumi build's gap is taken against.
     let cargo: BTreeMap<(String, u32), u64> = records
         .iter()
@@ -117,7 +126,12 @@ pub fn read_job(
         .map(|mut build| {
             let observed = observed_of(&build, capture.as_ref());
             build.timeline.cargo_ns = cargo.get(&(build.row.clone(), build.round)).copied();
+            let on_cpu = sampled.as_ref().map(|sampled| match sampled {
+                Ok(sampled) => oncpu::ran(&build, sampled),
+                Err(why) => Err(why.clone()),
+            });
             Build {
+                on_cpu,
                 steps: break_down(&build.late, &observed),
                 admission: admission(&build.lines),
                 timeline: build.timeline,
