@@ -349,13 +349,20 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         let (placed, (engine, fallback)) = trace
             .time_step(&mut made, Step::SandboxSetup, None, trace.watched(placing))
             .await?;
+        // the install asks whether each cache tier's filesystem runs programs. the tiers the build
+        // hands copies to are known once it's placed, so they're read beside the build and the
+        // install, at its end, waits on no filesystem for them.
+        let tiers_read = shikumi_parallel::start_blocking({
+            let cache = engine_cache(&cache, &placed.work);
+            move || tiers_run(&cache)
+        });
         let built = trace
             .watched(engine.build_rooted(plan.clone(), trace, made, &rooting))
             .await
             .map_err(RustError::Engine)?;
-        Ok::<_, RustError>((placed, engine, fallback, built))
+        Ok::<_, RustError>((placed, engine, fallback, built, tiers_read))
     };
-    let (placed, engine, fallback, mut built) =
+    let (placed, engine, fallback, mut built, tiers_read) =
         beside_registration(trace.watched(register), building).await?;
     let returned = trace.now();
     let mut generation = built.rooted_by.written().cloned();
@@ -414,6 +421,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                 rust_project: request.rust_project.as_deref(),
                 toolchain: &request.toolchain,
                 memory: memory.as_ref(),
+                tiers_read,
             },
             (trace, &mut built.chain),
         ))
@@ -601,6 +609,8 @@ struct Made<'a> {
     toolchain: &'a Toolchain,
     /// the user's memory root the build was placed in, where there is one.
     memory: Option<&'a shikumi_state::memory::Root>,
+    /// whether each tier the build hands copies to runs programs, read beside the build.
+    tiers_read: shikumi_parallel::Started<BTreeMap<PathBuf, bool>>,
 }
 
 /// what a build works out from what it made, between the engine's return and the hand-over to
@@ -629,6 +639,7 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
         rust_project,
         toolchain,
         memory,
+        tiers_read,
     } = made;
     let outputs = Arc::new(outputs);
     // the rows of the outputs a person or an editor is given, the executables' and every one
@@ -689,21 +700,32 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
     let bin = bin_dir(plan.root());
     let mut installed_on = chain.clone();
     let installing = async {
-        // whether a copy's filesystem runs programs is a statfs for each cache tier, so the list
-        // is made on a blocking thread.
-        let listing = shikumi_parallel::blocking({
-            let (plan, outputs, names, bin) =
-                (plan.clone(), outputs.clone(), names.clone(), bin.clone());
-            move || {
-                listed(
-                    plan.executables(),
-                    (&outputs, &names, &tiers),
-                    &bin,
-                    |tier| shikumi_state::memory::executes_on(tier).unwrap_or(true),
-                )
-            }
-        });
-        let installed = install_all(listing.await, install_width());
+        let mut read = match tiers_read.await {
+            Ok(read) => read,
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
+        };
+        // a front copy outside the build's handed sides is a tier of its own, which nothing read
+        // beside the build: only such a tier is read here, on a blocking thread.
+        let unread = unread_tiers(plan.executables(), (&outputs, &tiers), &read);
+        if !unread.is_empty() {
+            let stray = shikumi_parallel::blocking(move || {
+                unread
+                    .into_iter()
+                    .map(|tier| {
+                        let runs = shikumi_state::memory::executes_on(&tier).unwrap_or(true);
+                        (tier, runs)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            read.extend(stray.await);
+        }
+        let listing = listed(
+            plan.executables(),
+            (&outputs, &names, &tiers),
+            &bin,
+            |tier| read.get(tier).copied().unwrap_or(true),
+        );
+        let installed = install_all(listing, install_width());
         trace
             .time_step(&mut installed_on, Step::Install, None, installed)
             .await
@@ -968,6 +990,32 @@ fn listed<'p>(
             let at = bin.join(executable.package).join(executable.file);
             Some((named.join(executable.file), at, runs))
         })
+        .collect()
+}
+
+/// whether each tier `cache` hands copies to runs programs: the stable names, and each side of
+/// the front tier. one statfs each, so it's called on a blocking thread.
+fn tiers_run(cache: &shikumi_engine::Cache) -> BTreeMap<PathBuf, bool> {
+    std::iter::once(cache.dir.names())
+        .chain(std::iter::once(cache.handed.dir.clone()))
+        .chain(cache.handed.disk.clone())
+        .map(|tier| {
+            let runs = shikumi_state::memory::executes_on(&tier).unwrap_or(true);
+            (tier, runs)
+        })
+        .collect()
+}
+
+/// the tiers [`listed`] asks of for `executables` that `read` holds no answer for.
+fn unread_tiers<'p>(
+    executables: impl Iterator<Item = crate::plan::Executable<'p>>,
+    (outputs, tiers): (&[StorePath], &BTreeMap<StorePath, PathBuf>),
+    read: &BTreeMap<PathBuf, bool>,
+) -> BTreeSet<PathBuf> {
+    executables
+        .filter_map(|executable| tiers.get(&outputs[executable.unit]))
+        .filter(|tier| !read.contains_key(*tier))
+        .cloned()
         .collect()
 }
 
@@ -1557,6 +1605,38 @@ mod tests {
         assert_eq!(runs, [false, false, false, false, true, true]);
     }
 
+    // the install reads at its end only a tier the build didn't read beside it: the stable names
+    // and the front tier's sides are read once the build is placed, so of executables in those
+    // and in a front copy outside both sides, only that last tier is left.
+    #[test]
+    fn the_install_reads_only_tiers_the_build_didn_t_read_beside_it() {
+        let output = |n: usize| {
+            StorePath::from_base_name(&format!("{n:0>32}-out{n}")).expect("a store path")
+        };
+        let outputs: Vec<StorePath> = (0..4).map(output).collect();
+        let (front, named, stray) = (
+            PathBuf::from("/handed"),
+            PathBuf::from("/cache/named"),
+            PathBuf::from("/elsewhere/handed"),
+        );
+        let tiers: BTreeMap<StorePath, PathBuf> = [&front, &front, &named, &stray]
+            .into_iter()
+            .zip(&outputs)
+            .map(|(tier, path)| (path.clone(), tier.clone()))
+            .collect();
+        let read: BTreeMap<PathBuf, bool> = [(front.clone(), false), (named.clone(), true)].into();
+        let executables = (0..4).map(|unit| crate::plan::Executable {
+            unit,
+            test: false,
+            package: "p",
+            directory: Path::new("/p"),
+            target: "t",
+            file: "t",
+        });
+        let unread = unread_tiers(executables, (&outputs, &tiers), &read);
+        assert_eq!(unread, BTreeSet::from([stray]), "{unread:?}");
+    }
+
     /// a daemon socket under `directory` that takes every connection and never answers its greet,
     /// and the count of the connections it took that their client has since closed.
     fn silent_daemon(
@@ -1784,6 +1864,12 @@ mod tests {
             rust_project: Option<&'a Path>,
         ) -> Made<'a> {
             let cached = Arc::new(cached.clone());
+            // the build starts its tiers' reading as it's placed; here, as the build is handed.
+            let _entered = self.runtime.enter();
+            let tiers_read = shikumi_parallel::start_blocking({
+                let cache = self.cache.clone();
+                move || tiers_run(&cache)
+            });
             Made {
                 plan: &self.plan,
                 dir: &self.dir,
@@ -1793,6 +1879,7 @@ mod tests {
                 rust_project,
                 toolchain: &self.toolchain,
                 memory: None,
+                tiers_read,
             }
         }
     }
@@ -1887,8 +1974,8 @@ mod tests {
     }
 
     // the hand-back's work that grows with the build runs off the runtime's thread: the rows it
-    // names and where every cached output's bytes are, the installing list with a statfs for each
-    // cache tier, and the executables with the install's line. each is a job from its own call,
+    // names and where every cached output's bytes are, the statfs of a tier nothing read beside
+    // the build, and the executables with the install's line. each is a job from its own call,
     // and a hand-back's trace has at most one job from each.
     #[test]
     fn the_hand_back_s_work_over_every_output_runs_in_jobs_off_the_runtime_s_thread() {
@@ -1901,7 +1988,7 @@ mod tests {
             .block_on(trace.watched(hand_back(made, (&*trace, &mut chain))));
         let waits = trace.finish().unwrap().waits;
         let source = include_str!("build.rs");
-        let found: Vec<(&str, usize)> = ["let preparing =", "let listing =", "let finding ="]
+        let found: Vec<(&str, usize)> = ["let preparing =", "let stray =", "let finding ="]
             .into_iter()
             .map(|call| {
                 let line = shikumi_testing::job_line_of(source, call);
