@@ -64,6 +64,11 @@ pub struct WorkerStore {
     frame: usize,
     /// when each connection either pool opened was opened, for [`WorkerStore::connections`].
     openings: Arc<served::Openings>,
+    /// the process's connections to daemons here, which [`WorkerStore::connections`] pairs the
+    /// daemon's processes against; none over `ssh-ng`.
+    local: Option<Arc<served::Local>>,
+    /// where [`WorkerStore::connections`] reads the daemon's processes.
+    procfs: Arc<served::Procfs>,
 }
 
 /// the task opening the rest of a store's operations pool. dropped with its store, it's aborted,
@@ -157,8 +162,26 @@ impl WorkerStore {
     /// and `connections` NAR reads run at once; more wait for a slot. `store_dir` must be the
     /// daemon's store, since every path is computed against it.
     pub fn new(endpoint: Endpoint, store_dir: StoreDir, connections: NonZeroUsize) -> Self {
-        let shared = connection::Shared::default();
+        Self::among(
+            endpoint,
+            store_dir,
+            connections,
+            (served::Local::process(), served::Procfs::here()),
+        )
+    }
+
+    /// [`WorkerStore::new`], its connections to a daemon here counted in `local` rather than the
+    /// process's, and the daemon's processes read from `procfs` rather than this machine's, so a
+    /// test's stores share nothing with another's and read no real process.
+    pub(crate) fn among(
+        endpoint: Endpoint,
+        store_dir: StoreDir,
+        connections: NonZeroUsize,
+        (local, procfs): (Arc<served::Local>, served::Procfs),
+    ) -> Self {
+        let shared = connection::Shared::new(local);
         let (hello, openings) = (shared.hello.clone(), shared.openings.clone());
+        let local = matches!(endpoint, Endpoint::Socket(_)).then(|| shared.local.clone());
         Self {
             operations: Arc::new(Pool::new(
                 endpoint.clone(),
@@ -173,6 +196,8 @@ impl WorkerStore {
             stages: Arc::default(),
             frame: FRAME,
             openings,
+            local,
+            procfs: Arc::new(procfs),
         }
     }
 
@@ -182,14 +207,13 @@ impl WorkerStore {
     /// it keeps, as the last step before its build line, timed as a step of its own; over
     /// `ssh-ng` no process here served them.
     pub async fn connections(&self) -> served::Connections {
-        let openings = self.openings.clone();
-        let local = matches!(self.endpoint(), Endpoint::Socket(_));
+        let (openings, local, procfs) = (
+            self.openings.clone(),
+            self.local.clone(),
+            self.procfs.clone(),
+        );
         shikumi_parallel::blocking(move || {
-            served::read(
-                &served::Procfs::here(),
-                (std::process::id(), local),
-                &openings,
-            )
+            served::read(&procfs, std::process::id(), &openings, local.as_deref())
         })
         .await
     }
@@ -1395,6 +1419,20 @@ mod tests {
     /// a daemon that greets every connection and answers validity queries with nothing valid,
     /// temporary roots with success, and a NAR read with `nar`, logging each operation against
     /// the connection it came on. it runs until the listener's task is dropped.
+    /// a procfs with no process in it, so a store's reading finds none and reads nothing of this
+    /// machine's.
+    fn no_processes() -> (tempfile::TempDir, served::Procfs) {
+        let root = tempfile::tempdir().unwrap();
+        let procfs = served::Procfs {
+            root: root.path().to_owned(),
+            clock: Ok(shikumi_parallel::sched::StartClock {
+                ticks_per_second: 100,
+                boot_ahead_ns: 0,
+            }),
+        };
+        (root, procfs)
+    }
+
     fn fake_daemon(listener: UnixListener, nar: Vec<u8>) -> (Seen, tokio::task::JoinHandle<()>) {
         let seen: Seen = Arc::default();
         let log = seen.clone();
@@ -1668,16 +1706,18 @@ mod tests {
         let socket = directory.path().join("socket");
         runtime().block_on(async {
             let (_seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
-            let store = WorkerStore::connect(
+            let (_proc, procfs) = no_processes();
+            let store = WorkerStore::among(
                 Endpoint::Socket(socket.clone()),
                 StoreDir::default(),
                 NonZeroUsize::MIN,
-            )
-            .await
-            .unwrap();
+                (Arc::default(), procfs),
+            );
+            store.open().await.unwrap();
             let connections = store.connections().await;
             // the operations pool's two and the NAR reads' one.
             assert_eq!(connections.opened.len(), 3, "{connections:?}");
+            assert_eq!((connections.open, connections.found), (3, 0));
             for opened in &connections.opened {
                 assert!(
                     opened.began_ns <= opened.connected_ns
@@ -1686,7 +1726,48 @@ mod tests {
                 );
                 assert_eq!(opened.served, None);
             }
-            assert!(store.connections().await.opened.is_empty());
+            let again = store.connections().await;
+            assert!(again.opened.is_empty());
+            // read or not, a connection still open still counts against the daemon's processes.
+            assert_eq!(again.open, 3);
+        });
+    }
+
+    // a process that opens and drops stores for weeks holds only what's open: each store's
+    // connections join the process's local ones as they're greeted and leave them as the store
+    // drops, read or not, while a store kept throughout keeps its own there.
+    #[test]
+    fn the_process_s_local_connections_are_what_its_live_stores_hold_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        runtime().block_on(async {
+            let (_seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+            let local = Arc::new(served::Local::default());
+            let (_proc, procfs) = no_processes();
+            let store = || {
+                WorkerStore::among(
+                    Endpoint::Socket(socket.clone()),
+                    StoreDir::default(),
+                    NonZeroUsize::MIN,
+                    (local.clone(), procfs.clone()),
+                )
+            };
+            let kept = store();
+            kept.open().await.unwrap();
+            assert_eq!(local.len(), 3);
+            for round in 0..50 {
+                let dropped = store();
+                dropped.open().await.unwrap();
+                assert_eq!(local.len(), 6, "round {round}");
+                if round % 2 == 0 {
+                    assert_eq!(dropped.connections().await.open, 6);
+                }
+                drop(dropped);
+                assert_eq!(local.len(), 3, "round {round}");
+            }
+            assert_eq!(kept.connections().await.open, 3);
+            drop(kept);
+            assert_eq!(local.len(), 0);
         });
     }
 
@@ -1703,7 +1784,7 @@ mod tests {
                 Endpoint::Socket(socket.clone()),
                 StoreDir::default(),
                 NonZeroUsize::new(4).unwrap(),
-                connection::Shared::default(),
+                connection::Shared::new(Arc::default()),
             ));
             // polled once, the fill spawns its greets, and it's dropped before this task yields,
             // so the one-thread runtime hasn't run any of them.

@@ -2177,7 +2177,8 @@ pub struct Daemon {
     pub class: Option<SchedClass>,
     pub connections: Vec<DaemonConnection>,
     /// what the match of connections to the processes serving them had to go on at the build's
-    /// end: the connections still open, the processes here serving the build read whole, and those
+    /// end: the connections the build's process still had open to its daemon, its own store's
+    /// and any other store's in it, the processes here serving the process read whole, and those
     /// found serving it that couldn't be read whole. a connection is given its process only when
     /// the first two agree and the third is none.
     pub open: u32,

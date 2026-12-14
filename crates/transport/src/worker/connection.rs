@@ -14,7 +14,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
@@ -23,7 +23,7 @@ use shikumi_parallel::process::{Child, OnDrop};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-use super::served::{Opened, Opening, Openings};
+use super::served::{Local, Opened, Opening, Openings};
 use super::wire::{
     Decoder, Encoder, MAGIC_ACCESS_DENIED, MAGIC_CLIENT, MAGIC_DAEMON, MINIMUM_MINOR,
     OFFERED_MINOR, RESULT_BUILD_LOG_LINE, STDERR_ERROR, STDERR_LAST, STDERR_NEXT, STDERR_READ,
@@ -301,9 +301,11 @@ impl fmt::Debug for Connection {
 }
 
 impl Connection {
+    /// a connection to `endpoint`, counted in `local` while it's open when that's a daemon here.
     pub(crate) async fn open(
         endpoint: &Endpoint,
         label: Arc<str>,
+        local: &Arc<Local>,
     ) -> Result<(Self, Hello), TransportError> {
         let began_ns = shikumi_parallel::monotonic_ns();
         let mut socket = None;
@@ -372,22 +374,20 @@ impl Connection {
             minor: 0,
             told: None,
             // a stand-in until the daemon answers, which no one reads: a connection's opening is
-            // kept only once it's greeted, as the one below.
-            opening: Opened(Arc::new(Opening {
-                began_ns,
-                connected_ns: began_ns,
-                greeted_ns: began_ns,
-                open: AtomicBool::new(true),
-            })),
+            // kept, and counted among the process's local ones, only once it's greeted, as the one
+            // below.
+            opening: Opened::new(Opening::new(began_ns, began_ns, began_ns), None),
         };
         let connected_ns = shikumi_parallel::monotonic_ns();
         let hello = connection.handshake().await?;
-        connection.opening = Opened(Arc::new(Opening {
-            began_ns,
-            connected_ns,
-            greeted_ns: shikumi_parallel::monotonic_ns(),
-            open: AtomicBool::new(true),
-        }));
+        let greeted_ns = shikumi_parallel::monotonic_ns();
+        connection.opening = Opened::new(
+            Opening::new(began_ns, connected_ns, greeted_ns),
+            match endpoint {
+                Endpoint::Socket(_) => Some(local.clone()),
+                Endpoint::Ssh(_) => None,
+            },
+        );
         connection.minor = hello.minor;
         Ok((connection, hello))
     }
@@ -501,14 +501,27 @@ pub(crate) struct Pool {
     changed: Notify,
     /// when each connection the store opened was opened, shared by its pools.
     openings: Arc<Openings>,
+    local: Arc<Local>,
 }
 
 /// what every pool of one store shares: what the daemon said of itself, from whichever connection
-/// opened first, and when each connection was opened.
-#[derive(Clone, Default)]
+/// opened first, when each connection was opened, and the process's connections to daemons here,
+/// which a connection to one joins while it's open.
+#[derive(Clone)]
 pub(crate) struct Shared {
     pub(crate) hello: Arc<OnceLock<Hello>>,
     pub(crate) openings: Arc<Openings>,
+    pub(crate) local: Arc<Local>,
+}
+
+impl Shared {
+    pub(crate) fn new(local: Arc<Local>) -> Self {
+        Self {
+            hello: Arc::default(),
+            openings: Arc::default(),
+            local,
+        }
+    }
 }
 
 impl Pool {
@@ -516,7 +529,11 @@ impl Pool {
         endpoint: Endpoint,
         dir: StoreDir,
         limit: NonZeroUsize,
-        Shared { hello, openings }: Shared,
+        Shared {
+            hello,
+            openings,
+            local,
+        }: Shared,
     ) -> Self {
         Self {
             label: Arc::from(endpoint.to_string()),
@@ -529,6 +546,7 @@ impl Pool {
             filling: AtomicUsize::new(0),
             changed: Notify::new(),
             openings,
+            local,
         }
     }
 
@@ -565,9 +583,10 @@ impl Pool {
 
     /// a new connection, whose handshake tells the store who it's talking to if none has yet.
     async fn connection(&self) -> Result<Connection, TransportError> {
-        let (connection, hello) = Connection::open(&self.endpoint, self.label.clone()).await?;
+        let (connection, hello) =
+            Connection::open(&self.endpoint, self.label.clone(), &self.local).await?;
         self.hello.get_or_init(|| hello);
-        self.openings.keep(connection.opening.0.clone());
+        self.openings.keep(connection.opening.opening.clone());
         Ok(connection)
     }
 

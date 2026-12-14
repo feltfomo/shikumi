@@ -167,7 +167,7 @@ fn daemon_of(trace: &Path) -> Result<String, HarnessError> {
             "a connection's process named".to_owned()
         } else {
             format!(
-                "none named: {} open, {} found, {} unread, {} in a form not read",
+                "none named: {} open in the process, {} found, {} unread, {} in a form not read",
                 daemon.open, daemon.found, daemon.unread, daemon.other_form
             )
         },

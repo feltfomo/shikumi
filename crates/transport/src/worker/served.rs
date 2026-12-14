@@ -1,10 +1,11 @@
-//! when each of a store's connections was opened, and which daemon process served it, found once,
-//! from procfs, as a process that keeps a trace ends, never on the path of the operations they
-//! served.
+//! when each of a store's connections was opened, the process's connections still open to daemons
+//! here, and which daemon process served each of a store's, found once, from procfs, as a process
+//! that keeps a trace ends, never on the path of the operations they served.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use shikumi_contract::{ProcRead, SchedClass};
 use shikumi_parallel::sched::{StartClock, StartClockError};
@@ -13,19 +14,90 @@ use shikumi_parallel::sched::{StartClock, StartClockError};
 /// process was connected, and once the daemon answered its greeting; and whether it's still open.
 #[derive(Debug)]
 pub(crate) struct Opening {
+    /// unique in the process, so [`Local`] can name it.
+    id: u64,
     pub(crate) began_ns: u64,
     pub(crate) connected_ns: u64,
     pub(crate) greeted_ns: u64,
     pub(crate) open: AtomicBool,
 }
 
-/// a connection's [`Opening`], marked closed as the connection is dropped.
+impl Opening {
+    pub(crate) fn new(began_ns: u64, connected_ns: u64, greeted_ns: u64) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            began_ns,
+            connected_ns,
+            greeted_ns,
+            open: AtomicBool::new(true),
+        }
+    }
+}
+
+/// a connection's [`Opening`], in `local` while it's open when the connection is to a daemon here,
+/// and marked closed, and taken out of `local`, as the connection is dropped.
 #[derive(Debug)]
-pub(crate) struct Opened(pub(crate) Arc<Opening>);
+pub(crate) struct Opened {
+    pub(crate) opening: Arc<Opening>,
+    local: Option<Arc<Local>>,
+}
+
+impl Opened {
+    pub(crate) fn new(opening: Opening, local: Option<Arc<Local>>) -> Self {
+        let opening = Arc::new(opening);
+        if let Some(local) = &local {
+            local.lock().insert(opening.id, opening.clone());
+        }
+        Self { opening, local }
+    }
+}
 
 impl Drop for Opened {
     fn drop(&mut self) {
-        self.0.open.store(false, Ordering::Release);
+        self.opening.open.store(false, Ordering::Release);
+        if let Some(local) = &self.local {
+            local.lock().remove(&self.opening.id);
+        }
+    }
+}
+
+/// every connection this process has open to a daemon on this machine, whichever of its stores
+/// holds it. a daemon serves the process with a process of its own for each such connection, so
+/// it's against all of these that a store's read pairs the processes it finds: a process may hold
+/// more than one store, as the conformance harness's memory child holds its own beside each
+/// build's.
+#[derive(Debug, Default)]
+pub(crate) struct Local(Mutex<HashMap<u64, Arc<Opening>>>);
+
+impl Local {
+    /// this process's, which every store opening connections to a daemon here keeps them in.
+    pub(crate) fn process() -> Arc<Self> {
+        static PROCESS: OnceLock<Arc<Local>> = OnceLock::new();
+        PROCESS.get_or_init(Arc::default).clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<Opening>>> {
+        self.0
+            .lock()
+            .expect("no panic holds the local connections' lock")
+    }
+
+    /// each open connection's id, in the order the connections were connected, which is the order
+    /// the daemon accepted them.
+    fn connected(&self) -> Vec<u64> {
+        let mut open: Vec<(u64, u64)> = self
+            .lock()
+            .values()
+            .map(|opening| (opening.connected_ns, opening.id))
+            .collect();
+        open.sort_unstable();
+        open.into_iter().map(|(_, id)| id).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.lock().len()
     }
 }
 
@@ -98,9 +170,10 @@ pub struct Served {
 }
 
 /// a store's connections since they were last read, with this process's own class beside them,
-/// and what the match of open connections to processes had to go on: how many of the connections
-/// were still open, and how many processes serving this one were found, read whole or not, so a
-/// match that didn't happen says which side differed. the processes are none over `ssh-ng`.
+/// and what the match of open connections to processes had to go on: how many connections the
+/// process had open to daemons here, any of its stores', or over `ssh-ng` the store's own still
+/// open, and how many processes serving this one were found, read whole or not, so a match that
+/// didn't happen says which side differed. the processes are none over `ssh-ng`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Connections {
     pub class: Option<SchedClass>,
@@ -139,37 +212,51 @@ impl Procfs {
     }
 }
 
-/// `openings`, read once, each still-open one given the process here that served it when the
-/// connections are `local`. the processes serving `client` are told apart from each other only by
-/// the order they started in, which is the order their connections were accepted; when as many are
-/// found as connections are open, and every one was read whole, the two orders are matched, and
-/// otherwise none is, rather than any guessed.
+/// `openings`, read once, each still open given the process here that served it when the
+/// connections are to a daemon here, kept in `local`. the processes serving `client` are told
+/// apart from each other only by the order they started in, which is the order their connections
+/// were accepted, whichever store opened them; when as many are found as `local` holds, and every
+/// one was read whole, the two orders are matched, and otherwise none is, rather than any guessed.
+/// over `ssh-ng` no process here serves them, and what's open is the store's own.
 pub(crate) fn read(
     procfs: &Procfs,
-    (client, local): (u32, bool),
+    client: u32,
     openings: &Openings,
+    local: Option<&Local>,
 ) -> Connections {
     let openings = openings.take();
-    let Serving {
-        mut processes,
-        unread,
-        other_form,
-    } = if local {
-        serving(procfs, client)
-    } else {
-        Serving::default()
+    let (
+        open,
+        Serving {
+            mut processes,
+            unread,
+            other_form,
+        },
+    ) = match local {
+        Some(local) => (local.connected(), serving(procfs, client)),
+        None => (
+            openings
+                .iter()
+                .filter(|opening| opening.open.load(Ordering::Acquire))
+                .map(|opening| opening.id)
+                .collect(),
+            Serving::default(),
+        ),
     };
     processes.sort_by_key(|(ticks, served)| (*ticks, served.pid));
-    let mut open: Vec<usize> = (0..openings.len())
-        .filter(|at| openings[*at].open.load(Ordering::Acquire))
-        .collect();
-    open.sort_by_key(|at| openings[*at].connected_ns);
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let (open_count, found) = (count(open.len()), count(processes.len()));
     let mut served = vec![None; openings.len()];
     if open.len() == processes.len() && unread.is_empty() {
-        for (at, (_, process)) in open.into_iter().zip(processes) {
-            served[at] = Some(process);
+        let mine: HashMap<u64, usize> = openings
+            .iter()
+            .enumerate()
+            .map(|(at, opening)| (opening.id, at))
+            .collect();
+        for (id, (_, process)) in open.into_iter().zip(processes) {
+            if let Some(at) = mine.get(&id) {
+                served[*at] = Some(process);
+            }
         }
     }
     Connections {
@@ -374,12 +461,9 @@ mod tests {
     #[test]
     fn openings_that_stay_open_sweep_in_proportion_to_what_they_can_free() {
         let opening = |open: bool| {
-            Arc::new(Opening {
-                began_ns: 1,
-                connected_ns: 2,
-                greeted_ns: 3,
-                open: AtomicBool::new(open),
-            })
+            let opening = Opening::new(1, 2, 3);
+            opening.open.store(open, Ordering::Release);
+            Arc::new(opening)
         };
         let openings = Openings::default();
         for _ in 0..2 * KEPT {
@@ -408,26 +492,8 @@ mod tests {
     /// a procfs with `processes` in it.
     fn procfs(processes: &[Planted<'_>]) -> (tempfile::TempDir, Procfs) {
         let root = tempfile::tempdir().unwrap();
-        for (pid, arguments, ticks, threads) in processes {
-            let dir = root.path().join(pid.to_string());
-            std::fs::create_dir_all(dir.join("task")).unwrap();
-            let mut cmdline = arguments.join("\0").into_bytes();
-            cmdline.push(0);
-            std::fs::write(dir.join("cmdline"), cmdline).unwrap();
-            let mut fields: Vec<String> = (3..=52).map(|_| "0".to_owned()).collect();
-            fields[22 - 3] = ticks.to_string();
-            fields[19 - 3] = "16".to_owned();
-            fields[41 - 3] = "5".to_owned();
-            std::fs::write(
-                dir.join("stat"),
-                format!("{pid} (nix (daemon)) {}\n", fields.join(" ")),
-            )
-            .unwrap();
-            for (at, (on, delay)) in threads.iter().enumerate() {
-                let task = dir.join("task").join((pid + 1000 * at as u32).to_string());
-                std::fs::create_dir_all(&task).unwrap();
-                std::fs::write(task.join("schedstat"), format!("{on} {delay} 3\n")).unwrap();
-            }
+        for process in processes {
+            plant(root.path(), process);
         }
         let procfs = Procfs {
             root: root.path().to_owned(),
@@ -436,13 +502,37 @@ mod tests {
         (root, procfs)
     }
 
-    fn opening(connected_ns: u64, open: bool) -> Arc<Opening> {
-        Arc::new(Opening {
-            began_ns: connected_ns - 1,
-            connected_ns,
-            greeted_ns: connected_ns + 1,
-            open: AtomicBool::new(open),
-        })
+    fn plant(root: &Path, (pid, arguments, ticks, threads): &Planted<'_>) {
+        let dir = root.join(pid.to_string());
+        std::fs::create_dir_all(dir.join("task")).unwrap();
+        let mut cmdline = arguments.join("\0").into_bytes();
+        cmdline.push(0);
+        std::fs::write(dir.join("cmdline"), cmdline).unwrap();
+        let mut fields: Vec<String> = (3..=52).map(|_| "0".to_owned()).collect();
+        fields[22 - 3] = ticks.to_string();
+        fields[19 - 3] = "16".to_owned();
+        fields[41 - 3] = "5".to_owned();
+        std::fs::write(
+            dir.join("stat"),
+            format!("{pid} (nix (daemon)) {}\n", fields.join(" ")),
+        )
+        .unwrap();
+        for (at, (on, delay)) in threads.iter().enumerate() {
+            let task = dir.join("task").join((pid + 1000 * at as u32).to_string());
+            std::fs::create_dir_all(&task).unwrap();
+            std::fs::write(task.join("schedstat"), format!("{on} {delay} 3\n")).unwrap();
+        }
+    }
+
+    /// a connection a store kept in `openings` opened, connected at `connected_ns`, to a daemon
+    /// here when `local` is given; open until it's dropped.
+    fn connect(openings: &Openings, local: Option<&Arc<Local>>, connected_ns: u64) -> Opened {
+        let opened = Opened::new(
+            Opening::new(connected_ns - 1, connected_ns, connected_ns + 1),
+            local.cloned(),
+        );
+        openings.keep(opened.opening.clone());
+        opened
     }
 
     // each pinned implementation's process for a connection, in the forms `serves` lists, is
@@ -470,8 +560,12 @@ mod tests {
             (904, &["nix-daemon", "17", "", ""], 253, &[(1, 1)]),
             (905, &["sleep", &client], 254, &[(1, 1)]),
         ]);
-        let openings = Openings::default();
-        let read = read(&procfs, (CLIENT, true), &openings);
+        let read = read(
+            &procfs,
+            CLIENT,
+            &Openings::default(),
+            Some(&Local::default()),
+        );
         assert_eq!(read.found, 3, "{read:?}");
     }
 
@@ -490,7 +584,12 @@ mod tests {
             (903, &["nix-daemon", "--daemon"], 100, &[(1, 1)]),
             (904, &["sleep", &client], 253, &[(1, 1)]),
         ]);
-        let read = read(&procfs, (CLIENT, true), &Openings::default());
+        let read = read(
+            &procfs,
+            CLIENT,
+            &Openings::default(),
+            Some(&Local::default()),
+        );
         assert_eq!((read.found, read.other_form), (1, 1), "{read:?}");
     }
 
@@ -512,11 +611,13 @@ mod tests {
             (902, &["nix-daemon", "--for", "17"], 250, &[(1, 1)]),
             (903, &["sleep", "--for", &client], 250, &[(1, 1)]),
         ]);
-        let openings = Openings::default();
-        openings.keep(opening(2_000_000_000, true));
-        openings.keep(opening(1_000_000_000, true));
-        openings.keep(opening(500_000_000, false));
-        let read = read(&procfs, (CLIENT, true), &openings);
+        let (openings, local) = (Openings::default(), Arc::new(Local::default()));
+        let _open = [
+            connect(&openings, Some(&local), 2_000_000_000),
+            connect(&openings, Some(&local), 1_000_000_000),
+        ];
+        drop(connect(&openings, Some(&local), 500_000_000));
+        let read = read(&procfs, CLIENT, &openings, Some(&local));
         assert_eq!(
             read.class,
             Some(SchedClass {
@@ -538,17 +639,98 @@ mod tests {
         assert_eq!((second.on_cpu_ns, second.run_delay_ns), (10_000, 100));
         // what's read is read once.
         assert!(
-            super::read(&procfs, (CLIENT, true), &openings)
+            super::read(&procfs, CLIENT, &openings, Some(&local))
                 .opened
                 .is_empty()
         );
         // connections over ssh-ng were served by no process here, whatever this machine runs.
-        openings.keep(opening(2_000_000_000, true));
-        openings.keep(opening(1_000_000_000, true));
-        let remote = super::read(&procfs, (CLIENT, false), &openings);
+        let remote = Openings::default();
+        let _remote = [
+            connect(&remote, None, 2_000_000_000),
+            connect(&remote, None, 1_000_000_000),
+        ];
+        let remote = super::read(&procfs, CLIENT, &remote, None);
         assert!(remote.opened.iter().all(|opened| opened.served.is_none()));
         assert_eq!(remote.opened.len(), 2);
         assert_eq!((remote.open, remote.found, remote.unread.len()), (2, 0, 0));
+    }
+
+    // a process holding two stores to one daemon, as the conformance memory child holds its own
+    // beside each build's: the daemon serves the client with a process for every connection of
+    // both, and one store's read still gives each of its own connections the process that started
+    // in its place among all of them.
+    #[test]
+    fn a_store_s_connections_are_paired_whatever_else_in_the_process_holds_the_daemon() {
+        let client = CLIENT.to_string();
+        let command: &[&str] = &["nix-daemon", "--for", &client];
+        let planted: Vec<Planted<'_>> = (0..12u32)
+            .map(|at| (900 + at, command, 250 + u64::from(at), &[(1, 1)][..]))
+            .collect();
+        let (_root, procfs) = procfs(&planted);
+        let (mine, other) = (Openings::default(), Openings::default());
+        let local = Arc::new(Local::default());
+        let _open: Vec<Opened> = (0..12u64)
+            .map(|at| {
+                let store = if at % 2 == 0 { &mine } else { &other };
+                connect(store, Some(&local), 1_000_000_000 + at * 100_000_000)
+            })
+            .collect();
+        let read = read(&procfs, CLIENT, &mine, Some(&local));
+        let pids: Vec<Option<u32>> = read
+            .opened
+            .iter()
+            .map(|opened| opened.served.map(|served| served.pid))
+            .collect();
+        assert_eq!(
+            pids,
+            [900, 902, 904, 906, 908, 910].map(Some),
+            "{} open, {} found, {} unread",
+            read.open,
+            read.found,
+            read.unread.len()
+        );
+    }
+
+    // what another store in the process opens or closes between two reads of this one is met by
+    // the second read as it then stands: a connection closed with its process gone and another
+    // opened leave this store's new connection its own process, and one closed whose process
+    // hasn't yet ended gives it none, with both counts, rather than a neighbour's.
+    #[test]
+    fn another_store_s_connections_changing_between_reads_give_none_a_wrong_process() {
+        let client = CLIENT.to_string();
+        let command: &[&str] = &["nix-daemon", "--for", &client];
+        let process = |pid: u32| (pid, command, u64::from(pid) - 650, &[(1, 1)][..]);
+        let (root, procfs) = procfs(&[process(900), process(901), process(902)]);
+        let (mine, other) = (Openings::default(), Openings::default());
+        let local = Arc::new(Local::default());
+        let pids = |read: &Connections| -> Vec<Option<u32>> {
+            read.opened
+                .iter()
+                .map(|opened| opened.served.map(|served| served.pid))
+                .collect()
+        };
+        let _a0 = connect(&mine, Some(&local), 1_000_000_000);
+        let b0 = connect(&other, Some(&local), 1_100_000_000);
+        let _a1 = connect(&mine, Some(&local), 1_200_000_000);
+        let first = read(&procfs, CLIENT, &mine, Some(&local));
+        assert_eq!(pids(&first), [Some(900), Some(902)]);
+
+        drop(b0);
+        std::fs::rename(root.path().join("901"), root.path().join("ended-901")).unwrap();
+        let b1 = connect(&other, Some(&local), 1_300_000_000);
+        plant(root.path(), &process(903));
+        let _a2 = connect(&mine, Some(&local), 1_400_000_000);
+        plant(root.path(), &process(904));
+        let second = read(&procfs, CLIENT, &mine, Some(&local));
+        assert_eq!(pids(&second), [Some(904)]);
+        assert_eq!((second.open, second.found), (4, 4));
+
+        drop(b1);
+        let _a3 = connect(&mine, Some(&local), 1_500_000_000);
+        plant(root.path(), &process(905));
+        let third = read(&procfs, CLIENT, &mine, Some(&local));
+        assert_eq!(pids(&third), [None]);
+        assert_eq!((third.open, third.found), (4, 5));
     }
 
     #[test]
@@ -558,9 +740,9 @@ mod tests {
             (900, &["nix-daemon", "--for", &client], 250, &[(1, 1)]),
             (901, &["nix-daemon", "--for", &client], 251, &[(1, 1)]),
         ]);
-        let openings = Openings::default();
-        openings.keep(opening(1_000_000_000, true));
-        let read = read(&procfs, (CLIENT, true), &openings);
+        let (openings, local) = (Openings::default(), Arc::new(Local::default()));
+        let _open = connect(&openings, Some(&local), 1_000_000_000);
+        let read = read(&procfs, CLIENT, &openings, Some(&local));
         assert_eq!(read.opened.len(), 1);
         assert_eq!(read.opened[0].served, None);
         assert_eq!(read.class, None);
@@ -588,9 +770,9 @@ mod tests {
         )
         .unwrap();
         std::fs::remove_file(root.path().join("902/task/902/schedstat")).unwrap();
-        let openings = Openings::default();
-        openings.keep(opening(1_000_000_000, true));
-        let read = read(&procfs, (CLIENT, true), &openings);
+        let (openings, local) = (Openings::default(), Arc::new(Local::default()));
+        let _open = connect(&openings, Some(&local), 1_000_000_000);
+        let read = read(&procfs, CLIENT, &openings, Some(&local));
         let mut unread = read.unread.clone();
         unread.sort_by_key(|process| process.pid);
         let said: Vec<(u32, ProcRead)> = unread

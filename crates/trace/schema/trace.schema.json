@@ -841,7 +841,7 @@
           "minimum": 0
         },
         "open": {
-          "description": "what the match of connections to the processes serving them had to go on at the build's\nend: the connections still open, the processes here serving the build read whole, and those\nfound serving it that couldn't be read whole. a connection is given its process only when\nthe first two agree and the third is none.",
+          "description": "what the match of connections to the processes serving them had to go on at the build's\nend: the connections the build's process still had open to its daemon, its own store's\nand any other store's in it, the processes here serving the process read whole, and those\nfound serving it that couldn't be read whole. a connection is given its process only when\nthe first two agree and the third is none.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0

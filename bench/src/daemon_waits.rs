@@ -32,9 +32,10 @@ pub struct Opened {
     pub behind: Vec<DaemonConnection>,
     /// the build's own scheduling class, beside its daemon process's.
     pub class: Option<SchedClass>,
-    /// what the build's end had to match connections to processes with: the connections open,
-    /// the serving processes read whole, those found that couldn't be, and the daemon's processes
-    /// in a form the reading doesn't take.
+    /// what the build's end had to match connections to processes with: the connections open in
+    /// the build's process, its own store's and any other's, the serving processes read whole,
+    /// those found that couldn't be, and the daemon's processes in a form the reading doesn't
+    /// take.
     pub at_end: (u32, u32, u32, u32),
     /// what each of those that couldn't be read said failed; empty in a trace from before builds
     /// said.
@@ -237,8 +238,8 @@ pub fn render(waits: &[Waited]) -> String {
             let (open, found, unread, other_form) = opened.at_end;
             out.push_str(&format!(
                 "  beside: no process here was told apart as its connection's: at the build's end \
-                 {open} connection(s) open, {found} serving process(es) read whole and {unread} \
-                 found unread, {other_form} daemon process(es) in a form not read\n"
+                 {open} connection(s) open in its process, {found} serving process(es) read whole \
+                 and {unread} found unread, {other_form} daemon process(es) in a form not read\n"
             ));
             for process in &opened.unread {
                 out.push_str(&format!(
@@ -432,8 +433,8 @@ mod tests {
         assert!(
             rendered.contains(
                 "no process here was told apart as its connection's: at the build's end 18 \
-                 connection(s) open, 17 serving process(es) read whole and 1 found unread, 0 \
-                 daemon process(es) in a form not read\n    \
+                 connection(s) open in its process, 17 serving process(es) read whole and 1 found \
+                 unread, 0 daemon process(es) in a form not read\n    \
                  unread: process 901, its schedstat read failed: No such file or directory (os \
                  error 2)\n"
             ),

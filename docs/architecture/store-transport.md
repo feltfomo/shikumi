@@ -61,11 +61,16 @@ pinned implementations give a connection's process. Lix 2.95.4 and 2.96.0 start 
 first argument, so it reads `nix-daemon <pid>` (`src/nix/unix/daemon.cc`).
 
 Each serving process is read for its start tick, its threads' time on a CPU and waiting for one, and
-its scheduling class. Connections are
-matched to processes by their order of opening and start only where the connections still open and
-the processes found agree in number and none was unreadable; otherwise each connection says it had
-no process told apart. A daemon process in none of these forms is counted apart, so a reading that
-found none says the daemon's form wasn't one it reads.
+its scheduling class. A process can hold more than one store to a daemon, as the conformance
+harness's memory child holds its own beside each build's, and the daemon serves the process with a
+process for every one of their connections. So the process keeps one list of every connection it
+has open to a daemon here, which a connection joins once it's greeted and leaves as it's dropped.
+
+A store's read matches that whole list to the processes found, by order of opening and start, and
+names only its own connections' processes. It matches only where the list and the processes found
+agree in number and none was unreadable; otherwise each connection says it had no process told
+apart. A daemon process in none of these forms is counted apart, so a reading that found none says
+the daemon's form wasn't one it reads.
 
 A connection is reused only after an operation finished cleanly. An error, or a dropped future, closes
 it, and the daemon interrupts whatever it was doing for that connection, a running build included. A
