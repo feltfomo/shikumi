@@ -185,11 +185,9 @@ Under a keyed-stage span that says its work by kind come its workers' times: mak
 and reading sources, creating copies, writing and closing them, hashing, setting modes, other work on a file, and
 waiting with no file in hand. They add up to the workers' whole time, threads times the wall.
 
-`registry-stage --root <dir> --trace <file> [--without-stage-parts]` makes a repository's registry
-document once through the registry's library, its trace written as `shikumi registry document
---trace` writes one. With `--without-stage-parts` the keyed-stage spans are recorded without their
-work by kind, so pairs of runs read what recording that work costs. It reads its declaration layer
-from `SHIKUMI_NIX`, as the installed `shikumi` does.
+`registry-stage --root <dir> --trace <file>` makes a repository's registry document once through
+the registry's library, its trace written as `shikumi registry document --trace` writes one. It
+reads its declaration layer from `SHIKUMI_NIX`, as the installed `shikumi` does.
 
 `cores parts --record <file> --trace <file> ...` reads several runs that way, each record paired with
 its trace by order, and then sums them. Each step's spans become one row with their count, and every
@@ -212,7 +210,8 @@ Last comes each marked step's stall on I/O over the same samples, some and full:
 
 - the machine's;
 - the step's own cgroup's;
-- the remainder, the rest of the machine's tasks, which no count names;
+- the some time only tasks outside the step's cgroup were stalled, the machine's some less the
+  cgroup's; full has no such difference, since it counts every task of its scope stalled at once;
 - beside them, the pages the machine and the step's cgroup swapped in and out, the most dirty and
   writeback, and the processes that wrote inside the step, each by its pid.
 

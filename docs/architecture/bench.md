@@ -134,6 +134,21 @@ the unit's process was its pair's and whether it started from a session, and the
 did, by the step its spans time it as, from the action's own list of works. Both readers find a
 record's kept trace through one function in the bench's trace reader.
 
+## The cores readings
+
+The cores record's readings in `bench/src/cores/` and the late step's in `bench/src/late/` take a
+job's record, its kept traces and, where one was given, a system-wide capture, and read them after
+the job. A timed build's timers are found in the record by the faults reading, and the timer reading
+says what the machine wrote through each. The system-call reading and the on-CPU reading need only a
+`cpu-clock` capture with kernel chains and a `context-switches` one, neither of which needs tracefs,
+so they run in the timed rounds themselves.
+
+A switch capture records each switch off a CPU, never the switch back, so it says why a thread
+waited but not how long it ran. A late step the trace calls busy ran on its CPU, so the on-CPU
+reading names its work from cpu-clock samples where the switch capture has nothing to say. The
+daemon's switches while an ingest owner waits on it name a slow add by what the daemon waited for
+rather than leaving it to a guess, and `bar hold` reads the same switches over a build's hold.
+
 ## Reading perf.data
 
 A system-wide capture of a measured job runs to tens of gigabytes, and `perf script` decodes all of it
@@ -172,7 +187,7 @@ records on the pool beside the decode and refuses a capture whose two counts dif
 ## Versions it reads
 
 The bench names every released trace version, so a record can say which one it read, and reads traces
-of the trace crate's own major, 15.0 to 15.4, since every trace it reads goes through that crate's
+of the trace crate's own major, 15.0 to 15.8, since every trace it reads goes through that crate's
 reader. So an older campaign's traces are read by the bench of the commit that measured them, while
 its records, which name the versions they read, still read here.
 

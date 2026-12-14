@@ -210,7 +210,13 @@ thousand, so their records share a few commits rather than each paying an fsync 
 lock, and the lock is only ever contended between processes. The queue is bounded, and the committer
 ends with the database, after answering what's queued. A caller that traces its write gets back when
 each part of it ran: its wait in the queue, the transaction's wait for the write lock, the group's
-other writes before and after its own, its own run, and the commit with any WAL sync.
+other writes before and after its own, its own run, the commit, and any WAL sync, with the WAL's size
+in pages as the commit wrote it.
+
+The committer's connection never checkpoints: SQLite's automatic checkpoint is off on it, and its
+start fails if SQLite refuses that, so no commit pays for the WAL's size. The WAL is copied into the
+database by a worktree's owner, with a passive checkpoint after its upkeep, and no build checkpoints
+before it returns.
 
 ### Reads
 

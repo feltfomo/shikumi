@@ -66,6 +66,11 @@ up and takes none. A derivation's build sets nothing up on this machine, so it g
 back before it asks for a slot. A run that has to go again, as one that ran out of room in memory does
 on disk, takes it again before its place, in that order.
 
+A unit whose first act is admission, one the build's walk made an action for and found nothing for,
+with no partner to wait on, is asked for by the run's own task as soon as it's found ready, before it
+has a task of its own. Its task is made at its grant, so a wave of such units waits in admission's
+queue rather than as tasks waiting to be polled.
+
 Admission is twice the slots, as many as unit work's places, so a slot that comes free finds a unit
 set up while the next sets up. Half are open places and half lead places, under one lock. An open
 place goes to the most urgent waiter. A lead place goes to the most urgent waiter only when it's

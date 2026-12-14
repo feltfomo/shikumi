@@ -68,7 +68,10 @@ this:
 - A contract's writer writes every field, `null` or empty where it has nothing, and never skips one.
   A field a later minor added carries `#[serde(default)]` so older documents still read. schemars
   drops the `default` of a field `skip_serializing_if` would skip, so the schema would require a
-  field the writer leaves out; the bench's contract walk test refuses that.
+  field the writer leaves out; the bench's contract walk test refuses that. The one exception is a
+  field a document read from an older minor has to write back without: it skips serializing only
+  when it's empty, names its `default` to schemars itself, and the contract's own tests hold the
+  round trip. The bench record's `held` is the only such field.
 - A rule that spans fields lives in a `TryFrom<Raw…>` conversion: serde reads the raw shape, and the
   public type can only be built through the check.
 - A contract records its version in the document, as a type that rejects any other version. A
