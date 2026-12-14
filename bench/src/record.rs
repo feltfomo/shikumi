@@ -22,7 +22,7 @@ use crate::fixture::overhead::{self, Shape, UnitGraph};
 use crate::steps::{Bucket, Step};
 use shikumi_fixtures::rust_workspace::{Edit, RustWorkspace, RustWorkspaceParams};
 
-contract_version!(RecordVersion, 17, 4);
+contract_version!(RecordVersion, 18, 0);
 
 shikumi_contract::closed_set! {
     /// a record's version the bench reads, named `major.minor` as its `schema_version` has it.
@@ -38,12 +38,13 @@ shikumi_contract::closed_set! {
         SeventeenTwo = "17.2": "as 17.1, with an identity saying how much of a build's actions it compared, when it leaves out derivations whose builds give different bytes",
         SeventeenThree = "17.3": "as 17.2, with the least memory available while each build ran",
         SeventeenFour = "17.4": "as 17.3, with the load a row near the reserve held on the machine's memory",
+        Eighteen = "18.0": "as 17.4, with a short-memory row's sessions read as what they take at rest on disk and in the memory root, where a link to them and the root's record of them were",
     }
 }
 
 impl ReadRecord {
     /// the version the bench writes.
-    pub const CURRENT: Self = Self::SeventeenFour;
+    pub const CURRENT: Self = Self::Eighteen;
 
     /// the version's major and minor numbers, read from its name in the set.
     pub fn numbers(self) -> (u32, u32) {
@@ -276,58 +277,26 @@ pub struct ShortMemory {
     pub after: SessionsAfter,
 }
 
-/// a worktree's sessions as a command in a short-memory row's namespace reads them: where the
-/// user's memory root there says they are, and what they hold.
+/// a worktree's sessions as a command in a short-memory row's namespace reads them: what they
+/// take at rest on disk, and what the worktree's sessions directory in the user's memory root
+/// there takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = shikumi_contract::require_all_properties)]
 pub struct SessionsAfter {
-    /// where the worktree's sessions link points; null where its sessions directory isn't a link.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub link: Option<Text>,
-    /// where the memory root's record of the worktree says the sessions are; null where the root
-    /// keeps none of it.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub recorded: Option<Recorded>,
-    /// the bytes the worktree's owner last measured its sessions at, as that record has it.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub recorded_bytes: Option<u64>,
-    /// the blocks the sessions' files take, in bytes, counted at every path, as a hard-linked
-    /// file is counted once for each of its names, and at every file once.
+    /// the blocks the worktree's sessions directory in the memory root takes, in bytes, at every
+    /// file once: what builds left there that no owner has written back yet.
+    pub in_memory_bytes: u64,
+    /// the blocks the sessions' files take at rest on disk, in bytes, counted at every path, as a
+    /// hard-linked file is counted once for each of its names, and at every file once.
     pub blocks_per_path_bytes: u64,
     pub blocks_per_file_bytes: u64,
 }
 
 impl SessionsAfter {
-    /// whether the sessions were in the memory filesystem, both by the worktree's link to them
-    /// and by the memory root's record of the worktree.
-    pub fn in_memory(&self) -> bool {
-        let linked = self
-            .link
-            .as_ref()
-            .is_some_and(|link| link.as_str().starts_with(shikumi_state::memory::MOUNT));
-        linked && self.recorded == Some(Recorded::Memory)
-    }
-}
-
-shikumi_contract::closed_set! {
-    /// where a memory root's record says a worktree's sessions are.
-    Recorded {
-        Memory = "memory": "in the memory root",
-        Short = "short": "on disk: the reserve didn't hold as they were placed",
-        Bound = "bound": "on disk: taken out to keep the user's worktrees within their bound",
-    }
-}
-
-impl Recorded {
-    /// the record's word for `kind`.
-    pub fn of(kind: shikumi_state::memory::Kind) -> Self {
-        use shikumi_state::memory::{Kind, Left};
-        match kind {
-            Kind::Memory => Self::Memory,
-            Kind::Disk(Left::Short) => Self::Short,
-            Kind::Disk(Left::Bound) => Self::Bound,
-        }
+    /// whether the sessions were all at rest on disk, nothing of them left in memory.
+    pub fn at_rest(&self) -> bool {
+        self.in_memory_bytes == 0 && self.blocks_per_file_bytes > 0
     }
 }
 

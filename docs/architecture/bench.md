@@ -151,14 +151,13 @@ records on the pool beside the decode and refuses a capture whose two counts dif
 
 ## Versions it reads
 
-The bench names every released trace version, so a record can say which one it read, and reads the
-ones whose lines its types can take as that version meant them. That set is 13.0 to 13.9. Every older
-trace names the build's room for outputs, its adds and its adder, which 13.0's steps, resources and
-wake sources can't read as anything. So an older campaign's traces are read by the bench of the commit
-that measured them. The trace crate's own reader takes its own major's minors, 13.0 to 13.9.
+The bench names every released trace version, so a record can say which one it read, and reads traces
+of the trace crate's own version, 14.0, alone, since every trace it reads goes through that crate's
+reader. So an older campaign's traces are read by the bench of the commit that measured them, while
+its records, which name the versions they read, still read here.
 
 The bench's records are another matter, since the regression rule compares each row with the last
-campaign's. It reads every record version it can map, 14.0 to 17.4, which share one shape, and each
+campaign's. It reads every record version it can map, 14.0 to 18.0, which share one shape, and each
 record it reads keeps the version it was written at.
 
 - A record before 17.0 can name the steps and the resource 13.0 dropped, `output-wait`, `eviction` and
@@ -169,6 +168,8 @@ record it reads keeps the version it was written at.
 - A record before 17.3 has the machine's available memory only as each build started, not its least
   while the build ran.
 - A record before 17.4 has no row held near the reserve, and says nothing of a load.
+- A record before 18.0 says a short-memory row's sessions by their link and the memory root's record of
+  them, which a record from 18.0 on reads as what they take at rest on disk and in the root.
 - What else differs between the versions is what a critical path's waits mean, so a verdict over an
   older record says which version it read and what that version charged a wait to.
 

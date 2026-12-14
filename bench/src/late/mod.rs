@@ -83,7 +83,8 @@ struct Traced {
     start_ns: u64,
     end_ns: u64,
     late: Vec<Late>,
-    /// whether its version records the runtime thread's scheduler counters.
+    /// whether its trace records the runtime thread's scheduler counters: every trace the bench
+    /// reads does, and a test's trace may say it doesn't.
     counted: bool,
     timeline: Timeline,
 }
@@ -150,7 +151,6 @@ fn trace_of(record: &Record, traces: &Path) -> Result<Option<Traced>, String> {
     let Some(crate::traces::Kept {
         path,
         candidate,
-        version,
         lines,
     }) = crate::traces::kept(record, traces)?
     else {
@@ -170,7 +170,7 @@ fn trace_of(record: &Record, traces: &Path) -> Result<Option<Traced>, String> {
         candidate,
         round: record.iteration(),
         late: shikumi_trace::past_bound(&spans),
-        counted: version.counts_scheduling(),
+        counted: true,
         timeline: Timeline::given(&lines, &spans, record.slots(), Some(record.wall_time_ns())),
         lines,
         start_ns,
@@ -271,7 +271,7 @@ mod tests {
                 started_at_monotonic_ns: 1,
             }))
             .unwrap(),
-            r#"{"kind":"lock-wait","path":"/state/worktrees/w/ingest.lock","asked_ns":5000000,"held_ns":50000000}"#,
+            r#"{"kind":"wait","on":"lock","site":null,"what":"/state/worktrees/w/ingest.lock","task":null,"asked_ns":5000000,"began_ns":5000000,"ended_ns":50000000}"#,
             r#"{"kind":"wake","source":"park","at_ns":10000000,"by":null,"site":null}"#,
             r#"{"kind":"wake","source":"woke","at_ns":60000000,"by":"blocking","site":{"file":"crates/engine/src/ingest.rs","line":312}}"#,
         );

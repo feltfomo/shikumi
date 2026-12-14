@@ -344,6 +344,36 @@ impl Read<'_> {
         )
     }
 
+    /// the cache's rows whose copies were written unsynced in the boot `boot`, by path, found
+    /// through the index on the mark: what the upkeep syncs.
+    pub fn unsynced_in(&self, boot: &str) -> Result<Vec<StorePath>, StateError> {
+        let rows: Vec<String> = self
+            .connection
+            .prepare_cached(
+                "SELECT path FROM cached INDEXED BY cached_unsynced WHERE unsynced = ?1
+                 ORDER BY path",
+            )
+            .map_err(self.fail("prepare the cache's unsynced rows"))?
+            .query_map([boot], |row| row.get(0))
+            .map_err(self.fail("list the cache's unsynced rows"))?
+            .collect::<Result<_, _>>()
+            .map_err(self.fail("read a cache row"))?;
+        rows.iter().map(|path| self.row_path(path)).collect()
+    }
+
+    /// the boot the cache's row of `path` was written unsynced in; none where it's synced or the
+    /// cache has no row of it.
+    pub fn unsynced_boot(&self, path: &StorePath) -> Result<Option<String>, StateError> {
+        use rusqlite::OptionalExtension;
+        self.connection
+            .prepare_cached("SELECT unsynced FROM cached WHERE path = ?1")
+            .map_err(self.fail("prepare a cache row's sync mark"))?
+            .query_row([path.base_name()], |row| row.get(0))
+            .optional()
+            .map(Option::flatten)
+            .map_err(self.fail("read a cache row's sync mark"))
+    }
+
     fn copies(&self, query: &str) -> Result<Vec<CachedCopy>, StateError> {
         let rows: Vec<(String, i64, Option<String>)> = self
             .connection
@@ -507,6 +537,23 @@ impl Write<'_> {
         })
     }
 
+    /// marks the cache's rows of `paths` unsynced, their copies written in the boot `boot` with no
+    /// sync, or confirms them synced where `boot` is none.
+    pub fn mark_unsynced(&self, paths: &[StorePath], boot: Option<&str>) -> Result<(), StateError> {
+        self.writing(crate::durability::Kind::Cached, || {
+            let mut statement = self
+                .connection
+                .prepare_cached("UPDATE cached SET unsynced = ?2 WHERE path = ?1")
+                .map_err(self.fail("prepare a cache row's sync mark"))?;
+            for path in paths {
+                statement
+                    .execute(rusqlite::params![path.base_name(), boot])
+                    .map_err(self.fail("mark a cache row's sync"))?;
+            }
+            Ok(())
+        })
+    }
+
     /// forgets the cache's rows of `paths`, whose copies are gone or were let go.
     pub fn forget_cached(&self, paths: &[StorePath]) -> Result<(), StateError> {
         self.writing(crate::durability::Kind::Cached, || {
@@ -593,6 +640,46 @@ mod tests {
             stats: stats(""),
             front: front.map(PathBuf::from),
         }
+    }
+
+    // a row marked unsynced reads back with the boot it was written in, is listed only for that
+    // boot, keeps its mark when it's recorded again, and reads as synced once it's confirmed; a
+    // row recorded with no mark is synced.
+    #[test]
+    fn an_unsynced_row_reads_back_with_its_boot_until_it_s_confirmed() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let (snap, out) = (cached("snap", None), cached("out", None));
+        database
+            .write({
+                let (rows, marked) = (vec![snap.clone(), out.clone()], vec![snap.path.clone()]);
+                move |write| {
+                    write.record_cached(&rows)?;
+                    write.mark_unsynced(&marked, Some("boot-a"))
+                }
+            })
+            .unwrap();
+        let read = |boot: &str| database.read(|read| read.unsynced_in(boot)).unwrap();
+        assert_eq!(read("boot-a"), std::slice::from_ref(&snap.path));
+        assert_eq!(read("boot-b"), Vec::<StorePath>::new());
+        let boot_of = |of: &StorePath| database.read(|read| read.unsynced_boot(of)).unwrap();
+        assert_eq!(boot_of(&snap.path).as_deref(), Some("boot-a"));
+        assert_eq!(boot_of(&out.path), None);
+        database
+            .write({
+                let rows = vec![snap.clone()];
+                move |write| write.record_cached(&rows)
+            })
+            .unwrap();
+        assert_eq!(boot_of(&snap.path).as_deref(), Some("boot-a"));
+        database
+            .write({
+                let paths = vec![snap.path.clone()];
+                move |write| write.mark_unsynced(&paths, None)
+            })
+            .unwrap();
+        assert_eq!(boot_of(&snap.path), None);
+        assert_eq!(read("boot-a"), Vec::<StorePath>::new());
     }
 
     // a landing names the copy it landed: a later build that recorded its own front-tier copy of

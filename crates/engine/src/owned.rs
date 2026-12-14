@@ -216,10 +216,7 @@ impl Owned {
         // of ended engines' leftovers there is file work at the build's start, never beside a
         // compiler.
         let work = work.try_map(|dir| WorkDir::claim_in(dir))?;
-        warm.work_in(
-            work.map(|dir| dir.own("warm")),
-            work.at(Placement::Disk).clone(),
-        );
+        warm.work_in(work.map(|dir| dir.own("warm")));
         warm.make_dirs()?;
         Ok(Self {
             sandbox,
@@ -691,19 +688,6 @@ fn ran_out_at(error: &EngineError, dir: &Path) -> Option<shikumi_trace::RanOut> 
         .map(|_| shikumi_trace::RanOut::FreeSpace)
 }
 
-/// what says `error`, a run's whose session is `session`, failed for want of room in the memory
-/// filesystem the session is on, as [`ran_out_at`] reads it. none for a session on disk, where a
-/// session of the run's own would be on the same filesystem.
-pub(crate) fn session_ran_out(
-    error: &EngineError,
-    session: &Path,
-) -> Option<shikumi_trace::RanOut> {
-    if shikumi_state::memory::in_memory_at(session) != Some(true) {
-        return None;
-    }
-    ran_out_at(error, session)
-}
-
 /// what the C library calls `ENOSPC` in the C locale, which every program in the owned sandbox
 /// runs in: the sandbox's environment names no locale and its view holds no locale data, and
 /// rustc never sets one. it's how a compiler's error says it ran out of room, glibc's
@@ -725,12 +709,11 @@ impl Staging {
                 root: work.root().to_owned(),
             })
         });
-        // a build whose runs or whose worktree's sessions are in memory writes there, and keeps
-        // the machine's reserve while it does.
+        // a build whose runs, and so their sessions, are in memory writes there, and keeps the
+        // machine's reserve while it does.
         let in_memory = dirs
             .as_ref()
-            .is_some_and(|dirs: &crate::WorkPlace<BuildDir>| dirs.disk.is_some())
-            || owned.is_some_and(|owned| owned.warm.sessions_in_memory());
+            .is_some_and(|dirs: &crate::WorkPlace<BuildDir>| dirs.disk.is_some());
         let reserve = owned
             .and_then(|owned| owned.machine.clone())
             .filter(|_| in_memory)
@@ -753,10 +736,9 @@ impl Staging {
     /// where the next run goes: on disk once the build has filled, or once the memory filesystem
     /// has less free than a run's room, or once the machine's reserve wouldn't hold with the run
     /// in memory, each of which fills it for the rest of the build; in the work directory
-    /// otherwise, and always for a build whose work directory isn't in memory. the reserve's
-    /// reading is taken for a build on disk too, whose runs' sessions may be in memory. both
-    /// readings are file reads, taken in one job on the blocking pool, so a slow `/proc` or
-    /// filesystem holds this placement and never the runtime's thread.
+    /// otherwise, and always for a build whose work directory isn't in memory. both readings are
+    /// file reads, taken in one job on the blocking pool, so a slow `/proc` or filesystem holds
+    /// this placement and never the runtime's thread.
     pub(crate) async fn placement(&self) -> Placement {
         let machine = self.reserve.as_ref().and_then(Reserve::to_read);
         let work = self

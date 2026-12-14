@@ -1597,9 +1597,6 @@
         "run-directories": {
           "$ref": "#/$defs/Text"
         },
-        "sessions": {
-          "$ref": "#/$defs/Text"
-        },
         "state": {
           "$ref": "#/$defs/Text"
         }
@@ -1628,7 +1625,7 @@
       ]
     },
     "ReadVersion": {
-      "description": "a released build trace version, named `major.minor` as its header has it.",
+      "description": "a released build trace version, named `major.minor` as its header has it: a version a\nrecord may carry as the one its trace was read at. the bench reads 14.0 traces alone.",
       "type": "string",
       "enum": [
         "6.0",
@@ -1653,32 +1650,24 @@
         "13.6",
         "13.7",
         "13.8",
-        "13.9"
+        "13.9",
+        "14.0"
       ]
     },
     "RecordVersion": {
       "type": "object",
       "properties": {
         "major": {
-          "const": 17
+          "const": 18
         },
         "minor": {
-          "const": 4
+          "const": 0
         }
       },
       "additionalProperties": false,
       "required": [
         "major",
         "minor"
-      ]
-    },
-    "Recorded": {
-      "description": "where a memory root's record says a worktree's sessions are.",
-      "type": "string",
-      "enum": [
-        "memory",
-        "short",
-        "bound"
       ]
     },
     "RecordedStep": {
@@ -2028,7 +2017,7 @@
       ]
     },
     "SessionsAfter": {
-      "description": "a worktree's sessions as a command in a short-memory row's namespace reads them: where the\nuser's memory root there says they are, and what they hold.",
+      "description": "a worktree's sessions as a command in a short-memory row's namespace reads them: what they\ntake at rest on disk, and what the worktree's sessions directory in the user's memory root\nthere takes.",
       "type": "object",
       "properties": {
         "blocks_per_file_bytes": {
@@ -2037,39 +2026,14 @@
           "minimum": 0
         },
         "blocks_per_path_bytes": {
-          "description": "the blocks the sessions' files take, in bytes, counted at every path, as a hard-linked\nfile is counted once for each of its names, and at every file once.",
+          "description": "the blocks the sessions' files take at rest on disk, in bytes, counted at every path, as a\nhard-linked file is counted once for each of its names, and at every file once.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
         },
-        "link": {
-          "description": "where the worktree's sessions link points; null where its sessions directory isn't a link.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Text"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "recorded": {
-          "description": "where the memory root's record of the worktree says the sessions are; null where the root\nkeeps none of it.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Recorded"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "recorded_bytes": {
-          "description": "the bytes the worktree's owner last measured its sessions at, as that record has it.",
-          "type": [
-            "integer",
-            "null"
-          ],
+        "in_memory_bytes": {
+          "description": "the blocks the worktree's sessions directory in the memory root takes, in bytes, at every\nfile once: what builds left there that no owner has written back yet.",
+          "type": "integer",
           "format": "uint64",
           "minimum": 0
         }
@@ -2078,9 +2042,7 @@
       "required": [
         "blocks_per_file_bytes",
         "blocks_per_path_bytes",
-        "link",
-        "recorded",
-        "recorded_bytes"
+        "in_memory_bytes"
       ]
     },
     "Setting_SandboxMode": {

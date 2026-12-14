@@ -7,30 +7,36 @@ filesystem's locks. So on Linux a build works in the user's memory root when it 
 filesystem the kernel mounts there. It's the front tier of [Shikumi's cache](cache.md).
 
 `shikumi-state`'s `memory` module owns where things go and the root's records. The engine's `upkeep`
-module keeps the root within its bound and lands the front tier in the disk tier.
+module writes back what builds leave in the root and lands the front tier in the disk tier.
 
 What it gives you: [the memory root](../capabilities/memory-root.md).
 
 | What | In memory | On disk |
 | --- | --- | --- |
-| A worktree's sessions | a directory of its own under the root, the worktree's sessions path a link to it | at the sessions path itself |
+| A worktree's sessions | the worktree's sessions directory under the root, which a build in memory works on | at the sessions path, where they rest between builds |
 | A build's run directories | the state directory's engine directory under the root | the state directory's `engine/` |
 | Outputs a build hands the cache | the state directory's handed directory under the root | the state directory's `handed/` |
 
 A run's output moves into the hand-over's directory by a rename, so the handed directory is on the
-filesystem the run worked on. A session reaches its run by a bind at `/build/incremental`, so a run can
-work on disk while its session stays in memory.
+filesystem the run worked on. A session reaches its run by a bind at `/build/incremental`, from its
+key's slot in memory for a run in memory and from its slot on disk for a run on disk.
+
+Every directory under the root has a record beside it naming the directory on disk it serves: a state
+directory, for run directories and handed copies, or a worktree's sessions directory, for its
+sessions in memory. The record's format is `shikumi-memory 2`; a record of another format is no
+record, and its directory goes with the next sweep.
 
 ## What memory may hold
 
-Memory goes with the machine's power, so only what's scratch or redone goes there.
+Memory goes with the machine's power, so only what's scratch, redone or held elsewhere goes there.
 
 - A run directory is scratch.
 - An output in the front tier that's gone fails the stat its row is checked by, as any copy whose
   bytes aren't there does, and its unit runs again.
-- A session that's gone is seeded from its snapshot, or from an empty start.
-- A restart empties the root and leaves each worktree's link: the next build makes the directory
-  again, empty.
+- A session in memory is a copy of the one at rest on disk, or newer than it until the upkeep writes
+  it back. One that's gone leaves its key the session at rest, or its snapshot, or an empty start.
+- A restart empties the root; the sessions at rest on disk stay, and the next build in memory copies
+  each key's in again as its run seeds.
 
 ## Placement
 
@@ -42,49 +48,47 @@ since only the upkeep below takes it whole, a chunk at a time.
 
 The lock is taken in turns, so a build waits for the chunk in progress and never for the ones after
 it, however soon the upkeep asks again. Why a bare lock can't promise that, and how a queue lock
-beside it does, is in `shikumi-state`'s `turns` module. Its `lane` module beside it is the one shape for
-work beside such a lock's sharers, which the upkeep, the ingest owner and the context cache's upkeep use. That's a chunk at a
-time with the lock held whole, or, for work that may not run beside a sharer at all, a step at a time
-with a look at the lock before each.
+beside it does, is in `shikumi-state`'s `turns` module. Its `lane` module beside it is the one shape
+for work beside such a lock's sharers, which the upkeep, the ingest owner and the context cache's
+upkeep use. That's a chunk at a time with the lock held whole, or, for work that may not run beside a
+sharer at all, a step at a time with a look at the lock before each.
 
 The build then reads what's free. The reserve is 2 GiB, free on the memory filesystem and in the
 machine's `MemAvailable` both. The machine's memory reaches the root through one source, the
 kernel's `/proc/meminfo` for a root `Root::find` finds, and a file of a test's own for one it plants.
 
-A worktree's first build puts its sessions in memory if the reserve holds, and on disk otherwise. A
-build that can't read the memory filesystem's room or the machine's memory works on disk, wherever
-its sessions are, since nothing would hold the reserve. A run's placement reads the memory
-filesystem's room, and the machine as [the machine's reserve](#the-machines-reserve) says.
+A build works in memory if the reserve holds as it starts, and on disk otherwise. A build that can't
+read the memory filesystem's room or the machine's memory works on disk, since nothing would hold the
+reserve. Either way the worktree's sessions directory is a directory on disk; a link at its path is no
+layout Shikumi makes, and is replaced by one. A run's placement reads the memory filesystem's room,
+and the machine as [the machine's reserve](#the-machines-reserve) says.
 
-A worktree in memory whose build starts under the reserve keeps its sessions there, within the bound
-below, and the build works on disk from its first run. Its run directories, and so the outputs it
-hands the cache, go to the state directory's directories on disk. While each placement still reads
-a run's room above the reserve and its margin, a run reaches its session in memory through its bind.
+The build's trace says where its work was in its build line's `memory`: `used`, `filled`, `drained`,
+`unread`, `short` or `no-filesystem`, as the trace's schema defines them.
 
-Once a placement reads under the reserve and its margin, the build drains, as
-[the machine's reserve](#the-machines-reserve) says, and each later run works on a copy of its
-worktree's session, in a directory of its own on disk. A session in memory grows as its run writes
-and would carry the machine under its reserve; a copy on disk grows there instead, and its unit still
-reuses what the session saved, at the cost of the copy. The worktree's sessions in memory stay as they
-were, the latest for the next build. The session a run leaves on disk goes to the worktree's owner,
-which publishes it as a snapshot after the build, off its path, as
-[an engine's directory](execution.md#an-engines-directory) says.
+## Sessions in memory
 
-Each build writes when it started into its worktree's record in the root. The build's trace says where
-its work was in its build line's `memory`: `used`, `filled`, `drained`, `unread`, `short`, `bound`
-or `no-filesystem`, as the trace's schema defines them.
+A run in memory that keeps its key's session works on it in the worktree's sessions directory in the
+root, in a slot of the same shape as the one on disk, under the key's one lock, which is on disk. As
+it seeds it copies the key's slot from disk into memory, unless an earlier build left the key's newest
+session there already, and it keeps its session where it worked. The worktree's owner writes it back
+after the build, as [the upkeep](#the-write-back) says, so a session is written at rest once an edit,
+off the build's path.
 
-## The bound
+A run on disk, as a drained build's or a build's under the reserve are, works on its key's slot on
+disk. Where an earlier build left the key's newest session in memory, the run writes it back first,
+under the key's lock, so it seeds from the newest session and keeps its own on disk, writing nothing
+new to the memory filesystem. A run that keeps no session copies the newest of the two.
 
-The user's worktrees' sessions in memory together stay within a quarter of the memory filesystem's
-size and an eighth of `MemTotal`, whichever is less, read from the machine each time, so nothing
-configures it. A worktree's owner measures its sessions after each handover and writes the size into
-its record.
+Every copy between the two reads its slot as it was kept. Each file is checked against the stats the
+slot was kept with before it's copied, and its stat is taken again after; a stat holds the file's size,
+times to the nanosecond, inode, device and mode, and any write moves its ctime. So a write before the
+copy fails the first check and a write during it the second. Once every file was copied as it was
+kept, the copy's own stats are recorded, since a stat names its inode and device. The engine's
+`slot_copy` module owns these copies.
 
-Run directories and the front tier's outputs aren't in the bound. Placement reads the memory
-filesystem's free space before each run, which counts what the front tier holds for every worktree of
-the user, and the owner's landing empties the front tier. Each user has a bound of their own; several
-users on one machine aren't capped together, and the reserve is what protects the machine.
+A slot whose session doesn't read as kept isn't copied. A run in memory then works on disk, where its
+seed sets the slot aside, and a slot in memory goes, leaving the one on disk the key's.
 
 ## A filesystem that fills
 
@@ -93,41 +97,28 @@ room, 256 MiB or half the filesystem's size, whichever is less, a run's director
 directory on disk, which the engine claimed beside the memory one when it started.
 
 A run in memory that fails runs again on disk, once, when its own error says
-`No space left on device`, or the memory filesystem has less free than a run's room as it fails. That text is the C
-library's in the C locale, which every program in the owned sandbox runs in: its environment names no
-locale, and its view holds no locale data. A compile error the run would have hit anyway, caught by
-the free-space reading, costs one run on disk that fails the same way, with its own diagnostics. The
-failed run in memory leaves no record, and its directory goes with the build's, or at once in a build
-the machine's reserve drained.
+`No space left on device`, or the memory filesystem has less free than a run's room as it fails. That
+text is the C library's in the C locale, which every program in the owned sandbox runs in: its
+environment names no locale, and its view holds no locale data. A run's session in memory is on the
+same filesystem as its directory, so a session write that fills it is the run's, and the run again
+works on its session on disk. A compile error the run would have hit anyway, caught by the free-space
+reading, costs one run on disk that fails the same way, with its own diagnostics.
 
 Either reading fills the build's memory: every run that starts after it goes to disk, and its
-hand-over moves those outputs into the handed directory on disk. The next build decides afresh.
-Sessions keep their place in memory: a run on disk works in its key's slot there all the same, through
-its bind, and keeps its session there.
-
-The unit's trace line says it ran again, and which reading said so, in `ran_out`. A fused pair whose
+hand-over moves those outputs into the handed directory on disk. The next build decides afresh. The
+unit's trace line says it ran again, and which reading said so, in `ran_out`. A fused pair whose
 process failed that way releases nothing, and its metadata unit runs alone, on disk.
-
-### A session that fills it
-
-A session write fills the memory filesystem too, whether the build's runs are on disk from its start,
-as a build under the reserve's are, or went there once it filled. A run whose session in its key's slot
-fails by the same two readings, taken on the session's filesystem, runs again once with a session of
-its own on disk, a copy of the one it took. That session goes once the run is done and leaves no
-session to keep. Its unit's trace line says so in `session_ran_out`.
 
 The failed run's session goes back to the worktree as any failed compile's does, minus the sessions
 rustc left unfinished. rustc removes those only as a later compile finishes, so one left in a full
-slot would keep the filesystem full until then. A session on disk that fails this way runs nothing
-again, since a session of the run's own would be on the same filesystem.
+slot would keep the filesystem full until then.
 
 ## The machine's reserve
 
 A memory filesystem's pages are memory the machine can only swap, and nothing bounds what a run writes
 once it's placed: its output directory and its session are bound in from the root, outside the slot's
-bounded view. So a build whose run directories or whose worktree's sessions are in memory keeps the
-reserve by reading `MemAvailable` through its root's one source, the engine's `reserve` module owning
-the readings.
+bounded view. So a build whose run directories are in memory keeps the reserve by reading
+`MemAvailable` through its root's one source, the engine's `reserve` module owning the readings.
 
 - At each run's placement, the run goes to memory only if `MemAvailable` covers the reserve, a margin
   above it, and a run's charge, 32 MiB, for this run and for each run whose process is running in
@@ -144,14 +135,12 @@ the readings.
   reading is back over.
 - A stopped run takes the ran-out path above: it runs again on disk, once, its unit's `ran_out` saying
   `memory`, and its directory in memory goes at once, which is what gives the memory back.
-- Once drained, a run whose session is in memory works from its start on a copy of it in a directory
-  of its own on disk, its unit's `session_ran_out` saying `memory`. A key with no session in the
-  worktree seeds from the store's snapshot there, as a run in memory would.
 
-The build line's `memory` says `drained`, or `unread` when a reading failed. The margin, a GiB, is set in the `reserve` module from a
-guess at what the runs in memory write between two readings, not from a measurement. What the
-readings can't promise is the rest of the machine: another program that takes memory faster than the
-margin between two readings carries the machine under the reserve before a reading sees it.
+The build line's `memory` says `drained`, or `unread` when a reading failed. The margin, a GiB, is
+set in the `reserve` module from a guess at what the runs in memory write between two readings, not
+from a measurement. What the readings can't promise is the rest of the machine: another program that
+takes memory faster than the margin between two readings carries the machine under the reserve before
+a reading sees it.
 
 ## The upkeep
 
@@ -160,32 +149,32 @@ wait for the owners waits for it too. One upkeep runs at a time, under the root'
 owner that finds it held leaves the work to that one.
 
 It holds the user's build lock whole only for what a build could see half made: the sweep taking what
-serves nothing out of use, a move's target made, and a move's land. Each is one short step, so a build
-that starts meanwhile waits for one of those at most.
+serves nothing out of use. That's one short step, so a build that starts meanwhile waits for it at
+most.
 
 Each build holds the lock for its whole run, and the kernel gives a waiting whole lock no turn before
 new shared ones, so builds that overlap leave no gap at all. The upkeep looks for one each time it
 needs the lock, for `GAP`, in the engine's `upkeep` module, the patience it gives the lane's
-`chunk_within`. Past that it says so and leaves the rest to a later owner, a move it began dropped.
+`chunk_within`. Past that it says so and leaves the rest to a later owner.
 
-Everything else, the measure's reads, a move's copy and the removal of every tree no build can reach,
-holds no lock and runs only while none of the user's builds does, in any worktree. Before each step,
-one file read, copied or removed, it looks at the build lock without waiting, as the `lane` module's
-quiet steps do. The look, `Look::idle` in `shikumi-state`'s `turns` module, counts a build that holds
-the lock or waits for it, and one that went on past the patience it asked with, as running. The
-upkeep then stops, says where, and leaves the rest to a later owner. So a build never waits on that work, and the one step in
-progress as it starts is the only one beside its compilers.
+Everything else, the write-back's copies, the syncs, the landing's copies and the removal of every
+tree no build can reach, holds no build lock and runs only while none of the user's builds does, in
+any worktree. Before each step, one file copied or removed, or one batch synced or landed, it looks at
+the build lock without waiting, as the `lane` module's quiet steps do. The look, `Look::idle` in
+`shikumi-state`'s `turns` module, counts a build that holds the lock or waits for it, and one that went
+on past the patience it asked with, as running. The upkeep then stops, says where, and leaves the
+rest to a later owner. So a build never waits on that work, and the one step in progress as it starts
+is the only one beside its compilers.
 
 ### Its steps, in order
 
-1. **The sweep.** A directory under the root whose worktree's link is gone or leads elsewhere, or whose
-   state directory is gone, is taken out of use and removed, with its record; so is a record of a
-   worktree on disk that's gone. Then each ended engine's run directories go from the engine
-   directories still in use.
-2. **The measure.** The owner's worktree's sessions, wherever they are, by the bytes they take. A
-   measure that stops leaves the size the last one wrote.
-3. **The bound.** It counts the worktrees in memory and the owner's own, wherever that is, and moves
-   what doesn't fit out to disk, or the owner's own in.
+1. **The sweep.** A directory under the root whose directory on disk is gone, a deleted worktree's
+   sessions or a deleted state directory's run directories, is taken out of use and removed, with its
+   record. Then each ended engine's run directories go from the engine directories still in use.
+2. **The write-back.** Each worktree's sessions builds left in memory go at rest on disk, as
+   [below](#the-write-back) says.
+3. **The sync.** The snapshots this boot's publishes left unsynced are synced and confirmed, a batch
+   a step, as [Shikumi's cache](cache.md#snapshots) says.
 4. **The landing.** The outputs the front tier holds are copied to the cache's disk tier, a batch a
    step, as [Shikumi's cache](cache.md#landing) says, and each front-tier copy removed once it's
    recorded there. A disk tier that's full leaves the rest in the front tier and names the filesystem.
@@ -196,78 +185,50 @@ progress as it starts is the only one beside its compilers.
 
 ### The sweep
 
-With the sweep's directories goes what a move that stopped part way left: a copy in memory of a
-worktree still on disk, taken out of use with the rest. Beside a worktree's sessions on disk it takes a
-copy out of memory that didn't land, or the sessions a move in replaced, found outside the build lock,
-since no build reaches them.
-
 An engine directory in use can still hold a dead build's run directories. Each engine holds a lock
 beside its own directory for its life, which the kernel drops however the process ends, and the
 engine's work directory module is the one place that tells an ended engine by it. The sweep takes
 each ended engine's directory a step at a time, its lock held so nothing claims the name, so a build
 that died is cleaned up by whichever owner sweeps next, not only by a later build in its worktree.
 
-No move is under way while the upkeep's lock is held, so none of these serves anything, and the sweep
-is their one remover: the bound runs only after a sweep that finished. What a sweep took out and
-didn't finish removing goes with the next. The sweep also runs alone, under the same locks, where
-worktrees are deleted with no owner due after them: the benchmark harness runs it as each job's trees
-go.
+What a sweep took out and didn't finish removing goes with the next. The sweep also runs alone, under
+the same locks, where worktrees are deleted with no owner due after them: the benchmark harness runs
+it as each job's trees go.
 
-### The bound's moves
+### The write-back
 
-A worktree on disk claims no share until its own owner runs. The worktrees are kept most recently built
-first, each while the sizes kept so far and its own fit. What's in memory past the bound on its own
-goes out to disk, least recently built first, as after the bound shrank.
+For each worktree whose sessions directory on disk is still there, each slot in memory is copied, a
+file a step, to a name beside its slot on disk, reading it as it was kept. Then, holding the key's
+lock for one step, the copy takes the slot's place on disk, the slot it replaces set aside, and the
+slot in memory is set aside too; both go before the write-back ends, so a written-back session takes
+no memory. A key a run holds is that run's, and a later owner writes it back.
 
-The owner's own worktree, on disk, claims its place by recency too. It moves in once it fits and the
-reserve still holds with it in, on the memory filesystem and in `MemAvailable` both, since a memory
-filesystem's pages are memory the machine can't reclaim. What would go out only to make it room goes
-only if that move in would then pass the reserve's check, counting the room the evictions free:
-nothing is evicted for a move in that won't land.
-
-## A move
-
-A move copies each slot to the other filesystem. Each source file is checked against the stats the
-slot was kept with before it's copied, and its stat is taken again after. A stat holds the file's size,
-times to the nanosecond, inode, device and mode, and any write moves its ctime. So a write before the
-copy fails the first check and a write during it the second, while a write after it leaves a copy of
-the version that was kept. The copy's own stat is taken once it's written.
-
-Once the slot's last file is copied and none was added or lost, it records the stats of the copy,
-since a stat names its file's inode and device, which a move between filesystems changes. A slot that
-doesn't check out isn't copied, and costs its key a seed from its snapshot.
-
-The copy takes the old one's place, under the build lock, only if no build of the worktree started
-since the move began, which its record says; otherwise it's dropped, and the next owner tries again.
-What's removed after, the sessions the copy replaced or the copy that didn't land, no build can reach.
-The land swapped them out holding the build lock whole, so every build placed on them had returned,
-and a build that places itself now finds the copy.
-
-A move that stops for a build, or finds no gap to land in, leaves its copy for the next sweep. A move
-in's copy left in memory holds no more than the move would have if it had landed. It started only once
-the reserve held with the whole worktree in, so the memory filesystem and the machine keep the reserve
-around it, and the next build's placement reads them as it reads any other. The bound doesn't count
-it, and doesn't need to, since the next upkeep sweeps it before its bound runs, and no bound runs after
-a sweep that didn't finish, so no second copy is made beside it.
+A slot a run took, kept or gave back while it was copied has a stats file other than the one the copy
+began with, so its copy goes instead and the next owner tries again. A slot whose session doesn't read
+as kept, and that no run holds, seeds no run, so it goes, leaving the slot on disk the key's. A copy a
+stopped write-back left beside a slot goes with the next write-back of that key.
 
 ## What it never touches
 
 The root is found only if it's a directory the user owns, closed to everyone else, so nothing of
-another user's is read or removed. A move lands only if no build of its worktree started, and a slot
-lands only if every file of it read as it was kept, before and after its copy.
+another user's is read or removed. A copy between the root and the disk lands only if every file of
+its slot read as it was kept, before and after its copy, and a write-back puts it in place only under
+the key's lock.
 
 ## With the one rule
 
 [The rule](execution.md#one-rule) counts the file work a unit's start and its output's return need,
-wherever it lands: making a run's directory in memory or on disk, binding its session, and handing its
-output back. The memory root changes which filesystem that work is on, not what it is. Placement comes
-before any unit starts, and the owner's keeps are made as the owner starts, beside whatever compiles.
+wherever it lands: making a run's directory in memory or on disk, copying its key's session in,
+binding it, and handing its output back. The memory root changes which filesystem that work is on,
+not what it is. Placement comes before any unit starts, and the owner's keeps are made as the owner
+starts, beside whatever compiles.
 
-The upkeep keeps every build of the user's, other worktrees' included, from waiting on it. Its steps
-that hold the build lock are short and wait for a gap, and the rest, the landing's copies and the
-eviction among them, stops at the first look that finds a build running. What overlaps a build's
-compilers is the one step in progress as it started. That step finishes beside the build rather than
-in its wait, since the filesystem can hold one write for as long as a commit takes.
+The upkeep keeps every build of the user's, other worktrees' included, from waiting on it. Its step
+that holds the build lock is short and waits for a gap, and the rest, the write-back's copies, the
+syncs, the landing's copies and the eviction among them, stops at the first look that finds a build
+running. What overlaps a build's compilers is the one step in progress as it started. That step
+finishes beside the build rather than in its wait, since the filesystem can hold one write for as long
+as a commit takes.
 
 ## Where it runs
 

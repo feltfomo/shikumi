@@ -8,7 +8,6 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -146,7 +145,7 @@ fn issued(units: usize) -> Issued {
                     dir: shikumi_state::CacheDir::new(directory.path().join("cache")),
                     handed: shikumi_engine::WorkPlace::on_disk(directory.path().join("handed")),
                 },
-                sessions: None::<PathBuf>,
+                sessions: None,
                 machine: None,
                 cores: NonZeroUsize::new(4).unwrap(),
             },

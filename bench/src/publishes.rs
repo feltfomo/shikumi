@@ -1,9 +1,7 @@
 //! `bar publishes`: what each timed Shikumi build of a bar's job and its worktree's owners
 //! published of their sessions. each snapshot is counted by the seed its run started from and by
-//! who wrote it, the build or an owner, with the time it spent writing and syncing its file, and
-//! each landing with its names' sync and its commit. it reads the publish and landing lines a
-//! kept trace carries from 13.9 on; a build whose traces are older is said to say nothing, never
-//! counted as publishing none.
+//! who wrote it, the build or an owner, with the time it spent writing its file, and each landing
+//! with its commit, from the publish and landing lines a kept trace carries.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -19,10 +17,9 @@ use crate::record::{Record, Scenario};
 pub struct Published {
     pub snapshots: u64,
     pub bytes: u64,
-    /// the publishes' writes and syncs, summed: a lane's publishes run side by side, so a sum is
-    /// the work, not the wall.
+    /// the publishes' writes, summed: a lane's publishes run side by side, so a sum is the work,
+    /// not the wall.
     pub write_ns: u64,
-    pub sync_ns: u64,
 }
 
 /// one publisher's landings.
@@ -30,7 +27,6 @@ pub struct Published {
 pub struct Landed {
     pub batches: u64,
     pub snapshots: u64,
-    pub names_sync_ns: u64,
     pub commit_ns: u64,
 }
 
@@ -40,8 +36,7 @@ pub struct Build {
     pub row: Scenario,
     pub candidate: String,
     pub round: u32,
-    /// none where a trace of the build's is from before 13.9, which says nothing of them.
-    pub said: Option<Said>,
+    pub said: Said,
 }
 
 /// what a build's traces said of its publishes.
@@ -68,13 +63,11 @@ impl Said {
                     cell.snapshots += 1;
                     cell.bytes += publish.bytes;
                     cell.write_ns += span_ns(&publish.write);
-                    cell.sync_ns += span_ns(&publish.sync);
                 }
                 Line::Landing(landing) => {
                     let cell = self.landed.entry(landing.by).or_default();
                     cell.batches += 1;
                     cell.snapshots += u64::from(landing.snapshots);
-                    cell.names_sync_ns += landing.names_sync.as_ref().map_or(0, span_ns);
                     cell.commit_ns += span_ns(&landing.commit);
                 }
                 _ => {}
@@ -83,18 +76,14 @@ impl Said {
     }
 }
 
-/// what the traces at `paths`, a build's and its owners', say of its publishes; none where one
-/// of them is from before 13.9.
-fn said_by(paths: &[&Path]) -> Result<Option<Said>, String> {
+/// what the traces at `paths`, a build's and its owners', say of its publishes.
+fn said_by(paths: &[&Path]) -> Result<Said, String> {
     let mut said = Said::default();
     for path in paths {
-        let (version, lines) = crate::traces::read_file(path)?;
-        if !version.says_publishes() {
-            return Ok(None);
-        }
+        let (_, lines) = crate::traces::read_file(path)?;
         said.of(&lines);
     }
-    Ok(Some(said))
+    Ok(said)
 }
 
 /// every Shikumi record of `records` whose trace the job kept in `traces`, with its owners'
@@ -141,10 +130,7 @@ pub fn render(builds: &[Build]) -> String {
             build.row.name(),
             build.candidate
         );
-        let Some(said) = &build.said else {
-            out.push_str("its traces are from before 13.9, which say nothing of publishes\n");
-            continue;
-        };
+        let said = &build.said;
         if said.published.is_empty() && said.landed.is_empty() {
             out.push_str("it and its owners published nothing\n");
             continue;
@@ -155,7 +141,6 @@ pub fn render(builds: &[Build]) -> String {
             ("snapshots", Align::Right),
             ("MiB", Align::Right),
             ("write s", Align::Right),
-            ("sync s", Align::Right),
         ]);
         for ((by, seed), cell) in &said.published {
             table.row(vec![
@@ -164,7 +149,6 @@ pub fn render(builds: &[Build]) -> String {
                 cell.snapshots.to_string(),
                 mib(cell.bytes),
                 seconds(cell.write_ns),
-                seconds(cell.sync_ns),
             ]);
         }
         out.push_str(&table.render());
@@ -172,7 +156,6 @@ pub fn render(builds: &[Build]) -> String {
             ("by", Align::Left),
             ("landings", Align::Right),
             ("snapshots", Align::Right),
-            ("names sync s", Align::Right),
             ("commit s", Align::Right),
         ]);
         for (by, landed) in &said.landed {
@@ -180,7 +163,6 @@ pub fn render(builds: &[Build]) -> String {
                 by.to_string(),
                 landed.batches.to_string(),
                 landed.snapshots.to_string(),
-                seconds(landed.names_sync_ns),
                 seconds(landed.commit_ns),
             ]);
         }
@@ -193,10 +175,14 @@ pub fn render(builds: &[Build]) -> String {
 mod tests {
     use super::*;
 
-    /// a trace at version `minor` of the trace's major, with `lines` after its header.
-    fn trace(minor: u32, lines: &[String]) -> String {
+    /// a trace at the trace crate's version, with `lines` after its header.
+    fn trace(lines: &[String]) -> String {
+        let (major, minor) = (
+            shikumi_trace::TraceVersion::MAJOR,
+            shikumi_trace::TraceVersion::MINOR,
+        );
         let mut text = format!(
-            r#"{{"kind":"header","schema_version":{{"major":13,"minor":{minor}}},"started_at_unix_ms":1,"started_at_monotonic_ns":1}}"#
+            r#"{{"kind":"header","schema_version":{{"major":{major},"minor":{minor}}},"started_at_unix_ms":1,"started_at_monotonic_ns":1}}"#
         );
         for line in lines {
             text.push('\n');
@@ -206,120 +192,76 @@ mod tests {
         text
     }
 
-    fn publish(unit: &str, seed: &str, by: &str, bytes: u64, write: u64, sync: u64) -> String {
+    fn publish(unit: &str, seed: &str, by: &str, bytes: u64, write: u64) -> String {
         format!(
-            r#"{{"kind":"publish","unit":"{unit}","seed":"{seed}","by":"{by}","bytes":{bytes},"write":{{"start_ns":0,"end_ns":{write}}},"sync":{{"start_ns":{write},"end_ns":{}}}}}"#,
-            write + sync
+            r#"{{"kind":"publish","unit":"{unit}","seed":"{seed}","by":"{by}","bytes":{bytes},"write":{{"start_ns":0,"end_ns":{write}}}}}"#
         )
     }
 
-    fn landing(by: &str, snapshots: u32, names: Option<u64>, commit: u64) -> String {
-        let names = names.map_or("null".to_owned(), |ns| {
-            format!(r#"{{"start_ns":0,"end_ns":{ns}}}"#)
-        });
+    fn landing(by: &str, snapshots: u32, commit: u64) -> String {
         format!(
-            r#"{{"kind":"landing","by":"{by}","snapshots":{snapshots},"names_sync":{names},"commit":{{"start_ns":0,"end_ns":{commit}}}}}"#
+            r#"{{"kind":"landing","by":"{by}","snapshots":{snapshots},"commit":{{"start_ns":0,"end_ns":{commit}}}}}"#
         )
     }
 
-    // a build's and its owner's traces add up by publisher and seed, each publish's write and
-    // sync apart, and each landing's names' sync and commit apart, a landing that named nothing
-    // included; a trace older than 13.9 makes the build say nothing rather than none.
+    // a build's and its owner's traces add up by publisher and seed, and each landing's commit by
+    // publisher; a build that published nothing renders as such.
     #[test]
-    fn publishes_add_up_by_publisher_and_seed_and_older_traces_say_nothing() {
+    fn publishes_add_up_by_publisher_and_seed() {
         let directory = tempfile::tempdir().unwrap();
         let build = directory.path().join("build.jsonl");
         let owner = directory.path().join("build.jsonl.ingest");
         std::fs::write(
             &build,
-            trace(
-                9,
-                &[
-                    publish("a-codegen", "empty", "build", 100, 10, 20),
-                    publish("b-codegen", "empty", "build", 50, 5, 7),
-                    landing("build", 1, Some(3), 4),
-                    landing("build", 1, None, 6),
-                ],
-            ),
+            trace(&[
+                publish("a-codegen", "empty", "build", 100, 10),
+                publish("b-codegen", "empty", "build", 50, 5),
+                landing("build", 1, 4),
+                landing("build", 1, 6),
+            ]),
         )
         .unwrap();
         std::fs::write(
             &owner,
-            trace(
-                9,
-                &[
-                    publish("c-codegen", "own-copy", "owner", 300, 30, 40),
-                    publish("d-codegen", "snapshot", "owner", 200, 20, 60),
-                    landing("owner", 2, Some(8), 9),
-                ],
-            ),
+            trace(&[
+                publish("c-codegen", "own-copy", "owner", 300, 30),
+                publish("d-codegen", "snapshot", "owner", 200, 20),
+                landing("owner", 2, 9),
+            ]),
         )
         .unwrap();
-        let said = said_by(&[&build, &owner]).unwrap().unwrap();
+        let said = said_by(&[&build, &owner]).unwrap();
+        let published = |snapshots, bytes, write_ns| Published {
+            snapshots,
+            bytes,
+            write_ns,
+        };
         assert_eq!(
             said.published,
             BTreeMap::from([
-                (
-                    (Publisher::Build, Seed::Empty),
-                    Published {
-                        snapshots: 2,
-                        bytes: 150,
-                        write_ns: 15,
-                        sync_ns: 27
-                    }
-                ),
-                (
-                    (Publisher::Owner, Seed::OwnCopy),
-                    Published {
-                        snapshots: 1,
-                        bytes: 300,
-                        write_ns: 30,
-                        sync_ns: 40
-                    }
-                ),
-                (
-                    (Publisher::Owner, Seed::Snapshot),
-                    Published {
-                        snapshots: 1,
-                        bytes: 200,
-                        write_ns: 20,
-                        sync_ns: 60
-                    }
-                ),
+                ((Publisher::Build, Seed::Empty), published(2, 150, 15)),
+                ((Publisher::Owner, Seed::OwnCopy), published(1, 300, 30)),
+                ((Publisher::Owner, Seed::Snapshot), published(1, 200, 20)),
             ])
         );
+        let landed = |batches, snapshots, commit_ns| Landed {
+            batches,
+            snapshots,
+            commit_ns,
+        };
         assert_eq!(
             said.landed,
             BTreeMap::from([
-                (
-                    Publisher::Build,
-                    Landed {
-                        batches: 2,
-                        snapshots: 2,
-                        names_sync_ns: 3,
-                        commit_ns: 10
-                    }
-                ),
-                (
-                    Publisher::Owner,
-                    Landed {
-                        batches: 1,
-                        snapshots: 2,
-                        names_sync_ns: 8,
-                        commit_ns: 9
-                    }
-                ),
+                (Publisher::Build, landed(2, 2, 10)),
+                (Publisher::Owner, landed(1, 2, 9)),
             ])
         );
-        let older = directory.path().join("older.jsonl");
-        std::fs::write(&older, trace(8, &[])).unwrap();
-        assert_eq!(said_by(&[&build, &older]).unwrap(), None);
         let rendered = render(&[Build {
             row: Scenario::Cold,
             candidate: "built".to_owned(),
             round: 0,
-            said: None,
+            said: Said::default(),
         }]);
-        assert!(rendered.contains("before 13.9"), "{rendered}");
+        assert!(rendered.contains("published nothing"), "{rendered}");
     }
 }

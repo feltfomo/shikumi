@@ -223,7 +223,9 @@ impl World {
                         self.directory.path().join("handed"),
                     ),
                 },
-                sessions: sessions.then(|| self.directory.path().join("sessions")),
+                sessions: sessions.then(|| {
+                    shikumi_engine::Sessions::on_disk(self.directory.path().join("sessions"))
+                }),
                 machine: None,
                 cores: NonZeroUsize::new(4).unwrap(),
             },

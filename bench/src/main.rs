@@ -558,7 +558,6 @@ impl ShikumiArgs {
                 built: Some(built),
                 ..self.run.identity()?
             },
-            sessions: None,
         };
         Ok(ShikumiParts {
             shikumi,
@@ -829,16 +828,6 @@ enum BarCommand {
         about = "Print, as JSON, a worktree's sessions as this command sees them: a short-memory row runs it in its namespace"
     )]
     Sessions {
-        #[arg(help = "The worktree's sessions directory")]
-        sessions: PathBuf,
-    },
-    #[command(
-        hide = true,
-        about = "Place a worktree's sessions on disk behind the memory root this command finds: a short-memory row runs it in its namespace"
-    )]
-    PlantSessions {
-        #[arg(help = "The directory the sessions go under", long)]
-        place: PathBuf,
         #[arg(help = "The worktree's sessions directory")]
         sessions: PathBuf,
     },
@@ -1843,12 +1832,6 @@ fn bar(command: BarCommand) -> Result<(), String> {
         );
         return Ok(());
     }
-    if let BarCommand::PlantSessions { place, sessions } = command {
-        let root =
-            shikumi_state::memory::Root::find_at(&memory(), shikumi_state::memory::Machine::host())
-                .ok_or("placing sessions needs a memory root, and there's none")?;
-        return shikumi_bench::placement::plant_sessions(&root, &place, &sessions);
-    }
     if let BarCommand::Publishes { records, traces } = command {
         let records = read_records(&records)?;
         let builds = shikumi_bench::publishes::read_job(&records, &traces)?;
@@ -2014,7 +1997,6 @@ fn bar(command: BarCommand) -> Result<(), String> {
         | BarCommand::Faults { .. }
         | BarCommand::Thread { .. }
         | BarCommand::Sessions { .. }
-        | BarCommand::PlantSessions { .. }
         | BarCommand::SessionChanges { .. }
         | BarCommand::Publishes { .. }
         | BarCommand::Owner { .. }

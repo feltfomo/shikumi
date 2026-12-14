@@ -14,9 +14,9 @@ contract a build's every reader shares, so its lines are described here.
 | Evaluation answer `shikumi.evaluation` | JSON with a schema, `evaluation.schema.json` version 1.0 | the declaration layer's `produce.nix`, for each evaluation | the producer, which assembles the serialized declarations from the answers | Current |
 | Lock `shikumi.lock` | JSON lines, one artifact per line, sorted and sharded, with `lock.schema.json` for `lock.json` and `lock-entry.schema.json` for a line, version 1.0 | `shikumi-lock` | the producer, reviewers, grep | Current |
 | Toolchain context `shikumi.toolchain-context` | JSON with a schema, `toolchain-context.schema.json` version 1.0, unpublished | `shikumi-registry`'s producer, from the catalog | backends and shells, once they exist | Current |
-| Build trace | JSON lines with a schema, `trace.schema.json` version 13.9, which reads 13.0, each minor additive | core | benchmarks, profiling tools | Current |
+| Build trace | JSON lines with a schema, `trace.schema.json` version 14.0, which reads 14.0, each minor additive | core | benchmarks, profiling tools | Current |
 | Cache manifest | JSON with a schema | core | core on other machines | Accepted target |
-| Benchmark record | JSON lines with a schema, `record.schema.json` version 17.4, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims | Current |
+| Benchmark record | JSON lines with a schema, `record.schema.json` version 18.0, which reads 14.0 | benchmark harness | benchmark comparisons, the execution measurement, every backend's speed claims | Current |
 | Operation counts | JSON lines with a schema, `counts.schema.json` version 1.2, which reads 1.0 | benchmark harness | the bar's verdict, every report of a build's filesystem, mount and connection work | Current |
 | Cargo critical path | JSON lines with a schema, `cargo-path.schema.json` version 6.0 | benchmark harness | every report setting Shikumi's critical path beside Cargo's | Current |
 | Overhead fixture graph | JSON with a schema, `overhead-units.schema.json` version 4.0, which writes its version as `{"major", "minor"}` like every other contract | benchmark harness | the execution measurement | Current |
@@ -97,8 +97,7 @@ a pool thread takes it up.
 | `sleep` | a wait made on purpose, `shikumi_parallel::sleep` on the runtime or `pause` in a job, named by its call | the job's wake, or the watched poll it ended in |
 | `busy` | a poll of one of the build's tasks that held the runtime's thread past 100 µs, named by where the task was watched | the watched task's poll |
 
-A job awaited by a task nothing watches is recorded by no one. A lock wait line, which traces before
-13.8 wrote for a take another holder held up, reads as a `lock` wait line.
+A job awaited by a task nothing watches is recorded by no one.
 
 Every watched task gets a number in its trace, and each wait line and span names the task it was made
 for: a job's line the task that started it, a busy poll's the task polled, and a sleep, a lock take, a
@@ -110,11 +109,11 @@ names none.
 
 A publish line is written for each session snapshot a build or its worktree's owner wrote into
 Shikumi's cache, after the wait lines. It names the unit whose run left the session, the seed that run
-started from, which of the two wrote it, the NAR's bytes, and two intervals: writing and hashing the
-NAR into its file, then syncing that file. A landing line follows for each batch of them named and
-recorded: who landed it, how many snapshots, the sync of the cache's names, null where every one was
-in the cache already, and the state database's commit. The seeds are the engine's own set, `own`,
-`own-copy`, `snapshot` and `empty`, which the build's hand-over to its owner names too.
+started from, which of the two wrote it, the NAR's bytes, and its interval writing and hashing the
+NAR into its file, which nothing syncs on the publish's path. A landing line follows for each batch
+of them named and recorded: who landed it, how many snapshots, and the state database's commit. The
+seeds are the engine's own set, `own`, `own-copy`, `snapshot` and `empty`, which the build's
+hand-over to its owner names too.
 
 ### Wake lines
 

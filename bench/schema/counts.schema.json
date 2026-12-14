@@ -496,9 +496,6 @@
         "run-directories": {
           "$ref": "#/$defs/Text"
         },
-        "sessions": {
-          "$ref": "#/$defs/Text"
-        },
         "state": {
           "$ref": "#/$defs/Text"
         }

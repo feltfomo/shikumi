@@ -21,9 +21,6 @@ shikumi_contract::closed_set! {
             "the engine's directory, its runs' outputs and slot views' roots among them, with the \
              cache's front tier, which shares its filesystem so an output moves there by a rename",
         State = "state": "the per-user state database, with its write-ahead log beside it",
-        Sessions = "sessions":
-            "each worktree's sessions, on disk behind the memory root's own directory for them, \
-             so the root records them as in memory and places the build's runs as it would there",
     }
 }
 
@@ -86,18 +83,11 @@ impl Placement {
         self.0.contains_key(&what)
     }
 
-    /// where round `round`'s worktrees' sessions go, for a build that places them.
-    pub fn sessions(&self, round: u32) -> Option<PathBuf> {
-        self.round_dir(Placeable::Sessions, round)
-    }
-
     /// the paths Shikumi uses for `what` in a round whose state root, `XDG_STATE_HOME`, is
-    /// `state`, each with the name its placed directory takes. a worktree's sessions have none:
-    /// [`plant_sessions`] places them one worktree at a time.
+    /// `state`, each with the name its placed directory takes.
     fn paths(what: Placeable, state: &Path) -> Vec<(PathBuf, String)> {
         let dir = shikumi_state::StateDir::in_state_home(state);
         match what {
-            Placeable::Sessions => Vec::new(),
             Placeable::RunDirectories => vec![
                 (dir.engine(), "engine".to_owned()),
                 (dir.handed(), "handed".to_owned()),
@@ -221,47 +211,6 @@ pub fn of_record(record: &crate::record::Record) -> String {
     }
 }
 
-/// places the sessions of the worktree whose sessions directory is `sessions` in `place`, before
-/// the worktree's first build: the memory root `root`'s own directory for them becomes a link to
-/// a directory of theirs under `place`. the root makes that directory only where it's missing and
-/// links the worktree to it, so it records them as in memory while their files are on disk, and a
-/// build reads their filesystem through the link. a link already there to the same directory is
-/// left as it is, for the worktree's later builds. anything else there means the worktree built
-/// before its sessions were placed, and is refused.
-pub fn plant_sessions(
-    root: &shikumi_state::memory::Root,
-    place: &Path,
-    sessions: &Path,
-) -> Result<(), String> {
-    let home = root.home_of(sessions);
-    let name = home
-        .file_name()
-        .expect("a directory under the memory root has a name");
-    let target = place.join(name);
-    let at = |e: std::io::Error| format!("placing {}'s sessions: {e}", sessions.display());
-    match std::fs::read_link(&home) {
-        Ok(found) if found == target => return Ok(()),
-        Ok(found) => {
-            return Err(format!(
-                "{} leads to {}, not to its place, {}",
-                home.display(),
-                found.display(),
-                target.display()
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-            return Err(format!(
-                "{} is there already, so the worktree built before its sessions were placed",
-                home.display()
-            ));
-        }
-        Err(error) => return Err(at(error)),
-    }
-    shikumi_state::memory::make(&target).map_err(at)?;
-    std::os::unix::fs::symlink(&target, &home).map_err(at)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,88 +297,5 @@ mod tests {
         ];
         assert!(Placement::new(twice).unwrap_err().contains("twice"));
         assert_eq!(Placement::new(Vec::new()).unwrap().named(), None);
-    }
-
-    // a worktree's placed sessions are in memory by the root's record, and the build works in
-    // memory beside them, while their files are on the place's filesystem, which a build reads
-    // through the link. planting again leaves the link; a worktree that built first is refused.
-    #[test]
-    fn placed_sessions_are_in_memory_by_the_root_and_on_the_place_s_filesystem() {
-        shikumi_testing::passes_with_memory(
-            "placement::tests::placed_sessions_are_in_memory_by_the_root_and_on_the_place_s_filesystem_inside",
-            4 << 30,
-        );
-    }
-
-    #[test]
-    #[ignore = "run in a namespace of its own by placed_sessions_are_in_memory_by_the_root_and_on_the_place_s_filesystem"]
-    fn placed_sessions_are_in_memory_by_the_root_and_on_the_place_s_filesystem_inside() {
-        use std::os::unix::fs::MetadataExt;
-
-        use shikumi_state::memory::{Kind, Root, Work, place};
-        shikumi_testing::in_memory_of_its_own();
-        let directory = tempfile::tempdir().unwrap();
-        let root = Root::find().expect("the namespace mounts a memory filesystem");
-        let placement = Placement::new(vec![(
-            Placeable::Sessions,
-            directory.path().join("place-sessions"),
-        )])
-        .unwrap();
-        let state = directory.path().join("state");
-        placement.place(0, &state).unwrap();
-        let state = shikumi_state::StateDir::in_state_home(&state);
-        std::fs::create_dir_all(state.root()).unwrap();
-        let sessions = directory.path().join("ws/.shikumi/roots/sessions");
-        let place_dir = placement.sessions(0).unwrap();
-        plant_sessions(&root, &place_dir, &sessions).unwrap();
-        plant_sessions(&root, &place_dir, &sessions).unwrap();
-        let placed = place(
-            (Some(&root), root.building().unwrap()),
-            &state,
-            &sessions,
-            |_| {},
-        )
-        .unwrap();
-        assert!(
-            matches!(placed.work, Work::InMemory { .. }),
-            "{:?}",
-            placed.work
-        );
-        drop(placed);
-        assert_eq!(
-            root.sessions_record(&sessions).unwrap().map(|r| r.kind),
-            Some(Kind::Memory)
-        );
-        std::fs::write(sessions.join("written"), b"x").unwrap();
-        let target = place_dir.join(root.home_of(&sessions).file_name().unwrap());
-        assert!(
-            target.join("written").is_file(),
-            "the file isn't in the place"
-        );
-        let device = |path: &Path| std::fs::metadata(path).unwrap().dev();
-        assert_eq!(device(&sessions), device(&target));
-        assert_ne!(
-            device(&sessions),
-            device(root.dir()),
-            "the sessions are on the root's filesystem"
-        );
-        assert_eq!(
-            shikumi_state::memory::in_memory_at(&sessions),
-            shikumi_state::memory::in_memory_at(&target)
-        );
-        let built = directory.path().join("built/.shikumi/roots/sessions");
-        drop(
-            place(
-                (Some(&root), root.building().unwrap()),
-                &state,
-                &built,
-                |_| {},
-            )
-            .unwrap(),
-        );
-        let refused = plant_sessions(&root, &place_dir, &built).unwrap_err();
-        assert!(refused.contains("built before"), "{refused}");
-        placement.clean(0).unwrap();
-        assert!(!place_dir.exists());
     }
 }

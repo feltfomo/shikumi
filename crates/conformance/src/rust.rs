@@ -211,7 +211,7 @@ pub(crate) async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
                 dir: shikumi_state::CacheDir::new(work.join("cache")),
                 handed: shikumi_engine::WorkPlace::on_disk(work.join("handed")),
             },
-            sessions,
+            sessions: sessions.map(shikumi_engine::Sessions::on_disk),
             machine: None,
             cores: std::num::NonZeroUsize::new(4).expect("four isn't zero"),
         },

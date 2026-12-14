@@ -40,8 +40,8 @@ pub use wake::{BUSY, Waking, Watched, watch_wakes, watch_wakes_then};
 contract_version!(
     /// the trace contract's version.
     TraceVersion,
-    13,
-    9,
+    14,
+    0,
     reads_minors_from = 0
 );
 
@@ -133,9 +133,6 @@ pub enum Line {
     /// a moment the build's runtime thread parked or came back, and what woke it, or its gatherer
     /// took an input, in the order they happened, before the build or failed line.
     Wake(WakeLine),
-    /// a wait for a lock file's lock that another holder had, as a trace before 13.8 wrote it; a
-    /// trace now writes it as a [`Line::Wait`] of [`WaitKind::Lock`], and reading one gives that.
-    LockWait(LockWaitLine),
     /// a stretch something on Shikumi's side waited, with what it waited on and where, in the
     /// order the waits ended, before the wake lines.
     Wait(WaitLine),
@@ -177,35 +174,28 @@ pub struct PublishLine {
     pub by: Publisher,
     /// the snapshot's NAR bytes, written to a file of its own whether or not the cache held it.
     pub bytes: u64,
-    /// writing and hashing the NAR into that file, up to its last write.
+    /// writing and hashing the NAR into that file, up to its last write. the file isn't synced:
+    /// the upkeep syncs it later.
     pub write: Interval,
-    /// syncing the file to its disk.
-    pub sync: Interval,
 }
 
-/// a batch of written snapshots landed in Shikumi's cache: named for their hashes, the names
-/// synced once, then recorded in the state database in one transaction.
+/// a batch of written snapshots landed in Shikumi's cache: named for their hashes, then recorded
+/// in the state database in one transaction, unsynced, for the upkeep to sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = shikumi_contract::require_all_properties)]
 pub struct LandingLine {
     pub by: Publisher,
     pub snapshots: u32,
-    /// syncing the cache's names; null where the cache held every one already, so none was
-    /// named.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub names_sync: Option<Interval>,
     /// the state database's transaction that recorded them.
     pub commit: Interval,
 }
 
 impl Line {
-    /// the wait the line says, as a trace now writes it: a wait line as it is, and a lock wait
-    /// line written before 13.8 as the lock wait it was.
+    /// the wait the line says, where it's a wait line.
     pub fn wait(&self) -> Option<WaitLine> {
         match self {
             Self::Wait(wait) => Some(wait.clone()),
-            Self::LockWait(wait) => Some(WaitLine::from(wait.clone())),
             _ => None,
         }
     }
@@ -292,20 +282,6 @@ impl WaitLine {
 
     pub fn ended_ns(&self) -> u64 {
         self.ended_ns
-    }
-}
-
-impl From<LockWaitLine> for WaitLine {
-    fn from(line: LockWaitLine) -> Self {
-        Self {
-            kind: WaitKind::Lock,
-            site: None,
-            what: Some(line.path),
-            task: None,
-            asked_ns: line.asked_ns,
-            began_ns: line.asked_ns,
-            ended_ns: line.held_ns,
-        }
     }
 }
 
@@ -513,84 +489,6 @@ impl From<WakeLine> for RawWakeLine {
             at_ns: line.at_ns,
             by: line.by,
             site: line.site,
-        }
-    }
-}
-
-/// a lock wait line: which lock, and how long its taker waited, which ends no earlier than it
-/// starts, as reading one checks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(try_from = "RawLockWaitLine", into = "RawLockWaitLine")]
-pub struct LockWaitLine {
-    path: Text,
-    asked_ns: u64,
-    held_ns: u64,
-}
-
-impl LockWaitLine {
-    pub fn new(path: Text, asked_ns: u64, held_ns: u64) -> Result<Self, ContractError> {
-        Self::try_from(RawLockWaitLine {
-            path,
-            asked_ns,
-            held_ns,
-        })
-    }
-
-    /// the lock file, as its taker named it.
-    pub fn path(&self) -> &Text {
-        &self.path
-    }
-
-    /// when the taker found the lock held.
-    pub fn asked_ns(&self) -> u64 {
-        self.asked_ns
-    }
-
-    /// when the taker held the lock.
-    pub fn held_ns(&self) -> u64 {
-        self.held_ns
-    }
-}
-
-/// a lock wait line as written, before its rule.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = shikumi_contract::require_all_properties)]
-struct RawLockWaitLine {
-    /// the lock file, as its taker named it.
-    path: Text,
-    /// when the taker found the lock held, in nanoseconds after the trace started.
-    asked_ns: u64,
-    /// when the taker held the lock, in nanoseconds after the trace started.
-    held_ns: u64,
-}
-
-impl TryFrom<RawLockWaitLine> for LockWaitLine {
-    type Error = ContractError;
-
-    fn try_from(raw: RawLockWaitLine) -> Result<Self, Self::Error> {
-        if raw.held_ns < raw.asked_ns {
-            return Err(ContractError::new(format!(
-                "a wait for the lock {} was held at {} ns, before it was asked for at {} ns",
-                raw.path.as_str(),
-                raw.held_ns,
-                raw.asked_ns
-            )));
-        }
-        Ok(Self {
-            path: raw.path,
-            asked_ns: raw.asked_ns,
-            held_ns: raw.held_ns,
-        })
-    }
-}
-
-impl From<LockWaitLine> for RawLockWaitLine {
-    fn from(line: LockWaitLine) -> Self {
-        Self {
-            path: line.path,
-            asked_ns: line.asked_ns,
-            held_ns: line.held_ns,
         }
     }
 }
@@ -938,12 +836,6 @@ pub struct UnitLine {
     /// that failed run's.
     #[serde(default)]
     pub ran_out: Option<RanOut>,
-    /// why the unit ran on a copy of its session in a directory of its own on disk, though its
-    /// worktree's was in the memory root: a run whose session there failed for want of room, or one placed or
-    /// stopped as the machine's memory neared its reserve. null for a unit that didn't. absent from
-    /// every trace before a run could take its session out of memory, which is why it's additive.
-    #[serde(default)]
-    pub session_ran_out: Option<RanOut>,
     /// why the unit got no cutoff or cache hit though nothing it reads changed, null for a unit
     /// that ran for what it reads: its derivation gave different bytes from one build to the
     /// next. absent from every trace before 13.4.
@@ -960,34 +852,24 @@ shikumi_contract::closed_set! {
 }
 
 shikumi_contract::closed_set! {
-    /// what said a unit's run had no room in the memory root, for its run directory or for its
-    /// session, which sends it to run with that one on disk, once.
+    /// what said a unit's run had no room in the memory root, for its run directory or the
+    /// session it worked on there, which sends it to run again on disk, once.
     RanOut {
         NoSpace = "no-space": "the run's own error named the filesystem as full",
         FreeSpace = "free-space": "the memory filesystem had less free than a run's room when the run failed",
-        Memory = "memory": "the machine's available memory neared its reserve, so the run was stopped in memory, or placed with its session on disk",
+        Memory = "memory": "the machine's available memory neared its reserve, so the run was stopped in memory",
     }
 }
 
-/// what a unit's run can run out of room for in the memory root, each of which a run again puts
-/// on disk once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Room {
-    /// the run's directory, its output and its program's scratch.
-    Run,
-    /// the session its program works on.
-    Session,
-}
-
 shikumi_contract::closed_set! {
-    /// where a build's run directories and the copies it handed the cache were, and why.
+    /// where a build's run directories, the sessions its runs worked on and the copies it handed
+    /// the cache were, and why.
     Memory {
         Used = "used": "in the user's memory root, the whole build",
         Filled = "filled": "in the user's memory root until it filled, then on disk",
         Drained = "drained": "in the user's memory root until the machine's available memory neared its reserve, then on disk",
         Unread = "unread": "on disk from the first, or from the point the machine's available memory or the memory filesystem's room couldn't be read, since a build that can't read them can't keep the reserve",
-        Short = "short": "on disk: the memory filesystem or the machine was under its reserve as the build started, wherever the worktree's sessions are",
-        Bound = "bound": "on disk: the worktree's sessions were taken out of memory to keep the user's worktrees within their bound",
+        Short = "short": "on disk: the memory filesystem or the machine was under its reserve as the build started",
         NoFilesystem = "no-filesystem": "on disk: there's no memory filesystem of the user's own",
     }
 }
@@ -1231,12 +1113,6 @@ pub struct Installed {
 pub struct Copied {
     pub output_bytes: u64,
     pub snapshot_bytes: u64,
-    /// the sessions a build handed the owner in its runs' own directories, as a drained build's
-    /// runs leave them, that the upkeep lane didn't publish because a build of the user's started
-    /// first, each removed unpublished. absent from an owner's line that came before the owner
-    /// could be handed one, which reads as none.
-    #[serde(default)]
-    pub dropped_sessions: u64,
 }
 
 /// the outputs a build handed to the cache: at least one, as absolute paths in sorted order. a
@@ -1487,9 +1363,8 @@ struct Recorded {
     parts: Vec<(UnitName, Part)>,
     /// each unit's holds of a bounded resource, its times already offsets.
     holds: Vec<(UnitName, Hold)>,
-    /// each unit that ran again with its run directory or its session on disk once the memory
-    /// root filled, and what said so.
-    ran_out: Vec<(UnitName, Room, RanOut)>,
+    /// each unit that ran again on disk once the memory root filled, and what said so.
+    ran_out: Vec<(UnitName, RanOut)>,
     irreproducible: Vec<(UnitName, Irreproducible)>,
     publishes: Vec<PublishLine>,
     landings: Vec<LandingLine>,
@@ -1883,10 +1758,10 @@ impl Trace {
         self.recorded().irreproducible.push((unit.clone(), why));
     }
 
-    /// records that `unit` runs again with what `room` names on disk, for its unit's line, since
-    /// its run failed for want of room for it in the memory root, as `why` says.
-    pub fn ran_out(&self, unit: &UnitName, room: Room, why: RanOut) {
-        self.recorded().ran_out.push((unit.clone(), room, why));
+    /// records that `unit` runs again on disk, for its unit's line, since its run failed for want
+    /// of room in the memory root, as `why` says.
+    pub fn ran_out(&self, unit: &UnitName, why: RanOut) {
+        self.recorded().ran_out.push((unit.clone(), why));
     }
 
     /// records the snapshot of `unit`'s session, seeded from `seed`, that `by` wrote: `bytes` of
@@ -1897,9 +1772,8 @@ impl Trace {
         unit: &UnitName,
         (seed, by, bytes): (Seed, Publisher, u64),
         write: (u64, u64),
-        sync: (u64, u64),
     ) {
-        let (Some(write), Some(sync)) = (self.interval(write), self.interval(sync)) else {
+        let Some(write) = self.interval(write) else {
             self.recorded()
                 .before_start
                 .get_or_insert(Step::IncrementalState);
@@ -1911,33 +1785,20 @@ impl Trace {
             by,
             bytes,
             write,
-            sync,
         });
     }
 
     /// records `by`'s landing of `snapshots` written snapshots, the cache's names synced between
     /// the two monotonic-clock readings of `names_sync` where any was named, and recorded between
     /// those of `commit`.
-    pub fn landing(
-        &self,
-        (by, snapshots): (Publisher, u32),
-        names_sync: Option<(u64, u64)>,
-        commit: (u64, u64),
-    ) {
-        // none where a reading came before the trace's start; a landing that named nothing has
-        // no names' sync to place.
-        let names_sync = match names_sync {
-            None => Some(None),
-            Some(at) => self.interval(at).map(Some),
-        };
-        let (Some(names_sync), Some(commit)) = (names_sync, self.interval(commit)) else {
+    pub fn landing(&self, (by, snapshots): (Publisher, u32), commit: (u64, u64)) {
+        let Some(commit) = self.interval(commit) else {
             self.recorded().before_start.get_or_insert(Step::State);
             return;
         };
         self.recorded().landings.push(LandingLine {
             by,
             snapshots,
-            names_sync,
             commit,
         });
     }
@@ -2037,17 +1898,11 @@ impl Trace {
         for (unit, hold) in recorded.holds {
             holds.entry(text(unit)).or_default().push(hold);
         }
-        let (mut run_out, mut session_out) = (
-            std::collections::HashMap::new(),
-            std::collections::HashMap::new(),
-        );
-        for (unit, room, why) in recorded.ran_out {
-            let out = match room {
-                Room::Run => &mut run_out,
-                Room::Session => &mut session_out,
-            };
-            out.insert(text(unit), why);
-        }
+        let mut run_out: std::collections::HashMap<Text, RanOut> = recorded
+            .ran_out
+            .into_iter()
+            .map(|(unit, why)| (text(unit), why))
+            .collect();
         let mut irreproducible: std::collections::HashMap<Text, Irreproducible> = recorded
             .irreproducible
             .into_iter()
@@ -2070,7 +1925,6 @@ impl Trace {
                         parts: parts.remove(&unit).unwrap_or_default(),
                         holds: holds.remove(&unit).unwrap_or_default(),
                         ran_out: run_out.remove(&unit),
-                        session_ran_out: session_out.remove(&unit),
                         irreproducible: irreproducible.remove(&unit),
                         unit,
                         outcome,
@@ -2278,7 +2132,6 @@ mod tests {
             ),
             Line::Unit(UnitLine {
                 ran_out: None,
-                session_ran_out: None,
                 irreproducible: None,
                 unit,
                 outcome: Outcome::Reused,
@@ -2334,9 +2187,6 @@ mod tests {
                     line: NonZeroU32::MIN,
                 }),
             }),
-            Line::LockWait(
-                LockWaitLine::new(Text::new("/run/user/1/shikumi/lock").unwrap(), 2, 5).unwrap(),
-            ),
             Line::Wait(
                 WaitLine::new(
                     WaitKind::Job,
@@ -2358,15 +2208,10 @@ mod tests {
                     start_ns: 2,
                     end_ns: 3,
                 },
-                sync: Interval {
-                    start_ns: 3,
-                    end_ns: 4,
-                },
             }),
             Line::Landing(LandingLine {
                 by: Publisher::Owner,
                 snapshots: 1,
-                names_sync: None,
                 commit: Interval {
                     start_ns: 4,
                     end_ns: 5,
@@ -2376,8 +2221,8 @@ mod tests {
     }
 
     // a publish and a landing recorded through the trace are written after its waits, their
-    // monotonic-clock readings made offsets from its start, and a landing that named nothing
-    // has no names' sync; one that started before the trace fails its finish rather than clamp.
+    // monotonic-clock readings made offsets from its start; one that started before the trace
+    // fails its finish rather than clamp.
     #[test]
     fn a_publish_and_a_landing_are_lines_of_their_own_from_the_trace_s_start() {
         let trace = Trace::start();
@@ -2387,9 +2232,8 @@ mod tests {
             &unit,
             (Seed::Snapshot, Publisher::Owner, 7),
             (at + 10, at + 20),
-            (at + 20, at + 35),
         );
-        trace.landing((Publisher::Owner, 1), None, (at + 40, at + 41));
+        trace.landing((Publisher::Owner, 1), (at + 40, at + 41));
         let finished = trace.finish().unwrap();
         assert_eq!(
             finished.publishes,
@@ -2402,14 +2246,9 @@ mod tests {
                     start_ns: 10,
                     end_ns: 20
                 },
-                sync: Interval {
-                    start_ns: 20,
-                    end_ns: 35
-                },
             }]
         );
         assert_eq!(finished.landings.len(), 1);
-        assert_eq!(finished.landings[0].names_sync, None);
         let mut bytes = Vec::new();
         finished.write(&mut bytes).unwrap();
         let lines = read(std::str::from_utf8(&bytes).unwrap()).unwrap();
@@ -2421,7 +2260,6 @@ mod tests {
             &unit,
             (Seed::Empty, Publisher::Build, 1),
             (before, early.start_ns),
-            (early.start_ns, early.start_ns),
         );
         assert!(
             early.finish().is_err(),
@@ -2497,44 +2335,13 @@ mod tests {
         );
     }
 
-    // a lock wait line a trace before 13.8 wrote reads as the lock wait it was; a wait line's
-    // times run in order, and only a job's begins after its ask.
+    // a wait line's times run in order, and only a job's begins after its ask.
     #[test]
-    fn an_older_lock_wait_reads_as_a_wait_and_a_wait_s_times_are_checked() {
-        let older = Line::LockWait(LockWaitLine::new(Text::new("/a.lock").unwrap(), 2, 5).unwrap());
-        let wait = older.wait().unwrap();
-        assert_eq!(
-            (
-                wait.kind(),
-                wait.asked_ns(),
-                wait.began_ns(),
-                wait.ended_ns()
-            ),
-            (WaitKind::Lock, 2, 2, 5)
-        );
+    fn a_wait_s_times_are_checked() {
         assert!(WaitLine::new(WaitKind::Job, None, None, (2, 4, 9)).is_ok());
         assert!(WaitLine::new(WaitKind::Job, None, None, (5, 4, 9)).is_err());
         assert!(WaitLine::new(WaitKind::Lock, None, None, (2, 4, 9)).is_err());
         assert!(WaitLine::new(WaitKind::Sleep, None, None, (2, 2, 1)).is_err());
-    }
-
-    // a lock wait held before it was asked for is refused, and a 12.2 trace, which says nothing of
-    // lock waits, reads.
-    #[test]
-    fn a_lock_wait_ends_no_earlier_than_it_starts() {
-        let header = header();
-        let wait = |asked: u64, held: u64| {
-            read(&format!(
-                r#"{header}
-{{"kind":"lock-wait","path":"/a/lock","asked_ns":{asked},"held_ns":{held}}}
-"#
-            ))
-        };
-        assert!(wait(3, 3).is_ok());
-        let refused = wait(4, 3).unwrap_err().to_string();
-        assert!(refused.contains("before it was asked for"), "{refused}");
-        let older = header.replace(r#""minor":3"#, r#""minor":2"#);
-        assert!(read(&format!("{older}\n")).is_ok());
     }
 
     // a holder says whom a queue waited behind, so one beside no queue for its resource, or
@@ -3340,10 +3147,9 @@ mod tests {
         assert!(refused.contains("which one thread's never do"), "{refused}");
     }
 
-    // a run stopped before its exit was read is recorded as stopped and reads back so, and a span
-    // from 13.2, which can't say, reads as a run that wasn't.
+    // a run stopped before its exit was read is recorded as stopped and reads back so.
     #[test]
-    fn a_stopped_run_s_span_says_so_and_an_older_span_was_not_stopped() {
+    fn a_stopped_run_s_span_says_so() {
         let trace = Trace::start();
         let start = monotonic_ns();
         trace.record_stopped(Step::Compile, None, &[Release::Start], start, start + 1);
@@ -3359,16 +3165,6 @@ mod tests {
             })
             .collect();
         assert_eq!(stopped, [true, false]);
-        let older = header().replace(
-            &format!(r#""minor":{}"#, TraceVersion::MINOR),
-            r#""minor":2"#,
-        );
-        let lines = read(&format!(
-            r#"{older}
-{{"kind":"span","step":"state","unit":null,"start_ns":1,"end_ns":2,"released":[{{"kind":"start"}}]}}"#
-        ))
-        .unwrap();
-        assert!(matches!(&lines[1], Line::Span(span) if !span.stopped()));
     }
 
     // a queue says the runtime thread's counters at its ask and its grant; one that says nothing

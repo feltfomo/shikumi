@@ -1,8 +1,7 @@
-//! the build trace versions the bench knows, which a record names, and the reader that takes the
-//! ones it reads. it reads the trace crate's own major alone: every older trace names the build's
-//! room for outputs, its adds and its adder, which this major's steps, resources and wake sources
-//! can't read as anything, so an older campaign's traces are read by the bench of the commit that
-//! measured them, while its records still read here.
+//! the build trace versions the bench knows, which a record names as the version of the trace it
+//! read, and the reader that takes the one it reads: the trace crate's own, 14.0, alone, since
+//! every trace goes through that crate's reader. an older campaign's traces are read by the bench
+//! of the commit that measured them, while its records, naming their versions, still read here.
 
 use std::path::{Path, PathBuf};
 
@@ -13,7 +12,8 @@ use shikumi_trace::{Line, Unmounts};
 use crate::record::{Mechanism, Record};
 
 shikumi_contract::closed_set! {
-    /// a released build trace version, named `major.minor` as its header has it.
+    /// a released build trace version, named `major.minor` as its header has it: a version a
+    /// record may carry as the one its trace was read at. the bench reads 14.0 traces alone.
     ReadVersion {
         Six = "6.0": "a unit waiting for its output's room keeps its unit-work place, no admission is named, and a build line's reuse count covers every session its build kept",
         Seven = "7.0": "a unit takes admission before its unit-work place, which it gives back to wait for its output's room, and a build line's reuse count covers every session its build kept",
@@ -38,18 +38,13 @@ shikumi_contract::closed_set! {
         ThirteenSeven = "13.7": "as 13.6, with a build sent to disk as the machine's available memory neared its reserve, and a run stopped or given its session on disk for it, said in the build's memory and the unit's ran-out readings",
         ThirteenEight = "13.8": "as 13.7, with wait lines: each job, lock take, database retry, deliberate wait and long poll the build waited on, with where it came from, and a lock wait line read as a lock's wait",
         ThirteenNine = "13.9": "as 13.8, with a publish line for each session snapshot a build or an owner wrote, saying its run's seed and its write and sync, and a landing line for each batch, saying its names' sync and its commit",
+        Fourteen = "14.0": "as 13.9, with a run's session worked on where its run is: no unit's line says its session ran out apart from its run, no build's memory reads bound, and no owner's line counts dropped sessions",
     }
 }
 
 impl ReadVersion {
     /// the trace crate's own version.
-    pub const CURRENT: Self = Self::ThirteenNine;
-
-    /// whether the version's traces say each snapshot they published, in publish and landing
-    /// lines.
-    pub fn says_publishes(self) -> bool {
-        self == Self::ThirteenNine
-    }
+    pub const CURRENT: Self = Self::Fourteen;
 
     /// the version's major and minor numbers, as a header writes them, read from its name in the
     /// set.
@@ -73,117 +68,10 @@ impl ReadVersion {
             .filter(|version| version.reads())
     }
 
-    /// whether the bench reads a trace of this version.
+    /// whether the bench reads a trace of this version: the trace crate's own alone, since every
+    /// trace it reads goes through that crate's reader.
     pub fn reads(self) -> bool {
-        match self {
-            Self::Six
-            | Self::Seven
-            | Self::Eight
-            | Self::Nine
-            | Self::Ten
-            | Self::Eleven
-            | Self::Twelve
-            | Self::TwelveOne
-            | Self::TwelveTwo
-            | Self::TwelveThree
-            | Self::TwelveFour
-            | Self::TwelveFive
-            | Self::TwelveSix => false,
-            Self::Thirteen
-            | Self::ThirteenOne
-            | Self::ThirteenTwo
-            | Self::ThirteenThree
-            | Self::ThirteenFour
-            | Self::ThirteenFive
-            | Self::ThirteenSix
-            | Self::ThirteenSeven
-            | Self::ThirteenEight
-            | Self::ThirteenNine => true,
-        }
-    }
-
-    /// whether a build's worktree owner's trace counts the reuse of the sessions the build handed
-    /// it.
-    pub fn owner_has_reused(self) -> bool {
-        match self {
-            Self::Six | Self::Seven => false,
-            Self::Eight
-            | Self::Nine
-            | Self::Ten
-            | Self::Eleven
-            | Self::Twelve
-            | Self::TwelveOne
-            | Self::TwelveTwo
-            | Self::TwelveThree
-            | Self::TwelveFour
-            | Self::TwelveFive
-            | Self::TwelveSix
-            | Self::Thirteen
-            | Self::ThirteenOne
-            | Self::ThirteenTwo
-            | Self::ThirteenThree
-            | Self::ThirteenFour
-            | Self::ThirteenFive
-            | Self::ThirteenSix
-            | Self::ThirteenSeven
-            | Self::ThirteenEight
-            | Self::ThirteenNine => true,
-        }
-    }
-
-    /// whether a span says its runtime thread's scheduler counters.
-    pub fn counts_scheduling(self) -> bool {
-        match self {
-            Self::Six
-            | Self::Seven
-            | Self::Eight
-            | Self::Nine
-            | Self::Ten
-            | Self::Eleven
-            | Self::Twelve
-            | Self::TwelveOne
-            | Self::TwelveTwo
-            | Self::TwelveThree
-            | Self::TwelveFour => false,
-            Self::TwelveFive
-            | Self::TwelveSix
-            | Self::Thirteen
-            | Self::ThirteenOne
-            | Self::ThirteenTwo
-            | Self::ThirteenThree
-            | Self::ThirteenFour
-            | Self::ThirteenFive
-            | Self::ThirteenSix
-            | Self::ThirteenSeven
-            | Self::ThirteenEight
-            | Self::ThirteenNine => true,
-        }
-    }
-
-    /// what the version's unmounts parts say.
-    pub fn unmounts(self) -> Unmounts {
-        match self {
-            Self::Six | Self::Seven | Self::Eight | Self::Nine => Unmounts::Unmeasured,
-            Self::Ten
-            | Self::Eleven
-            | Self::Twelve
-            | Self::TwelveOne
-            | Self::TwelveTwo
-            | Self::TwelveThree
-            | Self::TwelveFour
-            | Self::TwelveFive
-            | Self::TwelveSix
-            | Self::Thirteen
-            | Self::ThirteenOne
-            | Self::ThirteenTwo
-            | Self::ThirteenThree
-            | Self::ThirteenFour
-            | Self::ThirteenFive
-            | Self::ThirteenSix
-            | Self::ThirteenSeven
-            | Self::ThirteenEight
-            | Self::ThirteenNine => Unmounts::Measured,
-        }
+        self == Self::CURRENT
     }
 }
 
@@ -208,7 +96,7 @@ pub fn read(text: &str) -> Result<(ReadVersion, Vec<Line>), String> {
             read.join(", ")
         )
     })?;
-    shikumi_trace::read_with(text, version.unmounts())
+    shikumi_trace::read_with(text, Unmounts::Measured)
         .map(|lines| (version, lines))
         .map_err(|error| error.to_string())
 }
@@ -225,7 +113,6 @@ pub(crate) fn read_file(path: &Path) -> Result<(ReadVersion, Vec<Line>), String>
 pub(crate) struct Kept {
     pub(crate) path: PathBuf,
     pub(crate) candidate: String,
-    pub(crate) version: ReadVersion,
     pub(crate) lines: Vec<Line>,
 }
 
@@ -252,11 +139,10 @@ pub(crate) fn kept(record: &Record, traces: &Path) -> Result<Option<Kept>, Strin
     if !path.exists() {
         return Ok(None);
     }
-    let (version, lines) = read_file(&path)?;
+    let (_, lines) = read_file(&path)?;
     Ok(Some(Kept {
         path,
         candidate,
-        version,
         lines,
     }))
 }
@@ -360,7 +246,7 @@ mod tests {
             .map(|version| version.as_str())
             .collect();
         for (major, minor) in [
-            (TraceVersion::MAJOR - 1, 6),
+            (TraceVersion::MAJOR - 2, 99),
             (TraceVersion::MAJOR, TraceVersion::MINOR + 1),
             (TraceVersion::MAJOR + 1, 0),
         ] {

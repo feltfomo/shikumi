@@ -206,15 +206,14 @@ printed a different number of than the file holds, is refused.
 - it placed no executable by copy where the memory root's filesystem runs programs.
 
 A short-memory row's build also worked on disk as it started short of the reserve. Its build line's
-`short` says so of its run directories and the copies it handed alike. Its record says the worktree's
-sessions were in memory, by their link and by the memory root's record, as it returned and once its
-owner was done. How its units seeded isn't held to anything here: a unit whose key has no session, or
+`short` says so of its run directories, its runs' sessions and the copies it handed alike. Its record
+says the worktree's sessions were all at rest on disk once its owner was done, nothing of them left in
+the memory root. How its units seeded isn't held to anything here: a unit whose key has no session, or
 whose seed doesn't check out, runs unseeded wherever its session is, and `bar units` shows how each
 one ran.
 
 An edit-beside-owner-copy row's build started while an owner of its worktree was at work, as its
-record says. A build that placed its sessions found them still behind the memory root: its build
-line doesn't say `bound`, which it would once the bound had moved them out.
+record says.
 
 It prints each check's builds held, broken and not observed, names every broken one, and fails when
 one is. Beside the checks it prints, for each build untimed builds came before, whether an owner was
@@ -258,10 +257,10 @@ share of all of them. The manifest is a published schema at version 1.0.
 
 `shikumi-bench bar publishes` reads each timed Shikumi build's kept trace with its owners' traces
 beside it. For each build it prints its snapshots by who wrote them, the build or an owner, and by
-the seed their runs started from, with their bytes and their writes' and syncs' seconds. Beside them
-it prints each publisher's landings: their batches, snapshots, names' syncs and commits. An owner's
-publishes run side by side, so their sums are its lane's work, not its wall. A build whose traces
-are older than 13.9 says nothing of them, which it prints rather than counting none.
+the seed their runs started from, with their bytes and their writes' seconds. Beside them it prints
+each publisher's landings: their batches, snapshots and commits. An owner's publishes run side by
+side, so their sums are its lane's work, not its wall; the upkeep syncs them later, which no trace
+times.
 
 ## Each unit's compiler against Cargo's
 

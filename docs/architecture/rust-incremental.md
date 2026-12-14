@@ -61,34 +61,31 @@ says nothing.
 ## Lifecycle
 
 A build never writes into a snapshot. A worktree keeps its own latest session per key, in a slot of
-the key's own in its sessions directory beside its root generations, with a lock per key. That
-directory is in [the memory root](memory-root.md) when the worktree is.
+the key's own in its sessions directory beside its root generations, with a lock per key, on disk.
+A build in [the memory root](memory-root.md) works on its runs' sessions in a slot of the same shape
+in the worktree's sessions directory there, copied in from disk as a run seeds, and the worktree's
+owner writes them back after the build.
 
 A build seeds from the worktree's own session first. A run takes the key's lock and works in the slot
-until its session is kept there or given back, so no copy sits on the waiting path and no session
-moves through a directory other keys share. A run whose key another run holds, a copy's, and a build
-without a worktree work in a directory of their own, seeded from a copy where there's a session to
-copy, and keep nothing.
+until its session is kept there or given back, so no session moves through a directory other keys
+share. A run whose key another run holds, a copy's, and a build without a worktree work in a
+directory of their own, seeded from a copy where there's a session to copy, and keep nothing.
 
 A snapshot is the fallback when the worktree has none: a first build, or a build whose own session
-didn't check out. A build that didn't start from its worktree's own session publishes the one it
-leaves as a snapshot in [Shikumi's cache](cache.md): a NAR in a file, written under a temporary name,
-synced and renamed into place. It's then recorded in [the state database](roots-and-state.md#one-owner-for-shared-state),
-off the units' waiting path, by the worktree's ingest owner or the build where none runs. Two
-concurrent builds of one crate each publish a complete snapshot or nothing; whichever records last is
-the one other worktrees fall back to.
+didn't check out. Every session a run leaves is published as a snapshot in
+[Shikumi's cache](cache.md): a NAR in a file, written under a temporary name and renamed into place,
+with no sync on the way, which the upkeep makes later. It's recorded in
+[the state database](roots-and-state.md#one-owner-for-shared-state), off the units' waiting path, by
+the worktree's ingest owner after the build, in its upkeep lane: shareable where its run started
+empty, local where it started from a seed. A build with no owner publishes on its own path only what
+didn't start from the worktree's own session. Two concurrent builds of one crate each publish a
+complete snapshot or nothing; whichever records last is the one other worktrees fall back to.
 
 A worktree's generations keep, beside its outputs, the snapshot each unit published last, until the
-unit publishes another or leaves the plan. So a build seeded from its own sessions, which publishes
-none, keeps the ones it has. A snapshot no generation keeps goes with the cache's eviction.
-
-A drained build's runs work on copies of their sessions on disk, as [the memory root](memory-root.md)
-says, and leave the worktree's sessions as they were. Each session such a run leaves is published
-after the build by the worktree's owner, in its upkeep lane: shareable where it started empty, local
-where it started from a seed. So a drained build refreshes its units' snapshots, not their slots. A
-build of the user's that starts before the lane gets to one pre-empts it: the session is removed
-unpublished, the snapshot stays the one before, and the owner's trace line counts it in
-`dropped_sessions`.
+unit publishes another or leaves the plan. A snapshot no generation keeps goes with the cache's
+eviction. A build of the user's that starts before the lane gets to a publish pre-empts it: the
+session stays kept in its slot, the snapshot stays the one before, and the owner counts it as
+unpublished.
 
 ## Where a run works
 

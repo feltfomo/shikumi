@@ -56,6 +56,8 @@ pub type Contention = Arc<dyn Fn(Busy) + Send + Sync>;
 #[derive(Clone)]
 pub struct Database {
     inner: Arc<Inner>,
+    /// the boot its writers' unsynced copies are marked with.
+    boot: crate::Boot,
 }
 
 struct Inner {
@@ -208,7 +210,20 @@ impl Database {
         };
         Ok(Self {
             inner: Arc::new(inner),
+            boot: crate::Boot::host(),
         })
+    }
+
+    /// this database with its writers' unsynced copies marked with the boot `boot` names, for a
+    /// test that names a boot of its own.
+    pub fn with_boot(mut self, boot: crate::Boot) -> Self {
+        self.boot = boot;
+        self
+    }
+
+    /// the boot its writers' unsynced copies are marked with.
+    pub fn boot(&self) -> &crate::Boot {
+        &self.boot
     }
 
     pub fn path(&self) -> &Path {

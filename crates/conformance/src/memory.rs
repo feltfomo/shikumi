@@ -63,13 +63,12 @@ fn say_room(whose: &str, path: &Path) {
     let mib = |bytes: u64| bytes >> 20;
     eprintln!(
         "memory: {whose}: {} MiB free of {} MiB; the machine has {} MiB available of {} MiB; the \
-         reserve is {} MiB of each, and the bound is {} MiB",
+         reserve is {} MiB of each",
         mib(room.free),
         mib(room.size),
         mib(room.available),
         mib(room.total),
-        mib(shikumi_state::memory::RESERVE),
-        mib(room.bound())
+        mib(shikumi_state::memory::RESERVE)
     );
 }
 
@@ -228,36 +227,22 @@ async fn fall_back(
             memory.as_str(),
             memory_of(&trace)?,
         );
-        let is_link =
-            std::fs::symlink_metadata(&sessions).is_ok_and(|meta| meta.file_type().is_symlink());
-        // every step keeps the worktree's sessions in memory, the one under the reserve included.
+        let on_disk = std::fs::symlink_metadata(&sessions).is_ok_and(|meta| meta.is_dir());
+        // every step leaves the worktree's sessions at rest on disk, wherever it worked.
         Said::checked(
             CASE,
-            &format!("{step}: the worktree's sessions in memory"),
+            &format!("{step}: the worktree's sessions on disk"),
             true.to_string(),
-            is_link.to_string(),
+            on_disk.to_string(),
         );
         let executables = std::mem::take(&mut built.executables);
         drop(built);
-        // the owner's last work is the root's upkeep, which moves the worktree back once it fits;
-        // and a test that reads its package at run time reads the package's source in the store,
-        // which the owner adds when the build handed it over.
+        // the owner's last work is the root's upkeep, which writes the build's sessions in memory
+        // back to disk; and a test that reads its package at run time reads the package's source
+        // in the store, which the owner adds when the build handed it over.
         shikumi_engine::wait_for_owner(&generations)
             .await
             .map_err(engine_error)?;
-        // the owner measured the worktree's sessions; past the bound, the first build's would
-        // go out, which isn't what this case checks.
-        let root = shikumi_state::memory::Root::find();
-        let size = root
-            .as_ref()
-            .and_then(|root| root.sessions_record(&sessions).ok().flatten())
-            .map(|record| record.size);
-        let bound = root.and_then(|root| root.room()).map(|room| room.bound());
-        eprintln!(
-            "{CASE}: after {step}, the worktree's sessions take {} MiB against a bound of {} MiB",
-            size.map_or("an unmeasured".to_owned(), |size| (size >> 20).to_string()),
-            bound.map_or("no".to_owned(), |bound| (bound >> 20).to_string())
-        );
         for executable in executables.iter().filter(|executable| executable.test) {
             let ran = tokio::process::Command::new(&executable.path)
                 .current_dir(&executable.directory)

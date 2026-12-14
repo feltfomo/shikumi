@@ -243,19 +243,10 @@ round, to a directory under the place given. `--second-place` does the same for 
 Without `--second-checkout`, the second build is the first's checkout, placed so, and timed in the
 same rounds against the same Cargo builds. Two builds never place under one place.
 
-The directories are `run-directories` (with the cache's front tier), `state` and `sessions`. The first
-two move by a link at Shikumi's path, made before the round's first build. Every round's end removes
-what it placed.
+The directories are `run-directories` (with the cache's front tier) and `state`. Each moves by a link
+at Shikumi's path, made before the round's first build. Every round's end removes what it placed.
 
-`sessions` moves each worktree's sessions to disk: before the worktree's first build, the memory
-root's own directory for them becomes a link to the place. The root records them as in memory, so
-its runs go to memory or disk as any build's do. The build reads the sessions' filesystem through the
-link, so once it drains, a run works in its own slot on disk rather than on a copy. A row in a memory
-filesystem of its own plants the link there, through the bench run in the row's namespace.
-
-The bench checks the state database's write-ahead log and shared memory land in the place. The
-structural check `sessions-placed-behind-root` names each placed build the bound moved out of the
-root, since the bound counts placed sessions though they're on disk. Every record and count of a
-placed build names the placement, and its candidate's name ends with what it placed, so its traces
-and rows are its own. `verdict` shows its rows only as diagnostics, with what their numbers would
+The bench checks the state database's write-ahead log and shared memory land in the place. Every
+record and count of a placed build names the placement, and its candidate's name ends with what it
+placed, so its traces and rows are its own. `verdict` shows its rows only as diagnostics, with what their numbers would
 give, and compares the two builds round by round. No campaign places anything.

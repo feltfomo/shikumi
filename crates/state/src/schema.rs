@@ -116,6 +116,11 @@ const MIGRATIONS: &[&str] = &[
         output TEXT PRIMARY KEY NOT NULL,
         derivation TEXT NOT NULL
     ) STRICT, WITHOUT ROWID;",
+    // a snapshot's copy is written with no sync, and its row names the boot it was written in
+    // until the upkeep syncs it; a row from a boot that's over is checked against its hash as it
+    // seeds. every row recorded before was synced as it was written, so none is unsynced.
+    "ALTER TABLE cached ADD COLUMN unsynced TEXT CHECK (unsynced IS NULL OR length(unsynced) > 0);
+    CREATE INDEX cached_unsynced ON cached (unsynced) WHERE unsynced IS NOT NULL;",
 ];
 
 /// the schema version this build of Shikumi writes.

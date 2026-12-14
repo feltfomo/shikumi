@@ -1093,15 +1093,16 @@ mod tests {
     // the path's stretches are put on the timer's clock by the header's start.
     #[test]
     fn the_path_s_stretches_are_on_the_monotonic_clock() {
-        let text = concat!(
-            r#"{"kind":"header","schema_version":{"major":13,"minor":8},"started_at_unix_ms":1,"#,
-            r#""started_at_monotonic_ns":5000000000}"#,
-            "\n",
-            r#"{"kind":"span","step":"compile","unit":"a-1.0.0-codegen","start_ns":10,"end_ns":30,"#,
-            r#""released":[{"kind":"start"}],"runtime_thread":null,"stopped":false,"task":null}"#,
-            "\n",
+        let (major, minor) = (
+            shikumi_trace::TraceVersion::MAJOR,
+            shikumi_trace::TraceVersion::MINOR,
         );
-        let lines = shikumi_trace::read(text).unwrap();
+        let text = format!(
+            r#"{{"kind":"header","schema_version":{{"major":{major},"minor":{minor}}},"started_at_unix_ms":1,"started_at_monotonic_ns":5000000000}}
+{{"kind":"span","step":"compile","unit":"a-1.0.0-codegen","start_ns":10,"end_ns":30,"released":[{{"kind":"start"}}],"runtime_thread":null,"stopped":false,"task":null}}
+"#
+        );
+        let lines = shikumi_trace::read(&text).unwrap();
         let path = path_stretches(&lines);
         assert_eq!(path.stretches, [(5_000_000_010, 5_000_000_030)]);
         assert_eq!(path.packages, [("a".to_owned(), "1.0.0".to_owned())].into());

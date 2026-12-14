@@ -129,10 +129,19 @@ longer. A restart in that stretch loses what hadn't landed, which costs those un
 ## Snapshots
 
 Snapshots are files in the disk tier. A run's session is written as a NAR under a temporary name,
-hashed as it's written, and synced, then renamed to its stable name, and its row goes in before its
-snapshot record, so a recorded snapshot always has its file. An owner publishing a batch writes and
-syncs each snapshot side by side, then names the batch with one sync of the disk tier's names and
-records it in one transaction. A seed reads a snapshot straight from there, with no daemon request.
+hashed as it's written, then renamed to its stable name, and its row goes in before its snapshot
+record, so a recorded snapshot always has its file. An owner publishing a batch writes each snapshot
+side by side, then names the batch and records it in one transaction. A seed reads a snapshot straight
+from there, with no daemon request.
+
+Nothing on a publish's path syncs: each row is recorded unsynced, with the boot it was written in,
+read from the kernel's `/proc/sys/kernel/random/boot_id` through `shikumi-state`'s `Boot`, and the
+owner's upkeep syncs this boot's unsynced snapshots and their names a batch a step, then confirms them,
+while no build runs. A row from a boot that's over stays unsynced: what that boot didn't write out, a
+sync now can't bring back. Its next seed holds the copy to its row's hash, as every seed from the
+cache does, confirms it where it holds and forgets it where it doesn't, so a restart costs a torn
+snapshot's key one unseeded run and nothing else. Where the boot can't be read, nothing could tell its
+boot was over, so a landing syncs its batch before recording it.
 
 ## Eviction
 

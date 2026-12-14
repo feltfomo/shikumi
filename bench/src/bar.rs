@@ -823,13 +823,9 @@ pub async fn measure(
             let measured = async {
                 // a round's records go out together once it's measured whole, so a round that stops
                 // partway leaves none, rather than a cold row with no edits after it.
-                // the round's timed and lead builds place their worktrees' sessions in the round's
-                // place. its reference builds, from `shikumi`, place none: they time nothing.
-                let in_round: Vec<Shikumi> =
-                    shikumi.iter().map(|one| one.in_round(round)).collect();
                 let run = Run {
                     bar,
-                    shikumi: &in_round,
+                    shikumi: &shikumi,
                     sessions: &sessions,
                     isolation: &isolation,
                     cargo: &cargo,
@@ -1547,8 +1543,7 @@ async fn measure_round(
                     let (pending, counted_by, expected) =
                         time_shikumi(&timing, scenario, target, &mut parts, ran).await?;
                     // a short-memory row's filesystem is sized from what its control's edited
-                    // sessions took, as the control's owner measured them, the measure the bound
-                    // itself compares.
+                    // sessions took, which a build in memory works on there.
                     if OWN_COPY
                         .iter()
                         .any(|row| row.short_memory().is_some() && row.control() == Some(scenario))
@@ -1623,17 +1618,13 @@ async fn manifest(
     .await
 }
 
-/// what the worktree at `root`'s sessions took in the user's memory root on `memory` when its
-/// owner last measured them, from the root's record of them; none where the root keeps no
-/// record of them.
+/// what the worktree at `root`'s sessions take, at rest on disk and in the user's memory root on
+/// `memory`, at each file once; none where they can't be read.
 async fn sessions_bytes(memory: &Path, root: &Path) -> Option<u64> {
     let (memory, sessions) = (memory.to_owned(), shikumi_rust::sessions_dir(root));
     shikumi_parallel::blocking(move || {
-        let machine = shikumi_state::memory::Machine::host();
-        let record = shikumi_state::memory::Root::find_at(&memory, machine)?
-            .sessions_record(&sessions)
-            .ok()??;
-        Some(record.size)
+        let reading = crate::memory_fs::sessions_reading(&memory, &sessions).ok()?;
+        Some(reading.in_memory_bytes + reading.blocks_per_file_bytes)
     })
     .await
 }
@@ -2092,7 +2083,7 @@ impl OwnRow {
         let short = match (&private, short) {
             (Some(namespace), Some(sized)) => Some(backend::Short {
                 namespace,
-                memory: self.under_reserve(scenario, namespace, sized, &root, ran)?,
+                memory: self.under_reserve(scenario, namespace, sized, ran)?,
             }),
             _ => None,
         };
@@ -2167,14 +2158,13 @@ impl OwnRow {
 
     /// what the row's memory filesystem `namespace` has as its timed build starts, refused
     /// unless it's under the reserve with the copy's sessions and the filler of `filler` bytes in
-    /// it, and its bound holds the `edited` bytes the control's sessions took: the row is there to
-    /// time that start and nothing else.
+    /// it: the row is there to time that start and nothing else. `edited` is what the control's
+    /// sessions took, which sized it.
     fn under_reserve(
         &self,
         scenario: Scenario,
         namespace: &crate::memory_fs::Private,
         (edited, filler): (u64, u64),
-        root: &Path,
         ran: &mut crate::store::Ran,
     ) -> Result<ShortStart, String> {
         let room = namespace
@@ -2188,21 +2178,6 @@ impl OwnRow {
                 scenario.name(),
                 room.free,
                 room.size
-            ));
-        }
-        if room.bound() < edited {
-            return refused(format!(
-                "{}'s bound of {} bytes doesn't hold the {edited} bytes its control's edited \
-                 sessions took",
-                scenario.name(),
-                room.bound()
-            ));
-        }
-        let link = std::fs::read_link(shikumi_rust::sessions_dir(root));
-        if !link.is_ok_and(|target| target.starts_with(shikumi_state::memory::MOUNT)) {
-            return refused(format!(
-                "{}'s cold build left its sessions out of memory",
-                scenario.name()
             ));
         }
         Ok(ShortStart {

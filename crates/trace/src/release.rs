@@ -1192,7 +1192,6 @@ mod tests {
     fn line(name: &str, tool: Option<Interval>, holds: Vec<(Resource, u64, u64)>) -> UnitLine {
         UnitLine {
             ran_out: None,
-            session_ran_out: None,
             irreproducible: None,
             unit: Text::new(name).unwrap(),
             outcome: crate::Outcome::Reused,
@@ -1559,7 +1558,6 @@ mod tests {
         ];
         let hold = |name: &str, tool| UnitLine {
             ran_out: None,
-            session_ran_out: None,
             irreproducible: None,
             unit: Text::new(name).unwrap(),
             outcome: crate::Outcome::Reused,

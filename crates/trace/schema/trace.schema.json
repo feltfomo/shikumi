@@ -165,18 +165,6 @@
           ],
           "default": null
         },
-        "session_ran_out": {
-          "description": "why the unit ran on a copy of its session in a directory of its own on disk, though its\nworktree's was in the memory root: a run whose session there failed for want of room, or one placed or\nstopped as the machine's memory neared its reserve. null for a unit that didn't. absent from\nevery trace before a run could take its session out of memory, which is why it's additive.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RanOut"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
         "tool": {
           "description": "when the tool the unit's program runs, such as the compiler the Rust builder starts, ran:\nfrom its start to its exit, as the program read the clock. null for a unit whose program\nsaid nothing of it, and absent from every trace before a program could say it, which is\nwhy it's additive.",
           "anyOf": [
@@ -381,39 +369,6 @@
       ]
     },
     {
-      "description": "a wait for a lock file's lock that another holder had, as a trace before 13.8 wrote it; a\ntrace now writes it as a [`Line::Wait`] of [`WaitKind::Lock`], and reading one gives that.",
-      "type": "object",
-      "properties": {
-        "asked_ns": {
-          "description": "when the taker found the lock held, in nanoseconds after the trace started.",
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "held_ns": {
-          "description": "when the taker held the lock, in nanoseconds after the trace started.",
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "kind": {
-          "type": "string",
-          "const": "lock-wait"
-        },
-        "path": {
-          "description": "the lock file, as its taker named it.",
-          "$ref": "#/$defs/Text"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "asked_ns",
-        "held_ns",
-        "kind",
-        "path"
-      ]
-    },
-    {
       "description": "a stretch something on Shikumi's side waited, with what it waited on and where, in the\norder the waits ended, before the wake lines.",
       "type": "object",
       "properties": {
@@ -508,16 +463,12 @@
           "description": "what that run was seeded from.",
           "$ref": "#/$defs/Seed"
         },
-        "sync": {
-          "description": "syncing the file to its disk.",
-          "$ref": "#/$defs/Interval"
-        },
         "unit": {
           "description": "the unit whose run left the session.",
           "$ref": "#/$defs/Text"
         },
         "write": {
-          "description": "writing and hashing the NAR into that file, up to its last write.",
+          "description": "writing and hashing the NAR into that file, up to its last write. the file isn't synced:\nthe upkeep syncs it later.",
           "$ref": "#/$defs/Interval"
         }
       },
@@ -527,7 +478,6 @@
         "bytes",
         "kind",
         "seed",
-        "sync",
         "unit",
         "write"
       ]
@@ -547,17 +497,6 @@
           "type": "string",
           "const": "landing"
         },
-        "names_sync": {
-          "description": "syncing the cache's names; null where the cache held every one already, so none was\nnamed.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Interval"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "snapshots": {
           "type": "integer",
           "format": "uint32",
@@ -569,7 +508,6 @@
         "by",
         "commit",
         "kind",
-        "names_sync",
         "snapshots"
       ]
     }
@@ -579,13 +517,6 @@
       "description": "what an owner landed in the cache's disk tier.",
       "type": "object",
       "properties": {
-        "dropped_sessions": {
-          "description": "the sessions a build handed the owner in its runs' own directories, as a drained build's\nruns leave them, that the upkeep lane didn't publish because a build of the user's started\nfirst, each removed unpublished. absent from an owner's line that came before the owner\ncould be handed one, which reads as none.",
-          "type": "integer",
-          "format": "uint64",
-          "default": 0,
-          "minimum": 0
-        },
         "output_bytes": {
           "type": "integer",
           "format": "uint64",
@@ -727,7 +658,7 @@
       ]
     },
     "Memory": {
-      "description": "where a build's run directories and the copies it handed the cache were, and why.",
+      "description": "where a build's run directories, the sessions its runs worked on and the copies it handed\nthe cache were, and why.",
       "type": "string",
       "enum": [
         "used",
@@ -735,7 +666,6 @@
         "drained",
         "unread",
         "short",
-        "bound",
         "no-filesystem"
       ]
     },
@@ -873,7 +803,7 @@
       ]
     },
     "RanOut": {
-      "description": "what said a unit's run had no room in the memory root, for its run directory or for its\nsession, which sends it to run with that one on disk, once.",
+      "description": "what said a unit's run had no room in the memory root, for its run directory or the\nsession it worked on there, which sends it to run again on disk, once.",
       "type": "string",
       "enum": [
         "no-space",
@@ -1420,11 +1350,11 @@
       "type": "object",
       "properties": {
         "major": {
-          "const": 13
+          "const": 14
         },
         "minor": {
           "type": "integer",
-          "maximum": 9,
+          "maximum": 0,
           "minimum": 0
         }
       },

@@ -315,7 +315,10 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                 cores: request.cores,
                 choice: request.choice,
                 cache: engine_cache(&cache, &placed.work),
-                sessions: Some(sessions.clone()),
+                sessions: Some(shikumi_engine::Sessions {
+                    dir: sessions.clone(),
+                    live: placed.live.clone(),
+                }),
                 machine: memory.as_ref().map(|root| root.machine().clone()),
             },
         )
@@ -1391,14 +1394,19 @@ async fn remove_here(root: &Path, memory: Option<&shikumi_state::memory::Root>) 
 }
 
 /// every directory a build of the worktree at `root` sets trees aside in for a remover: its
-/// sessions directory, where a keep sets aside the slot it replaces, and each engine work
-/// directory under the user's state, on disk and in the memory root `memory`, where a build that
-/// returned sets its run directories aside.
+/// sessions directory, on disk and in the memory root `memory`, where a keep or a write-back sets
+/// aside the slot it replaces, and each engine work directory under the user's state, on disk and
+/// in the memory root, where a build that returned sets its run directories aside.
 pub(crate) fn set_aside_in(
     root: &Path,
     memory: Option<&shikumi_state::memory::Root>,
 ) -> Vec<PathBuf> {
-    let mut parents = vec![sessions_dir(root)];
+    let sessions = sessions_dir(root);
+    let mut parents: Vec<PathBuf> = memory
+        .map(|memory| memory.live_of(&sessions))
+        .into_iter()
+        .collect();
+    parents.push(sessions);
     if let Ok(state) = StateDir::for_user() {
         parents.extend(
             shikumi_state::memory::every_work(memory, &state)
@@ -1452,23 +1460,22 @@ fn work_place(
     }
 }
 
-/// where a build's work was, and why, for its trace: where its worktree's sessions are, and
-/// whether the build stopped placing runs in memory during it, or else the memory filesystem
-/// filled. a drained build has filled too, so that's read first.
+/// where a build's work was, and why, for its trace: where it was placed, and whether it stopped
+/// placing runs in memory during it, or else the memory filesystem filled. a drained build has
+/// filled too, so that's read first.
 fn memory_of(
     work: &shikumi_state::memory::Work,
     (filled, drained): (bool, Option<shikumi_engine::Drained>),
 ) -> shikumi_trace::Memory {
     use shikumi_engine::Drained;
-    use shikumi_state::memory::{Left, Work};
+    use shikumi_state::memory::Work;
     use shikumi_trace::Memory;
     match work {
         Work::InMemory { .. } if drained == Some(Drained::Unread) => Memory::Unread,
         Work::InMemory { .. } if drained == Some(Drained::Reserve) => Memory::Drained,
         Work::InMemory { .. } if filled => Memory::Filled,
         Work::InMemory { .. } => Memory::Used,
-        Work::OnDisk(_, Left::Short) => Memory::Short,
-        Work::OnDisk(_, Left::Bound) => Memory::Bound,
+        Work::Short(_) => Memory::Short,
         Work::Unread(_) => Memory::Unread,
         Work::NoRoot(_) => Memory::NoFilesystem,
     }
@@ -2407,7 +2414,7 @@ mod tests {
         let values = shikumi_engine::KeepArgs {
             lock: lock.into_raw_fd(),
             at: directory.path().join(format!("{:064x}", 1)),
-            kind: shikumi_engine::KeepKind::Slot,
+            sessions: directory.path().to_owned(),
             key: shikumi_derivation::Sha256::from_bytes([1; 32]),
             name: shikumi_derivation::StoreName::new("out".to_owned()).unwrap(),
             reads: PathBuf::from("reads"),
@@ -2521,7 +2528,7 @@ mod tests {
                 at: directory
                     .path()
                     .join(format!("{at:064x}{}", "s".repeat(LONG))),
-                kind: shikumi_engine::KeepKind::Slot,
+                sessions: directory.path().join("s".repeat(LONG)),
                 key: shikumi_derivation::Sha256::from_bytes([1; 32]),
                 name: shikumi_derivation::StoreName::new("out".to_owned()).unwrap(),
                 reads: PathBuf::from("r".repeat(LONG)),

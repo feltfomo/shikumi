@@ -763,7 +763,6 @@ mod tests {
             parts: Vec::new(),
             holds: Vec::new(),
             ran_out: None,
-            session_ran_out: None,
             irreproducible: None,
         });
         let text = [

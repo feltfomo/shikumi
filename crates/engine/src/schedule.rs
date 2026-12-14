@@ -56,23 +56,6 @@ enum Recipe {
     Write(Written),
 }
 
-/// an owned unit's run that failed: why, and what said the session it worked on in its key's slot
-/// ran out of room in the memory filesystem, if it was there and did.
-#[derive(Debug)]
-struct Failed {
-    error: EngineError,
-    session: Option<shikumi_trace::RanOut>,
-}
-
-impl From<EngineError> for Failed {
-    fn from(error: EngineError) -> Self {
-        Self {
-            error,
-            session: None,
-        }
-    }
-}
-
 /// an action to run, with its derivation.
 struct Ran {
     action: Action,
@@ -1080,11 +1063,8 @@ where
     // key's lock, so the build returns without them; the owner does them once it holds what the
     // build handed it, in its lane off the worktree's compilers.
     let mut keeps = Vec::new();
-    let hands_keeps = built.is_ok()
-        && hands_at_end(&shared)
-        && left
-            .iter()
-            .any(|left| left.warm.in_slot() || left.warm.hands_own());
+    let hands_keeps =
+        built.is_ok() && hands_at_end(&shared) && left.iter().any(|left| left.warm.in_slot());
     // a wait for the worktree's ingest lock, which another build's owner may hold, holds up
     // everything after it here: the warm work, the hand-over and the build's end, which each
     // name it.
@@ -1113,13 +1093,7 @@ where
         asked,
     } in left
     {
-        // a session a drained build's run worked on was made where the owner takes it, so it's
-        // handed as a slot's is, without file work at the build's end.
-        let handed = if handed_begun {
-            warm.hand(&name).or_else(|| warm.hand_own(&name))
-        } else {
-            None
-        };
+        let handed = if handed_begun { warm.hand(&name) } else { None };
         if let Some(keep) = handed {
             keeps.push(keep);
             handed_warm.push(warm);
@@ -2652,7 +2626,7 @@ where
             return false;
         };
         self.staging.fill();
-        self.trace.ran_out(name, shikumi_trace::Room::Run, why);
+        self.trace.ran_out(name, why);
         true
     }
 
@@ -3084,28 +3058,9 @@ where
             Some(owned) => {
                 let fused = release.is_some();
                 let mut release = release;
-                let mut session = crate::warm::Session::Worktree {
-                    keeps: !self.metadata[unit],
-                };
-                let sessions_in_memory = owned.warm.sessions_in_memory();
+                let keeps = !self.metadata[unit];
                 let (staged, seeded) = loop {
                     let placement = self.staging.placement().await;
-                    // once the machine's memory has neared its reserve, a session in memory
-                    // would grow there too, so the run takes one of its own on disk from its
-                    // start, as one whose session ran out of room there does.
-                    if self.staging.drained()
-                        && sessions_in_memory
-                        && matches!(session, crate::warm::Session::Worktree { .. })
-                    {
-                        self.trace.ran_out(
-                            name,
-                            shikumi_trace::Room::Session,
-                            shikumi_trace::RanOut::Memory,
-                        );
-                        session = crate::warm::Session::OnDisk;
-                    }
-                    let session_in_memory = sessions_in_memory
-                        && matches!(session, crate::warm::Session::Worktree { .. });
                     let build_slot = crate::queue::Claim {
                         queue: &core.slots,
                         priority: build_slot.priority,
@@ -3116,35 +3071,31 @@ where
                         to.place.as_deref_mut(),
                         &mut *admitted,
                     );
-                    // a run that writes in memory is counted against the machine's reserve while
-                    // its process runs, and the reserve stops it, newest first, once a reading
-                    // nears the reserve: it fails as a run that ran out of room there, and runs
-                    // again on disk.
+                    // a run that writes in memory, its session among what it writes, is counted
+                    // against the machine's reserve while its process runs, and the reserve stops
+                    // it, newest first, once a reading nears the reserve: it fails as a run that
+                    // ran out of room there, and runs again on disk.
                     let counted = self
                         .staging
                         .reserve()
-                        .filter(|_| self.staging.writes_in_memory(placement) || session_in_memory)
+                        .filter(|_| self.staging.writes_in_memory(placement))
                         .map(crate::reserve::Reserve::enter);
                     let running = self.owned_run(
                         owned,
                         made,
                         inputs,
                         claimed,
-                        (placement, session, counted.as_ref()),
+                        (placement, keeps, counted.as_ref()),
                         chain,
                     );
                     let attempt = match &counted {
                         Some(counted) => tokio::select! {
                             attempt = running => attempt,
-                            () = counted.stop().stopped() => Err(Failed {
-                                error: EngineError::Unit {
-                                    unit: name.to_string(),
-                                    detail: "stopped in memory as the machine's available \
-                                             memory neared its reserve"
-                                        .to_owned(),
-                                },
-                                session: session_in_memory
-                                    .then_some(shikumi_trace::RanOut::Memory),
+                            () = counted.stop().stopped() => Err(EngineError::Unit {
+                                unit: name.to_string(),
+                                detail: "stopped in memory as the machine's available memory \
+                                         neared its reserve"
+                                    .to_owned(),
                             }),
                         },
                         None => running.await,
@@ -3154,22 +3105,13 @@ where
                         self.staging.free_ended().await;
                     }
                     match attempt {
-                        // a run in memory that failed for want of room there runs again on disk,
-                        // once: every run that starts after it goes to disk too, so the run again
-                        // is on disk.
-                        Err(failed)
+                        // a run in memory that failed for want of room there, its session's
+                        // among it, runs again on disk, once: every run that starts after it goes
+                        // to disk too, so the run again is on disk, and so is its session.
+                        Err(error)
                             if placement == crate::owned::Placement::Work
-                                && self.ran_out(&failed.error, name) => {}
-                        // a run whose session in the memory filesystem ran out of room there runs
-                        // again with a session of its own on disk, which is never in a slot, so
-                        // once.
-                        Err(Failed {
-                            session: Some(why), ..
-                        }) => {
-                            self.trace.ran_out(name, shikumi_trace::Room::Session, why);
-                            session = crate::warm::Session::OnDisk;
-                        }
-                        attempt => break attempt.map_err(|failed| failed.error)?,
+                                && self.ran_out(&error, name) => {}
+                        attempt => break attempt?,
                     }
                 };
                 let path = staged.address.path().clone();
@@ -3343,13 +3285,13 @@ where
             Option<&mut Place<'p>>,
             &mut crate::queue::Admission<'p>,
         ),
-        (placement, session, counted): (
+        (placement, keeps, counted): (
             crate::owned::Placement,
-            crate::warm::Session,
+            bool,
             Option<&crate::reserve::InMemory<'_>>,
         ),
         chain: &mut Chain,
-    ) -> Result<(crate::owned::Staged, bool), Failed> {
+    ) -> Result<(crate::owned::Staged, bool), EngineError> {
         let Made {
             unit, action, drv, ..
         } = made;
@@ -3401,15 +3343,12 @@ where
             .await
         };
         let mut running = self.running_in(unit, action, drv, (out, env));
-        running.named = match named {
-            Ok(named) => named,
-            Err(error) => return Err(error.into()),
-        };
+        running.named = named?;
         // seeding reads no input the build adds, so it runs while they're added.
         let warm = match wanted {
             Some(warm) => {
                 let context = self.warm_context(owned, name);
-                core.seed(&context, warm, (session, placement), chain, seeding)
+                core.seed(&context, warm, (keeps, placement), chain, seeding)
                     .await
             }
             None => None,
@@ -3461,18 +3400,12 @@ where
             }
             (Ok(staged), None) => staged,
             (Err(error), warm) => {
-                // what ran out of room is read before the session goes back, which can set it
-                // aside.
-                let session = warm
-                    .as_ref()
-                    .and_then(crate::warm::WarmDir::slot_session)
-                    .and_then(|session| crate::owned::session_ran_out(&error, &session));
                 // a compile that failed finished no session, so the one it took is
                 // still the worktree's latest.
                 if let Some(warm) = warm {
                     core.give_back(&self.warm_context(owned, name), warm).await;
                 }
-                return Err(Failed { error, session });
+                return Err(error);
             }
         };
         Ok((staged, seeded))

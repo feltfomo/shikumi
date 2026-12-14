@@ -238,9 +238,6 @@ pub struct KeptRuns {
     pub reused: u64,
     /// the kept sessions the upkeep lane didn't publish, each still kept in its slot.
     pub unpublished: usize,
-    /// the sessions runs worked on in directories of their own the upkeep lane didn't publish,
-    /// each removed with nothing kept of it.
-    pub dropped: usize,
     pub warnings: Vec<String>,
 }
 
@@ -356,18 +353,12 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
         if keeps.is_empty() {
             return kept;
         }
-        let sessions = keeps
-            .iter()
-            .find_map(|keep| keep.sessions().map(Path::to_owned));
         let Kept {
             reused,
             publishes,
             warnings,
             timed,
-        } = blocking(move || keep_all(sessions.as_deref(), keeps)).await;
-        // which of the publishes are of sessions in runs' own directories, which a publish the
-        // lane doesn't start removes, unpublished.
-        let own: Vec<bool> = publishes.iter().map(crate::warm::Publish::is_own).collect();
+        } = blocking(move || keep_all(keeps)).await;
         kept.reused = reused;
         kept.warnings = warnings;
         let (cache, dir) = (self.cache.clone(), self.dir.clone());
@@ -388,13 +379,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
         }
         let mut landing = chain.clone();
         let mut written = Vec::new();
-        for (ran, own) in in_lane.ran.into_iter().zip(own) {
+        for ran in in_lane.ran {
             let Some((name, start_ns, end_ns, published)) = ran else {
-                if own {
-                    kept.dropped += 1;
-                } else {
-                    kept.unpublished += 1;
-                }
+                kept.unpublished += 1;
                 continue;
             };
             let mut publishing = chain.clone();
@@ -435,9 +422,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
         }
         if let Some(why) = in_lane.skipped {
             kept.warnings.push(format!(
-                "publishing kept sessions: {why}; {} stay kept in their slots, unpublished, and \
-                 {} handed in runs' own directories are removed unpublished",
-                kept.unpublished, kept.dropped
+                "publishing kept sessions: {why}; {} stay kept in their slots, unpublished",
+                kept.unpublished
             ));
         }
         kept
@@ -541,24 +527,28 @@ struct Kept {
     timed: Vec<(StoreName, u64, u64)>,
 }
 
-/// keeps each of `keeps` one after another: those in their keys' slots in `sessions`, and those
-/// handed in runs' own directories taken over for their publishes. a keep it can't make lets its
-/// lock go as it is: a key's for the next holder to give back, a handed directory's for the next
-/// engine's sweep.
-fn keep_all(sessions: Option<&Path>, keeps: Vec<crate::HandedKeep>) -> Kept {
+/// keeps each of `keeps` one after another in its key's slot, each timed by the clock of the
+/// sessions directory its slot is in, on disk or in memory. a keep it can't make lets its key's
+/// lock go as it is, for the next holder to give back.
+fn keep_all(keeps: Vec<crate::HandedKeep>) -> Kept {
     let mut kept = Kept::default();
-    let clock = match sessions.map(crate::warm::clock_in).transpose() {
-        Ok(clock) => clock,
-        Err(error) => {
-            kept.warnings
-                .push(format!("keeping the runs' sessions: {error}"));
-            None
-        }
-    };
+    let mut clocks: std::collections::HashMap<std::path::PathBuf, shikumi_stat::Clock> =
+        std::collections::HashMap::new();
     for keep in keeps {
         let name = keep.name().clone();
         let start_ns = monotonic_ns();
-        let made = keep.keep(clock.as_ref());
+        let slots = keep.slots().to_owned();
+        if !clocks.contains_key(&slots) {
+            match crate::warm::clock_in(&slots) {
+                Ok(clock) => {
+                    clocks.insert(slots.clone(), clock);
+                }
+                Err(error) => kept
+                    .warnings
+                    .push(format!("keeping the runs' sessions: {error}")),
+            }
+        }
+        let made = keep.keep(clocks.get(&slots));
         // the keep has let its key go however it ended.
         kept.timed.push((name, start_ns, monotonic_ns()));
         match made {

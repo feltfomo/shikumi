@@ -25,6 +25,7 @@ mod plan;
 mod queue;
 mod reserve;
 mod schedule;
+mod slot_copy;
 mod upkeep;
 mod warm;
 mod workdir;
@@ -56,7 +57,7 @@ pub use plan::{Input, Node, Pair, Plan, ToolRun, Tree, Unit, Warm};
 pub use reserve::{Drained, MARGIN, RUN_CHARGE, near_reserve};
 pub use shikumi_state::Confirmation;
 pub use upkeep::{Caching, Upkept, sweep_memory, upkeep, upkeep_memory};
-pub use warm::{HandedKeep, KeepArgs, KeepKind};
+pub use warm::{HandedKeep, KeepArgs};
 pub use workdir::layout;
 
 use crate::closure::Closures;
@@ -99,14 +100,33 @@ pub struct Config {
     pub choice: Choice,
     /// where the owned sandbox's outputs go once a build is done with them.
     pub cache: Cache,
-    /// the worktree's directory for its own warm sessions, one per key, which the owned sandbox
-    /// seeds from first and keeps each finished run's in. without one, a run seeds only from a
-    /// store snapshot and keeps nothing locally.
-    pub sessions: Option<PathBuf>,
+    /// the worktree's own warm sessions, one per key, which the owned sandbox seeds from first and
+    /// keeps each finished run's in. without them, a run seeds only from a store snapshot and
+    /// keeps nothing locally.
+    pub sessions: Option<Sessions>,
     /// where the machine's available memory is read while the build's runs write in a work
     /// directory in memory: the memory root's, for a build placed in one. none reads nothing, as
     /// for a build on disk.
     pub machine: Option<shikumi_state::memory::Machine>,
+}
+
+/// a worktree's warm sessions, as a build was placed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sessions {
+    /// the worktree's sessions directory on disk, where its sessions rest between builds, one slot
+    /// per key, each under its key's lock there.
+    pub dir: PathBuf,
+    /// the worktree's sessions directory in the user's memory root, wherever the build works: a
+    /// run in memory works on its key's session there, and a run on disk writes back what an
+    /// earlier build left there first. none where there's no memory root.
+    pub live: Option<PathBuf>,
+}
+
+impl Sessions {
+    /// the sessions directory `dir`, with no memory root beside it.
+    pub fn on_disk(dir: PathBuf) -> Self {
+        Self { dir, live: None }
+    }
 }
 
 /// Shikumi's own cache, as an engine fills it: the user's cache directory, its disk tier and stable
@@ -699,7 +719,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Engine<T> {
                 match sandbox.probe().await {
                     Availability::Available => {
                         let warm = warm::WarmStore::new(
-                            config.sessions,
+                            config.sessions.clone(),
                             config.work_dir.dir.join("warm"),
                             config.cores,
                         );

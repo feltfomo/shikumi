@@ -246,7 +246,7 @@ impl World {
                         self.directory.path().join("handed"),
                     ),
                 },
-                sessions,
+                sessions: sessions.map(shikumi_engine::Sessions::on_disk),
                 machine: machine.map(shikumi_state::memory::Machine::at),
                 cores: NonZeroUsize::new(4).unwrap(),
             },
@@ -255,6 +255,67 @@ impl World {
         .unwrap();
         assert_eq!(fallback, None, "the owned sandbox can't start here");
         engine
+    }
+
+    /// an engine placed in the namespace's memory root as a build of the worktree whose sessions
+    /// directory is `sessions` is, reading the machine's memory from `meminfo`: its runs work in
+    /// memory, with the same directories on disk to go on in, and on its worktree's sessions in
+    /// the root's directory for them. the root, to write back what it leaves there, and the
+    /// placement, whose build lock goes with it.
+    async fn placed(
+        &self,
+        sessions: &Path,
+        meminfo: &Path,
+    ) -> (
+        Engine<MemoryStore>,
+        shikumi_state::memory::Root,
+        shikumi_state::memory::Placed,
+    ) {
+        use shikumi_state::memory::{Machine, Root, Work};
+        let root = Root::find_at(Path::new(shikumi_testing::MEMORY), Machine::at(meminfo))
+            .expect("the namespace mounts a memory filesystem");
+        let state = shikumi_state::StateDir::new(self.directory.path().join("state"));
+        std::fs::create_dir_all(state.root()).unwrap();
+        let placed = shikumi_state::memory::place(
+            (Some(&root), root.building().unwrap()),
+            &state,
+            sessions,
+            |_| {},
+        )
+        .unwrap();
+        let Work::InMemory { memory, disk } = &placed.work else {
+            panic!("the build wasn't placed in memory: {:?}", placed.work);
+        };
+        let (engine, fallback) = Engine::new(
+            self.store.shared(),
+            self.database.clone(),
+            Config {
+                dir: self.store.dir().clone(),
+                work_dir: shikumi_engine::WorkPlace {
+                    dir: memory.engine.clone(),
+                    disk: Some(disk.engine.clone()),
+                },
+                slots: NonZeroUsize::new(2).unwrap(),
+                choice: Choice::Edit,
+                cache: shikumi_engine::Cache {
+                    dir: shikumi_state::CacheDir::new(self.directory.path().join("cache")),
+                    handed: shikumi_engine::WorkPlace {
+                        dir: memory.handed.clone(),
+                        disk: Some(disk.handed.clone()),
+                    },
+                },
+                sessions: Some(shikumi_engine::Sessions {
+                    dir: sessions.to_owned(),
+                    live: placed.live.clone(),
+                }),
+                machine: Some(shikumi_state::memory::Machine::at(meminfo)),
+                cores: NonZeroUsize::new(4).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback, None, "the owned sandbox can't start here");
+        (engine, root, placed)
     }
 
     /// builds `plan` and returns its one output's contents and the snapshots it published.
@@ -441,7 +502,7 @@ fn publish_lines(lines: &[shikumi_trace::Line]) -> Published {
         match line {
             shikumi_trace::Line::Publish(publish) => {
                 assert!(
-                    publish.write.end_ns <= publish.sync.start_ns && publish.bytes > 0,
+                    publish.write.start_ns <= publish.write.end_ns && publish.bytes > 0,
                     "{publish:?}"
                 );
                 publishes.push((publish.seed, publish.by));
@@ -606,8 +667,8 @@ fn a_seeded_build_counts_the_work_products_it_kept_from_its_seed() {
             .collect();
         assert_eq!(
             keeps,
-            ["warmed"],
-            "the owner's trace has no span of the run it kept"
+            ["warmed", "warmed"],
+            "the owner's trace hasn't a span of the run it kept and one of its publish"
         );
     });
 }
@@ -852,6 +913,93 @@ fn a_failed_compile_leaves_the_worktrees_session_to_the_next_build() {
     });
 }
 
+/// a world whose database marks what its publishes leave unsynced with the boot `boot_id` in its
+/// directory names, with that file saying `boot`.
+fn world_in_boot(boot: &str) -> (World, PathBuf) {
+    let mut world = World::new();
+    let file = world.directory.path().join("boot_id");
+    std::fs::write(&file, format!("{boot}\n")).unwrap();
+    world.database = world
+        .database
+        .clone()
+        .with_boot(shikumi_state::Boot::at(&file));
+    (world, file)
+}
+
+// a publish leaves its snapshot unsynced, marked with its boot, and a build that seeds from it in
+// that boot neither waits for a sync nor makes one. after a reboot the next seed holds the copy to
+// its row's hash and confirms it; a copy that doesn't hold is forgotten and the run goes unseeded.
+#[test]
+fn an_unsynced_snapshot_is_confirmed_at_its_seed_after_a_reboot_or_dropped_if_torn() {
+    for torn in [false, true] {
+        let (world, boot) = world_in_boot("boot-a");
+        runtime().block_on(async {
+            let first = world.engine(Some(world.sessions("a"))).await;
+            world
+                .build(&first, Warmed::new(&world.store, "first", 1, true))
+                .await;
+            let boot_of = |snapshot: &StorePath| {
+                world
+                    .database
+                    .read(|read| read.unsynced_boot(snapshot))
+                    .unwrap()
+            };
+            let first_snapshot = world
+                .snapshot(1)
+                .expect("the first build published no snapshot");
+            assert_eq!(
+                boot_of(&first_snapshot).as_deref(),
+                Some("boot-a"),
+                "the publish synced"
+            );
+            let same_boot = world.engine(Some(world.sessions("b"))).await;
+            let (seeded, _) = world
+                .build(&same_boot, Warmed::new(&world.store, "second", 1, true))
+                .await;
+            assert_eq!(seeded_with(&seeded), "first");
+            assert_eq!(
+                boot_of(&first_snapshot).as_deref(),
+                Some("boot-a"),
+                "a build synced a snapshot it seeded from"
+            );
+            // the build seeded from a snapshot publishes its own, which the next seed takes.
+            let snapshot = world
+                .snapshot(1)
+                .expect("the second build published no snapshot");
+            std::fs::write(&boot, "boot-b\n").unwrap();
+            if torn {
+                let copy = shikumi_state::CacheDir::new(world.directory.path().join("cache"))
+                    .named(&snapshot);
+                let length = std::fs::metadata(&copy).unwrap().len();
+                std::fs::write(&copy, vec![0u8; usize::try_from(length).unwrap()]).unwrap();
+            }
+            let rebooted = world.engine(Some(world.sessions("c"))).await;
+            let (seeded, _) = world
+                .build(&rebooted, Warmed::new(&world.store, "own", 1, true))
+                .await;
+            if torn {
+                assert_eq!(seeded_with(&seeded), "none", "a torn snapshot seeded a run");
+                assert_ne!(
+                    world.snapshot(1),
+                    Some(snapshot.clone()),
+                    "a torn snapshot wasn't forgotten"
+                );
+            } else {
+                assert_eq!(
+                    seeded_with(&seeded),
+                    "second",
+                    "a snapshot that held didn't seed"
+                );
+                assert_eq!(
+                    boot_of(&snapshot),
+                    None,
+                    "a snapshot that held wasn't confirmed"
+                );
+            }
+        });
+    }
+}
+
 /// writes `meminfo` as `/proc/meminfo` gives a machine with `available` bytes of `MemAvailable`.
 fn plant_meminfo(meminfo: &Path, available: u64) {
     std::fs::write(
@@ -865,38 +1013,130 @@ fn plant_meminfo(meminfo: &Path, available: u64) {
     .unwrap();
 }
 
-// a session in memory grows there with every run that uses it. a run placed once the machine's
-// available memory has come near its reserve, still over it, takes a session of its own on disk
-// from its start, seeded from a copy of its worktree's, and publishes nothing; the worktree's
-// session stays the latest for the next build.
+/// the memory filesystem the namespace tests that place a build in memory mount: the reserve's
+/// 2 GiB has to be free for a build to be placed there, and a size only caps what's written.
+const ROOMY: u64 = 4 << 30;
+
+/// how many slots in the sessions directory `dir` hold a session.
+fn sessions_in(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.file_name().len() == 64 && entry.path().join("session").is_dir())
+            .count()
+    })
+}
+
+// a run in memory works on its key's session in the worktree's sessions directory in the memory
+// root: a first build's session is there once it's done, and the sessions directory on disk holds
+// none until the upkeep writes it back, which leaves none in memory. the next build's run seeds
+// from it as its own, copied back into memory to work on.
 #[test]
-fn a_run_placed_near_the_reserve_takes_its_session_on_disk() {
+fn a_run_in_memory_works_on_its_session_there_until_the_upkeep_writes_it_back() {
     shikumi_testing::passes_with_memory(
-        "a_run_placed_near_the_reserve_takes_its_session_on_disk_inside",
-        8 << 20,
+        "a_run_in_memory_works_on_its_session_there_until_the_upkeep_writes_it_back_inside",
+        ROOMY,
     );
 }
 
 #[test]
-#[ignore = "run in a namespace of its own by a_run_placed_near_the_reserve_takes_its_session_on_disk"]
-fn a_run_placed_near_the_reserve_takes_its_session_on_disk_inside() {
+#[ignore = "run in a namespace of its own by a_run_in_memory_works_on_its_session_there_until_the_upkeep_writes_it_back"]
+fn a_run_in_memory_works_on_its_session_there_until_the_upkeep_writes_it_back_inside() {
     shikumi_testing::in_memory_of_its_own();
     let world = World::new();
-    let sessions = Path::new(shikumi_testing::MEMORY).join("sessions");
+    let sessions = world.sessions("a");
     let meminfo = world.directory.path().join("meminfo");
     plant_meminfo(&meminfo, 16 << 30);
     runtime().block_on(async {
-        let engine = world
-            .engine_reading(Some(sessions.clone()), Some(&meminfo))
-            .await;
+        let (engine, root, placed) = world.placed(&sessions, &meminfo).await;
+        let live = placed
+            .live
+            .clone()
+            .expect("a build in a root has a live directory");
         world
             .build(&engine, Warmed::new(&world.store, "first", 1, true))
             .await;
+        assert_eq!(sessions_in(&live), 1, "the run's session isn't in memory");
+        assert_eq!(
+            sessions_in(&sessions),
+            0,
+            "the run's session went to disk before the write-back"
+        );
+        assert!(std::fs::symlink_metadata(&sessions).unwrap().is_dir());
+        drop(placed);
+        assert_eq!(
+            shikumi_engine::upkeep_memory(Some(root.clone())),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            sessions_in(&live),
+            0,
+            "the write-back left the session in memory"
+        );
+        assert_eq!(
+            sessions_in(&sessions),
+            1,
+            "the write-back didn't put the session at rest on disk"
+        );
+        let (next, built) = world
+            .built(&engine, Warmed::new(&world.store, "second", 1, true))
+            .await;
+        assert_eq!(
+            seeded_with(&next),
+            "first",
+            "the next build didn't seed from the session at rest"
+        );
+        assert_eq!(built.seeds.own, 1);
+        assert_eq!(
+            sessions_in(&live),
+            1,
+            "the next run didn't work on its session in memory"
+        );
+    });
+}
+
+// a run placed once the machine's available memory has come near its reserve works on disk, on
+// its key's slot there: what an earlier build left in memory is written back first, so the run
+// seeds from it as its own, and its session is at rest on disk once it's kept, nothing new in
+// memory. the next build seeds from it.
+#[test]
+fn a_drained_run_works_on_its_slot_on_disk_once_memory_s_is_written_back() {
+    shikumi_testing::passes_with_memory(
+        "a_drained_run_works_on_its_slot_on_disk_once_memory_s_is_written_back_inside",
+        ROOMY,
+    );
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_drained_run_works_on_its_slot_on_disk_once_memory_s_is_written_back"]
+fn a_drained_run_works_on_its_slot_on_disk_once_memory_s_is_written_back_inside() {
+    shikumi_testing::in_memory_of_its_own();
+    let world = World::new();
+    let sessions = world.sessions("a");
+    let meminfo = world.directory.path().join("meminfo");
+    plant_meminfo(&meminfo, 16 << 30);
+    runtime().block_on(async {
+        let (engine, _root, placed) = world.placed(&sessions, &meminfo).await;
+        let live = placed
+            .live
+            .clone()
+            .expect("a build in a root has a live directory");
+        world
+            .build(&engine, Warmed::new(&world.store, "first", 1, true))
+            .await;
+        assert_eq!(
+            sessions_in(&live),
+            1,
+            "the first build's session isn't in memory"
+        );
         plant_meminfo(&meminfo, shikumi_state::memory::RESERVE + (256 << 20));
         let trace = Arc::new(Trace::start());
-        let near = Warmed::new(&world.store, "near", 1, true);
         let built = engine
-            .build(Arc::new(near), &trace, shikumi_trace::Chain::start())
+            .build(
+                Arc::new(Warmed::new(&world.store, "second", 1, true)),
+                &trace,
+                shikumi_trace::Chain::start(),
+            )
             .await
             .expect("a build placed near the machine's reserve failed");
         assert_eq!(
@@ -908,14 +1148,19 @@ fn a_run_placed_near_the_reserve_takes_its_session_on_disk_inside() {
         assert_eq!(
             seeded_with(&text),
             "first",
-            "the run placed near the reserve wasn't seeded from a copy of its worktree's session"
-        );
-        assert!(
-            built.snapshots.is_empty(),
-            "the run seeded from a copy published its session: {:?}",
-            built.snapshots
+            "the drained run didn't seed from the session memory held"
         );
         drop(built);
+        assert_eq!(
+            sessions_in(&live),
+            0,
+            "the drained run's session is in memory"
+        );
+        assert_eq!(
+            sessions_in(&sessions),
+            1,
+            "the drained run's session isn't at rest on disk"
+        );
         let lines = trace_lines(trace);
         let unit = lines
             .iter()
@@ -924,32 +1169,27 @@ fn a_run_placed_near_the_reserve_takes_its_session_on_disk_inside() {
                 _ => None,
             })
             .expect("the build's trace has its unit's line");
-        assert_eq!(
-            unit.session_ran_out,
-            Some(shikumi_trace::RanOut::Memory),
-            "the unit's line doesn't say the reserve sent its session to disk"
-        );
         assert_eq!(unit.ran_out, None);
         plant_meminfo(&meminfo, 16 << 30);
         let (next, _) = world
-            .build(&engine, Warmed::new(&world.store, "second", 1, true))
+            .build(&engine, Warmed::new(&world.store, "own", 1, true))
             .await;
         assert_eq!(
             seeded_with(&next),
-            "first",
-            "the worktree's session didn't stay the latest past the run on disk"
+            "second",
+            "the next build didn't seed from the drained run's session"
         );
     });
 }
 
 // a run placed near the reserve whose worktree has no session for its key seeds from the store's
-// snapshot, as a run in memory would: the restore writes only into the run's own directory on
-// disk, so nothing more goes to the memory filesystem.
+// snapshot, as a run in memory would: the restore writes only into its key's slot on disk, so
+// nothing more goes to the memory filesystem.
 #[test]
 fn a_run_placed_near_the_reserve_without_a_worktree_session_seeds_from_the_snapshot() {
     shikumi_testing::passes_with_memory(
         "a_run_placed_near_the_reserve_without_a_worktree_session_seeds_from_the_snapshot_inside",
-        8 << 20,
+        ROOMY,
     );
 }
 
@@ -969,9 +1209,9 @@ fn a_run_placed_near_the_reserve_without_a_worktree_session_seeds_from_the_snaps
             1,
             "the other worktree published no snapshot"
         );
+        plant_meminfo(&meminfo, 16 << 30);
+        let (engine, _root, _placed) = world.placed(&world.sessions("b"), &meminfo).await;
         plant_meminfo(&meminfo, shikumi_state::memory::RESERVE + (256 << 20));
-        let sessions = Path::new(shikumi_testing::MEMORY).join("sessions");
-        let engine = world.engine_reading(Some(sessions), Some(&meminfo)).await;
         let trace = Arc::new(Trace::start());
         let built = engine
             .build(
@@ -995,48 +1235,36 @@ fn a_run_placed_near_the_reserve_without_a_worktree_session_seeds_from_the_snaps
     });
 }
 
-/// the sessions builds handed their owners from runs' own directories that are still there, in any
-/// of the world's engines' work directories.
-fn handed_sessions(world: &World) -> usize {
-    std::fs::read_dir(world.directory.path())
-        .unwrap()
-        .flatten()
-        .filter_map(|entry| {
-            std::fs::read_dir(entry.path().join(shikumi_engine::layout::HANDED_SESSIONS)).ok()
-        })
-        .flat_map(|entries| entries.flatten())
-        .filter(|entry| entry.path().is_dir())
-        .count()
-}
-
-/// a drained build, in a namespace of its own, after a first build kept key 1's session in
-/// memory: the keeps it handed its worktree's owner, the snapshot recorded for key 1 before it, and
-/// the generations its owner writes.
-async fn a_drained_build_s_keeps(
+/// an edit's build, in a namespace of its own and placed in memory, after a first build kept key
+/// 1's session there, drained by the reserve where `near` says: the keeps it handed its
+/// worktree's owner, the snapshot recorded for key 1 before it, the generations its owner writes,
+/// and where its worktree's sessions are in memory.
+async fn an_edit_s_keeps(
     world: &World,
     meminfo: &Path,
+    near: bool,
 ) -> (
     Vec<shikumi_engine::HandedKeep>,
     Option<StorePath>,
     Generations,
+    PathBuf,
 ) {
-    let sessions = Path::new(shikumi_testing::MEMORY).join("sessions");
     plant_meminfo(meminfo, 16 << 30);
-    let engine = world
-        .engine_reading(Some(sessions.clone()), Some(meminfo))
-        .await;
+    let (engine, _root, placed) = world.placed(&world.sessions("a"), meminfo).await;
     world
         .build(&engine, Warmed::new(&world.store, "first", 1, true))
         .await;
     let before = world.snapshot(1);
-    plant_meminfo(meminfo, shikumi_state::memory::RESERVE + (256 << 20));
+    if near {
+        plant_meminfo(meminfo, shikumi_state::memory::RESERVE + (256 << 20));
+    }
     let generations = Generations::for_worktree(
         &world.directory.path().join("a"),
         NonZeroUsize::new(2).unwrap(),
     );
-    let mut near = engine
+    let mut edit = engine
         .build_rooted(
-            Arc::new(Warmed::new(&world.store, "near", 1, true)),
+            Arc::new(Warmed::new(&world.store, "second", 1, true)),
             &Arc::new(Trace::start()),
             shikumi_trace::Chain::start(),
             &Rooting {
@@ -1048,19 +1276,23 @@ async fn a_drained_build_s_keeps(
             },
         )
         .await
-        .expect("a build placed near the machine's reserve failed");
+        .expect("an edit's build failed");
     assert_eq!(
-        near.drained,
-        Some(shikumi_engine::Drained::Reserve),
-        "the build doesn't say the reserve drained it"
+        edit.drained,
+        near.then_some(shikumi_engine::Drained::Reserve),
+        "the build says the reserve drained it, or doesn't, against the machine planted"
     );
     assert!(
-        near.snapshots.is_empty(),
-        "the drained build published on its own path: {:?}",
-        near.snapshots
+        edit.snapshots.is_empty(),
+        "the edit's build published on its own path: {:?}",
+        edit.snapshots
     );
-    let keeps = handed_keeps(&mut near);
-    (keeps, before, generations)
+    let keeps = handed_keeps(&mut edit);
+    let live = placed
+        .live
+        .clone()
+        .expect("a build in a root has a live directory");
+    (keeps, before, generations, live)
 }
 
 /// the worktree's owner of `generations`, keeping its runs in the world's cache.
@@ -1079,46 +1311,43 @@ async fn owner_of(world: &World, generations: &Generations) -> shikumi_engine::O
     .unwrap()
 }
 
-// a drained build's run works on a copy of its session in a directory of its own, and its fresh
-// session isn't dropped: the build hands it to the worktree's owner, which publishes it after the
-// build returns, in the upkeep lane, and removes it.
+// an edit's run seeded from its worktree's own session publishes its fresh one all the same, in
+// memory or drained: the build hands its keep to the worktree's owner, which publishes it after
+// the build returns, in the upkeep lane, and keeps it in its slot.
 #[test]
-fn a_drained_build_s_session_is_published_by_its_owner_after_the_build() {
+fn an_edit_s_session_is_published_by_its_owner_after_the_build() {
     shikumi_testing::passes_with_memory(
-        "a_drained_build_s_session_is_published_by_its_owner_after_the_build_inside",
-        8 << 20,
+        "an_edit_s_session_is_published_by_its_owner_after_the_build_inside",
+        ROOMY,
     );
 }
 
 #[test]
-#[ignore = "run in a namespace of its own by a_drained_build_s_session_is_published_by_its_owner_after_the_build"]
-fn a_drained_build_s_session_is_published_by_its_owner_after_the_build_inside() {
+#[ignore = "run in a namespace of its own by an_edit_s_session_is_published_by_its_owner_after_the_build"]
+fn an_edit_s_session_is_published_by_its_owner_after_the_build_inside() {
     shikumi_testing::in_memory_of_its_own();
-    let world = World::new();
-    let meminfo = world.directory.path().join("meminfo");
-    runtime().block_on(async {
-        let (keeps, before, generations) = a_drained_build_s_keeps(&world, &meminfo).await;
-        assert_eq!(
-            keeps.len(),
-            1,
-            "the drained build handed its owner nothing of its run's session"
-        );
-        assert_eq!(handed_sessions(&world), 1, "the handed session isn't there");
-        let mut owner = owner_of(&world, &generations).await;
-        let kept = owner.keep_runs(keeps, None, &Trace::start()).await;
-        assert_eq!(kept.warnings, Vec::<String>::new());
-        assert_eq!(kept.dropped, 0);
-        let after = world.snapshot(1);
-        assert!(
-            after.is_some() && after != before,
-            "the owner didn't publish the drained run's session: {before:?} then {after:?}"
-        );
-        assert_eq!(
-            handed_sessions(&world),
-            0,
-            "the owner left the session it published"
-        );
-    });
+    for near in [false, true] {
+        let world = World::new();
+        let meminfo = world.directory.path().join("meminfo");
+        runtime().block_on(async {
+            let (keeps, before, generations, _) = an_edit_s_keeps(&world, &meminfo, near).await;
+            assert_eq!(
+                keeps.len(),
+                1,
+                "the edit's build handed its owner nothing of its run's session, near: {near}"
+            );
+            let mut owner = owner_of(&world, &generations).await;
+            let kept = owner.keep_runs(keeps, None, &Trace::start()).await;
+            assert_eq!(kept.warnings, Vec::<String>::new());
+            assert_eq!(kept.unpublished, 0);
+            let after = world.snapshot(1);
+            assert!(
+                after.is_some() && after != before,
+                "the owner didn't publish the edit's session, near {near}: {before:?} then \
+                 {after:?}"
+            );
+        });
+    }
 }
 
 // an owner's publishes land as one batch: each session's snapshot is written and synced on its
@@ -1128,7 +1357,7 @@ fn a_drained_build_s_session_is_published_by_its_owner_after_the_build_inside() 
 fn an_owner_s_publishes_land_with_one_sync_and_one_transaction() {
     shikumi_testing::passes_with_memory(
         "an_owner_s_publishes_land_with_one_sync_and_one_transaction_inside",
-        8 << 20,
+        ROOMY,
     );
 }
 
@@ -1139,10 +1368,10 @@ fn an_owner_s_publishes_land_with_one_sync_and_one_transaction_inside() {
     let world = World::new();
     let meminfo = world.directory.path().join("meminfo");
     runtime().block_on(async {
-        let (keeps, _, generations) = a_drained_build_s_keeps(&world, &meminfo).await;
+        let (keeps, _, generations, _) = an_edit_s_keeps(&world, &meminfo, false).await;
         assert!(
             !keeps.is_empty(),
-            "the drained build handed its owner nothing"
+            "the edit's build handed its owner nothing"
         );
         let mut owner = owner_of(&world, &generations).await;
         let writes = world.database.writes();
@@ -1200,123 +1429,50 @@ fn an_owner_s_publishes_land_with_one_sync_and_one_transaction_inside() {
     });
 }
 
-// a build that starts before the owner's lane publishes a drained build's session pre-empts it:
-// the session is removed unpublished, and the owner counts it.
+// a build that starts before the owner's lane publishes an edit's session pre-empts it: the
+// session stays kept in its slot, unpublished, and the owner counts it.
 #[test]
-fn a_drained_build_s_session_the_lane_doesnt_publish_is_removed_and_counted() {
+fn an_edit_s_session_the_lane_doesnt_publish_stays_kept_and_counted() {
     shikumi_testing::passes_with_memory(
-        "a_drained_build_s_session_the_lane_doesnt_publish_is_removed_and_counted_inside",
-        8 << 20,
+        "an_edit_s_session_the_lane_doesnt_publish_stays_kept_and_counted_inside",
+        ROOMY,
     );
 }
 
 #[test]
-#[ignore = "run in a namespace of its own by a_drained_build_s_session_the_lane_doesnt_publish_is_removed_and_counted"]
-fn a_drained_build_s_session_the_lane_doesnt_publish_is_removed_and_counted_inside() {
+#[ignore = "run in a namespace of its own by an_edit_s_session_the_lane_doesnt_publish_stays_kept_and_counted"]
+fn an_edit_s_session_the_lane_doesnt_publish_stays_kept_and_counted_inside() {
     shikumi_testing::in_memory_of_its_own();
     let world = World::new();
     let meminfo = world.directory.path().join("meminfo");
     runtime().block_on(async {
-        let (keeps, before, generations) = a_drained_build_s_keeps(&world, &meminfo).await;
+        let (keeps, before, generations, live) = an_edit_s_keeps(&world, &meminfo, false).await;
         assert_eq!(
             keeps.len(),
             1,
-            "the drained build handed its owner nothing of its run's session"
+            "the edit's build handed its owner nothing of its run's session"
         );
-        let cache = shikumi_state::CacheDir::new(world.directory.path().join("cache"));
-        let building = shikumi_state::memory::Locks::Cache(&cache)
-            .building()
-            .unwrap();
+        let root = shikumi_state::memory::Root::find_at(
+            Path::new(shikumi_testing::MEMORY),
+            shikumi_state::memory::Machine::at(&meminfo),
+        )
+        .unwrap();
+        let building = root.building().unwrap();
         let mut owner = owner_of(&world, &generations).await;
-        let kept = owner.keep_runs(keeps, None, &Trace::start()).await;
+        let kept = owner
+            .keep_runs(keeps, Some(root.clone()), &Trace::start())
+            .await;
         drop(building);
-        assert_eq!(kept.dropped, 1, "the pre-empted session wasn't counted");
+        assert_eq!(kept.unpublished, 1, "the pre-empted session wasn't counted");
         assert_eq!(
             world.snapshot(1),
             before,
             "a pre-empted session was published"
         );
         assert_eq!(
-            handed_sessions(&world),
-            0,
-            "the pre-empted session wasn't removed"
-        );
-    });
-}
-
-// a build on disk whose sessions are in a memory filesystem they outgrow, as one that started
-// under its reserve keeps them, runs the unit whose session write ran out of room again once, with
-// a session of its own on disk seeded from a copy of the one it took, and builds; the worktree's
-// session it took stays the worktree's, and the next build seeds from it.
-#[test]
-fn a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk() {
-    shikumi_testing::passes_with_memory(
-        "a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk_inside",
-        8 << 20,
-    );
-}
-
-#[test]
-#[ignore = "run in a namespace of its own by a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk"]
-fn a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk_inside() {
-    shikumi_testing::in_memory_of_its_own();
-    let world = World::new();
-    let sessions = std::path::Path::new(shikumi_testing::MEMORY).join("sessions");
-    runtime().block_on(async {
-        let engine = world.engine(Some(sessions.clone())).await;
-        world
-            .build(&engine, Warmed::new(&world.store, "first", 1, true))
-            .await;
-        let outgrown = Warmed {
-            fills: Some(16),
-            ..Warmed::new(&world.store, "outgrown", 1, true)
-        };
-        let trace = Arc::new(Trace::start());
-        let built = engine
-            .build(Arc::new(outgrown), &trace, shikumi_trace::Chain::start())
-            .await
-            .expect("a build whose sessions outgrew their memory filesystem failed");
-        let text = String::from_utf8_lossy(&world.nar(&built.units[0].output).await).into_owned();
-        assert_eq!(
-            seeded_with(&text),
-            "first",
-            "the run again wasn't seeded from a copy of the session it took"
-        );
-        assert!(
-            built.warnings.is_empty(),
-            "the run that ran out of room left warnings: {:?}",
-            built.warnings
-        );
-        drop(built);
-        let lines = trace_lines(trace);
-        let unit = lines
-            .iter()
-            .find_map(|line| match line {
-                shikumi_trace::Line::Unit(unit) => Some(unit),
-                _ => None,
-            })
-            .expect("the build's trace has its unit's line");
-        assert_eq!(
-            unit.session_ran_out,
-            Some(shikumi_trace::RanOut::NoSpace),
-            "the unit's line doesn't say its session ran out of room"
-        );
-        assert_eq!(unit.ran_out, None);
-        let compiles = lines
-            .iter()
-            .filter(|line| {
-                matches!(line, shikumi_trace::Line::Span(span)
-                    if span.step() == shikumi_trace::Step::Compile)
-            })
-            .count();
-        assert_eq!(compiles, 2, "the unit didn't run once more, and only once");
-        let (next, _) = world
-            .build(&engine, Warmed::new(&world.store, "second", 1, true))
-            .await;
-        assert_eq!(
-            seeded_with(&next),
-            "first",
-            "the worktree's session didn't survive the run that ran out of room"
+            sessions_in(&live),
+            1,
+            "the pre-empted session didn't stay kept in its slot"
         );
     });
 }
@@ -1328,7 +1484,7 @@ fn a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk_i
 #[test]
 fn an_inside_test_run_outside_its_namespace_refuses_and_says_why() {
     let mut command = shikumi_testing::rerun(
-        "a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk_inside",
+        "a_run_in_memory_works_on_its_session_there_until_the_upkeep_writes_it_back_inside",
     );
     shikumi_testing::in_namespace(&mut command, Some(8 << 20));
     let ran = command.output().unwrap();

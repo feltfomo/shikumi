@@ -227,7 +227,7 @@ pub fn ingest(
             .block_on(shikumi_engine::running(&generations))
             .map_err(RustError::Engine)?;
         remove_set_aside(&set_aside, err)?;
-        keep_memory(&args.worktree, memory, None, err)?;
+        keep_memory(memory, None, err)?;
         say_upkeep(more, err)?;
         drop(running);
         return Ok(());
@@ -318,7 +318,7 @@ pub fn ingest(
         handed: &handed,
         evicting: &evicting,
     };
-    let landed_bytes = keep_memory(&args.worktree, memory, Some(caching), err)?;
+    let landed_bytes = keep_memory(memory, Some(caching), err)?;
     say_upkeep(more, err)?;
     // written while the owner still has the worktree's running lock, so a wait for its owners
     // reads it whole.
@@ -337,7 +337,6 @@ pub fn ingest(
             copied: Some(shikumi_trace::Copied {
                 output_bytes: landed_bytes,
                 snapshot_bytes,
-                dropped_sessions: u64::try_from(kept.dropped).unwrap_or(u64::MAX),
             }),
         });
         runtime.block_on(crate::build::write_trace(&trace, path))?;
@@ -432,23 +431,21 @@ fn say_upkeep(more: &dyn Fn() -> Vec<String>, err: &mut impl Write) -> Result<()
     Ok(())
 }
 
-/// keeps the user's memory root `memory` for the worktree at `worktree`, and lands and sweeps
-/// `caching`'s cache, as its owner's last work, while it still holds the worktree's running lock,
-/// so a wait for the worktree's owners waits for it too; what went wrong goes to `err` and fails
-/// nothing. returns the NAR bytes it landed.
+/// keeps the user's memory root `memory`, and lands and sweeps `caching`'s cache, as an owner's
+/// last work, while it still holds its worktree's running lock, so a wait for the worktree's
+/// owners waits for it too; what went wrong goes to `err` and fails nothing. returns the NAR
+/// bytes it landed.
 fn keep_memory(
-    worktree: &std::path::Path,
     memory: Option<shikumi_state::memory::Root>,
     caching: Option<shikumi_engine::Caching<'_>>,
     err: &mut impl Write,
 ) -> Result<u64, RustError> {
-    let sessions = crate::build::sessions_dir(worktree);
     let (warnings, landed) = match caching {
         Some(caching) => {
-            let upkept = shikumi_engine::upkeep(memory, &sessions, caching);
+            let upkept = shikumi_engine::upkeep(memory, caching);
             (upkept.warnings, upkept.landed_bytes)
         }
-        None => (shikumi_engine::upkeep_memory(memory, &sessions), 0),
+        None => (shikumi_engine::upkeep_memory(memory), 0),
     };
     for warning in warnings {
         writeln!(err, "{warning}").map_err(RustError::Print)?;

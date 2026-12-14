@@ -11,6 +11,7 @@
 //! async code uses the `_blocking` forms, which wait without holding a runtime thread.
 
 mod actions;
+mod boot;
 mod cache;
 mod commit;
 mod database;
@@ -29,6 +30,7 @@ mod warm;
 
 use std::path::{Path, PathBuf};
 
+pub use boot::Boot;
 pub use cache::{CacheDir, Cached, CachedCopy, CachedKind, CopyStats, Homed, cache_home};
 pub use database::{Busy, Contention, Database, Read, Write};
 pub use error::StateError;
