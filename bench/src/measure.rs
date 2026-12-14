@@ -332,7 +332,7 @@ pub(crate) fn count(entry: Option<(u64, &[u8])>) -> Option<u64> {
 
 /// a keyed /proc/meminfo value, whose kB are KiB, in bytes: the kernel shifts pages by
 /// `PAGE_SHIFT - 10` to print them.
-fn kib(entry: Option<(u64, &[u8])>) -> Option<u64> {
+pub(crate) fn kib(entry: Option<(u64, &[u8])>) -> Option<u64> {
     entry
         .filter(|(_, unit)| *unit == b"kB")
         .and_then(|(kib, _)| kib.checked_mul(1024))

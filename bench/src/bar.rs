@@ -38,18 +38,22 @@ use shikumi_fixtures::rust_workspace::{Edit, Edits, RustWorkspace, RustWorkspace
 
 /// the rows that each build a copy of the round's fixture of their own, with a state of their
 /// own, in the order a round times them, after the rest.
-pub const OWN_COPY: [Scenario; 6] = [
+pub const OWN_COPY: [Scenario; 7] = [
     Scenario::EditAfterCold,
     Scenario::NoOpAfterCold,
     Scenario::EditBesideOwnerCopy,
     Scenario::SecondWorktreeCold,
     Scenario::PublicSignatureShortMemory,
     Scenario::ColdNearReserve,
+    Scenario::PublicSignatureNearReserve,
 ];
 
 /// the rows a round times only when they're asked for by name: a row near the reserve holds the
 /// machine's memory down for its build, which no campaign does unasked.
-pub const ON_REQUEST: [Scenario; 1] = [Scenario::ColdNearReserve];
+pub const ON_REQUEST: [Scenario; 2] = [
+    Scenario::ColdNearReserve,
+    Scenario::PublicSignatureNearReserve,
+];
 
 /// every row a round times, in the order it times them: the cold build and the edit loop after
 /// it, the edits built back to back, then the rows in copies of their own.
@@ -1846,8 +1850,8 @@ impl OwnRow {
                             .await?;
                     }
                 }
-                OwnShape::SecondWorktree | OwnShape::NearReserve => {}
-                OwnShape::ShortMemory(edit) => {
+                OwnShape::SecondWorktree | OwnShape::NearReserve(None) => {}
+                OwnShape::ShortMemory(edit) | OwnShape::NearReserve(Some(edit)) => {
                     let (path, contents) = file(edit);
                     own.write_edit(
                         reference,
@@ -1959,7 +1963,22 @@ impl OwnRow {
                 }
             }
             // the copy's cold build is the timed build, with nothing before it.
-            OwnShape::NearReserve => parts.next(Part::TimedEdit),
+            OwnShape::NearReserve(None) => parts.next(Part::TimedEdit),
+            // the cold build and its owner done, the edit's build is the timed one; the load is
+            // held across that build alone.
+            OwnShape::NearReserve(Some(edit)) => {
+                parts.next(Part::Lead);
+                self.cold(run, scenario, (side, &root), (true, None))
+                    .await?;
+                if let Side::Shikumi(at) = side {
+                    leads.push(self.lead_trace(at, 0));
+                }
+                parts.next(Part::TimedEdit);
+                let (path, contents) = timing.round.source.patch(edit, Edits::default());
+                self.trees
+                    .write_edit(tree, build, (&path, &contents), &timing.round.copies.roots)
+                    .await?;
+            }
             OwnShape::SecondWorktree => {
                 if let Side::Shikumi(at) = side {
                     parts.next(Part::Lead);
@@ -3097,12 +3116,22 @@ mod tests {
         let unasked: Vec<Scenario> = ROWS
             .iter()
             .copied()
-            .filter(|row| *row != Scenario::ColdNearReserve)
+            .filter(|row| {
+                ![
+                    Scenario::ColdNearReserve,
+                    Scenario::PublicSignatureNearReserve,
+                ]
+                .contains(row)
+            })
             .collect();
         assert_eq!(rows_chosen(&[]).unwrap(), unasked);
         assert_eq!(
             rows_chosen(&[Scenario::ColdNearReserve]).unwrap(),
             [Scenario::Cold, Scenario::ColdNearReserve]
+        );
+        assert_eq!(
+            rows_chosen(&[Scenario::PublicSignatureNearReserve]).unwrap(),
+            [Scenario::Cold, Scenario::PublicSignatureNearReserve]
         );
         assert_eq!(
             rows_chosen(&[Scenario::NoOpAfterCold, Scenario::EditAfterCold]).unwrap(),

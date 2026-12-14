@@ -637,6 +637,11 @@
           "const": "cold-near-reserve"
         },
         {
+          "description": "in a copy of its own, once the copy's cold build and its owner are done, a build after a\npublic signature changed, with the machine held near the reserve by a load the bench holds\nacross it: an edit build under real memory pressure. it runs only when it's asked for by\nname.",
+          "type": "string",
+          "const": "public-signature-near-reserve"
+        },
+        {
           "description": "a wide graph of do-nothing units, every one built: the fixed cost an executor adds per unit.",
           "type": "string",
           "const": "unit-overhead"

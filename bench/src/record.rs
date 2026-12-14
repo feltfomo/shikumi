@@ -1151,6 +1151,11 @@ pub enum Scenario {
     /// bench holds across it, so the build's own growth drains its sessions to disk. it runs only
     /// when it's asked for by name.
     ColdNearReserve,
+    /// in a copy of its own, once the copy's cold build and its owner are done, a build after a
+    /// public signature changed, with the machine held near the reserve by a load the bench holds
+    /// across it: an edit build under real memory pressure. it runs only when it's asked for by
+    /// name.
+    PublicSignatureNearReserve,
     /// a wide graph of do-nothing units, every one built: the fixed cost an executor adds per unit.
     UnitOverhead,
     /// a chain of do-nothing units, every one built in turn: the latency an executor adds per
@@ -1208,8 +1213,9 @@ pub enum OwnShape {
     /// the cold build and its owner done, on a memory filesystem of the row's own, a build after
     /// the edit, which starts under the reserve.
     ShortMemory(Edit),
-    /// the copy's cold build itself, timed, with the machine held near the reserve.
-    NearReserve,
+    /// with the machine held near the reserve, the copy's cold build itself, timed, or, given an
+    /// edit, the cold build and its owner done, a build after the edit.
+    NearReserve(Option<Edit>),
 }
 
 /// what a Rust row's timed build follows, which decides what it has to build and send.
@@ -1276,7 +1282,10 @@ impl Scenario {
             Self::PublicSignatureShortMemory => {
                 Kind::OwnCopy(OwnShape::ShortMemory(Edit::PublicSignature))
             }
-            Self::ColdNearReserve => Kind::OwnCopy(OwnShape::NearReserve),
+            Self::ColdNearReserve => Kind::OwnCopy(OwnShape::NearReserve(None)),
+            Self::PublicSignatureNearReserve => {
+                Kind::OwnCopy(OwnShape::NearReserve(Some(Edit::PublicSignature)))
+            }
             Self::UnitOverhead | Self::LatencyFloor | Self::ReachOverhead => Kind::DoNothing(
                 DO_NOTHING
                     .iter()
@@ -1324,7 +1333,7 @@ impl Scenario {
 
     /// whether the scenario's timed build runs with the machine held near the reserve.
     pub fn near_reserve(self) -> bool {
-        self.own_copy() == Some(OwnShape::NearReserve)
+        matches!(self.own_copy(), Some(OwnShape::NearReserve(_)))
     }
 
     /// the edit a short-memory scenario's timed build follows, if it's one.
@@ -1344,7 +1353,9 @@ impl Scenario {
     /// what the scenario's timed build follows, for a build of the Rust fixture.
     fn change(self) -> Option<Change> {
         match self.kind() {
-            Kind::RustBuild(None) | Kind::OwnCopy(OwnShape::NearReserve) => Some(Change::Cold),
+            Kind::RustBuild(None) | Kind::OwnCopy(OwnShape::NearReserve(None)) => {
+                Some(Change::Cold)
+            }
             Kind::RustNoOp | Kind::OwnCopy(OwnShape::AfterCold { timed: None, .. }) => {
                 Some(Change::Nothing)
             }
@@ -1354,7 +1365,8 @@ impl Scenario {
                 OwnShape::AfterCold {
                     timed: Some(edit), ..
                 }
-                | OwnShape::ShortMemory(edit),
+                | OwnShape::ShortMemory(edit)
+                | OwnShape::NearReserve(Some(edit)),
             ) => Some(Change::Edit(edit)),
             Kind::OwnCopy(OwnShape::SecondWorktree) => Some(Change::SecondWorktree),
             Kind::DoNothing(_) | Kind::Substitution | Kind::Collection | Kind::Registration => None,
@@ -1368,7 +1380,9 @@ impl Scenario {
             Self::EditAfterCold | Self::EditBesideOwnerCopy => Some(Self::OneFunctionEdit),
             Self::NoOpAfterCold => Some(Self::NoOp),
             Self::SecondWorktreeCold | Self::ColdNearReserve => Some(Self::Cold),
-            Self::PublicSignatureShortMemory => Some(Self::PublicSignatureEdit),
+            Self::PublicSignatureShortMemory | Self::PublicSignatureNearReserve => {
+                Some(Self::PublicSignatureEdit)
+            }
             Self::Cold
             | Self::NoOp
             | Self::OneFunctionEdit
@@ -2282,6 +2296,23 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    // the near-reserve edit row is the public-signature edit under a held load: a row of its own
+    // copy that follows the edit, controlled by the public-signature edit, where the cold
+    // near-reserve row times the copy's cold build against the cold row.
+    #[test]
+    fn the_near_reserve_edit_row_is_the_public_signature_edit_under_a_load() {
+        let row = Scenario::PublicSignatureNearReserve;
+        assert!(row.near_reserve() && row.led());
+        assert_eq!(row.change(), Some(Change::Edit(Edit::PublicSignature)));
+        assert_eq!(row.control(), Some(Scenario::PublicSignatureEdit));
+        assert_eq!(row.short_memory(), None);
+        assert!(!row.from_nothing());
+        assert_eq!(row.name(), "public-signature-near-reserve");
+        let cold = Scenario::ColdNearReserve;
+        assert!(cold.near_reserve() && cold.from_nothing());
+        assert_eq!(cold.control(), Some(Scenario::Cold));
+    }
 
     // every step the trace has is one a record's bucket reads back as that step and its schema
     // lists, so a step the trace adds, `unpack` among them, can't go missing from a record.

@@ -35,13 +35,15 @@ pub(super) const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 /// unit, so the unit's cpu.stat counts them too.
 pub(super) const DAEMON_SLICE: &str = "/system.slice/system-nix\\x2ddaemon.slice";
 
-/// where a record reads the machine: its machine-wide /proc files (stat, vmstat, pressure/io and
-/// schedstat), the cgroup v2 mount, and the job's cgroup in it. [`Host::machine`] is the one the
-/// product reads; a test plants its own. a process's /proc entry is always read where the process
-/// is, since the recorded command and its children are real.
+/// where a record reads the machine: its machine-wide /proc files (stat, vmstat, meminfo,
+/// pressure/io, pressure/memory and schedstat), the memory filesystem the memory root is on, the
+/// cgroup v2 mount, and the job's cgroup in it. [`Host::machine`] is the one the product reads; a
+/// test plants its own. a process's /proc entry is always read where the process is, since the
+/// recorded command and its children are real.
 #[derive(Debug, Clone)]
 pub struct Host {
     proc: std::path::PathBuf,
+    memory_filesystem: std::path::PathBuf,
     cgroup: String,
     job: JobAt,
 }
@@ -64,17 +66,19 @@ impl Host {
     pub fn machine() -> Self {
         Self {
             proc: "/proc".into(),
+            memory_filesystem: shikumi_state::memory::MOUNT.into(),
             cgroup: CGROUP_ROOT.to_owned(),
             job: JobAt::Own,
         }
     }
 
-    /// a planted /proc tree at `proc`, a planted cgroup mount at `cgroup`, and the job's cgroup
-    /// at `job` under it, or none.
+    /// a planted /proc tree at `proc`, its memory filesystem the one `proc` is on, a planted
+    /// cgroup mount at `cgroup`, and the job's cgroup at `job` under it, or none.
     #[cfg(test)]
     fn planted(proc: &Path, cgroup: &Path, job: Option<&str>) -> Self {
         Self {
             proc: proc.to_owned(),
+            memory_filesystem: proc.to_owned(),
             cgroup: cgroup.to_string_lossy().into_owned(),
             job: job.map_or(JobAt::Absent, |job| JobAt::Path(job.to_owned())),
         }
@@ -291,6 +295,9 @@ struct Sampler {
     stat: std::path::PathBuf,
     vmstat: std::path::PathBuf,
     io_pressure: std::path::PathBuf,
+    meminfo: std::path::PathBuf,
+    memory_pressure: std::path::PathBuf,
+    memory_filesystem: std::path::PathBuf,
     schedstat_file: std::path::PathBuf,
     path: String,
     buffer: Vec<u8>,
@@ -338,6 +345,9 @@ impl Sampler {
             stat: host.file("stat"),
             vmstat: host.file("vmstat"),
             io_pressure: host.file("pressure/io"),
+            meminfo: host.file("meminfo"),
+            memory_pressure: host.file("pressure/memory"),
+            memory_filesystem: host.memory_filesystem.clone(),
             schedstat_file: host.file("schedstat"),
             path: String::with_capacity(128),
             buffer: Vec::with_capacity(4096),
@@ -363,6 +373,9 @@ impl Sampler {
             stat,
             vmstat,
             io_pressure,
+            meminfo,
+            memory_pressure,
+            memory_filesystem,
             schedstat_file,
             path,
             buffer,
@@ -436,6 +449,27 @@ impl Sampler {
             .and_then(|mut file| file.read_to_end(buffer))
             .ok()
             .and_then(|_| crate::measure::pressure(std::str::from_utf8(buffer).ok()?));
+        buffer.clear();
+        File::open(&*meminfo)?.read_to_end(buffer)?;
+        let [available, shmem, anon] =
+            crate::measure::keyed(buffer, ["MemAvailable", "Shmem", "AnonPages"])
+                .map(crate::measure::kib);
+        buffer.clear();
+        let pressure = File::open(&*memory_pressure)
+            .and_then(|mut file| file.read_to_end(buffer))
+            .ok()
+            .and_then(|_| crate::measure::pressure(std::str::from_utf8(buffer).ok()?));
+        sample.memory = available
+            .zip(shmem)
+            .zip(anon)
+            .map(|((available, shmem), anon)| MachineMemory {
+                available,
+                shmem,
+                anon,
+                filesystem_used: shikumi_state::memory::space_at(memory_filesystem)
+                    .map(|space| space.size.saturating_sub(space.free)),
+                pressure,
+            });
         if *schedstat {
             buffer.clear();
             File::open(&*schedstat_file)?.read_to_end(buffer)?;
@@ -1268,6 +1302,18 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
+            proc.join("meminfo"),
+            "MemTotal:       64 kB\nMemAvailable:   40 kB\nShmem:          12 kB\n\
+             AnonPages:      20 kB\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proc.join("pressure/memory"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=7\n\
+             full avg10=0.00 avg60=0.00 avg300=0.00 total=3\n",
+        )
+        .unwrap();
+        std::fs::write(
             proc.join("schedstat"),
             "version 17\ntimestamp 1\ncpu0 0 0 0 0 0 0 1111 0 0\ncpu1 0 0 0 0 0 0 2222 0 0\n",
         )
@@ -1320,6 +1366,24 @@ mod tests {
         );
         assert_eq!(record.header.cpus, 2);
         assert!(record.samples.iter().all(|sample| sample.cpus.len() == 2));
+        // the planted meminfo's kB are KiB, and the planted memory filesystem is the test's own.
+        for sample in &record.samples {
+            let memory = sample
+                .memory
+                .expect("a sample without the machine's memory");
+            assert_eq!(
+                (memory.available, memory.shmem, memory.anon),
+                (40 << 10, 12 << 10, 20 << 10)
+            );
+            assert_eq!(
+                memory.pressure,
+                Some(crate::record::Stall {
+                    some_us: 7,
+                    full_us: 3
+                })
+            );
+            assert!(memory.filesystem_used.is_some());
+        }
         assert_eq!(
             record.header.run_time,
             RunTimeSource::Schedstat {

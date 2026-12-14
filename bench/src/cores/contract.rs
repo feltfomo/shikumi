@@ -17,7 +17,7 @@ contract_version!(
     /// a record's version.
     CoresVersion,
     2,
-    6,
+    7,
     reads_minors_from = 0
 );
 
@@ -144,6 +144,32 @@ pub struct Sample {
     /// keeps no pressure, and in a record before 2.5, which is why it's additive.
     #[serde(default)]
     pub io_pressure: Option<crate::record::Stall>,
+    /// the machine's memory, so a build's pages can be followed through its time. null where
+    /// /proc/meminfo lacks a line it reads, and in a record before 2.7, which is why it's
+    /// additive.
+    #[serde(default)]
+    pub memory: Option<MachineMemory>,
+}
+
+/// the machine's memory as one sample reads it, in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MachineMemory {
+    /// /proc/meminfo's `MemAvailable`, what the engine's reserve reads.
+    pub available: u64,
+    /// /proc/meminfo's `Shmem`: every memory filesystem's pages and shared memory's, a memfd's
+    /// among them.
+    pub shmem: u64,
+    /// /proc/meminfo's `AnonPages`, the processes' own memory.
+    pub anon: u64,
+    /// what's used on the memory filesystem the memory root is on, where the root's pages are
+    /// and a memfd's, such as a near-reserve row's load, aren't. null where it can't be read.
+    #[serde(default)]
+    pub filesystem_used: Option<u64>,
+    /// the machine's stall on memory since boot, from /proc/pressure/memory; null where the
+    /// kernel keeps none.
+    #[serde(default)]
+    pub pressure: Option<crate::record::Stall>,
 }
 
 /// what one process had the block layer do for it from its start, from /proc/<pid>/io:
@@ -760,11 +786,11 @@ mod tests {
 
     // a record at 2.0, which has no step cgroups, at 2.1, which has no compaction counters, at
     // 2.2, whose flush marks carry no writeback, at 2.3, which keeps no stderr, at 2.4, whose
-    // processes and samples carry no I/O, at 2.5, whose processes carry no reaped ticks, or at 2.6
-    // reads, and one at 1.x, whose processes carry reaped ticks and no cgroup, or at a later minor
-    // is refused, naming the version.
+    // processes and samples carry no I/O, at 2.5, whose processes carry no reaped ticks, at 2.6,
+    // whose samples carry no machine memory, or at 2.7 reads, and one at 1.x, whose processes
+    // carry reaped ticks and no cgroup, or at a later minor is refused, naming the version.
     #[test]
-    fn only_records_at_2_0_to_2_6_read() {
+    fn only_records_at_2_0_to_2_7_read() {
         let lines = [
             Line::Header(header()),
             Line::End(End {
@@ -788,6 +814,13 @@ mod tests {
         assert!(at(2, 4).unwrap().stderr.is_empty());
         assert!(at(2, 5).unwrap().samples.is_empty());
         assert!(at(2, 6).unwrap().samples.is_empty());
+        assert!(at(2, 7).unwrap().samples.is_empty());
+        // a 2.6 sample has no machine memory, and reads as none.
+        let mut header = serde_json::to_value(&lines[0]).unwrap();
+        header["schema_version"] = serde_json::json!({ "major": 2, "minor": 6 });
+        let sample = r#"{"kind":"sample","at_ns":1,"cpus":[],"processes":[],"gone":[],"units":[],"units_gone":[]}"#;
+        let read_back = read(&format!("{header}\n{sample}\n{}", text(&lines[1..]))).unwrap();
+        assert_eq!(read_back.samples[0].memory, None);
         // a 2.0 sample has neither step cgroups nor, without a job cgroup, its usage.
         let mut header = serde_json::to_value(&lines[0]).unwrap();
         header["schema_version"] = serde_json::json!({ "major": 2, "minor": 0 });
@@ -799,7 +832,7 @@ mod tests {
                 "1.{minor} is refused"
             );
         }
-        assert!(at(2, 7).is_err_and(|e| e.contains("2.7")));
+        assert!(at(2, 8).is_err_and(|e| e.contains("2.8")));
         assert!(at(3, 0).is_err());
     }
 

@@ -1306,6 +1306,10 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
                 "{}",
                 cores::render_compaction(&cores::compaction(&parsed, &broken.job_steps))
             );
+            print!(
+                "{}",
+                cores::render_memory(&cores::memory(&parsed, &broken.job_steps))
+            );
             print!("{}", cores::render_io(&cores::io(&parsed)));
             if let Some(trace) = trace {
                 let text = fs::read_to_string(&trace)

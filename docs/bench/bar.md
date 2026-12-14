@@ -75,6 +75,7 @@ bar's rows: the one-function edit, the no-op, the cold build and the public-sign
 | a second worktree | a cold build of a second Git worktree of the copy once the first's cold build and its owner are done; Cargo builds it as a cold build of its own copy |
 | short memory | public-signature on a memory filesystem of the row's own |
 | cold near the reserve | the copy's cold build, with the machine's memory held near the reserve; run only when `--row cold-near-reserve` names it |
+| public-signature near the reserve | public-signature once the copy's cold build and its owner are done, with the machine's memory held near the reserve; run only when `--row public-signature-near-reserve` names it |
 
 The short-memory row's filesystem is a user and mount namespace's, mounted over `/dev/shm`. It's
 sized from what the round's cold build's sessions took, so the reserve holds as its cold build starts

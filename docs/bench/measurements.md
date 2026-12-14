@@ -63,6 +63,10 @@ Each sample holds:
 - the exact `usage_usec` of the cgroup v2 the command runs in, of every step cgroup under it, and of
   every Nix daemon connection's unit under `system-nix\x2ddaemon.slice`;
 - `/proc/vmstat`'s compaction counters, and the machine's I/O stall from `/proc/pressure/io`;
+- the machine's memory: `MemAvailable`, `Shmem` and `AnonPages` from `/proc/meminfo`, what's used on
+  the memory filesystem the memory root is on, and the stall on memory from `/proc/pressure/memory`.
+  A memfd's pages count in `Shmem` and not on that filesystem, so a near-reserve row's load is told
+  from the root's own pages;
 - each listed process's block-layer reads and writes from its `/proc/<pid>/io`, which `cores read`
   sums by where each process ran and by its name.
 
@@ -153,6 +157,8 @@ build with two such spans or none, or a span two builds could claim, is a tie, a
 stays on its own line.
 
 The reading ends with each marked step's growth in the compaction counters and kcompactd's CPU over
-it, leaving out steps with none. Then come the flushes, each with its wall beside the dirty and
+it, leaving out steps with none. Each marked step's memory follows, over the samples inside it and
+the ones around it: the least `MemAvailable`, the most `Shmem`, `AnonPages` and memory-filesystem use,
+and the memory stall's growth. Then come the flushes, each with its wall beside the dirty and
 writeback MiB it started with, summed by the step around them and over every flush, with unread
 readings counted and named.

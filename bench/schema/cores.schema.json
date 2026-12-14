@@ -199,6 +199,18 @@
           "type": "string",
           "const": "sample"
         },
+        "memory": {
+          "description": "the machine's memory, so a build's pages can be followed through its time. null where\n/proc/meminfo lacks a line it reads, and in a record before 2.7, which is why it's\nadditive.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MachineMemory"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "processes": {
           "type": "array",
           "items": {
@@ -399,7 +411,7 @@
         },
         "minor": {
           "type": "integer",
-          "maximum": 6,
+          "maximum": 7,
           "minimum": 0
         }
       },
@@ -573,6 +585,58 @@
             "why"
           ]
         }
+      ]
+    },
+    "MachineMemory": {
+      "description": "the machine's memory as one sample reads it, in bytes.",
+      "type": "object",
+      "properties": {
+        "anon": {
+          "description": "/proc/meminfo's `AnonPages`, the processes' own memory.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "available": {
+          "description": "/proc/meminfo's `MemAvailable`, what the engine's reserve reads.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "filesystem_used": {
+          "description": "what's used on the memory filesystem the memory root is on, where the root's pages are\nand a memfd's, such as a near-reserve row's load, aren't. null where it can't be read.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "pressure": {
+          "description": "the machine's stall on memory since boot, from /proc/pressure/memory; null where the\nkernel keeps none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stall"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "shmem": {
+          "description": "/proc/meminfo's `Shmem`: every memory filesystem's pages and shared memory's, a memfd's\namong them.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "available",
+        "shmem",
+        "anon"
       ]
     },
     "Placement": {
