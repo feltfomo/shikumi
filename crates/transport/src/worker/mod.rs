@@ -1518,7 +1518,7 @@ mod tests {
             // a connection for each operations slot, one for the build's hold, one for NARs: the
             // first three as `open` returns, the rest from the store's fill after it.
             let pools = slots.get() + 2;
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(HANG, async {
                 while seen.lock().unwrap().len() < pools {
                     tokio::task::yield_now().await;
                 }
@@ -1561,7 +1561,11 @@ mod tests {
         (streams, accepting)
     }
 
-    /// whether `stream`'s other end hung up within a second: its reads reach the end. what's still
+    /// how long a test waits for something the code under test has to do before calling it hung:
+    /// far past what any load makes it take, so the wait fails only when it would never come.
+    const HANG: Duration = Duration::from_secs(30);
+
+    /// whether `stream`'s other end hung up within [`HANG`]: its reads reach the end. what's still
     /// unread, such as an unanswered greet's hello, is read past.
     async fn hung_up(stream: &mut UnixStream) -> bool {
         let mut buffer = [0; 64];
@@ -1573,9 +1577,7 @@ mod tests {
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(1), to_end)
-            .await
-            .is_ok()
+        tokio::time::timeout(HANG, to_end).await.is_ok()
     }
 
     // a build opens its store from its start, beside its planning, and waits for it only where it
@@ -1591,7 +1593,7 @@ mod tests {
             let (_streams, _daemon) = slow_daemon(UnixListener::bind(&socket).unwrap(), 3);
             let store =
                 WorkerStore::new(Endpoint::Socket(socket.clone()), StoreDir::default(), slots);
-            let opened = tokio::time::timeout(Duration::from_secs(2), store.open()).await;
+            let opened = tokio::time::timeout(HANG, store.open()).await;
             assert!(
                 matches!(opened, Ok(Ok(()))),
                 "the store waited on greets past its first three to open: {opened:?}"
@@ -1610,14 +1612,14 @@ mod tests {
             let (mut streams, _daemon) = slow_daemon(UnixListener::bind(&socket).unwrap(), 3);
             let store =
                 WorkerStore::new(Endpoint::Socket(socket.clone()), StoreDir::default(), slots);
-            tokio::time::timeout(Duration::from_secs(2), store.open())
+            tokio::time::timeout(HANG, store.open())
                 .await
                 .expect("the store opened")
                 .unwrap();
             // the pool's slots, one for the hold and one for NARs: the fill's three still greeting.
             let mut accepted = Vec::new();
             while accepted.len() < slots.get() + 2 {
-                let stream = tokio::time::timeout(Duration::from_secs(2), streams.recv())
+                let stream = tokio::time::timeout(HANG, streams.recv())
                     .await
                     .expect("the store's fill opened the rest of its pool")
                     .unwrap();
@@ -1654,7 +1656,7 @@ mod tests {
             let first = std::future::poll_fn(|context| Poll::Ready(fill.as_mut().poll(context)));
             assert!(first.await.is_pending(), "the fill ended in its first poll");
             drop(fill);
-            tokio::time::timeout(Duration::from_secs(2), pool.take_unpooled())
+            tokio::time::timeout(HANG, pool.take_unpooled())
                 .await
                 .expect("a caller waited on greets the dropped fill never ended")
                 .unwrap();
@@ -1768,7 +1770,7 @@ mod tests {
     /// returns, so a test counting what a later step opens starts from there.
     async fn filled(seen: &Seen, slots: usize) -> usize {
         let pool = slots + 2;
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG, async {
             while seen.lock().unwrap().len() < pool {
                 tokio::task::yield_now().await;
             }

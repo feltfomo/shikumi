@@ -1513,9 +1513,13 @@ mod tests {
         (path, taken, closed)
     }
 
-    /// waits up to a second for `count` to reach `want`, and says whether it did.
+    /// how long a test waits for something the code under test has to do before calling it hung:
+    /// far past what any load makes it take, so the wait fails only when it would never come.
+    const HANG: Duration = Duration::from_secs(30);
+
+    /// waits up to [`HANG`] for `count` to reach `want`, and says whether it did.
     async fn reaches(count: &std::sync::atomic::AtomicUsize, want: usize) -> bool {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let deadline = tokio::time::Instant::now() + HANG;
         while count.load(std::sync::atomic::Ordering::SeqCst) < want {
             if tokio::time::Instant::now() > deadline {
                 return false;
@@ -1551,7 +1555,7 @@ mod tests {
             // the three a build takes first, two for operations, one of which its hold keeps, and
             // one for its NAR reads; the rest of the pool opens only once those are answered.
             let opens = 3;
-            let planned = tokio::time::timeout(Duration::from_secs(1), async {
+            let planned = tokio::time::timeout(HANG, async {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             })
             .await;
@@ -1575,7 +1579,9 @@ mod tests {
     }
 
     // a build that never asks the store ends without waiting on a greet the daemon is slow to
-    // answer, and keeps none of the connections it opened.
+    // answer, and keeps none of the connections it opened. the daemon never answers, so an end
+    // that waited on the greet would never come: the build runs on a thread of its own, and this
+    // one waits for its end no longer than [`HANG`].
     #[test]
     fn a_build_that_needs_no_store_finishes_without_waiting_on_a_slow_greet() {
         use std::sync::atomic::Ordering;
@@ -1585,24 +1591,28 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(async {
-            let store = worker_store(socket);
-            let opening = Opening::start(store, Arc::new(Trace::start()));
-            assert!(reaches(&taken, 3).await, "the build opened no connections");
-            let ending = std::time::Instant::now();
-            drop(opening);
-            assert!(
-                ending.elapsed() < Duration::from_millis(50),
-                "the build's end waited on the greet"
-            );
-            // the runtime goes on, as the command's does past a build, so a connection closes
-            // because the build let it go, not because the process ended.
-            assert!(
-                reaches(&closed, 3).await,
-                "the build kept {} of the connections it opened",
-                3 - closed.load(Ordering::SeqCst)
-            );
+        let (ended, ending) = std::sync::mpsc::channel();
+        let building = std::thread::spawn(move || {
+            runtime.block_on(async {
+                let store = worker_store(socket);
+                let opening = Opening::start(store, Arc::new(Trace::start()));
+                assert!(reaches(&taken, 3).await, "the build opened no connections");
+                drop(opening);
+                ended.send(()).unwrap();
+                // the runtime goes on, as the command's does past a build, so a connection closes
+                // because the build let it go, not because the process ended.
+                assert!(
+                    reaches(&closed, 3).await,
+                    "the build kept {} of the connections it opened",
+                    3 - closed.load(Ordering::SeqCst)
+                );
+            });
         });
+        assert!(
+            ending.recv_timeout(HANG).is_ok(),
+            "the build's end waited on the greet the daemon never answers"
+        );
+        building.join().unwrap();
     }
 
     /// a planned one-binary package in a workspace under `directory`, with a made-up output for

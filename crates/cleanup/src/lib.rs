@@ -478,17 +478,19 @@ mod tests {
         }
         std::fs::create_dir(workers.processes.join("101")).unwrap();
         let exiting = workers.processes.join("101");
-        let exited = std::thread::spawn(move || {
+        let removing = exiting.clone();
+        let remover = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
-            std::fs::remove_dir(&exiting).unwrap();
-            Instant::now()
+            std::fs::remove_dir(&removing).unwrap();
         });
         settle(&workers).unwrap();
-        let settled = Instant::now();
+        // the worker's entry is gone once settling returns, whenever the remover's thread runs
+        // next: a time the remover took after removing it could fall after settling saw it gone.
         assert!(
-            settled >= exited.join().unwrap(),
+            !exiting.exists(),
             "settling returned while a listed worker still held its roots"
         );
+        remover.join().unwrap();
         let missing = Workers {
             temproots: directory.path().join("none"),
             processes: workers.processes.clone(),

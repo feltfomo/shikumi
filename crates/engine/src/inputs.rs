@@ -399,10 +399,14 @@ mod tests {
                 held.entered.notified().await;
                 for landed in &outputs[1..] {
                     let mut chain = Chain::start();
-                    tokio::time::timeout(Duration::from_secs(2), placed.wait([landed], &mut chain))
-                        .await
-                        .expect("a unit reading a fetch that landed waited on the held one")
-                        .unwrap();
+                    // a wait on the held fetch would never end: the guard is far past any load.
+                    tokio::time::timeout(
+                        Duration::from_secs(30),
+                        placed.wait([landed], &mut chain),
+                    )
+                    .await
+                    .expect("a unit reading a fetch that landed waited on the held one")
+                    .unwrap();
                     waited.lock().unwrap().push(chain);
                 }
                 assert!(!checked.holds(&outputs[0]), "the held fetch landed");

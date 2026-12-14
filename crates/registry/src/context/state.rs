@@ -40,8 +40,15 @@ const PREFIX: &str = "shikumi";
 /// the store at `store`'s state directory: under it, or where its record says, or a new one in
 /// `temporary`.
 pub(super) fn of(store: &Path, temporary: &Path) -> io::Result<PathBuf> {
+    within(store, temporary, LONGEST_SOCKET)
+}
+
+/// [`of`], keeping the state under the store while its socket's path is at most `longest` bytes:
+/// a test sets the bound from its own directories' lengths, which the machine's temporary
+/// directory decides.
+fn within(store: &Path, temporary: &Path, longest: usize) -> io::Result<PathBuf> {
     let own = store.join(STATE);
-    if own.join(SOCKET).as_os_str().len() <= LONGEST_SOCKET {
+    if own.join(SOCKET).as_os_str().len() <= longest {
         return Ok(own);
     }
     if let Some(recorded) = recorded(store) {
@@ -165,26 +172,46 @@ mod tests {
         store
     }
 
-    // a store whose own state directory puts the socket within every platform's limit keeps its
-    // state there.
+    /// the length of the socket's path under a state directory moved into `temporary` by this
+    /// process.
+    fn moved_socket(temporary: &Path) -> usize {
+        temporary
+            .join(format!("{PREFIX}-{}-XXXXXX", std::process::id()))
+            .join(SOCKET)
+            .as_os_str()
+            .len()
+    }
+
+    // a store whose own state directory puts the socket within the bound keeps its state there, and
+    // one byte past it moves. the bound is the store's own, so the machine's temporary directory,
+    // however long, decides nothing.
     #[test]
     fn a_short_store_keeps_its_state_under_it() {
         let base = tempfile::tempdir().unwrap();
         let store = store(base.path(), 1);
-        assert_eq!(of(&store, base.path()).unwrap(), store.join(STATE));
+        let socket = store.join(STATE).join(SOCKET).as_os_str().len();
+        assert_eq!(
+            within(&store, base.path(), socket).unwrap(),
+            store.join(STATE)
+        );
+        let moved = within(&store, base.path(), socket - 1).unwrap();
+        assert_ne!(moved, store.join(STATE));
+        shikumi_tree::remove_tree(&moved).unwrap();
     }
 
-    // under a cache directory long enough that the socket's own path needs Lix's helper, the state
-    // lives where the socket's path is short, in a real directory, the same one every run.
+    // a store whose socket's own path passes the bound keeps its state where the socket fits, in a
+    // real directory, the same one every run. the bound is the moved socket's own length, so it
+    // holds whatever the machine's temporary directory is.
     #[test]
     fn a_long_store_keeps_its_state_where_the_socket_fits() {
         let base = tempfile::tempdir().unwrap();
         let store = store(base.path(), 120);
-        assert!(store.join(STATE).join(SOCKET).as_os_str().len() > LONGEST_SOCKET);
-        let state = of(&store, base.path()).unwrap();
-        assert!(state.join(SOCKET).as_os_str().len() <= LONGEST_SOCKET);
+        let longest = moved_socket(base.path());
+        assert!(store.join(STATE).join(SOCKET).as_os_str().len() > longest);
+        let state = within(&store, base.path(), longest).unwrap();
+        assert!(state.join(SOCKET).as_os_str().len() <= longest);
         assert!(std::fs::symlink_metadata(&state).unwrap().is_dir());
-        assert_eq!(of(&store, base.path()).unwrap(), state);
+        assert_eq!(within(&store, base.path(), longest).unwrap(), state);
         shikumi_tree::remove_tree(&state).unwrap();
     }
 

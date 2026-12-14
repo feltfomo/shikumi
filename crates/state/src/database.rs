@@ -873,7 +873,9 @@ mod tests {
     // the last handle can go on a runtime's worker, after Ctrl-C with writes still queued, and
     // the committer drains them before it ends, each commit waiting for the disk. the drop
     // mustn't hold that worker for the drain, and the drain still has to finish before the
-    // runtime does: here the write in the queue is held until well after the drop.
+    // runtime does: here the write in the queue is held until the drop has returned, so a drop
+    // that waited for the drain would never return, and this thread waits for it no longer than
+    // a guard far past any load.
     #[test]
     fn dropping_the_last_handle_on_a_runtime_neither_waits_for_the_drain_nor_loses_it() {
         let directory = tempfile::tempdir().unwrap();
@@ -882,48 +884,41 @@ mod tests {
         let row = shikumi_derivation::StorePath::from_base_name(COUNTER).unwrap();
         let (entered, running) = std::sync::mpsc::channel();
         let (release, go) = std::sync::mpsc::channel::<()>();
-        // a release that comes anyway, so a drop that waits for the drain shows as slow rather
-        // than waiting forever.
-        let (finished, done) = std::sync::mpsc::channel::<()>();
-        let watchdog = std::thread::spawn({
-            let release = release.clone();
-            move || {
-                let _ = done.recv_timeout(Duration::from_secs(2));
-                let _ = release.send(());
-            }
-        });
+        let (dropped, dropping) = std::sync::mpsc::channel::<()>();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let dropped_in = runtime.block_on(async move {
-            let queued = tokio::spawn({
-                let database = database.clone();
-                async move {
-                    database
-                        .write_blocking(move |write| {
-                            entered.send(()).unwrap();
-                            go.recv().unwrap();
-                            write.touch_warm(&[row], 1)
-                        })
-                        .await
-                }
+        let worker = std::thread::spawn(move || {
+            runtime.block_on(async move {
+                let queued = tokio::spawn({
+                    let database = database.clone();
+                    async move {
+                        database
+                            .write_blocking(move |write| {
+                                entered.send(()).unwrap();
+                                go.recv().unwrap();
+                                write.touch_warm(&[row], 1)
+                            })
+                            .await
+                    }
+                });
+                shikumi_parallel::blocking(move || running.recv().unwrap()).await;
+                // the caller gives up on its answer, which leaves the write queued and the handle
+                // below the last one.
+                queued.abort();
+                let _ = queued.await;
+                drop(database);
+                dropped.send(()).unwrap();
             });
-            shikumi_parallel::blocking(move || running.recv().unwrap()).await;
-            // the caller gives up on its answer, which leaves the write queued and the handle
-            // below the last one.
-            queued.abort();
-            let _ = queued.await;
-            let started = Instant::now();
-            drop(database);
-            started.elapsed()
+            runtime
         });
-        let _ = finished.send(());
+        let returned = dropping.recv_timeout(Duration::from_secs(30));
+        // the held write goes on only now, so a drop that waited for it can end and be named.
         let _ = release.send(());
-        drop(runtime);
-        watchdog.join().unwrap();
+        drop(worker.join().unwrap());
         assert!(
-            dropped_in < Duration::from_secs(1),
-            "dropping the last handle held the runtime's thread for {dropped_in:?} while the queue drained"
+            returned.is_ok(),
+            "dropping the last handle held the runtime's thread until the queue drained"
         );
         // the drain runs on after the drop, on the committer's own thread.
         let reopened = Database::open(&path).unwrap();

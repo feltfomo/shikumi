@@ -839,7 +839,9 @@ mod tests {
     }
 
     // a poll that holds the runtime's thread 2 ms is a busy wait naming where its task was
-    // watched, and the next poll, held a fifth of the bound, is none.
+    // watched, and no poll at or under the bound is one: the next poll here is held a fifth of
+    // the bound, and if the machine slows it past the bound it writes a line as long as it held,
+    // which is what the bound means, so the check is that rule rather than a count.
     #[test]
     fn a_poll_past_the_busy_bound_is_a_busy_wait_and_one_under_it_is_not() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -853,13 +855,15 @@ mod tests {
             spin(BUSY / 5);
         }));
         let busy = waits_of(&trace, crate::WaitKind::Busy);
-        let [(line, held)] = busy[..] else {
-            panic!("one poll was past the bound: {busy:?}");
-        };
-        assert_eq!(line, Some(watched_at));
         assert!(
-            held >= 2_000_000,
-            "the busy wait is shorter than the poll: {held} ns"
+            busy.iter()
+                .any(|(line, held)| *line == Some(watched_at) && *held >= 2_000_000),
+            "the 2 ms poll wrote no busy wait as long as it held: {busy:?}"
+        );
+        assert!(
+            busy.iter()
+                .all(|(line, held)| *line == Some(watched_at) && *held > BUSY.as_nanos() as u64),
+            "a busy wait names another task, or isn't past the bound: {busy:?}"
         );
     }
 
