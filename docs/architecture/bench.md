@@ -26,8 +26,10 @@ one of those store paths is refused, naming both, so no row measures a binary or
 doesn't make. Every record and count of the run names them, with the digest of the checkout's diff
 from its commit, in a field earlier records omit, which is why it's additive.
 
-A diagnostic run can place Shikumi's own directories elsewhere, one typed set of them the option, the
-records and the verdict all read. Its records name the placement in another additive field, and the
+A diagnostic can place a Shikumi build's own directories elsewhere, one typed set of them the
+options, the records and the verdict all read. A placement is a build's, so a run can time the
+layout Shikumi makes and a placed build of the same checkout in the same rounds. The placed build's
+records name the placement in another additive field, its candidate's name carries it, and the
 verdict never judges its rows.
 
 The verdict judges a row on its pairs, Shikumi's wall minus Cargo's in each round the two built one

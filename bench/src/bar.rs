@@ -100,9 +100,6 @@ pub struct Bar {
     /// failed or not, the candidate named as its rows name it; otherwise each goes with its
     /// round's work directory.
     pub traces: Option<PathBuf>,
-    /// where a diagnostic places Shikumi's own directories in every round; empty for the layout
-    /// Shikumi makes.
-    pub placement: crate::placement::Placement,
     /// whether each timed round builds Cargo's side again, untimed, with `--timings`, in a copy of
     /// its own, for Cargo's critical path, a [`CargoPath`] line per build.
     pub cargo_paths: bool,
@@ -703,9 +700,11 @@ pub async fn measure(
             );
         }
     }
-    if bar.shikumi.len() > 1 && bar.placement.named().is_some() {
-        return Err("a placed run times one Shikumi build".to_owned());
-    }
+    crate::placement::Placement::distinct(
+        bar.shikumi
+            .iter()
+            .filter_map(|shikumi| shikumi.run.placement.as_ref()),
+    )?;
     let opening = BarPart::Open.mark();
     let (shikumi, mut measuring) = match &bar.fixture {
         BarFixture::RustWorkspace { seed, params } => (
@@ -820,9 +819,13 @@ pub async fn measure(
             let measured = async {
                 // a round's records go out together once it's measured whole, so a round that stops
                 // partway leaves none, rather than a cold row with no edits after it.
+                // the round's timed and lead builds place their worktrees' sessions in the round's
+                // place. its reference builds, from `shikumi`, place none: they time nothing.
+                let in_round: Vec<Shikumi> =
+                    shikumi.iter().map(|one| one.in_round(round)).collect();
                 let run = Run {
                     bar,
-                    shikumi: &shikumi,
+                    shikumi: &in_round,
                     sessions: &sessions,
                     isolation: &isolation,
                     cargo: &cargo,
@@ -834,7 +837,11 @@ pub async fn measure(
                 // a round counts only if no Shikumi build found another's outputs in the store.
                 backend::distinct_outputs(&trees.state).await?;
                 // a placed run's rounds count only if what was placed landed where it was placed.
-                bar.placement.check(round, &trees.state[0])?;
+                for (at, one) in shikumi.iter().enumerate() {
+                    if let Some(placement) = &one.run.placement {
+                        placement.check(round, &trees.state[at])?;
+                    }
+                }
                 drop(checking);
                 let referencing = part(RoundPart::References);
                 let records = finish_rows(&shikumi, rows, &mut ran, &trees).await?;
@@ -863,10 +870,17 @@ pub async fn measure(
             let ended =
                 crate::store::end_round(&dir, measured, ran, &mut gathered, bar.disk_stop.as_ref())
                     .await;
-            let placement = bar.placement.clone();
-            let placed = shikumi_parallel::blocking(move || placement.clean(round))
-                .await
-                .map_err(|e| format!("removing round {round}'s placed directories: {e}"));
+            let placements: Vec<crate::placement::Placement> = shikumi
+                .iter()
+                .filter_map(|one| one.run.placement.clone())
+                .collect();
+            let placed = shikumi_parallel::blocking(move || {
+                placements
+                    .iter()
+                    .try_for_each(|placement| placement.clean(round))
+            })
+            .await
+            .map_err(|e| format!("removing round {round}'s placed directories: {e}"));
             drop(clean);
             let added = gathered.added()[before..].to_vec();
             // the round's additions are kept beside its traces, so whatever the bar's delete
@@ -1290,9 +1304,12 @@ async fn measure_round(
         }
     }
     let cargo_root = trees.cargo.join(&round.workspace);
-    {
-        let (placement, at) = (bar.placement.clone(), trees.state[0].clone());
-        shikumi_parallel::blocking(move || placement.place(number, &at))
+    for (at, one) in shikumi.iter().enumerate() {
+        let Some(placement) = one.run.placement.clone() else {
+            continue;
+        };
+        let state = trees.state[at].clone();
+        shikumi_parallel::blocking(move || placement.place(number, &state))
             .await
             .map_err(|e| format!("placing round {number}'s directories: {e}"))?;
     }
@@ -1304,9 +1321,11 @@ async fn measure_round(
         .iter()
         .map(|_| backend::Lineage::default())
         .collect();
-    // what Cargo's rows say of the run: the first build's run, with no Shikumi build named.
+    // what Cargo's rows say of the run: the first build's run, with no Shikumi build named and
+    // nothing placed, since a placement is a Shikumi build's.
     let cargo_run = crate::record::RunIdentity {
         built: None,
+        placement: None,
         ..shikumi[0].run.clone()
     };
     let mut applied = Edits::default();
@@ -1320,11 +1339,10 @@ async fn measure_round(
     for step in round_steps(number, shikumi.len(), &bar.rows) {
         let candidate = |side: Side| match side {
             Side::Cargo => "cargo".to_owned(),
-            Side::Shikumi(at) => shikumi[at]
-                .run
-                .built
-                .as_ref()
-                .map_or_else(|| at.to_string(), crate::identity::Built::name),
+            Side::Shikumi(at) => shikumi[at].run.built.as_ref().map_or_else(
+                || at.to_string(),
+                |built| crate::placement::candidate(built, shikumi[at].run.placement.as_ref()),
+            ),
         };
         let name = step_name(number, counted, Some(&step_part(step, &candidate)));
         let (scenario, side) = match step {

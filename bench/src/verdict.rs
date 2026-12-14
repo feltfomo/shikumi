@@ -189,15 +189,24 @@ impl Row {
     }
 }
 
-/// what a row's records are grouped by: their label, fixture, selection and scenario, and what
-/// their run placed, so a placed run's records never join a row of the layout Shikumi makes.
+/// what a row's records are grouped by: their label, fixture, selection and scenario. a placed
+/// build is a candidate of its own in the row, by [`candidate`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     records: String,
     fixture: String,
     selection: String,
     scenario: Scenario,
-    placed: Option<String>,
+}
+
+/// the Shikumi build `built` placed as `placement` says, as [`crate::placement::candidate`]
+/// names it: the layout Shikumi makes and a placed build of the same checkout are two candidates
+/// of one row, each paired with the row's Cargo builds.
+fn candidate(
+    built: Option<&crate::identity::Built>,
+    placement: Option<&crate::placement::Placement>,
+) -> Option<String> {
+    built.map(|built| crate::placement::candidate(built, placement))
 }
 
 /// one record as the verdict reads it.
@@ -208,6 +217,9 @@ pub struct Measured {
     /// the Shikumi build a Shikumi record measured. a run can time two builds beside one Cargo,
     /// so each is a row of its own, every one paired with that Cargo's builds; none for Cargo's.
     candidate: Option<String>,
+    /// what the Shikumi build placed, which makes its row a diagnostic; none for the layout
+    /// Shikumi makes, and for Cargo's.
+    placed: Option<String>,
     /// the file the record was read from. a round pairs two builds of one job, so rounds of two
     /// jobs of the same row, such as a cell split across two runs, are never paired with each
     /// other, whatever their numbers.
@@ -251,14 +263,17 @@ impl Measured {
                 fixture: fixture_name(record.fixture()),
                 selection,
                 scenario,
-                placed: record
-                    .placement()
-                    .map(crate::placement::Placement::describe),
             },
             cargo,
             candidate: match cargo {
                 true => None,
-                false => record.built().map(crate::identity::Built::name),
+                false => candidate(record.built(), record.placement()),
+            },
+            placed: match cargo {
+                true => None,
+                false => record
+                    .placement()
+                    .map(crate::placement::Placement::describe),
             },
             job,
             round: record.iteration(),
@@ -341,7 +356,13 @@ pub fn rows(measured: &[Measured], last: &[Measured]) -> Vec<Row> {
                     .map(|step| (one.round, step.clone()))
             })
             .collect();
-        let previous = last.get(&key).cloned();
+        // a candidate's name holds its placement, so every round of its row placed the same. the
+        // last campaign measured the layout Shikumi makes, so a placed row has no last row.
+        let placed = ours.first().and_then(|one| one.placed.clone());
+        let previous = match placed {
+            Some(_) => None,
+            None => last.get(&key).cloned(),
+        };
         let differences = Paired::of(&paired);
         let mut failures = Vec::new();
         match differences {
@@ -388,7 +409,6 @@ pub fn rows(measured: &[Measured], last: &[Measured]) -> Vec<Row> {
             fixture,
             selection,
             scenario,
-            placed,
         } = key;
         let verdict = match placed {
             Some(placed) => Verdict::Diagnostic {
@@ -1085,15 +1105,11 @@ impl CountedBuild {
                 fixture: fixture_name(&counted.fixture),
                 selection: counted.selection.as_str().to_owned(),
                 scenario: counted.scenario,
-                placed: counted
-                    .placement
-                    .as_ref()
-                    .map(crate::placement::Placement::describe),
             },
             cargo,
             candidate: match cargo {
                 true => None,
-                false => counted.checkout.as_ref().map(crate::identity::Built::name),
+                false => candidate(counted.checkout.as_ref(), counted.placement.as_ref()),
             },
             built: counted.built,
             operations: counted.operations.clone(),
@@ -1163,13 +1179,10 @@ pub fn render_counts(counted: &[CountedBuild]) -> String {
                     })
                 };
                 let ((cargo, cargo_per), (ours, ours_per)) = (shown(cargo), shown(shikumi));
-                let records = match &key.placed {
-                    Some(placed) => format!("{} (diagnostic, {placed} placed)", key.records),
-                    None => key.records.clone(),
-                };
                 table.row(vec![
                     format!(
-                        "{records} {} {} {}",
+                        "{} {} {} {}",
+                        key.records,
                         key.fixture,
                         key.selection,
                         key.scenario.name()
@@ -1189,6 +1202,7 @@ pub fn render_counts(counted: &[CountedBuild]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use shikumi_contract::Text;
     use shikumi_trace::{Critical, Resource, Step};
 
     use super::*;
@@ -1230,10 +1244,10 @@ mod tests {
                 fixture: "workspace 3/2/1/2/4/25".to_owned(),
                 selection: "default".to_owned(),
                 scenario: Scenario::OneFunctionEdit,
-                placed: None,
             },
             cargo,
             candidate: None,
+            placed: None,
             job: 0,
             round,
             wall_ns,
@@ -1246,22 +1260,41 @@ mod tests {
         }
     }
 
-    // a placed run's rows judge nothing: each is a diagnostic naming what was placed, with the
-    // verdict its numbers would give, a winning row included, and it never joins a row of the
-    // layout Shikumi makes from the same label, nor takes the last campaign's row as its own.
+    // a placed build's rows judge nothing: each is a diagnostic naming what was placed, with the
+    // verdict its numbers would give, a winning row included, and it takes no last campaign's
+    // row. beside it in the same rounds, the same checkout's build in the layout Shikumi makes is
+    // a candidate of its own, paired with the same Cargo builds and judged as ever, and the two
+    // are compared within each round.
     #[test]
-    fn a_placed_run_s_rows_are_only_ever_diagnostics() {
-        let placed = |mut measured: Measured| {
-            measured.key.placed = Some("run-directories".to_owned());
-            measured
+    fn a_placed_build_s_rows_are_only_ever_diagnostics() {
+        let named = |placed: Option<&'static str>| {
+            move |mut measured: Measured| {
+                if !measured.cargo {
+                    measured.candidate = Some(match placed {
+                        Some(placed) => format!("built, {placed} placed"),
+                        None => "built".to_owned(),
+                    });
+                    measured.placed = placed.map(str::to_owned);
+                }
+                measured
+            }
         };
         let mut all: Vec<Measured> = paired(&[10, 10, 10], &[20, 20, 20])
             .into_iter()
-            .map(placed)
+            .map(named(Some("run-directories")))
             .collect();
-        all.extend(paired(&[30, 30, 30], &[20, 20, 20]));
+        all.extend(
+            paired(&[30, 30, 30], &[20, 20, 20])
+                .into_iter()
+                .filter(|measured| !measured.cargo)
+                .map(named(None)),
+        );
         let rows = rows(&all, &paired(&[5, 5, 5], &[5, 5, 5]));
-        assert_eq!(rows.len(), 2, "a placed run's records joined another row");
+        assert_eq!(rows.len(), 2, "the two builds aren't a row each");
+        assert!(
+            rows.iter().all(|row| row.pairs == 3),
+            "a build lost the row's Cargo builds"
+        );
         let diagnostic = rows
             .iter()
             .find(|row| row.shikumi.median_ns == 10)
@@ -1285,10 +1318,14 @@ mod tests {
                 .all(|row| matches!(row.verdict, Verdict::Failed(..))),
             "the layout Shikumi makes lost its own verdict"
         );
+        let compared = between(&all);
+        assert_eq!(compared.len(), 1, "the two builds weren't compared");
+        assert_eq!(compared[0].pairs, 3);
     }
 
-    // what a placed run's record says reaches the verdict: a record carrying a placement is read
-    // into a placed row's key, and one without stays in the layout Shikumi makes.
+    // what a placed build's record says reaches the verdict: a record carrying a placement names
+    // a candidate of its own and makes its row a diagnostic, one without stays in the layout
+    // Shikumi makes, and a Cargo record's placement places nothing.
     #[test]
     fn a_record_s_placement_reaches_its_row() {
         let record = |placement: Option<crate::placement::Placement>| {
@@ -1303,10 +1340,25 @@ mod tests {
             std::path::PathBuf::from("/dev/shm/x"),
         )])
         .unwrap();
-        let placed = Measured::of("host", 0, &record(Some(placement))).unwrap();
-        assert_eq!(placed.key.placed.as_deref(), Some("state"));
+        let cargo = Measured::of("host", 0, &record(Some(placement.clone()))).unwrap();
         let plain = Measured::of("host", 0, &record(None)).unwrap();
-        assert_eq!(plain.key.placed, None);
+        assert_eq!(
+            cargo.key, plain.key,
+            "a placement moved a record out of its row"
+        );
+        assert_eq!(
+            cargo.placed, None,
+            "a Cargo record's placement placed something"
+        );
+        let built = crate::identity::Built {
+            shikumi: Text::new("/nix/store/0mdqa9w1p6cmli6976v4wi0sw9r4p5pr-shikumi").unwrap(),
+            toolchain: Text::new("/nix/store/1mdqa9w1p6cmli6976v4wi0sw9r4p5pr-toolchain").unwrap(),
+            builder: Text::new("/nix/store/2mdqa9w1p6cmli6976v4wi0sw9r4p5pr-builder").unwrap(),
+            tree: shikumi_contract::Sha256::from_bytes([0; 32]),
+        };
+        let placed = candidate(Some(&built), Some(&placement)).unwrap();
+        let unplaced = candidate(Some(&built), None).unwrap();
+        assert_eq!(placed, format!("{unplaced}-placed-state"));
     }
 
     /// rounds of both candidates, Shikumi's walls then Cargo's, one pair a round.

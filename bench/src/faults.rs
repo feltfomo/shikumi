@@ -104,6 +104,8 @@ impl Places {
 pub struct Timed {
     pub row: String,
     pub round: u32,
+    /// the build, as [`crate::placement::of_record`] names it.
+    pub candidate: String,
     pub cargo: bool,
     pub wall_ns: u64,
     /// what the build met over its timer, its first [`START_NS`], and each of its late steps on
@@ -318,15 +320,14 @@ pub fn timers(records: &[Record], cores: &Cores) -> Timers {
     for (pid, parent) in &parents {
         children.entry(*parent).or_default().push(*pid);
     }
-    let marks = timed_marks(cores);
+    let marks = timed_marks(&cores.steps);
     let each = records
         .iter()
         .map(|record| {
-            let cargo = record.candidate().mechanism == Mechanism::Cargo;
             let key = (
                 record.scenario().name().to_owned(),
                 record.iteration(),
-                cargo,
+                crate::placement::of_record(record),
             );
             let (from, to) = marks
                 .get(&key)
@@ -434,6 +435,7 @@ fn timed(record: &Record, met: Result<Builds, String>) -> Timed {
     Timed {
         row: record.scenario().name().to_owned(),
         round: record.iteration(),
+        candidate: crate::placement::of_record(record),
         cargo: record.candidate().mechanism == Mechanism::Cargo,
         wall_ns: record.wall_time_ns(),
         met,
@@ -472,11 +474,13 @@ fn late_steps(record: &Record, traces: &Path) -> Result<Vec<(String, u64, u64)>,
         .collect())
 }
 
-/// each timed-build step's start and end, by row, round and whether it's Cargo's: the bar marks
-/// one `round <n> build <row> <candidate>: timed build`.
-fn timed_marks(cores: &Cores) -> BTreeMap<(String, u32, bool), (u64, u64)> {
-    let mut out: BTreeMap<(String, u32, bool), (u64, u64)> = BTreeMap::new();
-    for step in &cores.steps {
+/// each timed-build step's start and end, by row, round and candidate, as
+/// [`crate::placement::of_record`] names it: the bar marks one
+/// `round <n> build <row> <candidate>: timed build`, so two Shikumi builds of one round are two
+/// steps.
+fn timed_marks(steps: &[crate::cores::StepLine]) -> BTreeMap<(String, u32, String), (u64, u64)> {
+    let mut out: BTreeMap<(String, u32, String), (u64, u64)> = BTreeMap::new();
+    for step in steps {
         let Some(rest) = step
             .mark
             .name
@@ -494,7 +498,7 @@ fn timed_marks(cores: &Cores) -> BTreeMap<(String, u32, bool), (u64, u64)> {
         };
         let Ok(round) = round.parse() else { continue };
         let entry = out
-            .entry((row.to_owned(), round, candidate == "cargo"))
+            .entry((row.to_owned(), round, candidate.to_owned()))
             .or_insert((0, u64::MAX));
         match step.mark.edge {
             Edge::Start => entry.0 = step.at_ns,
@@ -548,7 +552,10 @@ pub fn render(builds: &[Timed]) -> String {
         );
     };
     for build in builds {
-        let side = if build.cargo { "Cargo" } else { "Shikumi" };
+        let side = match build.cargo {
+            true => "Cargo".to_owned(),
+            false => format!("Shikumi {}", build.candidate),
+        };
         let _ = writeln!(
             out,
             "round {} {} {side}: wall {:.2} s",
@@ -748,5 +755,39 @@ mod tests {
         let (step, met) = &builds.late[0];
         assert_eq!(step, "compile of c0193");
         assert_eq!((met.faults, met.switches, met.blocked_ns), (1, 1, 50 * MS));
+    }
+
+    // two Shikumi builds timed in one round, the layout Shikumi makes and a placed one, are two
+    // steps by their candidates' names, each with its own window, beside Cargo's: none of them
+    // takes another's marks.
+    #[test]
+    fn two_shikumi_builds_of_one_round_keep_their_own_timed_steps() {
+        let mark = |at_ns: u64, edge: Edge, candidate: &str| crate::cores::StepLine {
+            at_ns,
+            mark: crate::cores::StepMark {
+                edge,
+                name: shikumi_contract::Text::new(format!(
+                    "round 0 build cold {candidate}: timed build"
+                ))
+                .unwrap(),
+                cgroup: None,
+                writeback: None,
+            },
+        };
+        let plain = "a1+b2";
+        let placed = "a1+b2-placed-sessions";
+        let marks = timed_marks(&[
+            mark(10, Edge::Start, "cargo"),
+            mark(20, Edge::End, "cargo"),
+            mark(30, Edge::Start, plain),
+            mark(40, Edge::End, plain),
+            mark(50, Edge::Start, placed),
+            mark(60, Edge::End, placed),
+        ]);
+        let window = |candidate: &str| marks[&("cold".to_owned(), 0, candidate.to_owned())];
+        assert_eq!(
+            (window("cargo"), window(plain), window(placed)),
+            ((10, 20), (30, 40), (50, 60))
+        );
     }
 }

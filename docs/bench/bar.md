@@ -12,7 +12,8 @@ round.
 
 `--second-checkout`, with its own `--second-shikumi` and `--second-toolchain`, times a second Shikumi
 build in the same rounds, so two builds of Shikumi are compared under the same load. It's refused as
-the first is when its checkout doesn't build it.
+the first is when its checkout doesn't build it. `--second-place` without it times the first's own
+build placed elsewhere, as [placed directories](#placed-directories-a-diagnostic) says.
 
 Either way a round is a committed Git repository for each candidate, which it builds in place, each
 edit stacked on the last as the baseline stacks them. Each Shikumi build has a state of its own, and
@@ -232,12 +233,24 @@ builds. Counting needs Linux 5.8 or later.
 
 ## Placed directories, a diagnostic
 
-`bar --place <directory>=<place>` moves one of Shikumi's own directories for every round to a
-directory under the place given, such as a tmpfs. The directories are `run-directories` (with the
-cache's front tier) and `state`. The move is a link made before the round's first build and removed
-at its end. A worktree's sessions can't be placed: the memory root owns where they live, and replaces
-a link to them it didn't make.
+`bar --place <directory>=<place>` moves one of the first Shikumi build's own directories, every
+round, to a directory under the place given. `--second-place` does the same for the second build.
+Without `--second-checkout`, the second build is the first's checkout, placed so, and timed in the
+same rounds against the same Cargo builds. Two builds never place under one place.
 
-The bench checks the state database's write-ahead log and shared memory land in the place. Every
-record and count names the placement, and `verdict` shows a placed run's rows only as diagnostics,
-with what their numbers would give. No campaign places anything.
+The directories are `run-directories` (with the cache's front tier), `state` and `sessions`. The first
+two move by a link at Shikumi's path, made before the round's first build. Every round's end removes
+what it placed.
+
+`sessions` moves each worktree's sessions to disk: before the worktree's first build, the memory
+root's own directory for them becomes a link to the place. The root records them as in memory, so
+its runs go to memory or disk as any build's do. The build reads the sessions' filesystem through the
+link, so once it drains, a run works in its own slot on disk rather than on a copy. A row in a memory
+filesystem of its own plants the link there, through the bench run in the row's namespace.
+
+The bench checks the state database's write-ahead log and shared memory land in the place. The
+structural check `sessions-placed-behind-root` names each placed build the bound moved out of the
+root, since the bound counts placed sessions though they're on disk. Every record and count of a
+placed build names the placement, and its candidate's name ends with what it placed, so its traces
+and rows are its own. `verdict` shows its rows only as diagnostics, with what their numbers would
+give, and compares the two builds round by round. No campaign places anything.

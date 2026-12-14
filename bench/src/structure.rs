@@ -22,6 +22,7 @@ shikumi_contract::closed_set! {
         LinkedWhereRunnable = "linked-where-runnable": "no executable was placed by copy where the memory root's filesystem runs programs",
         BesideOwnerCopy = "beside-owner-copy": "an edit-beside-owner-copy row's build started while an owner of its worktree was at work, as its record says",
         SessionsKeptUnderReserve = "sessions-kept-under-reserve": "a short-memory row's build worked on disk as it started under the reserve, and the worktree's sessions were in memory as it returned and once its owner was done, as the memory root recorded them",
+        SessionsPlacedBehindRoot = "sessions-placed-behind-root": "a build that placed its worktree's sessions on disk found them still behind the memory root, as its build line says: the bound, which counts them though they're on disk, hadn't moved them out",
     }
 }
 
@@ -131,6 +132,8 @@ struct Read {
     snapshots: Option<Snapshots>,
     /// what the untimed builds that led to the build, kept as its leads, handed the cache.
     leads_handed: Vec<String>,
+    /// whether the build placed its worktree's sessions on disk, as its record's placement says.
+    placed_sessions: bool,
 }
 
 impl Read {
@@ -227,6 +230,17 @@ fn verdicts(
             ),
             (Some(_), Some(memory)) => Verdict::Broken(format!("the build worked as {memory}")),
         },
+        Check::SessionsPlacedBehindRoot => match (read.placed_sessions, read.memory) {
+            (false, _) => Verdict::NotObserved("the build didn't place its sessions"),
+            (true, None) => {
+                Verdict::NotObserved("the trace says nothing of where the build worked")
+            }
+            (true, Some(shikumi_trace::Memory::Bound)) => Verdict::Broken(
+                "the bound moved its sessions out of the memory root, so it worked on disk whole"
+                    .to_owned(),
+            ),
+            (true, Some(_)) => Verdict::Held,
+        },
     })
 }
 
@@ -241,7 +255,10 @@ pub fn read_job(records: &[Record], traces: &Path) -> Result<Vec<Build>, String>
             let Some(kept) = crate::traces::kept(record, traces)? else {
                 return Ok(None);
             };
-            let read = read_build(&kept.path, &kept.lines)?;
+            let mut read = read_build(&kept.path, &kept.lines)?;
+            read.placed_sessions = record
+                .placement()
+                .is_some_and(|placement| placement.places(crate::placement::Placeable::Sessions));
             Ok(Some((record, kept.candidate, read)))
         })
         .collect::<Result<_, String>>()?;
@@ -501,10 +518,13 @@ mod tests {
         );
         let clean = verdicts(&clean, &cached, None, (false, None));
         for check in Check::ALL {
-            // each row-only check has nothing to judge outside its row.
+            // each row-only check has nothing to judge outside its row, and the placed sessions'
+            // check nothing in a build that placed none.
             let short = matches!(
                 check,
-                Check::SessionsKeptUnderReserve | Check::BesideOwnerCopy
+                Check::SessionsKeptUnderReserve
+                    | Check::BesideOwnerCopy
+                    | Check::SessionsPlacedBehindRoot
             );
             assert_eq!(
                 matches!(clean[check.index()], Verdict::Held),
@@ -601,6 +621,36 @@ mod tests {
             Verdict::Broken("the build worked as used".to_owned())
         );
         assert!(matches!(checked(&drained, None), Verdict::NotObserved(_)));
+    }
+
+    // a build that placed its sessions holds wherever its runs went, the drain and a start under
+    // the reserve included, and is broken by name once the bound moved its sessions out. a build
+    // that placed nothing isn't judged.
+    #[test]
+    fn a_placed_build_is_broken_only_where_the_bound_moved_its_sessions_out() {
+        use shikumi_trace::Memory;
+        let checked = |placed: bool, memory: Option<Memory>| {
+            let read = Read {
+                memory,
+                placed_sessions: placed,
+                ..Read::default()
+            };
+            verdicts(&read, &BTreeSet::new(), None, (false, None))
+                [Check::SessionsPlacedBehindRoot.index()]
+            .clone()
+        };
+        for memory in [Memory::Used, Memory::Filled, Memory::Drained, Memory::Short] {
+            assert_eq!(checked(true, Some(memory)), Verdict::Held, "{memory}");
+        }
+        assert!(matches!(
+            checked(true, Some(Memory::Bound)),
+            Verdict::Broken(why) if why.contains("bound")
+        ));
+        assert!(matches!(checked(true, None), Verdict::NotObserved(_)));
+        assert!(matches!(
+            checked(false, Some(Memory::Bound)),
+            Verdict::NotObserved(_)
+        ));
     }
 
     // an owner's publishes are each unit's second span, after its keep: their window runs from

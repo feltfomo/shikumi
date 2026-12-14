@@ -48,6 +48,60 @@ pub struct Shikumi {
     pub machine: Machine,
     pub environment: NixEnvironment,
     pub run: RunIdentity,
+    /// where a round's worktrees' sessions go, for a build whose placement places them, as
+    /// [`Shikumi::in_round`] sets it; none otherwise.
+    pub sessions: Option<PathBuf>,
+}
+
+impl Shikumi {
+    /// this build as round `round` runs it: its worktrees' sessions in that round's place, where
+    /// its placement places them.
+    pub fn in_round(&self, round: u32) -> Self {
+        Self {
+            sessions: self
+                .run
+                .placement
+                .as_ref()
+                .and_then(|placement| placement.sessions(round)),
+            ..self.clone()
+        }
+    }
+}
+
+/// places the sessions of the worktree at `root` in `place` before `backend`'s build of it, as
+/// [`crate::placement::plant_sessions`] does, in the memory root the build finds: in `namespace`
+/// where the build runs in one, through this harness's own program run there, since the root a
+/// namespace's build finds is on its own memory filesystem.
+async fn plant_sessions(
+    place: &Path,
+    root: &Path,
+    namespace: Option<&crate::memory_fs::Private>,
+) -> Result<(), String> {
+    let sessions = shikumi_rust::sessions_dir(root);
+    let Some(namespace) = namespace else {
+        let place = place.to_owned();
+        return shikumi_parallel::blocking(move || {
+            let root = shikumi_state::memory::Root::find()
+                .ok_or("placing sessions needs a memory root, and there's none")?;
+            crate::placement::plant_sessions(&root, &place, &sessions)
+        })
+        .await;
+    };
+    let bench =
+        std::env::current_exe().map_err(|e| format!("finding the bench's own program: {e}"))?;
+    let mut command = namespace.plant_command(&bench, place, &sessions)?;
+    let output = shikumi_parallel::blocking(move || command.output())
+        .await
+        .map_err(|e| format!("placing sessions in the row's namespace: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "placing sessions in the row's namespace: {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
 }
 
 /// what a backend measurement runs.
@@ -1022,6 +1076,9 @@ async fn run(
         namespace,
         near,
     } = around;
+    if let Some(place) = &backend.sessions {
+        plant_sessions(place, root, namespace).await?;
+    }
     let mut command = command(backend, root, executor, state, trace)?;
     // a row near the reserve holds its load from just before the timer to just after it, sized
     // from the same reading of the machine the engine makes.
@@ -1855,6 +1912,7 @@ mod tests {
                 built: None,
                 placement: None,
             },
+            sessions: None,
         };
         let command = command(
             &backend,

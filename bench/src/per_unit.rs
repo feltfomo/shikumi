@@ -526,10 +526,9 @@ pub fn walls_in(records: &[crate::record::Record], candidate: &str) -> Vec<Walls
     for record in cold {
         if record.candidate().mechanism == Mechanism::Cargo {
             cargo.insert(record.iteration(), record.wall_time_ns());
-        } else if record
-            .built()
-            .is_some_and(|built| built.name() == candidate)
-        {
+        } else if record.built().is_some_and(|built| {
+            crate::placement::candidate(built, record.placement()) == candidate
+        }) {
             shikumi.insert(record.iteration(), record.wall_time_ns());
         }
     }

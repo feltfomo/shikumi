@@ -115,6 +115,25 @@ impl Private {
         Ok(command)
     }
 
+    /// the command that places the sessions at `sessions` in `place` inside the namespace, as
+    /// [`crate::placement::plant_sessions`] does with the root it finds there, through `bench`,
+    /// this harness's own program, run with `bar plant-sessions`.
+    pub fn plant_command(
+        &self,
+        bench: &Path,
+        place: &Path,
+        sessions: &Path,
+    ) -> Result<Command, String> {
+        let mut command = Command::new(bench);
+        command
+            .args(["bar", "plant-sessions", "--place"])
+            .arg(place)
+            .arg(sessions);
+        self.join(&mut command)
+            .map_err(|e| format!("joining the row's namespace: {e}"))?;
+        Ok(command)
+    }
+
     /// has `command` join the namespace before it execs, as its root, who is the user outside.
     /// the hook owns copies of the namespace's descriptors, so they're open in the child however
     /// long `command` outlives this borrow.

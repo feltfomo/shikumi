@@ -66,10 +66,7 @@ pub fn read_job(records: &[Record], traces: &Path) -> Result<Vec<Built>, String>
                     row: record.scenario(),
                     round: record.iteration(),
                     // a Shikumi build is named as its kept trace is, whether or not it's read.
-                    candidate: record.built().map_or_else(
-                        || record.candidate().name.as_str().to_owned(),
-                        crate::identity::Built::name,
-                    ),
+                    candidate: crate::placement::of_record(record),
                     cargo,
                     built: *built,
                     skipped: *skipped,

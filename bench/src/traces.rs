@@ -220,7 +220,7 @@ pub(crate) fn kept(record: &Record, traces: &Path) -> Result<Option<Kept>, Strin
     let Some(built) = record.built() else {
         return Ok(None);
     };
-    let candidate = built.name();
+    let candidate = crate::placement::candidate(built, record.placement());
     let path = PathBuf::from(format!(
         "{}.jsonl",
         crate::bar::kept_as(

@@ -558,6 +558,7 @@ impl ShikumiArgs {
                 built: Some(built),
                 ..self.run.identity()?
             },
+            sessions: None,
         };
         Ok(ShikumiParts {
             shikumi,
@@ -831,6 +832,16 @@ enum BarCommand {
         #[arg(help = "The worktree's sessions directory")]
         sessions: PathBuf,
     },
+    #[command(
+        hide = true,
+        about = "Place a worktree's sessions on disk behind the memory root this command finds: a short-memory row runs it in its namespace"
+    )]
+    PlantSessions {
+        #[arg(help = "The directory the sessions go under", long)]
+        place: PathBuf,
+        #[arg(help = "The worktree's sessions directory")]
+        sessions: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -934,9 +945,9 @@ struct BarArgs {
     traces: Option<PathBuf>,
     #[arg(
         help = concat!(
-            "A diagnostic: one of Shikumi's own directories, as a record names it, placed under ",
-            "a directory of its own, as <directory>=<place>; every record names the placement, ",
-            "and the verdict shows its rows only as diagnostics"
+            "A diagnostic: one of Shikumi's own directories, as a record names it, placed for the ",
+            "first Shikumi build under a directory of its own, as <directory>=<place>; that ",
+            "build's records name the placement, and the verdict shows them only as diagnostics"
         ),
         long = "place",
         value_parser = placed
@@ -967,9 +978,20 @@ struct BarArgs {
 }
 
 /// a second Shikumi build a bar times beside the first, in the same rounds and against the same
-/// Cargo builds, refused unless its checkout builds it as the first's is.
+/// Cargo builds: another checkout's, refused unless its checkout builds it as the first's is, or
+/// the first's own build placed otherwise.
 #[derive(Debug, Args)]
 struct SecondArgs {
+    #[arg(
+        help = concat!(
+            "A diagnostic: one of Shikumi's own directories, as a record names it, placed for the ",
+            "second build alone, as <directory>=<place>; without --second-checkout the second ",
+            "build is the first's, placed so"
+        ),
+        long = "second-place",
+        value_parser = placed
+    )]
+    second_place: Vec<(shikumi_bench::placement::Placeable, PathBuf)>,
     #[arg(
         help = concat!(
             "A second checkout whose build is timed in the same rounds as --checkout's, each ",
@@ -994,33 +1016,54 @@ struct SecondArgs {
 }
 
 impl SecondArgs {
-    /// the second build, as `first` is but for what its own checkout builds; none without one.
+    /// the second build, as `first` is but for what its own checkout builds and where it's
+    /// placed; none without either.
     fn shikumi(
         self,
         first: &shikumi_bench::backend::Shikumi,
         package: Toolchain,
     ) -> Result<Option<shikumi_bench::backend::Shikumi>, String> {
-        let (Some(checkout), Some(shikumi), Some(toolchain)) = (
+        let placement = shikumi_bench::placement::Placement::new(self.second_place)?
+            .named()
+            .cloned();
+        let second = match (
             self.second_checkout,
             self.second_shikumi,
             self.second_toolchain,
-        ) else {
-            return Ok(None);
-        };
-        let built = shikumi_bench::identity::Built::of(&checkout, package)?;
-        built.check(&shikumi, &toolchain)?;
-        if Some(&built) == first.run.built.as_ref() {
-            return Err("--second-checkout builds what --checkout does".to_owned());
-        }
-        Ok(Some(shikumi_bench::backend::Shikumi {
-            shikumi,
-            toolchain,
-            run: shikumi_bench::record::RunIdentity {
-                built: Some(built),
-                ..first.run.clone()
+        ) {
+            (Some(checkout), Some(shikumi), Some(toolchain)) => {
+                let built = shikumi_bench::identity::Built::of(&checkout, package)?;
+                built.check(&shikumi, &toolchain)?;
+                if Some(&built) == first.run.built.as_ref() {
+                    return Err("--second-checkout builds what --checkout does".to_owned());
+                }
+                shikumi_bench::backend::Shikumi {
+                    shikumi,
+                    toolchain,
+                    run: shikumi_bench::record::RunIdentity {
+                        built: Some(built),
+                        placement,
+                        ..first.run.clone()
+                    },
+                    ..first.clone()
+                }
+            }
+            _ if placement.is_none() => return Ok(None),
+            _ if placement == first.run.placement => {
+                return Err(
+                    "--second-place places the first build's directories as --place does"
+                        .to_owned(),
+                );
+            }
+            _ => shikumi_bench::backend::Shikumi {
+                run: shikumi_bench::record::RunIdentity {
+                    placement,
+                    ..first.run.clone()
+                },
+                ..first.clone()
             },
-            ..first.clone()
-        }))
+        };
+        Ok(Some(second))
     }
 }
 
@@ -1373,8 +1416,8 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
                     .filter_map(|(record, timer)| {
                         let timer = timer.ok()?;
                         let side = match record.candidate().mechanism {
-                            shikumi_bench::record::Mechanism::Cargo => "Cargo",
-                            _ => "Shikumi",
+                            shikumi_bench::record::Mechanism::Cargo => "Cargo".to_owned(),
+                            _ => format!("Shikumi {}", shikumi_bench::placement::of_record(record)),
                         };
                         Some(cores::Window {
                             label: format!(
@@ -1772,6 +1815,12 @@ fn bar(command: BarCommand) -> Result<(), String> {
         );
         return Ok(());
     }
+    if let BarCommand::PlantSessions { place, sessions } = command {
+        let root =
+            shikumi_state::memory::Root::find_at(&memory(), shikumi_state::memory::Machine::host())
+                .ok_or("placing sessions needs a memory root, and there's none")?;
+        return shikumi_bench::placement::plant_sessions(&root, &place, &sessions);
+    }
     if let BarCommand::Owner { extra, switches } = command {
         let text =
             fs::read_to_string(&extra).map_err(|e| format!("reading {}: {e}", extra.display()))?;
@@ -1920,6 +1969,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
         | BarCommand::Faults { .. }
         | BarCommand::Thread { .. }
         | BarCommand::Sessions { .. }
+        | BarCommand::PlantSessions { .. }
         | BarCommand::Owner { .. }
         | BarCommand::Structure { .. }
         | BarCommand::Units { .. }
@@ -1939,8 +1989,9 @@ fn bar(command: BarCommand) -> Result<(), String> {
         work_dir,
         out,
     } = args.shikumi.parts(toolchain)?;
-    let placement = shikumi_bench::placement::Placement::new(args.place)?;
-    shikumi.run.placement = placement.named().cloned();
+    shikumi.run.placement = shikumi_bench::placement::Placement::new(args.place)?
+        .named()
+        .cloned();
     // a comparison's Cargo builds run the same timer Shikumi's do: its toolchain's rustc.
     let cargo_rustc =
         (toolchain == Toolchain::Comparison).then(|| shikumi.toolchain.join("rustc/bin/rustc"));
@@ -1955,7 +2006,6 @@ fn bar(command: BarCommand) -> Result<(), String> {
         work_dir,
         shikumi,
         traces: args.traces,
-        placement,
         cargo_paths: args.cargo_paths.is_some(),
         rows: shikumi_bench::bar::rows_chosen(&args.rows)?,
         disk_stop: args.disk_stop,
