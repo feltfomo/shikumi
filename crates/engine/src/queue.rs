@@ -247,6 +247,10 @@ struct State {
     /// line.
     open: BTreeMap<Line, usize>,
     visits: Visits,
+    /// the waiters that gave up, taken off the heap under the lock and dropped only once it's
+    /// let go by [`Queue::unlock`]: a run's channel can hold a permit after its run has gone,
+    /// which the waiter's sender drops with the channel, and a permit's drop takes this lock.
+    gone: Vec<Waiter>,
 }
 
 /// how a holder of an open place stands against a waiter for a lead place: its build, the earlier
@@ -405,17 +409,19 @@ impl Drop for Permit {
             let mut state = queue.lock_in_drop();
             state.release(self.place);
             Queue::grant(&queue, &mut state);
+            Queue::unlock(state);
         }
     }
 }
 
-/// pops the given-up waiters off the top of `heap` and says how urgent the first live one is.
-fn top(heap: &mut BinaryHeap<Waiter>, visits: &mut Visits) -> Option<Rank> {
+/// pops the given-up waiters off the top of `heap` into `gone` and says how urgent the first live
+/// one is.
+fn top(heap: &mut BinaryHeap<Waiter>, visits: &mut Visits, gone: &mut Vec<Waiter>) -> Option<Rank> {
     while let Some(waiter) = heap.peek() {
         if !waiter.grant.is_closed() {
             return Some(waiter.rank);
         }
-        heap.pop();
+        gone.extend(heap.pop());
         visits.one();
     }
     None
@@ -447,6 +453,7 @@ impl Queue {
                 keys: vec![None; open],
                 open: BTreeMap::new(),
                 visits: Visits::default(),
+                gone: Vec::new(),
             }),
             count: open + lead,
         })
@@ -511,13 +518,28 @@ impl Queue {
         };
         state.waiting.push(Waiter { rank, grant });
         Self::grant(self, &mut state);
+        Self::unlock(state);
+    }
+
+    /// lets the lock go, then drops the waiters that gave up while it was held, with whatever
+    /// their channels still hold.
+    fn unlock(mut state: std::sync::MutexGuard<'_, State>) {
+        let gone = std::mem::take(&mut state.gone);
+        drop(state);
+        drop(gone);
     }
 
     /// drops every waiter that gave up, so none is left in the heap after its run halted; a
     /// grant pass would pass them over only once each reached the top.
     pub(crate) fn sweep(&self) {
         let mut state = self.lock();
-        state.waiting.retain(|waiter| !waiter.grant.is_closed());
+        let (gone, waiting): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut state.waiting)
+            .into_vec()
+            .into_iter()
+            .partition(|waiter| waiter.grant.is_closed());
+        state.waiting = waiting.into();
+        state.gone.extend(gone);
+        Self::unlock(state);
     }
 
     /// how many asks wait, those that gave up and aren't yet swept included.
@@ -536,7 +558,7 @@ impl Queue {
     /// grants free places to the waiters, most urgent first: an open place to the top waiter, and,
     /// with none open free, a lead place to the top waiter only if it's strictly above the line.
     fn grant(queue: &Arc<Self>, state: &mut State) {
-        while let Some(rank) = top(&mut state.waiting, &mut state.visits) {
+        while let Some(rank) = top(&mut state.waiting, &mut state.visits, &mut state.gone) {
             let line = rank.priority.line();
             let place = if let Some(number) = state.free.pop() {
                 state.hold_open(number, line);
@@ -595,6 +617,67 @@ mod tests {
     /// one unit of `queue` for `priority`.
     async fn one(queue: &Arc<Queue>, priority: Priority) -> Permit {
         queue.acquire(priority).await
+    }
+
+    // a run's channel can still hold a permit once its run has gone: a slot reserved before the
+    // receiver drops is sent into after (tokio 1.54.1, sync/mpsc/bounded.rs, `Permit::send`, which
+    // pushes whatever the receiver did), and the value stays until the channel's last handle
+    // goes (sync/mpsc/chan.rs, `Chan`'s drop). the queue's waiter holds that handle, so the queue
+    // dropping the waiter drops the permit, which takes the queue's lock to give its place back.
+    // the sweep that drops it returns, rather than waiting on the lock it holds. the deadline only
+    // catches a sweep that never returns.
+    #[test]
+    fn a_waiter_dropped_with_a_permit_in_its_channel_gives_it_back_outside_the_lock() {
+        dropped_with_a_permit_in_its_channel(|queue| queue.sweep());
+    }
+
+    // the same waiter popped off the heap's top by the grant pass a new ask runs: the new ask is
+    // a later build's, so the waiter that gave up is the top the pass pops.
+    #[test]
+    fn a_waiter_popped_with_a_permit_in_its_channel_gives_it_back_outside_the_lock() {
+        dropped_with_a_permit_in_its_channel(|queue| {
+            let (to, _from) = mpsc::channel::<(usize, Permit)>(4);
+            queue.ask_for(priority(2, 1, 2), 2, &to);
+        });
+    }
+
+    /// leaves `queue`'s one permit in the closed channel of a waiter only the queue still holds,
+    /// then has `drop_it` make the queue drop that waiter, on a thread of its own.
+    fn dropped_with_a_permit_in_its_channel(drop_it: impl FnOnce(&Arc<Queue>) + Send + 'static) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let queue = runtime.block_on(async {
+            let queue = Queue::new(1);
+            let held = one(&queue, priority(1, 1, 0)).await;
+            let (to, from) = mpsc::channel::<(usize, Permit)>(4);
+            queue.ask_for(priority(1, 1, 1), 1, &to);
+            let reserved = to.try_reserve().unwrap();
+            drop(from);
+            reserved.send((0, held));
+            drop(to);
+            queue
+        });
+        let (swept, sweeping) = std::sync::mpsc::channel();
+        let sweeper = {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || {
+                drop_it(&queue);
+                swept.send(()).unwrap();
+            })
+        };
+        assert!(
+            sweeping
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .is_ok(),
+            "the queue dropped a waiter whose channel held a permit and waited on its own lock"
+        );
+        sweeper.join().unwrap();
+        assert_eq!(
+            (queue.free(), queue.waiting()),
+            (1, 0),
+            "the permit's place wasn't given back"
+        );
     }
 
     // a free unit goes to the most urgent waiter, whenever it asked: the taller unit of the same
