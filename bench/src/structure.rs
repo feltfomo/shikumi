@@ -293,13 +293,7 @@ pub fn read_job(records: &[Record], traces: &Path) -> Result<Vec<Build>, String>
 /// what a build's kept trace at `path`, whose lines are `lines`, says with its owners' traces
 /// beside it, and what its leads' kept traces say they handed the cache.
 fn read_build(path: &Path, lines: &[Line]) -> Result<Read, String> {
-    let read_at = |at: &Path| -> Result<Vec<Line>, String> {
-        let text =
-            std::fs::read_to_string(at).map_err(|e| format!("reading {}: {e}", at.display()))?;
-        let (_, lines) =
-            crate::traces::read(&text).map_err(|e| format!("{}: {e}", at.display()))?;
-        Ok(lines)
-    };
+    let read_at = |at: &Path| crate::traces::read_file(at).map(|(_, lines)| lines);
     let mut read = Read::default();
     read.of(lines, false);
     for which in [

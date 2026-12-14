@@ -401,7 +401,10 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
             run_span(trace, &mut publishing, &name, start_ns, end_ns);
             landing.join(&publishing);
             match published {
-                Ok(Some(one)) => written.push(one),
+                Ok(Some(one)) => {
+                    one.times().record(trace, shikumi_trace::Publisher::Owner);
+                    written.push(one);
+                }
                 Ok(None) => {}
                 Err(error) => kept
                     .warnings
@@ -419,7 +422,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
             trace.step(&mut landing, Step::State, None, start_ns, monotonic_ns());
             match landed {
                 Ok(landed) => {
-                    for (path, bytes) in landed {
+                    landed.record(trace, shikumi_trace::Publisher::Owner);
+                    for (path, bytes) in landed.paths {
                         self.published.push(path);
                         self.snapshot_bytes = self.snapshot_bytes.saturating_add(bytes);
                     }

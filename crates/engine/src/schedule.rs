@@ -3417,7 +3417,7 @@ where
         running.warm = warm.as_ref();
         let seeded = warm
             .as_ref()
-            .is_some_and(|warm| warm.seed != crate::warm::Seed::Empty);
+            .is_some_and(|warm| warm.seed != shikumi_trace::Seed::Empty);
         let ran = match self.placed(action, chain).await {
             Ok(()) => {
                 core.run_owned(

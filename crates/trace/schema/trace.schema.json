@@ -486,6 +486,92 @@
         "site",
         "what"
       ]
+    },
+    {
+      "description": "a session's snapshot written into Shikumi's cache, in the order they were written, after\nthe wait lines.",
+      "type": "object",
+      "properties": {
+        "by": {
+          "$ref": "#/$defs/Publisher"
+        },
+        "bytes": {
+          "description": "the snapshot's NAR bytes, written to a file of its own whether or not the cache held it.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string",
+          "const": "publish"
+        },
+        "seed": {
+          "description": "what that run was seeded from.",
+          "$ref": "#/$defs/Seed"
+        },
+        "sync": {
+          "description": "syncing the file to its disk.",
+          "$ref": "#/$defs/Interval"
+        },
+        "unit": {
+          "description": "the unit whose run left the session.",
+          "$ref": "#/$defs/Text"
+        },
+        "write": {
+          "description": "writing and hashing the NAR into that file, up to its last write.",
+          "$ref": "#/$defs/Interval"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "by",
+        "bytes",
+        "kind",
+        "seed",
+        "sync",
+        "unit",
+        "write"
+      ]
+    },
+    {
+      "description": "a batch of written snapshots named in the cache and recorded, in the order they landed,\nafter the publish lines.",
+      "type": "object",
+      "properties": {
+        "by": {
+          "$ref": "#/$defs/Publisher"
+        },
+        "commit": {
+          "description": "the state database's transaction that recorded them.",
+          "$ref": "#/$defs/Interval"
+        },
+        "kind": {
+          "type": "string",
+          "const": "landing"
+        },
+        "names_sync": {
+          "description": "syncing the cache's names; null where the cache held every one already, so none was\nnamed.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Interval"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "snapshots": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "by",
+        "commit",
+        "kind",
+        "names_sync",
+        "snapshots"
+      ]
     }
   ],
   "$defs": {
@@ -776,6 +862,14 @@
           "type": "string",
           "const": "asserted"
         }
+      ]
+    },
+    "Publisher": {
+      "description": "who wrote a snapshot into Shikumi's cache.",
+      "type": "string",
+      "enum": [
+        "build",
+        "owner"
       ]
     },
     "RanOut": {
@@ -1076,6 +1170,16 @@
         "start"
       ]
     },
+    "Seed": {
+      "description": "what a run's warm directory was seeded from.",
+      "type": "string",
+      "enum": [
+        "own",
+        "own-copy",
+        "snapshot",
+        "empty"
+      ]
+    },
     "SetupPart": {
       "description": "the parts a unit's setup and its program's work around its tool are timed in: the engine's\nsteps before the build slot, the sandbox's either side of the process's start, and the\nRust builder's before and after rustc.",
       "type": "string",
@@ -1320,7 +1424,7 @@
         },
         "minor": {
           "type": "integer",
-          "maximum": 8,
+          "maximum": 9,
           "minimum": 0
         }
       },

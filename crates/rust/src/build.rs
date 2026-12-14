@@ -2411,8 +2411,7 @@ mod tests {
             key: shikumi_derivation::Sha256::from_bytes([1; 32]),
             name: shikumi_derivation::StoreName::new("out".to_owned()).unwrap(),
             reads: PathBuf::from("reads"),
-            publish: None,
-            own: true,
+            seed: shikumi_trace::Seed::Own,
         };
         let lock_fd = values.lock.to_string();
         // SAFETY: the test opened the lock and gave up its descriptor with `into_raw_fd`.
@@ -2526,8 +2525,7 @@ mod tests {
                 key: shikumi_derivation::Sha256::from_bytes([1; 32]),
                 name: shikumi_derivation::StoreName::new("out".to_owned()).unwrap(),
                 reads: PathBuf::from("r".repeat(LONG)),
-                publish: None,
-                own: true,
+                seed: shikumi_trace::Seed::Own,
             })
             .collect();
         let written: Vec<std::ffi::OsString> =

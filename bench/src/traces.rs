@@ -37,12 +37,19 @@ shikumi_contract::closed_set! {
         ThirteenSix = "13.6": "as 13.5, with a registry crate's unpack timed as a step of its own rather than as a compile",
         ThirteenSeven = "13.7": "as 13.6, with a build sent to disk as the machine's available memory neared its reserve, and a run stopped or given its session on disk for it, said in the build's memory and the unit's ran-out readings",
         ThirteenEight = "13.8": "as 13.7, with wait lines: each job, lock take, database retry, deliberate wait and long poll the build waited on, with where it came from, and a lock wait line read as a lock's wait",
+        ThirteenNine = "13.9": "as 13.8, with a publish line for each session snapshot a build or an owner wrote, saying its run's seed and its write and sync, and a landing line for each batch, saying its names' sync and its commit",
     }
 }
 
 impl ReadVersion {
     /// the trace crate's own version.
-    pub const CURRENT: Self = Self::ThirteenEight;
+    pub const CURRENT: Self = Self::ThirteenNine;
+
+    /// whether the version's traces say each snapshot they published, in publish and landing
+    /// lines.
+    pub fn says_publishes(self) -> bool {
+        self == Self::ThirteenNine
+    }
 
     /// the version's major and minor numbers, as a header writes them, read from its name in the
     /// set.
@@ -90,7 +97,8 @@ impl ReadVersion {
             | Self::ThirteenFive
             | Self::ThirteenSix
             | Self::ThirteenSeven
-            | Self::ThirteenEight => true,
+            | Self::ThirteenEight
+            | Self::ThirteenNine => true,
         }
     }
 
@@ -118,7 +126,8 @@ impl ReadVersion {
             | Self::ThirteenFive
             | Self::ThirteenSix
             | Self::ThirteenSeven
-            | Self::ThirteenEight => true,
+            | Self::ThirteenEight
+            | Self::ThirteenNine => true,
         }
     }
 
@@ -146,7 +155,8 @@ impl ReadVersion {
             | Self::ThirteenFive
             | Self::ThirteenSix
             | Self::ThirteenSeven
-            | Self::ThirteenEight => true,
+            | Self::ThirteenEight
+            | Self::ThirteenNine => true,
         }
     }
 
@@ -171,7 +181,8 @@ impl ReadVersion {
             | Self::ThirteenFive
             | Self::ThirteenSix
             | Self::ThirteenSeven
-            | Self::ThirteenEight => Unmounts::Measured,
+            | Self::ThirteenEight
+            | Self::ThirteenNine => Unmounts::Measured,
         }
     }
 }
@@ -200,6 +211,13 @@ pub fn read(text: &str) -> Result<(ReadVersion, Vec<Line>), String> {
     shikumi_trace::read_with(text, version.unmounts())
         .map(|lines| (version, lines))
         .map_err(|error| error.to_string())
+}
+
+/// the trace at `path`, read as [`read`] reads one, an error naming the file.
+pub(crate) fn read_file(path: &Path) -> Result<(ReadVersion, Vec<Line>), String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    read(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// a job's kept trace of one Shikumi build, read.
@@ -234,9 +252,7 @@ pub(crate) fn kept(record: &Record, traces: &Path) -> Result<Option<Kept>, Strin
     if !path.exists() {
         return Ok(None);
     }
-    let text =
-        std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let (version, lines) = read(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (version, lines) = read_file(&path)?;
     Ok(Some(Kept {
         path,
         candidate,

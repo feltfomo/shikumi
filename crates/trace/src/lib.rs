@@ -41,7 +41,7 @@ contract_version!(
     /// the trace contract's version.
     TraceVersion,
     13,
-    8,
+    9,
     reads_minors_from = 0
 );
 
@@ -139,6 +139,64 @@ pub enum Line {
     /// a stretch something on Shikumi's side waited, with what it waited on and where, in the
     /// order the waits ended, before the wake lines.
     Wait(WaitLine),
+    /// a session's snapshot written into Shikumi's cache, in the order they were written, after
+    /// the wait lines.
+    Publish(PublishLine),
+    /// a batch of written snapshots named in the cache and recorded, in the order they landed,
+    /// after the publish lines.
+    Landing(LandingLine),
+}
+
+shikumi_contract::closed_set! {
+    /// what a run's warm directory was seeded from.
+    Seed {
+        Own = "own": "the worktree's own latest session for the key, worked in where it's kept",
+        OwnCopy = "own-copy": "a copy of the worktree's own session, for a run that leaves none to keep in its place",
+        Snapshot = "snapshot": "the snapshot the state database records for the key",
+        Empty = "empty": "nothing: a first build, a new key, or a seed that didn't check out",
+    }
+}
+
+shikumi_contract::closed_set! {
+    /// who wrote a snapshot into Shikumi's cache.
+    Publisher {
+        Build = "build": "the build whose run left the session, as the run finished",
+        Owner = "owner": "the worktree's ingest owner, after the build that handed it the session",
+    }
+}
+
+/// a session's snapshot written into Shikumi's cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct PublishLine {
+    /// the unit whose run left the session.
+    pub unit: Text,
+    /// what that run was seeded from.
+    pub seed: Seed,
+    pub by: Publisher,
+    /// the snapshot's NAR bytes, written to a file of its own whether or not the cache held it.
+    pub bytes: u64,
+    /// writing and hashing the NAR into that file, up to its last write.
+    pub write: Interval,
+    /// syncing the file to its disk.
+    pub sync: Interval,
+}
+
+/// a batch of written snapshots landed in Shikumi's cache: named for their hashes, the names
+/// synced once, then recorded in the state database in one transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = shikumi_contract::require_all_properties)]
+pub struct LandingLine {
+    pub by: Publisher,
+    pub snapshots: u32,
+    /// syncing the cache's names; null where the cache held every one already, so none was
+    /// named.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub names_sync: Option<Interval>,
+    /// the state database's transaction that recorded them.
+    pub commit: Interval,
 }
 
 impl Line {
@@ -1433,6 +1491,8 @@ struct Recorded {
     /// root filled, and what said so.
     ran_out: Vec<(UnitName, Room, RanOut)>,
     irreproducible: Vec<(UnitName, Irreproducible)>,
+    publishes: Vec<PublishLine>,
+    landings: Vec<LandingLine>,
     build: Option<BuildLine>,
     failed: bool,
     added: std::collections::BTreeSet<String>,
@@ -1502,6 +1562,8 @@ pub struct Finished {
     pub units: Vec<UnitLine>,
     pub wakes: Vec<WakeLine>,
     pub waits: Vec<WaitLine>,
+    pub publishes: Vec<PublishLine>,
+    pub landings: Vec<LandingLine>,
     /// none for a trace whose recorder had no whole build to say it of, such as an engine's own.
     pub end: Option<End>,
 }
@@ -1815,16 +1877,79 @@ impl Trace {
         }
     }
 
-    /// records that `unit` runs again with what `room` names on disk, for its unit's line, since
-    /// its run failed for want of room for it in the memory root, as `why` says.
     /// records on `unit`'s line that its derivation gives different bytes from one build to the
     /// next, found as `why` says.
     pub fn irreproducible(&self, unit: &UnitName, why: Irreproducible) {
         self.recorded().irreproducible.push((unit.clone(), why));
     }
 
+    /// records that `unit` runs again with what `room` names on disk, for its unit's line, since
+    /// its run failed for want of room for it in the memory root, as `why` says.
     pub fn ran_out(&self, unit: &UnitName, room: Room, why: RanOut) {
         self.recorded().ran_out.push((unit.clone(), room, why));
+    }
+
+    /// records the snapshot of `unit`'s session, seeded from `seed`, that `by` wrote: `bytes` of
+    /// NAR, written between the two monotonic-clock readings of `write` and synced between those
+    /// of `sync`.
+    pub fn publish(
+        &self,
+        unit: &UnitName,
+        (seed, by, bytes): (Seed, Publisher, u64),
+        write: (u64, u64),
+        sync: (u64, u64),
+    ) {
+        let (Some(write), Some(sync)) = (self.interval(write), self.interval(sync)) else {
+            self.recorded()
+                .before_start
+                .get_or_insert(Step::IncrementalState);
+            return;
+        };
+        self.recorded().publishes.push(PublishLine {
+            unit: Arc::unwrap_or_clone(unit.0.clone()),
+            seed,
+            by,
+            bytes,
+            write,
+            sync,
+        });
+    }
+
+    /// records `by`'s landing of `snapshots` written snapshots, the cache's names synced between
+    /// the two monotonic-clock readings of `names_sync` where any was named, and recorded between
+    /// those of `commit`.
+    pub fn landing(
+        &self,
+        (by, snapshots): (Publisher, u32),
+        names_sync: Option<(u64, u64)>,
+        commit: (u64, u64),
+    ) {
+        // none where a reading came before the trace's start; a landing that named nothing has
+        // no names' sync to place.
+        let names_sync = match names_sync {
+            None => Some(None),
+            Some(at) => self.interval(at).map(Some),
+        };
+        let (Some(names_sync), Some(commit)) = (names_sync, self.interval(commit)) else {
+            self.recorded().before_start.get_or_insert(Step::State);
+            return;
+        };
+        self.recorded().landings.push(LandingLine {
+            by,
+            snapshots,
+            names_sync,
+            commit,
+        });
+    }
+
+    /// two monotonic-clock readings as an interval of this trace's; none where the first is
+    /// before its start, which a trace finishes as an error rather than clamp.
+    fn interval(&self, (start, end): (u64, u64)) -> Option<Interval> {
+        let start_ns = start.checked_sub(self.start_ns)?;
+        Some(Interval {
+            start_ns,
+            end_ns: end.max(start) - self.start_ns,
+        })
     }
 
     /// records what happened to each of many units, taking the trace's lock once.
@@ -1954,6 +2079,8 @@ impl Trace {
                 .collect(),
             wakes,
             waits,
+            publishes: recorded.publishes,
+            landings: recorded.landings,
             end: match (recorded.failed, recorded.build) {
                 (true, _) => Some(End::Failed(FailedLine {
                     added: recorded.added.into_iter().collect(),
@@ -1971,8 +2098,8 @@ impl Trace {
 }
 
 impl Finished {
-    /// writes the trace as JSON lines: the header, the spans, the units, the lock waits, the wakes,
-    /// then the build's line, which a reader takes as the last.
+    /// writes the trace as JSON lines: the header, the spans, the units, the waits, the publishes,
+    /// the landings, the wakes, then the build's line, which a reader takes as the last.
     /// a large build's spans and units are most of its trace, so they're serialized in chunks on
     /// the data-parallel pool and written in their order.
     pub fn write(&self, out: &mut impl io::Write) -> io::Result<()> {
@@ -2008,6 +2135,12 @@ impl Finished {
             out.write_all(&chunk)?;
         }
         for chunk in chunked(&self.waits, |wait| Line::Wait(wait.clone()))? {
+            out.write_all(&chunk)?;
+        }
+        for chunk in chunked(&self.publishes, |publish| Line::Publish(publish.clone()))? {
+            out.write_all(&chunk)?;
+        }
+        for chunk in chunked(&self.landings, |landing| Line::Landing(landing.clone()))? {
             out.write_all(&chunk)?;
         }
         for chunk in chunked(&self.wakes, |wake| Line::Wake(wake.clone()))? {
@@ -2216,7 +2349,84 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            Line::Publish(PublishLine {
+                unit: Text::new("u0000").unwrap(),
+                seed: Seed::Empty,
+                by: Publisher::Build,
+                bytes: 1,
+                write: Interval {
+                    start_ns: 2,
+                    end_ns: 3,
+                },
+                sync: Interval {
+                    start_ns: 3,
+                    end_ns: 4,
+                },
+            }),
+            Line::Landing(LandingLine {
+                by: Publisher::Owner,
+                snapshots: 1,
+                names_sync: None,
+                commit: Interval {
+                    start_ns: 4,
+                    end_ns: 5,
+                },
+            }),
         ]
+    }
+
+    // a publish and a landing recorded through the trace are written after its waits, their
+    // monotonic-clock readings made offsets from its start, and a landing that named nothing
+    // has no names' sync; one that started before the trace fails its finish rather than clamp.
+    #[test]
+    fn a_publish_and_a_landing_are_lines_of_their_own_from_the_trace_s_start() {
+        let trace = Trace::start();
+        let at = trace.start_ns;
+        let unit = UnitName::new("u0000").unwrap();
+        trace.publish(
+            &unit,
+            (Seed::Snapshot, Publisher::Owner, 7),
+            (at + 10, at + 20),
+            (at + 20, at + 35),
+        );
+        trace.landing((Publisher::Owner, 1), None, (at + 40, at + 41));
+        let finished = trace.finish().unwrap();
+        assert_eq!(
+            finished.publishes,
+            [PublishLine {
+                unit: Text::new("u0000").unwrap(),
+                seed: Seed::Snapshot,
+                by: Publisher::Owner,
+                bytes: 7,
+                write: Interval {
+                    start_ns: 10,
+                    end_ns: 20
+                },
+                sync: Interval {
+                    start_ns: 20,
+                    end_ns: 35
+                },
+            }]
+        );
+        assert_eq!(finished.landings.len(), 1);
+        assert_eq!(finished.landings[0].names_sync, None);
+        let mut bytes = Vec::new();
+        finished.write(&mut bytes).unwrap();
+        let lines = read(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert!(matches!(lines[1], Line::Publish(_)), "{lines:?}");
+        assert!(matches!(lines[2], Line::Landing(_)), "{lines:?}");
+        let early = Trace::start();
+        let before = early.start_ns - 1;
+        early.publish(
+            &unit,
+            (Seed::Empty, Publisher::Build, 1),
+            (before, early.start_ns),
+            (early.start_ns, early.start_ns),
+        );
+        assert!(
+            early.finish().is_err(),
+            "a publish before the trace was clamped"
+        );
     }
 
     // a take recorded through `on_wait` names the lock it was given and runs from the hook's call

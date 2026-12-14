@@ -254,6 +254,15 @@ For each build it prints the new sessions and their slots, then each kind of fil
 share in each class: dep graph, query cache, work products, objects and the rest, and each class's
 share of all of them. The manifest is a published schema at version 1.0.
 
+## What a build published of its sessions
+
+`shikumi-bench bar publishes` reads each timed Shikumi build's kept trace with its owners' traces
+beside it. For each build it prints its snapshots by who wrote them, the build or an owner, and by
+the seed their runs started from, with their bytes and their writes' and syncs' seconds. Beside them
+it prints each publisher's landings: their batches, snapshots, names' syncs and commits. An owner's
+publishes run side by side, so their sums are its lane's work, not its wall. A build whose traces
+are older than 13.9 says nothing of them, which it prints rather than counting none.
+
 ## Each unit's compiler against Cargo's
 
 A bar job run with `--comparison` builds both sides with the checkout's `comparison-toolchain`, whose

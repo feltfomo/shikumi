@@ -1458,7 +1458,9 @@ fn rebuild(
             | Line::Failed(_)
             | Line::Wake(_)
             | Line::LockWait(_)
-            | Line::Wait(_) => {}
+            | Line::Wait(_)
+            | Line::Publish(_)
+            | Line::Landing(_) => {}
         }
     }
     Ok((trace, ran, late))

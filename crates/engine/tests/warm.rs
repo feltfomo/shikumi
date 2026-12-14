@@ -379,18 +379,8 @@ fn a_unit_s_publish_and_keep_are_each_a_span_of_their_own() {
     let world = World::new();
     runtime().block_on(async {
         let engine = world.engine(Some(world.sessions("a"))).await;
-        let warm_spans = |trace: &Trace| -> usize {
-            trace
-                .finish()
-                .unwrap()
-                .spans
-                .iter()
-                .filter(|span| {
-                    span.step() == shikumi_trace::Step::IncrementalState && span.unit().is_some()
-                })
-                .count()
-        };
         let mut counts = Vec::new();
+        let mut published = Vec::new();
         for tag in ["first", "second"] {
             let trace = Arc::new(Trace::start());
             engine
@@ -401,7 +391,18 @@ fn a_unit_s_publish_and_keep_are_each_a_span_of_their_own() {
                 )
                 .await
                 .unwrap();
-            counts.push(warm_spans(&trace));
+            let lines = trace_lines(trace);
+            counts.push(
+                lines
+                    .iter()
+                    .filter(|line| {
+                        matches!(line, shikumi_trace::Line::Span(span)
+                            if span.step() == shikumi_trace::Step::IncrementalState
+                                && span.unit().is_some())
+                    })
+                    .count(),
+            );
+            published.push(publish_lines(&lines));
         }
         assert_eq!(
             counts,
@@ -409,7 +410,47 @@ fn a_unit_s_publish_and_keep_are_each_a_span_of_their_own() {
             "the first build seeds, publishes and keeps; the second, from its own session, \
              seeds and keeps"
         );
+        assert_eq!(
+            published,
+            [
+                (
+                    vec![(shikumi_trace::Seed::Empty, shikumi_trace::Publisher::Build)],
+                    vec![(shikumi_trace::Publisher::Build, 1)]
+                ),
+                (Vec::new(), Vec::new())
+            ],
+            "the first build's publish and landing aren't each a line of their own, or the \
+             second build, from its own session, says one"
+        );
     });
+}
+
+/// a trace's publish lines by seed and publisher, and its landing lines by publisher and
+/// snapshots.
+type Published = (
+    Vec<(shikumi_trace::Seed, shikumi_trace::Publisher)>,
+    Vec<(shikumi_trace::Publisher, u32)>,
+);
+
+/// each publish line of `lines` by its seed and publisher, after checking its sync follows its
+/// write, and each landing line by its publisher and snapshots.
+fn publish_lines(lines: &[shikumi_trace::Line]) -> Published {
+    let mut publishes = Vec::new();
+    let mut landings = Vec::new();
+    for line in lines {
+        match line {
+            shikumi_trace::Line::Publish(publish) => {
+                assert!(
+                    publish.write.end_ns <= publish.sync.start_ns && publish.bytes > 0,
+                    "{publish:?}"
+                );
+                publishes.push((publish.seed, publish.by));
+            }
+            shikumi_trace::Line::Landing(landing) => landings.push((landing.by, landing.snapshots)),
+            _ => {}
+        }
+    }
+    (publishes, landings)
 }
 
 // a finished run leaves nothing for a remover: the sessions directory's set-aside holds only what
@@ -1135,6 +1176,26 @@ fn an_owner_s_publishes_land_with_one_sync_and_one_transaction_inside() {
         assert!(
             landings[0].start_ns() >= publishes_end,
             "the batch landed before every publish was written"
+        );
+        let mut bytes = Vec::new();
+        finished.write(&mut bytes).unwrap();
+        let lines = shikumi_trace::read(std::str::from_utf8(&bytes).unwrap())
+            .expect("an owner's trace validates against its contract");
+        let (publishes, landed) = publish_lines(&lines);
+        assert!(!publishes.is_empty(), "the owner's trace says no publish");
+        assert!(
+            publishes
+                .iter()
+                .all(|(_, by)| *by == shikumi_trace::Publisher::Owner),
+            "{publishes:?}"
+        );
+        assert_eq!(
+            landed,
+            [(
+                shikumi_trace::Publisher::Owner,
+                u32::try_from(publishes.len()).unwrap()
+            )],
+            "the owner's landing line doesn't count its publishes"
         );
     });
 }

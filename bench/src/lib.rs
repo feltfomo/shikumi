@@ -24,6 +24,7 @@ pub mod per_unit;
 pub mod perf_data;
 pub mod placement;
 pub mod progress;
+pub mod publishes;
 pub mod record;
 pub mod retired;
 pub mod rustc_runs;

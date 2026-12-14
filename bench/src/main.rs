@@ -849,6 +849,18 @@ enum BarCommand {
         #[arg(help = "A file a bar's --session-manifests wrote", long)]
         manifests: PathBuf,
     },
+    #[command(
+        about = "What each timed Shikumi build and its owners published of their sessions, by publisher and seed, with each write, sync and landing, from a job's kept traces"
+    )]
+    Publishes {
+        #[arg(help = "The job's records file, as the bar wrote it", long)]
+        records: PathBuf,
+        #[arg(
+            help = "The directory the job kept its builds' traces in, its --traces",
+            long
+        )]
+        traces: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1837,6 +1849,12 @@ fn bar(command: BarCommand) -> Result<(), String> {
                 .ok_or("placing sessions needs a memory root, and there's none")?;
         return shikumi_bench::placement::plant_sessions(&root, &place, &sessions);
     }
+    if let BarCommand::Publishes { records, traces } = command {
+        let records = read_records(&records)?;
+        let builds = shikumi_bench::publishes::read_job(&records, &traces)?;
+        print!("{}", shikumi_bench::publishes::render(&builds));
+        return Ok(());
+    }
     if let BarCommand::SessionChanges { manifests } = command {
         let text = fs::read_to_string(&manifests)
             .map_err(|e| format!("reading {}: {e}", manifests.display()))?;
@@ -1998,6 +2016,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
         | BarCommand::Sessions { .. }
         | BarCommand::PlantSessions { .. }
         | BarCommand::SessionChanges { .. }
+        | BarCommand::Publishes { .. }
         | BarCommand::Owner { .. }
         | BarCommand::Structure { .. }
         | BarCommand::Units { .. }
