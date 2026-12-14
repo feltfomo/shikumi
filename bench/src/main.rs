@@ -842,6 +842,13 @@ enum BarCommand {
         #[arg(help = "The worktree's sessions directory")]
         sessions: PathBuf,
     },
+    #[command(
+        about = "What each Shikumi build's new sessions held of the sessions before them, by inode, by bytes and by name, from a bar's --session-manifests"
+    )]
+    SessionChanges {
+        #[arg(help = "A file a bar's --session-manifests wrote", long)]
+        manifests: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -943,6 +950,15 @@ struct BarArgs {
         long
     )]
     traces: Option<PathBuf>,
+    #[arg(
+        help = concat!(
+            "A JSON lines file to append, after each timed round's cold build and each edit of its ",
+            "sequence, a manifest of each Shikumi build's sessions to, taken once the build's ",
+            "owner is done and outside every timer, for `bar session-changes`"
+        ),
+        long
+    )]
+    session_manifests: Option<PathBuf>,
     #[arg(
         help = concat!(
             "A diagnostic: one of Shikumi's own directories, as a record names it, placed for the ",
@@ -1821,6 +1837,17 @@ fn bar(command: BarCommand) -> Result<(), String> {
                 .ok_or("placing sessions needs a memory root, and there's none")?;
         return shikumi_bench::placement::plant_sessions(&root, &place, &sessions);
     }
+    if let BarCommand::SessionChanges { manifests } = command {
+        let text = fs::read_to_string(&manifests)
+            .map_err(|e| format!("reading {}: {e}", manifests.display()))?;
+        let read = shikumi_bench::session_files::read(&text)
+            .map_err(|e| format!("{}: {e}", manifests.display()))?;
+        print!(
+            "{}",
+            shikumi_bench::session_files::render(&shikumi_bench::session_files::changes(&read))
+        );
+        return Ok(());
+    }
     if let BarCommand::Owner { extra, switches } = command {
         let text =
             fs::read_to_string(&extra).map_err(|e| format!("reading {}: {e}", extra.display()))?;
@@ -1970,6 +1997,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
         | BarCommand::Thread { .. }
         | BarCommand::Sessions { .. }
         | BarCommand::PlantSessions { .. }
+        | BarCommand::SessionChanges { .. }
         | BarCommand::Owner { .. }
         | BarCommand::Structure { .. }
         | BarCommand::Units { .. }
@@ -2006,6 +2034,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
         work_dir,
         shikumi,
         traces: args.traces,
+        session_manifests: args.session_manifests,
         cargo_paths: args.cargo_paths.is_some(),
         rows: shikumi_bench::bar::rows_chosen(&args.rows)?,
         disk_stop: args.disk_stop,

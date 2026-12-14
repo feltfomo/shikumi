@@ -100,6 +100,10 @@ pub struct Bar {
     /// failed or not, the candidate named as its rows name it; otherwise each goes with its
     /// round's work directory.
     pub traces: Option<PathBuf>,
+    /// where each timed round appends a manifest of each Shikumi build's sessions after each row
+    /// of [`SEQUENCE`], once the build's step and its owner are done, as
+    /// [`crate::session_files::take`] reads them; none to take none.
+    pub session_manifests: Option<PathBuf>,
     /// whether each timed round builds Cargo's side again, untimed, with `--timings`, in a copy of
     /// its own, for Cargo's critical path, a [`CargoPath`] line per build.
     pub cargo_paths: bool,
@@ -1581,8 +1585,42 @@ async fn measure_round(
         drop(parts);
         shikumi_parallel::blocking(move || step.finish()).await;
         built?;
+        // a manifest reads the whole of the worktree's sessions, so it's taken once the step is
+        // closed, outside every timer and every step's cgroup.
+        if let (Some(to), Side::Shikumi(at), false) = (&bar.session_manifests, side, counted)
+            && SEQUENCE.contains(&scenario)
+        {
+            let name = candidate(side);
+            manifest(to, &shikumi_roots[at], (number, scenario, &name)).await?;
+        }
     }
     Ok((rows, counts, paths))
+}
+
+/// appends to `to` the manifest of the sessions of the worktree at `root`, as round `round`'s
+/// build `candidate` of `scenario` left them.
+async fn manifest(
+    to: &Path,
+    root: &Path,
+    (round, scenario, candidate): (u32, Scenario, &str),
+) -> Result<(), String> {
+    let (to, sessions, candidate) = (
+        to.to_owned(),
+        shikumi_rust::sessions_dir(root),
+        candidate.to_owned(),
+    );
+    shikumi_parallel::blocking(move || {
+        let manifest =
+            crate::session_files::take(&sessions, (round, scenario, &candidate))?.to_json_line();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&to)
+            .map_err(|e| format!("opening {}: {e}", to.display()))?;
+        std::io::Write::write_all(&mut file, manifest.as_bytes())
+            .map_err(|e| format!("writing {}: {e}", to.display()))
+    })
+    .await
 }
 
 /// what the worktree at `root`'s sessions took in the user's memory root on `memory` when its

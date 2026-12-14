@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Shikumi bench session manifest",
+  "description": "a worktree's sessions as one of a bar's Shikumi builds left them, once its owner was done.",
+  "type": "object",
+  "properties": {
+    "candidate": {
+      "description": "the build, as the bar's rows name it.",
+      "$ref": "#/$defs/Text"
+    },
+    "files": {
+      "description": "every regular file in every slot's session, in path order.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/File"
+      }
+    },
+    "round": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "scenario": {
+      "description": "the row whose timed build left the sessions.",
+      "$ref": "#/$defs/Scenario"
+    },
+    "schema_version": {
+      "$ref": "#/$defs/ManifestVersion"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "candidate",
+    "files",
+    "round",
+    "scenario",
+    "schema_version"
+  ],
+  "$defs": {
+    "File": {
+      "description": "one file of a slot's session.",
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "inode": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "description": "the file's path in the slot's session, its rustc session component written as `s-*`.",
+          "$ref": "#/$defs/Text"
+        },
+        "session": {
+          "description": "the rustc session the file is in, by its directory's name; null for a file of the slot's\nsession outside every one, such as what the builder records beside them.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256"
+        },
+        "slot": {
+          "description": "the slot's name, its key.",
+          "$ref": "#/$defs/Text"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "bytes",
+        "inode",
+        "name",
+        "session",
+        "sha256",
+        "slot"
+      ]
+    },
+    "ManifestVersion": {
+      "type": "object",
+      "properties": {
+        "major": {
+          "const": 1
+        },
+        "minor": {
+          "const": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "major",
+        "minor"
+      ]
+    },
+    "Scenario": {
+      "oneOf": [
+        {
+          "description": "a build from an empty target directory, or of units none of which are in the store.",
+          "type": "string",
+          "const": "cold"
+        },
+        {
+          "description": "a build straight after a successful one, with nothing changed.",
+          "type": "string",
+          "const": "no-op"
+        },
+        {
+          "description": "a build after one private function's body changed.",
+          "type": "string",
+          "const": "one-function-edit"
+        },
+        {
+          "description": "a build after a public signature changed in a crate many others depend on.",
+          "type": "string",
+          "const": "public-signature-edit"
+        },
+        {
+          "description": "a build after a public function was added to a crate many others depend on, which\nchanges its interface and nothing it already instantiates.",
+          "type": "string",
+          "const": "public-item-edit"
+        },
+        {
+          "description": "a build after an edit to a file in a crate's directory that rustc never reads, the hub's\nin a generated workspace, so nothing has to compile again: whatever an executor rebuilds\nof that crate gives byte-identical output, and everything downstream has to be skipped.",
+          "type": "string",
+          "const": "identical-output-edit"
+        },
+        {
+          "description": "after the edits above, a build after a private function is added to the leaf's edited\nfile, straight after a build after another was, with no pause between: whatever the\nsecond waits for of the first's owner is in its wall.",
+          "type": "string",
+          "const": "back-to-back-leaf-edit"
+        },
+        {
+          "description": "the same for a public function added to the hub's edited file, twice, back to back.",
+          "type": "string",
+          "const": "back-to-back-hub-edit"
+        },
+        {
+          "description": "in a copy of the round's fixture of its own, a build after a private function is added\nto the leaf's edited file, straight after the copy's cold build: whatever it waits for of\nthe cold build's owner, which still has every output and session to land, is in its wall.",
+          "type": "string",
+          "const": "edit-after-cold"
+        },
+        {
+          "description": "in a copy of its own, a build with nothing changed, straight after the copy's cold build,\nwhile that build's owner hasn't rooted what it made.",
+          "type": "string",
+          "const": "no-op-after-cold"
+        },
+        {
+          "description": "in a copy of its own, the third build of a cold build, an edit's build straight after it\nand this one straight after that, each after a private function added to the leaf's\nedited file: it starts while the cold build's owner still copies.",
+          "type": "string",
+          "const": "edit-beside-owner-copy"
+        },
+        {
+          "description": "a cold build of a second Git worktree of a copy of its own, once the first worktree's\ncold build and its owner are done: what the user's index has from the first worktree,\nbefore anything is published.",
+          "type": "string",
+          "const": "second-worktree-cold"
+        },
+        {
+          "description": "in a copy of its own, on a memory filesystem of its own, a build after a public\nsignature changed, which starts with less free there than the reserve while the copy's\nsessions are there: the sessions stay in memory and the runs' outputs go to disk.",
+          "type": "string",
+          "const": "public-signature-short-memory"
+        },
+        {
+          "description": "in a copy of its own, a cold build with the machine held near the reserve by a load the\nbench holds across it, so the build's own growth drains its sessions to disk. it runs only\nwhen it's asked for by name.",
+          "type": "string",
+          "const": "cold-near-reserve"
+        },
+        {
+          "description": "in a copy of its own, once the copy's cold build and its owner are done, a build after a\npublic signature changed, with the machine held near the reserve by a load the bench holds\nacross it: an edit build under real memory pressure. it runs only when it's asked for by\nname.",
+          "type": "string",
+          "const": "public-signature-near-reserve"
+        },
+        {
+          "description": "a wide graph of do-nothing units, every one built: the fixed cost an executor adds per unit.",
+          "type": "string",
+          "const": "unit-overhead"
+        },
+        {
+          "description": "a chain of do-nothing units, every one built in turn: the latency an executor adds per\nlevel of depth.",
+          "type": "string",
+          "const": "latency-floor"
+        },
+        {
+          "description": "a fan-in graph of do-nothing units, each reaching every earlier unit and declaring them all\nas its inputs, as a crate does the libraries it reaches, every one built: what an executor\nadds per unit as its reach grows.",
+          "type": "string",
+          "const": "reach-overhead"
+        },
+        {
+          "description": "fetching every unit's sources and outputs, through their root manifest, from a local\nbinary cache into a store that has none of them.",
+          "type": "string",
+          "const": "substitution"
+        },
+        {
+          "description": "collecting garbage in a store where rooted manifests keep some unit paths and the rest\nare unrooted.",
+          "type": "string",
+          "const": "garbage-collection"
+        },
+        {
+          "description": "the same store as garbage collection, freed by one candidate-scoped delete instead: the\ndaemon is named the unrooted unit paths, the dropped generations' manifests and some unit\npaths that are still rooted, and deletes only what it's named and nothing roots.",
+          "type": "string",
+          "const": "candidate-deletion"
+        },
+        {
+          "description": "adding a batch of new content-addressed paths to the store.",
+          "type": "string",
+          "const": "path-registration"
+        }
+      ]
+    },
+    "Sha256": {
+      "description": "a SHA-256 digest in lowercase hex.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "Text": {
+      "description": "non-blank text",
+      "type": "string",
+      "pattern": "\\S"
+    }
+  }
+}

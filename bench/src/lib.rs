@@ -27,6 +27,7 @@ pub mod progress;
 pub mod record;
 pub mod retired;
 pub mod rustc_runs;
+pub mod session_files;
 pub mod steps;
 pub mod store;
 pub mod structure;
@@ -39,7 +40,7 @@ pub mod verdict;
 
 /// the benchmark contracts' schemas, by the path each is tracked under from the repository's
 /// root.
-pub fn schemas() -> [(&'static str, schemars::Schema); 5] {
+pub fn schemas() -> [(&'static str, schemars::Schema); 6] {
     [
         ("bench/schema/record.schema.json", record::record_schema()),
         ("bench/schema/counts.schema.json", counts::counts_schema()),
@@ -52,6 +53,10 @@ pub fn schemas() -> [(&'static str, schemars::Schema); 5] {
             fixture::overhead::unit_graph_schema(),
         ),
         ("bench/schema/cores.schema.json", cores::cores_schema()),
+        (
+            "bench/schema/session-manifest.schema.json",
+            session_files::manifest_schema(),
+        ),
     ]
 }
 
@@ -310,6 +315,21 @@ mod tests {
         .into_iter()
         .map(|line| serde_json::from_value(line).unwrap())
         .collect();
+        let manifest: crate::session_files::Manifest = serde_json::from_value(json!({
+            "schema_version": { "major": 1, "minor": 0 },
+            "round": 0,
+            "scenario": row["scenario"],
+            "candidate": "built",
+            "files": [{
+                "slot": "aaaa",
+                "session": null,
+                "name": "krate/s-*/dep-graph.bin",
+                "inode": 1,
+                "bytes": 1,
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            }]
+        }))
+        .unwrap();
         let trace = [
             shikumi_trace::Line::Header(shikumi_trace::Header {
                 schema_version: shikumi_trace::TraceVersion,
@@ -362,6 +382,11 @@ mod tests {
                 path: "bench/schema/cores.schema.json",
                 documents: each(&cores),
                 read: reads::<crate::cores::Line>,
+            },
+            Written {
+                path: "bench/schema/session-manifest.schema.json",
+                documents: vec![manifest.to_json_line()],
+                read: reads::<crate::session_files::Manifest>,
             },
             Written {
                 path: shikumi_trace::SCHEMA_PATH,

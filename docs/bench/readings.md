@@ -235,6 +235,25 @@ and how many of those units carried no tool interval. An unpack runs no tool, so
 carry one. A tool interval that ends before it starts fails the read, naming its unit, and so does a
 unit whose spans time two works.
 
+## What a build changed of its sessions
+
+`shikumi-bench bar session-changes --manifests <file>` reads the manifests a bar's
+`--session-manifests` took, and sets each Shikumi build's against the one before it in the same
+round. It counts only the rustc sessions the later manifest has and the earlier doesn't: the
+sessions the build's units finished. Each of their files is classed against the earlier manifest's
+files in its slot, by its name with rustc's session component taken out.
+
+| Class | The file |
+| --- | --- |
+| `shared-inode` | is a file of the earlier sessions, which rustc linked |
+| `same-bytes` | is another inode with the bytes of a file of its name |
+| `changed` | has a name there, with other bytes |
+| `new` | has no name there |
+
+For each build it prints the new sessions and their slots, then each kind of file's bytes, count and
+share in each class: dep graph, query cache, work products, objects and the rest, and each class's
+share of all of them. The manifest is a published schema at version 1.0.
+
 ## Each unit's compiler against Cargo's
 
 A bar job run with `--comparison` builds both sides with the checkout's `comparison-toolchain`, whose

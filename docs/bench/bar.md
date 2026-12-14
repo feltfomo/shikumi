@@ -101,6 +101,11 @@ A Shikumi row records how long its worktree's owner was waited for after the bui
 timer. Every row carries the job's and the machine's CPU over its window. A round's records are
 written only once the round is measured whole.
 
+`--session-manifests <file>` appends a manifest of each Shikumi build's sessions after the cold
+build and each edit of a timed round's sequence. Each is taken once the build's step and its owner
+are done, so its reads are in no timer. [Reading a job](readings.md#what-a-build-changed-of-its-sessions)
+says what `bar session-changes` makes of them.
+
 ## The clean
 
 Once a round's records are written, the round's trees go, and so does what its builds put in the
