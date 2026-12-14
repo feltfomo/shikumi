@@ -226,6 +226,9 @@ pub struct JobStep {
     pub machine_ns: f64,
     /// what a flush step's start mark said the kernel had yet to write; none for any other step.
     pub writeback: Option<Writeback>,
+    /// the step cgroup its start mark says it runs in; none for a step that runs uncounted, or
+    /// that marks no cgroup.
+    pub cgroup: Option<Text>,
 }
 
 /// where a breakdown's machine busy time comes from.
@@ -955,6 +958,7 @@ impl Breakdown {
                 command_ns: 0.0,
                 machine_ns: 0.0,
                 writeback: None,
+                cgroup: None,
             })
             .collect();
         charge(&mut steps, &self.stretches);
@@ -986,6 +990,10 @@ pub(super) fn paired(record: &Record) -> Vec<JobStep> {
                     command_ns: 0.0,
                     machine_ns: 0.0,
                     writeback: line.mark.writeback.clone(),
+                    cgroup: match &line.mark.cgroup {
+                        Some(StepCgroup::Made { dir }) => Some(dir.clone()),
+                        _ => None,
+                    },
                 });
             }
             // an end with no start open is a mark from before the record began, and says nothing.

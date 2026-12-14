@@ -17,7 +17,7 @@ contract_version!(
     /// a record's version.
     CoresVersion,
     2,
-    7,
+    8,
     reads_minors_from = 0
 );
 
@@ -71,6 +71,13 @@ pub struct Header {
     pub job_cgroup: JobCgroupSource,
     /// where the Nix daemon's connections' CPU comes from, or why it isn't recorded.
     pub daemon: DaemonSource,
+    /// whether the kernel kept each task's wait on block I/O as the record started, from
+    /// /proc/sys/kernel/task_delayacct: the one count that would split a step's stall between
+    /// the processes in its cgroup, such as a build and its owner. the record doesn't read the
+    /// count itself; a reading says it wasn't split. null where the file can't be read, and in a
+    /// record before 2.8, which is why it's additive.
+    #[serde(default)]
+    pub delay_accounting: Option<bool>,
 }
 
 /// where a record's per-CPU run time comes from.
@@ -146,9 +153,32 @@ pub struct Sample {
     pub io_pressure: Option<crate::record::Stall>,
     /// the machine's memory, so a build's pages can be followed through its time. null where
     /// /proc/meminfo lacks a line it reads, and in a record before 2.7, which is why it's
+    /// additive. boxed, so a record line stays the size of its other kinds.
+    #[serde(default)]
+    pub memory: Option<Box<MachineMemory>>,
+    /// the pages the machine has swapped in and out since boot, /proc/vmstat's `pswpin` and
+    /// `pswpout`. null where vmstat lacks either, and in a record before 2.8, which is why it's
     /// additive.
     #[serde(default)]
-    pub memory: Option<MachineMemory>,
+    pub swap: Option<Swapped>,
+}
+
+/// pages swapped in and out since a count began.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Swapped {
+    pub pages_in: u64,
+    pub pages_out: u64,
+}
+
+impl Swapped {
+    /// what grew from `earlier` to this reading, none of it below zero.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            pages_in: self.pages_in.saturating_sub(earlier.pages_in),
+            pages_out: self.pages_out.saturating_sub(earlier.pages_out),
+        }
+    }
 }
 
 /// the machine's memory as one sample reads it, in bytes.
@@ -170,38 +200,86 @@ pub struct MachineMemory {
     /// kernel keeps none.
     #[serde(default)]
     pub pressure: Option<crate::record::Stall>,
+    /// /proc/meminfo's `Dirty`, `Writeback` and `Cached`: pages waiting to be written, pages
+    /// being written, and the page cache. each is null where meminfo lacks its line, and in a
+    /// record before 2.8, which is why they're additive.
+    #[serde(default)]
+    pub dirty: Option<u64>,
+    #[serde(default)]
+    pub writeback: Option<u64>,
+    #[serde(default)]
+    pub cached: Option<u64>,
 }
 
-/// what one process had the block layer do for it from its start, from /proc/<pid>/io:
-/// `read_bytes`, `write_bytes`, and `cancelled_write_bytes`, what it truncated away before
-/// writeback. a write is charged to the task that dirtied the page, whichever thread writes it
-/// back: `task_io_account_write` charges `current` (Linux v7.3,
-/// include/linux/task_io_accounting_ops.h), and mm/page-writeback.c calls it beside the page's
-/// dirtied counters (read on the kernel's default branch).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// what one process did for its storage and its calls from its start, from /proc/<pid>/io.
+/// `read_bytes`, `write_bytes` and `cancelled_write_bytes` are what it had the block layer do,
+/// the last what it truncated away before writeback. a write is charged to the task that dirtied
+/// the page, whichever thread writes it back: `task_io_account_write` charges `current` (Linux
+/// v7.3, include/linux/task_io_accounting_ops.h), and mm/page-writeback.c calls it beside the
+/// page's dirtied counters (read on the kernel's default branch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessIo {
     pub read_bytes: u64,
     pub write_bytes: u64,
     pub cancelled_write_bytes: u64,
+    /// `rchar` and `wchar`: the bytes it passed through read and write calls, to files, pipes,
+    /// sockets and terminals alike, counted on any filesystem. an upper bound beside the block
+    /// bytes that says nothing of where the bytes went. null where the line lacks them, and in a
+    /// record before 2.8, which is why they're additive.
+    #[serde(default)]
+    pub read_call_bytes: Option<u64>,
+    #[serde(default)]
+    pub write_call_bytes: Option<u64>,
+}
+
+/// none of anything: the counts of a process that hasn't started.
+impl Default for ProcessIo {
+    fn default() -> Self {
+        Self {
+            read_bytes: 0,
+            write_bytes: 0,
+            cancelled_write_bytes: 0,
+            read_call_bytes: Some(0),
+            write_call_bytes: Some(0),
+        }
+    }
 }
 
 impl ProcessIo {
-    /// what grew from `earlier` to this reading, none of it below zero.
+    /// what grew from `earlier` to this reading, none of it below zero; a call count either
+    /// reading lacks is none.
     pub fn since(self, earlier: Self) -> Self {
+        let calls = |now: Option<u64>, then: Option<u64>| Some(now?.saturating_sub(then?));
         Self {
             read_bytes: self.read_bytes.saturating_sub(earlier.read_bytes),
             write_bytes: self.write_bytes.saturating_sub(earlier.write_bytes),
             cancelled_write_bytes: self
                 .cancelled_write_bytes
                 .saturating_sub(earlier.cancelled_write_bytes),
+            read_call_bytes: calls(self.read_call_bytes, earlier.read_call_bytes),
+            write_call_bytes: calls(self.write_call_bytes, earlier.write_call_bytes),
         }
     }
 
+    /// `other` added in; a call count either lacks is none, so a sum never passes for whole.
     pub fn add(&mut self, other: Self) {
+        let calls = |sum: Option<u64>, more: Option<u64>| Some(sum? + more?);
         self.read_bytes += other.read_bytes;
         self.write_bytes += other.write_bytes;
         self.cancelled_write_bytes += other.cancelled_write_bytes;
+        self.read_call_bytes = calls(self.read_call_bytes, other.read_call_bytes);
+        self.write_call_bytes = calls(self.write_call_bytes, other.write_call_bytes);
+    }
+
+    /// whether it did nothing: no block bytes, and no call bytes or none read.
+    pub fn is_nothing(self) -> bool {
+        let none = |calls: Option<u64>| calls.is_none_or(|bytes| bytes == 0);
+        self.read_bytes == 0
+            && self.write_bytes == 0
+            && self.cancelled_write_bytes == 0
+            && none(self.read_call_bytes)
+            && none(self.write_call_bytes)
     }
 }
 
@@ -230,6 +308,39 @@ pub struct StepUsage {
     /// the step cgroup's directory name under the job's cgroup.
     pub dir: Text,
     pub usage_usec: u64,
+    /// the stall of the cgroup's own tasks on storage I/O since it was made, from its
+    /// io.pressure, which cgroup v2 keeps whether or not the io controller is enabled there.
+    /// null where the cgroup has no io.pressure, and in a record before 2.8, which is why it's
+    /// additive.
+    #[serde(default)]
+    pub io_pressure: Option<crate::record::Stall>,
+    /// the cgroup's swap and page-cache counts from its memory.stat; null where it has none, and
+    /// in a record before 2.8, which is why it's additive.
+    #[serde(default)]
+    pub memory: Option<CgroupMemory>,
+}
+
+/// a cgroup's memory.stat counts a reading sets beside its stall, in pages for the swap and
+/// refault counts and in bytes for the page cache. each is null where memory.stat lacks its
+/// key, so a count a kernel doesn't keep reads as not read, never as none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CgroupMemory {
+    /// `pswpin` and `pswpout`, the cgroup's pages swapped in and out.
+    #[serde(default)]
+    pub pswpin: Option<u64>,
+    #[serde(default)]
+    pub pswpout: Option<u64>,
+    /// `file_dirty` and `file_writeback`, its page cache waiting to be written and being
+    /// written.
+    #[serde(default)]
+    pub file_dirty: Option<u64>,
+    #[serde(default)]
+    pub file_writeback: Option<u64>,
+    /// `workingset_refault_anon`, its anonymous pages read back from swap after reclaim took
+    /// them.
+    #[serde(default)]
+    pub workingset_refault_anon: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -787,10 +898,11 @@ mod tests {
     // a record at 2.0, which has no step cgroups, at 2.1, which has no compaction counters, at
     // 2.2, whose flush marks carry no writeback, at 2.3, which keeps no stderr, at 2.4, whose
     // processes and samples carry no I/O, at 2.5, whose processes carry no reaped ticks, at 2.6,
-    // whose samples carry no machine memory, or at 2.7 reads, and one at 1.x, whose processes
-    // carry reaped ticks and no cgroup, or at a later minor is refused, naming the version.
+    // whose samples carry no machine memory, at 2.7, whose samples carry no swap and whose step
+    // cgroups carry no stall, or at 2.8 reads, and one at 1.x, whose processes carry reaped
+    // ticks and no cgroup, or at a later minor is refused, naming the version.
     #[test]
-    fn only_records_at_2_0_to_2_7_read() {
+    fn only_records_at_2_0_to_2_8_read() {
         let lines = [
             Line::Header(header()),
             Line::End(End {
@@ -815,6 +927,17 @@ mod tests {
         assert!(at(2, 5).unwrap().samples.is_empty());
         assert!(at(2, 6).unwrap().samples.is_empty());
         assert!(at(2, 7).unwrap().samples.is_empty());
+        assert!(at(2, 8).unwrap().samples.is_empty());
+        // a 2.7 sample has no swap, and its step cgroups no stall, and each reads as none.
+        let mut header = serde_json::to_value(&lines[0]).unwrap();
+        header["schema_version"] = serde_json::json!({ "major": 2, "minor": 7 });
+        header["job_cgroup"] = serde_json::json!({ "source": "cpu-stat", "path": "/job" });
+        header.as_object_mut().unwrap().remove("delay_accounting");
+        let sample = r#"{"kind":"sample","at_ns":1,"cpus":[],"cgroup_usec":5,"processes":[],"gone":[],"units":[],"units_gone":[],"steps":[{"dir":"shikumi-step-1-1-a","usage_usec":5}]}"#;
+        let read_back = read(&format!("{header}\n{sample}\n{}", text(&lines[1..]))).unwrap();
+        assert_eq!(read_back.samples[0].swap, None);
+        assert_eq!(read_back.samples[0].steps[0].io_pressure, None);
+        assert_eq!(read_back.header.delay_accounting, None);
         // a 2.6 sample has no machine memory, and reads as none.
         let mut header = serde_json::to_value(&lines[0]).unwrap();
         header["schema_version"] = serde_json::json!({ "major": 2, "minor": 6 });
@@ -832,7 +955,7 @@ mod tests {
                 "1.{minor} is refused"
             );
         }
-        assert!(at(2, 8).is_err_and(|e| e.contains("2.8")));
+        assert!(at(2, 9).is_err_and(|e| e.contains("2.9")));
         assert!(at(3, 0).is_err());
     }
 

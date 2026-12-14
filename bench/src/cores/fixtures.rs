@@ -32,6 +32,7 @@ pub(super) fn header() -> Header {
         daemon: DaemonSource::Unavailable {
             why: Text::new("planted without one").unwrap(),
         },
+        delay_accounting: Some(false),
     }
 }
 
@@ -351,6 +352,8 @@ pub(super) fn read_at(dir: &str, ticks: u64) -> StepUsage {
     StepUsage {
         dir: Text::new(dir).unwrap(),
         usage_usec: ticks * TICK_USEC,
+        io_pressure: None,
+        memory: None,
     }
 }
 

@@ -1,5 +1,6 @@
-//! a record's storage I/O: what each process had the block layer read and write over the run,
-//! summed by where it ran and by its name, beside the machine's stall on I/O over the same run.
+//! a record's storage I/O: what each process had the block layer read and write between two of
+//! the record's samples, and over the whole run summed by where it ran and by its name, beside
+//! the machine's stall on I/O over the same run.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -43,20 +44,34 @@ struct Followed {
     gone_at: Option<u64>,
 }
 
-/// `record`'s storage I/O. a process listed in the record's first sample was already running,
-/// so only what it did after that sample counts; one first listed later started inside the run,
-/// so all of it counts. a process's /proc/<pid>/io counts what every child it reaped did too,
-/// whole (Linux v7.3, kernel/exit.c `wait_task_zombie`, which adds the child's counters to its
-/// parent's), so each child the record followed to its end is taken off its parent once the
-/// parent was listed after it went; a child that ran between two samples stays in its parent's
-/// row, which is the only place its bytes show.
-pub fn io(record: &Record) -> Io {
+/// one process's own storage I/O between two samples.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Own {
+    pub key: ProcessKey,
+    pub comm: Comm,
+    pub placement: Placement,
+    pub bytes: ProcessIo,
+}
+
+/// what each process did itself from the record's sample `first` to its sample `last`, by their
+/// places in the record, with every process that did nothing left out, and how many processes
+/// listed there gave no I/O. a process listed at or before `first` was already running, so only
+/// what it did after its last listing there counts; one first listed after it started inside, so
+/// all of it counts, and one gone by `first` isn't in it. a process's /proc/<pid>/io counts what
+/// every child it reaped did too, whole (Linux v7.3, kernel/exit.c `wait_task_zombie`, which adds
+/// the child's counters to its parent's), so each child followed to its end is taken off its
+/// parent once the parent was listed after it went; a child that ran between two samples stays
+/// in its parent's row, which is the only place its bytes show.
+pub fn own_io(record: &Record, first: usize, last: usize) -> (Vec<Own>, usize) {
     let mut followed: HashMap<ProcessKey, Followed> = HashMap::new();
     let mut unread = std::collections::HashSet::new();
-    for (place, sample) in record.samples.iter().enumerate() {
-        let started_before = place == 0;
+    for (place, sample) in record.samples.iter().enumerate().take(last + 1) {
+        let started_before = place <= first;
         for key in &sample.gone {
-            if let Some(known) = followed.get_mut(key) {
+            if started_before {
+                followed.remove(key);
+                unread.remove(key);
+            } else if let Some(known) = followed.get_mut(key) {
                 known.gone_at.get_or_insert(sample.at_ns);
             }
         }
@@ -69,6 +84,9 @@ pub fn io(record: &Record) -> Io {
             followed
                 .entry(process.key())
                 .and_modify(|known| {
+                    if started_before {
+                        known.from = io;
+                    }
                     known.to = io;
                     known.placement = process.cgroup;
                     known.comm = process.comm;
@@ -118,18 +136,32 @@ pub fn io(record: &Record) -> Io {
             reaped.entry(parent).or_default().add(child.to);
         }
     }
+    let owns = followed
+        .iter()
+        .filter_map(|(key, process)| {
+            let children = reaped.get(key).copied().unwrap_or_default();
+            let bytes = process.to.since(process.from).since(children);
+            (!bytes.is_nothing()).then_some(Own {
+                key: *key,
+                comm: process.comm,
+                placement: process.placement,
+                bytes,
+            })
+        })
+        .collect();
+    (owns, unread.len())
+}
+
+/// `record`'s storage I/O over the whole run, from its first sample to its last.
+pub fn io(record: &Record) -> Io {
+    let (owns, unread) = own_io(record, 0, record.samples.len().saturating_sub(1));
     let mut by_placement = vec![ProcessIo::default(); Placement::ALL.len()];
     let mut named: HashMap<(Placement, Comm), (usize, ProcessIo)> = HashMap::new();
-    for (key, process) in &followed {
-        let children = reaped.get(key).copied().unwrap_or_default();
-        let bytes = process.to.since(process.from).since(children);
-        if bytes == ProcessIo::default() {
-            continue;
-        }
-        by_placement[process.placement.index()].add(bytes);
-        let entry = named.entry((process.placement, process.comm)).or_default();
+    for own in owns {
+        by_placement[own.placement.index()].add(own.bytes);
+        let entry = named.entry((own.placement, own.comm)).or_default();
         entry.0 += 1;
-        entry.1.add(bytes);
+        entry.1.add(own.bytes);
     }
     let mut by_name: Vec<Named> = named
         .into_iter()
@@ -159,7 +191,7 @@ pub fn io(record: &Record) -> Io {
         pressure,
         by_placement,
         by_name,
-        unread: unread.len(),
+        unread,
     }
 }
 
@@ -170,14 +202,20 @@ fn mib(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1u32 << 20)
 }
 
-/// one row of the reading's tables: written, read and cancelled MiB, then what's beside them.
+/// one row of the reading's tables: written, read and cancelled block MiB, the MiB through
+/// write and read calls, then what's beside them.
 fn row(out: &mut String, bytes: ProcessIo, beside: &str) {
+    let calls = |bytes: Option<u64>| {
+        bytes.map_or_else(|| "not read".to_owned(), |b| format!("{:.1}", mib(b)))
+    };
     writeln!(
         out,
-        "{:>12.1} {:>12.1} {:>12.1}  {beside}",
+        "{:>12.1} {:>12.1} {:>12.1} {:>12} {:>12}  {beside}",
         mib(bytes.write_bytes),
         mib(bytes.read_bytes),
         mib(bytes.cancelled_write_bytes),
+        calls(bytes.write_call_bytes),
+        calls(bytes.read_call_bytes),
     )
     .expect("writing to a String can't fail");
 }
@@ -196,9 +234,16 @@ pub fn render_io(io: &Io) -> String {
         None => writeln!(out, "no I/O pressure in the record"),
     }
     .expect("writing to a String can't fail");
+    writeln!(
+        out,
+        "block MiB the block layer wrote and read for each, and the MiB each passed through write \
+         and read calls, to files, pipes, sockets and the terminal alike, an upper bound beside \
+         the block bytes that says nothing of where they went:"
+    )
+    .expect("writing to a String can't fail");
     let heading = format!(
-        "{:>12} {:>12} {:>12}",
-        "written MiB", "read MiB", "cancelled"
+        "{:>12} {:>12} {:>12} {:>12} {:>12}",
+        "written MiB", "read MiB", "cancelled", "write calls", "read calls"
     );
     writeln!(out, "{heading}  where").expect("writing to a String can't fail");
     for placement in Placement::ALL {
@@ -247,6 +292,8 @@ mod tests {
                 read_bytes: read,
                 write_bytes: written,
                 cancelled_write_bytes: 0,
+                read_call_bytes: Some(read),
+                write_call_bytes: Some(written),
             }),
             ..process
         }
@@ -296,7 +343,9 @@ mod tests {
             ProcessIo {
                 read_bytes: 50,
                 write_bytes: 600,
-                cancelled_write_bytes: 0
+                cancelled_write_bytes: 0,
+                read_call_bytes: Some(50),
+                write_call_bytes: Some(600),
             }
         );
         assert_eq!(
@@ -308,7 +357,9 @@ mod tests {
                 bytes: ProcessIo {
                     read_bytes: 5,
                     write_bytes: 900,
-                    cancelled_write_bytes: 0
+                    cancelled_write_bytes: 0,
+                    read_call_bytes: Some(5),
+                    write_call_bytes: Some(900),
                 },
             }
         );

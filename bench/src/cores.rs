@@ -12,6 +12,7 @@ mod io;
 mod memory;
 mod sampler;
 mod split;
+mod stall;
 mod step;
 mod timings;
 
@@ -23,5 +24,6 @@ pub use self::io::*;
 pub use self::memory::*;
 pub use self::sampler::*;
 pub use self::split::*;
+pub use self::stall::*;
 pub use self::step::*;
 pub use self::timings::*;

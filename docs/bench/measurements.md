@@ -53,8 +53,10 @@ plain ext4 store. They're never part of the gate.
 
 `shikumi-bench cores record --out <file> -- <command>` runs a command and samples the machine and the
 command every 100 ms. The command can be the gate's `nix run .#gate -- --log-format internal-json`,
-a measured job or a reading. The record is JSON lines in a published schema at version 2.5, which
-reads records at 2.0 to 2.4 too, and the recorder prints its own CPU over the run.
+a measured job or a reading. The record is JSON lines in a published schema at version 2.8, which
+reads records at 2.0 to 2.7 too, and the recorder prints its own CPU over the run. Its header says
+whether the kernel kept each task's delays (`kernel.task_delayacct`), the user's setting, which the
+recorder reads and never changes.
 
 Each sample holds:
 
@@ -62,13 +64,20 @@ Each sample holds:
 - every process's CPU time and cgroup;
 - the exact `usage_usec` of the cgroup v2 the command runs in, of every step cgroup under it, and of
   every Nix daemon connection's unit under `system-nix\x2ddaemon.slice`;
-- `/proc/vmstat`'s compaction counters, and the machine's I/O stall from `/proc/pressure/io`;
-- the machine's memory: `MemAvailable`, `Shmem` and `AnonPages` from `/proc/meminfo`, what's used on
-  the memory filesystem the memory root is on, and the stall on memory from `/proc/pressure/memory`.
-  A memfd's pages count in `Shmem` and not on that filesystem, so a near-reserve row's load is told
-  from the root's own pages;
+- each step cgroup's own stall on I/O from its `io.pressure`, which cgroup v2 keeps without the io
+  controller, and its `pswpin`, `pswpout`, `file_dirty`, `file_writeback` and
+  `workingset_refault_anon` from its `memory.stat`. A count the cgroup doesn't give is null;
+- `/proc/vmstat`'s compaction counters and pages swapped in and out, and the machine's I/O stall from
+  `/proc/pressure/io`;
+- the machine's memory: `MemAvailable`, `Shmem`, `AnonPages`, `Dirty`, `Writeback` and `Cached` from
+  `/proc/meminfo`, what's used on the memory filesystem the memory root is on, and the stall on memory
+  from `/proc/pressure/memory`. A memfd's pages count in `Shmem` and not on that filesystem, so a
+  near-reserve row's load is told from the root's own pages;
 - each listed process's block-layer reads and writes from its `/proc/<pid>/io`, which `cores read`
-  sums by where each process ran and by its name.
+  sums by where each process ran and by its name, and per step by process. Beside them come its
+  `rchar` and `wchar`, the bytes it passed through read and write calls, to files, pipes, sockets and
+  the terminal alike. They're counted on any filesystem, so they're an upper bound beside the block
+  bytes, and the reading never places them on a disk or a filesystem.
 
 The record also holds the build starts and stops Nix reports, and the step marks any process writes
 on the command's stderr. Every other line of the command's stderr goes in the record as it came, with
@@ -162,3 +171,20 @@ the ones around it: the least `MemAvailable`, the most `Shmem`, `AnonPages` and 
 and the memory stall's growth. Then come the flushes, each with its wall beside the dirty and
 writeback MiB it started with, summed by the step around them and over every flush, with unread
 readings counted and named.
+
+Last comes each marked step's stall on I/O over the same samples, some and full:
+
+- the machine's;
+- the step's own cgroup's;
+- the remainder, the rest of the machine's tasks, which no count names;
+- beside them, the pages the machine and the step's cgroup swapped in and out, the most dirty and
+  writeback, and the processes that wrote inside the step, each by its pid.
+
+A writer's row holds what the samples saw it write. Bytes a child wrote that no sample listed land
+on the process that reaped it: all of a child that ran between two samples, and what a listed child
+wrote after its last listing. So the step's writers add up to what was written, but the split
+between a child and its reaper isn't exact.
+
+A step with no cgroup of its own says so, and a count its cgroup didn't give reads as not read,
+never as none. Without the kernel's delay accounting a step's own stall isn't split between the
+processes in its cgroup, such as a build and its owner, and the reading says so.

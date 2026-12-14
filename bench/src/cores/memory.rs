@@ -32,7 +32,7 @@ pub fn memory(record: &Record, steps: &[JobStep]) -> Vec<StepMemory> {
     let points: Vec<(u64, MachineMemory)> = record
         .samples
         .iter()
-        .filter_map(|sample| Some((sample.at_ns, sample.memory?)))
+        .filter_map(|sample| Some((sample.at_ns, *sample.memory.as_deref()?)))
         .collect();
     steps
         .iter()
@@ -120,7 +120,7 @@ mod tests {
             Line::Sample(Sample {
                 at_ns: ms * MS,
                 cpus: busy(ms),
-                memory: Some(MachineMemory {
+                memory: Some(Box::new(MachineMemory {
                     available: available * GIB,
                     shmem: shmem * GIB,
                     anon: GIB,
@@ -129,7 +129,10 @@ mod tests {
                         some_us: stall,
                         full_us: stall / 2,
                     }),
-                }),
+                    dirty: None,
+                    writeback: None,
+                    cached: None,
+                })),
                 ..Sample::default()
             })
         };

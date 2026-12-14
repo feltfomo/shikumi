@@ -1,7 +1,8 @@
 //! `cores record`: runs a command as a child and samples beside it every CPU's and every process's
-//! CPU time, the exact CPU of the cgroup the command runs in, of each step cgroup under it and of
-//! each Nix daemon connection's unit, and keeps the build activities Nix reports and the step
-//! marks on the child's stderr, all as one record's lines.
+//! CPU time and I/O, the exact CPU of the cgroup the command runs in, of each step cgroup under it
+//! and of each Nix daemon connection's unit, each step cgroup's stall on I/O and swap, and the
+//! machine's memory, and keeps the build activities Nix reports and the step marks on the child's
+//! stderr, all as one record's lines.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -36,7 +37,8 @@ pub(super) const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 pub(super) const DAEMON_SLICE: &str = "/system.slice/system-nix\\x2ddaemon.slice";
 
 /// where a record reads the machine: its machine-wide /proc files (stat, vmstat, meminfo,
-/// pressure/io, pressure/memory and schedstat), the memory filesystem the memory root is on, the
+/// pressure/io, pressure/memory, schedstat and sys/kernel/task_delayacct), the memory filesystem
+/// the memory root is on, the
 /// cgroup v2 mount, and the job's cgroup in it. [`Host::machine`] is the one the product reads; a
 /// test plants its own. a process's /proc entry is always read where the process is, since the
 /// recorded command and its children are real.
@@ -168,6 +170,7 @@ fn record_on(out: &Path, command: &[String], host: &Host) -> Result<Recorded, St
             run_time,
             job_cgroup,
             daemon,
+            delay_accounting: delay_accounting(host),
         }),
     );
     let (stop, stopped) = mpsc::channel::<()>();
@@ -302,8 +305,8 @@ struct Sampler {
     path: String,
     buffer: Vec<u8>,
     known: HashMap<u32, Known>,
-    units: HashMap<String, KnownCgroup>,
-    steps: HashMap<String, KnownCgroup>,
+    units: HashMap<String, KnownCgroup<u64>>,
+    steps: HashMap<String, KnownCgroup<StepRead>>,
     generation: u64,
     sample: Sample,
 }
@@ -313,9 +316,19 @@ struct Known {
     generation: u64,
 }
 
-struct KnownCgroup {
-    usage_usec: u64,
+/// a child cgroup as it was last listed: what was read of it, and the sample that last saw it.
+struct KnownCgroup<R> {
+    read: R,
     generation: u64,
+}
+
+/// what a sample reads of a step's cgroup: its CPU, its tasks' stall on storage I/O, and its
+/// swap and page-cache counts. a step is listed again when any of them changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StepRead {
+    usage_usec: u64,
+    io_pressure: Option<crate::record::Stall>,
+    memory: Option<CgroupMemory>,
 }
 
 impl Sampler {
@@ -404,14 +417,16 @@ impl Sampler {
             read_children(
                 job,
                 wanted,
-                path,
-                buffer,
+                read_step,
+                (path, buffer),
                 steps,
                 generation,
                 |seen| match seen {
-                    Seen::Changed(name, usage_usec) => sample.steps.push(StepUsage {
+                    Seen::Changed(name, read) => sample.steps.push(StepUsage {
                         dir: name,
-                        usage_usec,
+                        usage_usec: read.usage_usec,
+                        io_pressure: read.io_pressure,
+                        memory: read.memory,
                     }),
                     Seen::Gone(name) => sample.steps_gone.push(name),
                 },
@@ -423,8 +438,8 @@ impl Sampler {
             read_children(
                 slice,
                 wanted,
-                path,
-                buffer,
+                read_cpu,
+                (path, buffer),
                 units,
                 generation,
                 |seen| match seen {
@@ -443,6 +458,14 @@ impl Sampler {
         // the counters only grow, and the kernel never drops one, so each sample writes over the
         // last one's entries in place rather than allocating a map's nodes again.
         compacting(buffer, sample.compaction.get_or_insert_default());
+        let [pages_in, pages_out] =
+            crate::measure::keyed(buffer, ["pswpin", "pswpout"]).map(crate::measure::count);
+        sample.swap = pages_in
+            .zip(pages_out)
+            .map(|(pages_in, pages_out)| Swapped {
+                pages_in,
+                pages_out,
+            });
         // a kernel built without pressure stall information has no file, and a sample says none.
         buffer.clear();
         sample.io_pressure = File::open(&*io_pressure)
@@ -451,9 +474,18 @@ impl Sampler {
             .and_then(|_| crate::measure::pressure(std::str::from_utf8(buffer).ok()?));
         buffer.clear();
         File::open(&*meminfo)?.read_to_end(buffer)?;
-        let [available, shmem, anon] =
-            crate::measure::keyed(buffer, ["MemAvailable", "Shmem", "AnonPages"])
-                .map(crate::measure::kib);
+        let [available, shmem, anon, dirty, writeback, cached] = crate::measure::keyed(
+            buffer,
+            [
+                "MemAvailable",
+                "Shmem",
+                "AnonPages",
+                "Dirty",
+                "Writeback",
+                "Cached",
+            ],
+        )
+        .map(crate::measure::kib);
         buffer.clear();
         let pressure = File::open(&*memory_pressure)
             .and_then(|mut file| file.read_to_end(buffer))
@@ -462,13 +494,18 @@ impl Sampler {
         sample.memory = available
             .zip(shmem)
             .zip(anon)
-            .map(|((available, shmem), anon)| MachineMemory {
-                available,
-                shmem,
-                anon,
-                filesystem_used: shikumi_state::memory::space_at(memory_filesystem)
-                    .map(|space| space.size.saturating_sub(space.free)),
-                pressure,
+            .map(|((available, shmem), anon)| {
+                Box::new(MachineMemory {
+                    available,
+                    shmem,
+                    anon,
+                    filesystem_used: shikumi_state::memory::space_at(memory_filesystem)
+                        .map(|space| space.size.saturating_sub(space.free)),
+                    pressure,
+                    dirty,
+                    writeback,
+                    cached,
+                })
             });
         if *schedstat {
             buffer.clear();
@@ -574,23 +611,85 @@ fn read_usage(stat: Option<&str>, buffer: &mut Vec<u8>) -> io::Result<Option<u64
 }
 
 /// what [`read_children`] found of one child cgroup.
-enum Seen {
-    /// new, or its usage changed since it was last listed.
-    Changed(Text, u64),
+enum Seen<R> {
+    /// new, or what's read of it changed since it was last listed.
+    Changed(Text, R),
     /// listed before, and gone now.
     Gone(Text),
 }
 
-/// lists every child cgroup of `parent` whose name is `wanted` and that's new or whose usage
-/// changed since it was last listed, and each one listed before that's gone.
-fn read_children(
+/// the contents of the file `name` in the cgroup whose directory `path` holds, into `buffer`,
+/// with `path` as it was after; false if it can't be read.
+fn read_in(path: &mut String, name: &str, buffer: &mut Vec<u8>) -> bool {
+    let at = path.len();
+    path.push('/');
+    path.push_str(name);
+    buffer.clear();
+    let read = File::open(path.as_str())
+        .and_then(|mut file| file.read_to_end(buffer))
+        .is_ok();
+    path.truncate(at);
+    read
+}
+
+/// a cgroup's `usage_usec`, or none if its cpu.stat can't be read, as a removed cgroup's can't.
+fn read_cpu(path: &mut String, buffer: &mut Vec<u8>) -> Option<u64> {
+    read_in(path, "cpu.stat", buffer)
+        .then(|| usage_usec(buffer))
+        .flatten()
+}
+
+/// a step cgroup's CPU, its stall on I/O and its memory.stat counts, or none if its cpu.stat
+/// can't be read. a cgroup with no io.pressure, as a kernel without pressure stall information
+/// gives, has none, and a memory.stat key the kernel doesn't keep is none on its own.
+fn read_step(path: &mut String, buffer: &mut Vec<u8>) -> Option<StepRead> {
+    let usage_usec = read_cpu(path, buffer)?;
+    let io_pressure = read_in(path, "io.pressure", buffer)
+        .then(|| crate::measure::pressure(std::str::from_utf8(buffer).ok()?))
+        .flatten();
+    let memory = read_in(path, "memory.stat", buffer).then(|| {
+        let [
+            pswpin,
+            pswpout,
+            file_dirty,
+            file_writeback,
+            workingset_refault_anon,
+        ] = crate::measure::keyed(
+            buffer,
+            [
+                "pswpin",
+                "pswpout",
+                "file_dirty",
+                "file_writeback",
+                "workingset_refault_anon",
+            ],
+        )
+        .map(crate::measure::count);
+        CgroupMemory {
+            pswpin,
+            pswpout,
+            file_dirty,
+            file_writeback,
+            workingset_refault_anon,
+        }
+    });
+    Some(StepRead {
+        usage_usec,
+        io_pressure,
+        memory,
+    })
+}
+
+/// lists every child cgroup of `parent` whose name is `wanted` and that's new or of which `read`
+/// gives something other than it last listed, and each one listed before that's gone.
+fn read_children<R: Copy + PartialEq>(
     parent: &std::ffi::CStr,
     wanted: impl Fn(&str) -> bool,
-    path: &mut String,
-    buffer: &mut Vec<u8>,
-    known: &mut HashMap<String, KnownCgroup>,
+    read: impl Fn(&mut String, &mut Vec<u8>) -> Option<R>,
+    (path, buffer): (&mut String, &mut Vec<u8>),
+    known: &mut HashMap<String, KnownCgroup<R>>,
     generation: u64,
-    mut seen: impl FnMut(Seen),
+    mut seen: impl FnMut(Seen<R>),
 ) -> io::Result<()> {
     let parent_text = parent.to_str().map_err(io::Error::other)?;
     match RawDir::open(parent) {
@@ -602,26 +701,21 @@ fn read_children(
                 return;
             }
             path.clear();
-            write!(path, "{parent_text}/{name}/cpu.stat").expect("writing to a String can't fail");
-            buffer.clear();
+            write!(path, "{parent_text}/{name}").expect("writing to a String can't fail");
             // a cgroup removed between the listing and its read is gone from this sample.
-            let Some(usage_usec) = File::open(path.as_str())
-                .and_then(|mut file| file.read_to_end(buffer))
-                .ok()
-                .and_then(|_| usage_usec(buffer))
-            else {
+            let Some(now) = read(path, buffer) else {
                 return;
             };
             let changed = match known.get_mut(name) {
                 Some(known) => {
                     known.generation = generation;
-                    std::mem::replace(&mut known.usage_usec, usage_usec) != usage_usec
+                    std::mem::replace(&mut known.read, now) != now
                 }
                 None => {
                     known.insert(
                         name.to_owned(),
                         KnownCgroup {
-                            usage_usec,
+                            read: now,
                             generation,
                         },
                     );
@@ -629,7 +723,7 @@ fn read_children(
                 }
             };
             if changed && let Ok(name) = Text::new(name) {
-                seen(Seen::Changed(name, usage_usec));
+                seen(Seen::Changed(name, now));
             }
         }),
         // the daemon's slice is gone while no connection is open, and every unit with it.
@@ -753,6 +847,20 @@ fn job_cgroup_source(pid: u32, host: &Host) -> JobCgroupSource {
 }
 
 /// where the record's daemon connections come from: the daemon's slice, if it's there.
+/// whether the kernel keeps each task's delays, /proc/sys/kernel/task_delayacct's `1` or `0`
+/// (Documentation/accounting/delay-accounting.rst at Linux v7.3), or none where the file can't
+/// be read or says neither. it's the user's setting, read and never changed.
+fn delay_accounting(host: &Host) -> Option<bool> {
+    match std::fs::read(host.file("sys/kernel/task_delayacct"))
+        .ok()?
+        .trim_ascii()
+    {
+        b"1" => Some(true),
+        b"0" => Some(false),
+        _ => None,
+    }
+}
+
 fn daemon_source(host: &Host) -> DaemonSource {
     let slice = format!("{}{DAEMON_SLICE}", host.cgroup);
     match std::fs::metadata(&slice) {
@@ -868,15 +976,27 @@ fn read_process(pid: u32, path: &mut String, buffer: &mut Vec<u8>) -> Option<Pro
     Some(process)
 }
 
-/// a process's block-layer counters from its /proc/<pid>/io; none unless all three are there.
+/// a process's counters from its /proc/<pid>/io: none unless all three block-layer counts are
+/// there, and each call count none on its own where its key isn't.
 fn parse_io(io: &[u8]) -> Option<ProcessIo> {
     use crate::measure::{count, keyed};
-    let [read_bytes, write_bytes, cancelled_write_bytes] =
-        keyed(io, ["read_bytes", "write_bytes", "cancelled_write_bytes"]).map(count);
+    let [read_bytes, write_bytes, cancelled_write_bytes, rchar, wchar] = keyed(
+        io,
+        [
+            "read_bytes",
+            "write_bytes",
+            "cancelled_write_bytes",
+            "rchar",
+            "wchar",
+        ],
+    )
+    .map(count);
     Some(ProcessIo {
         read_bytes: read_bytes?,
         write_bytes: write_bytes?,
         cancelled_write_bytes: cancelled_write_bytes?,
+        read_call_bytes: rchar,
+        write_call_bytes: wchar,
     })
 }
 
@@ -1093,6 +1213,10 @@ fn relay(writer: &Mutex<BufWriter<File>>, stderr: ChildStderr) -> io::Result<()>
     let mut reader = BufReader::new(stderr);
     let mut line = Vec::new();
     let mut builds = HashMap::new();
+    // held until the command's stderr closes, so the recorder writes nothing else to stderr
+    // while the command runs: its warnings go out before the command starts. a write from
+    // another thread in that time would wait here for the command, and a thread that waits so,
+    // such as one the command waits on in turn, hangs the record.
     let mut terminal = io::stderr().lock();
     loop {
         line.clear();
@@ -1127,7 +1251,8 @@ mod tests {
     use crate::cores::fixtures::*;
 
     // a process's three block-layer counters are read by name from its /proc/<pid>/io, and one
-    // missing leaves the process without I/O rather than with a zero.
+    // missing leaves the process without I/O rather than with a zero; its call counts are read
+    // beside them, each none on its own where its key isn't there.
     #[test]
     fn a_process_s_io_is_read_by_name_and_all_three_or_none() {
         let io = b"rchar: 900\nwchar: 800\nsyscr: 3\nread_bytes: 4096\nwrite_bytes: 8192\n\
@@ -1137,10 +1262,18 @@ mod tests {
             Some(ProcessIo {
                 read_bytes: 4096,
                 write_bytes: 8192,
-                cancelled_write_bytes: 512
+                cancelled_write_bytes: 512,
+                read_call_bytes: Some(900),
+                write_call_bytes: Some(800),
             })
         );
         assert_eq!(parse_io(b"read_bytes: 1\nwrite_bytes: 2\n"), None);
+        assert_eq!(
+            parse_io(b"read_bytes: 1\nwrite_bytes: 2\ncancelled_write_bytes: 0\n")
+                .map(|io| (io.read_call_bytes, io.write_call_bytes)),
+            Some((None, None)),
+            "a call count the line lacks is none, never a count of none"
+        );
     }
 
     // /proc/vmstat's compaction counters come back by name and every other line is passed over;
@@ -1294,7 +1427,13 @@ mod tests {
             "cpu  2 0 2 20 0 0 0 0 0 0\ncpu0 1 0 1 10 0 0 0 0 0 0\ncpu1 1 0 1 10 0 0 0 0 0 0\n",
         )
         .unwrap();
-        std::fs::write(proc.join("vmstat"), "compact_stall 0\n").unwrap();
+        std::fs::write(
+            proc.join("vmstat"),
+            "compact_stall 0\npswpin 30\npswpout 70\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(proc.join("sys/kernel")).unwrap();
+        std::fs::write(proc.join("sys/kernel/task_delayacct"), "0\n").unwrap();
         std::fs::write(
             proc.join("pressure/io"),
             "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\
@@ -1303,8 +1442,9 @@ mod tests {
         .unwrap();
         std::fs::write(
             proc.join("meminfo"),
-            "MemTotal:       64 kB\nMemAvailable:   40 kB\nShmem:          12 kB\n\
-             AnonPages:      20 kB\n",
+            "MemTotal:       64 kB\nMemAvailable:   40 kB\nCached:         16 kB\n\
+             Shmem:          12 kB\nAnonPages:      20 kB\nDirty:           2 kB\n\
+             Writeback:       1 kB\n",
         )
         .unwrap();
         std::fs::write(
@@ -1370,6 +1510,7 @@ mod tests {
         for sample in &record.samples {
             let memory = sample
                 .memory
+                .as_deref()
                 .expect("a sample without the machine's memory");
             assert_eq!(
                 (memory.available, memory.shmem, memory.anon),
@@ -1461,6 +1602,310 @@ mod tests {
                 .iter()
                 .map(|s| s.cgroup_usec)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    // each step cgroup's stall on I/O and its memory.stat counts are read in a sample beside its
+    // CPU, with the machine's swap, dirty and writeback pages and its delay accounting; a step
+    // cgroup without io.pressure, and a memory.stat without a key, give none for that count
+    // alone, never a count of none.
+    #[test]
+    fn a_step_cgroup_s_stall_and_swap_are_read_and_a_missing_one_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("record.jsonl");
+        let host = planted_host(dir.path(), Some(1_000));
+        let job = dir.path().join("cgroup/job");
+        let full = job.join("shikumi-step-1-1-full");
+        let bare = job.join("shikumi-step-1-2-bare");
+        for step in [&full, &bare] {
+            std::fs::create_dir_all(step).unwrap();
+            std::fs::write(step.join("cpu.stat"), "usage_usec 500\n").unwrap();
+        }
+        std::fs::write(
+            full.join("io.pressure"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=5000000\n\
+             full avg10=0.00 avg60=0.00 avg300=0.00 total=4000000\n",
+        )
+        .unwrap();
+        std::fs::write(
+            full.join("memory.stat"),
+            "anon 4096\nfile_dirty 8192\nfile_writeback 0\nworkingset_refault_anon 3\n\
+             pswpin 2\npswpout 1000\n",
+        )
+        .unwrap();
+        std::fs::write(bare.join("memory.stat"), "anon 4096\npswpin 9\n").unwrap();
+        let command = ["sh".to_owned(), "-c".to_owned(), SPINS.to_owned()];
+        assert_eq!(record_on(&out, &command, &host).unwrap().exit.code(), 0);
+        let record = read(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(record.header.delay_accounting, Some(false));
+        let listed = |dir: &str| {
+            record
+                .samples
+                .iter()
+                .flat_map(|sample| &sample.steps)
+                .find(|step| step.dir.as_str() == dir)
+                .cloned()
+                .unwrap_or_else(|| panic!("{dir} was never listed"))
+        };
+        let full = listed("shikumi-step-1-1-full");
+        assert_eq!(
+            full.io_pressure,
+            Some(crate::record::Stall {
+                some_us: 5_000_000,
+                full_us: 4_000_000
+            })
+        );
+        assert_eq!(
+            full.memory,
+            Some(CgroupMemory {
+                pswpin: Some(2),
+                pswpout: Some(1000),
+                file_dirty: Some(8192),
+                file_writeback: Some(0),
+                workingset_refault_anon: Some(3),
+            })
+        );
+        let bare = listed("shikumi-step-1-2-bare");
+        assert_eq!(
+            bare.io_pressure, None,
+            "no io.pressure is none, not a stall"
+        );
+        assert_eq!(
+            bare.memory,
+            Some(CgroupMemory {
+                pswpin: Some(9),
+                ..CgroupMemory::default()
+            })
+        );
+        for sample in &record.samples {
+            assert_eq!(
+                sample.swap,
+                Some(Swapped {
+                    pages_in: 30,
+                    pages_out: 70
+                })
+            );
+            let memory = sample
+                .memory
+                .as_deref()
+                .expect("a sample without the machine's memory");
+            assert_eq!(
+                (memory.dirty, memory.writeback, memory.cached),
+                (Some(2 << 10), Some(1 << 10), Some(16 << 10))
+            );
+        }
+    }
+
+    // a real writer inside a step: the command marks a step, writes and syncs 64 MiB in its
+    // test's directory, ends the step, then writes 32 MiB more outside it, which the step's
+    // window leaves out. the reading puts the 64 MiB on the pids below the command, whole,
+    // however the samples fell: on `dd` where a sample saw it after its last write, on the
+    // subshell that reaped it where none saw it, and split between the two where one saw it
+    // mid-write, which the test after it forces. its write calls are counted on any filesystem,
+    // so they're held everywhere; its block-layer bytes are charged only where a disk is under
+    // the directory, so they're held to the 64 MiB only there, and the test says which it held.
+    //
+    // the window lists every writer on the machine, and other programs write in it as they
+    // please, so what the step's own writing is held to is the command's processes: the pids
+    // whose sampled parents reach the command. a writer outside the command, this test's own
+    // thread, writes 64 MiB inside the step, ordered there by files the two wait on, so a count
+    // of every writer can't pass.
+    #[test]
+    fn a_real_writer_is_named_in_its_step_by_its_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let on_disk = shikumi_state::memory::in_memory_at(dir.path()) == Some(false);
+        let out = dir.path().join("record.jsonl");
+        let host = planted_host(dir.path(), None);
+        let start = mark_line(Edge::Start, "write".to_owned()).unwrap();
+        let end = mark_line(Edge::End, "write".to_owned()).unwrap();
+        let (started, outside_done) = (dir.path().join("started"), dir.path().join("outside-done"));
+        let script = format!(
+            "printf '%s' '{start}' >&2; : > '{started}'; \
+             n=0; while [ ! -e '{outside_done}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; \
+             sleep 0.2; \
+             (dd if=/dev/zero of='{file}' bs=1M count=64 conv=fsync status=none; sleep 0.3); \
+             printf '%s' '{end}' >&2; sleep 0.3; \
+             (dd if=/dev/zero of='{after}' bs=1M count=32 conv=fsync status=none; sleep 0.3)",
+            started = started.display(),
+            outside_done = outside_done.display(),
+            file = dir.path().join("written").display(),
+            after = dir.path().join("after").display(),
+        );
+        let outside = {
+            let written = dir.path().join("outside");
+            std::thread::spawn(move || {
+                while !started.exists() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let mut file = std::fs::File::create(&written).unwrap();
+                let slice = vec![0u8; 1 << 20];
+                for _ in 0..64 {
+                    std::io::Write::write_all(&mut file, &slice).unwrap();
+                }
+                std::fs::File::create(&outside_done).unwrap();
+            })
+        };
+        let command = ["sh".to_owned(), "-c".to_owned(), script];
+        assert_eq!(record_on(&out, &command, &host).unwrap().exit.code(), 0);
+        outside.join().unwrap();
+        let record = read(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let parents: std::collections::BTreeMap<u32, u32> = record
+            .samples
+            .iter()
+            .flat_map(|sample| &sample.processes)
+            .map(|process| (process.pid, process.ppid))
+            .collect();
+        let commands = |pid: u32| {
+            let mut at = pid;
+            while at != record.header.child_pid {
+                match parents.get(&at) {
+                    Some(&parent) if parent != at && parent != 0 => at = parent,
+                    _ => return false,
+                }
+            }
+            true
+        };
+        let steps = breakdown(&record, SECOND).job_steps;
+        let read = stall(&record, &steps);
+        let write = read
+            .iter()
+            .find(|step| step.name == "write")
+            .unwrap_or_else(|| panic!("no write step read: {read:?}"));
+        let calls = |writer: &Writer| writer.bytes.write_call_bytes.unwrap_or(0);
+        let own: Vec<&Writer> = write
+            .writers
+            .iter()
+            .filter(|writer| commands(writer.pid))
+            .collect();
+        let below: Vec<&Writer> = own
+            .iter()
+            .copied()
+            .filter(|writer| writer.pid != record.header.child_pid)
+            .collect();
+        let calls_below: u64 = below.iter().copied().map(calls).sum();
+        assert!(
+            calls_below >= 64 << 20,
+            "the pids below the command hold less than the step's 64 MiB of write calls: \
+             {below:?}, of every writer {:?}",
+            write.writers
+        );
+        let inside: u64 = own.iter().copied().map(calls).sum();
+        assert!(
+            inside < (64 + 32) << 20,
+            "the 32 MiB written after the step's end is counted inside it: {own:?}"
+        );
+        if on_disk {
+            let block: u64 = below.iter().map(|writer| writer.bytes.write_bytes).sum();
+            assert!(
+                block >= 64 << 20,
+                "on a disk, the pids below the command hold the step's 64 MiB of block bytes: \
+                 {below:?}"
+            );
+            eprintln!(
+                "held: write calls and block bytes, {} on a disk",
+                dir.path().display()
+            );
+        } else {
+            eprintln!(
+                "held: write calls only, {} is on a memory filesystem, where the kernel charges \
+                 no block writes",
+                dir.path().display()
+            );
+        }
+    }
+
+    // a child that a sample lists mid-write, then writes the rest and is reaped before the next
+    // sample: the listing is all the samples saw of it, so the rest is on the process that
+    // reaped it, and the two hold every byte together. the test takes the samples itself, each
+    // once the state it reads is reached: `dd`'s first 32 MiB in its file, then `dd` reaped by
+    // the shell, which says so with a file before it waits to be let go.
+    #[test]
+    fn a_child_s_writes_after_its_last_sample_land_on_its_reaper() {
+        const HALF: u64 = 32 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for fifo in ["feed", "release"] {
+            let made = Command::new("mkfifo").arg(path(fifo)).status().unwrap();
+            assert!(made.success(), "mkfifo {fifo}: {made}");
+        }
+        let script = format!(
+            "dd if='{feed}' of='{written}' bs=1M count=64 iflag=fullblock status=none; \
+             : > '{reaped}'; read -r _ < '{release}' || :",
+            feed = path("feed").display(),
+            written = path("written").display(),
+            reaped = path("reaped").display(),
+            release = path("release").display(),
+        );
+        let mut sampler = Sampler::new(
+            false,
+            Cgroups {
+                job: None,
+                daemon: false,
+            },
+            &planted_host(dir.path(), None),
+        )
+        .unwrap();
+        let mut samples = Vec::new();
+        let mut sample = |samples: &mut Vec<Sample>| {
+            sampler.take(monotonic_ns(), false).unwrap();
+            samples.push(sampler.sample.clone());
+        };
+        let until = |what: &str, reached: &dyn Fn() -> bool| {
+            let started = std::time::Instant::now();
+            while !reached() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "{what} never happened"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut shell = Command::new("sh").arg("-c").arg(&script).spawn().unwrap();
+        // opening the feed waits for `dd` to open it, so `dd` is running from here on.
+        let mut feed = File::create(path("feed")).unwrap();
+        sample(&mut samples);
+        let block = vec![0u8; 1 << 20];
+        let half = |feed: &mut File| {
+            for _ in 0..HALF >> 20 {
+                feed.write_all(&block).unwrap();
+            }
+        };
+        half(&mut feed);
+        until("dd writing its first 32 MiB", &|| {
+            std::fs::metadata(path("written")).is_ok_and(|file| file.len() == HALF)
+        });
+        sample(&mut samples);
+        half(&mut feed);
+        drop(feed);
+        until("the shell reaping dd", &|| path("reaped").exists());
+        sample(&mut samples);
+        drop(File::create(path("release")).unwrap());
+        assert!(shell.wait().unwrap().success());
+
+        let pid = shell.id();
+        let dd = samples[1]
+            .processes
+            .iter()
+            .find(|process| process.ppid == pid)
+            .unwrap_or_else(|| panic!("the mid-write sample doesn't list dd: {:?}", samples[1]))
+            .pid;
+        let mut record = Plan::new(samples.len()).record();
+        record.samples.clone_from(&samples);
+        let (owns, _) = own_io(&record, 0, samples.len() - 1);
+        let calls = |of: u32| {
+            owns.iter()
+                .find(|own| own.key.pid == of)
+                .and_then(|own| own.bytes.write_call_bytes)
+                .unwrap_or(0)
+        };
+        assert_eq!(calls(dd), HALF, "dd holds what the sample saw it write");
+        assert!(
+            calls(pid) >= HALF,
+            "the shell that reaped dd holds the 32 MiB dd wrote after the sample: {owns:?}"
+        );
+        assert!(
+            calls(pid) < 2 * HALF,
+            "the shell holds dd's first 32 MiB again, which dd's row already holds: {owns:?}"
         );
     }
 
