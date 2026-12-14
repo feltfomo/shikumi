@@ -333,9 +333,9 @@ impl Upkeep<'_> {
             let landings = self.quiet.step(|| {
                 crate::cache::land(caching.dir, caching.database, &paths).map_err(io::Error::other)
             })?;
-            for (row, landing) in batch.iter().zip(landings) {
+            for (row, landing) in batch.iter().zip(landings.each) {
                 match landing {
-                    crate::cache::Landing::Landed { front } => {
+                    crate::cache::Landing::Landed { front, .. } => {
                         *landed = landed.saturating_add(row.bytes);
                         self.remove(&front)?;
                     }

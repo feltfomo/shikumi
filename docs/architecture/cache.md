@@ -106,11 +106,17 @@ a tree by streaming its NAR into a restore of it. A writer's directory there is 
 writer lives, and made under a lock the cache's sweep takes whole, so the sweep never takes what a
 live writer is making.
 
-It syncs the filesystem once, renames each copy to its stable name, syncs the names directory so the
-renames are on disk, and only then records the batch landed, in one commit, and removes the front-tier
-copies. A crash before the rename leaves a temporary name no row points at, and one between the rename
-and the record leaves a stable name no row points at. The cache's sweep removes both, so no crash
-leaves a row without its bytes.
+Each copy that holds its hash is synced in the thread that made it: every file and directory of it,
+deepest first, a symlink through the directory holding it. Nothing syncs the whole filesystem, which
+would wait on every other program's writes. The landing says, for each landed copy, how many entries
+it synced before its name, and that no whole-filesystem sync ran. The count says the landing reached
+each sync, not that the kernel wrote it.
+
+Then it renames each copy to its stable name, syncs the names directory so the renames are on disk,
+and only then records the batch landed, in one commit, and removes the front-tier copies. A crash
+before the rename leaves a temporary name no row points at, and one between the rename and the record
+leaves a stable name no row points at. The cache's sweep removes both, so no crash leaves a row
+without its bytes.
 
 Every copy reaches its stable name the same way, a snapshot's file and a name's link included, and
 only once what a row will name is synced. A copy whose stats or hash don't hold is forgotten, and its
@@ -183,7 +189,7 @@ then the rows, so a directory a build is handing over is either leased still or 
 - A hand-over is one rename per run directory and one commit, the earlier copies it keeps statted
   before that commit.
 - A landing finds what to land through an index on the front tier's copies, so it grows with what's
-  waiting rather than with the cache. It copies and hashes each byte once, a batch across the pool with
-  one sync and one commit.
+  waiting rather than with the cache. It copies, hashes and syncs each byte once, a batch across the
+  pool with one sync of the names and one commit.
 - An eviction reads each row's path, size and copy once and sorts the candidates, linear in rows with
   a log factor.

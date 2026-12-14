@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use shikumi_derivation::{Hashing, StorePath};
@@ -295,8 +294,10 @@ pub(crate) fn put_named(made: &Path, named: &Path) -> io::Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Landing {
     /// its copy is at its stable name, recorded; `front`, the copy it came from, no lease names
-    /// and no build can read there any more, so the caller removes it.
-    Landed { front: PathBuf },
+    /// and no build can read there any more, so the caller removes it. `synced` is how many of
+    /// the copy's files and directories were synced before its name: that the landing reached
+    /// each one's sync, not that the kernel wrote it.
+    Landed { front: PathBuf, synced: usize },
     /// it had landed already, a later build's copy replaced the one asked for, or a live build's
     /// lease names it, so it stays in the front tier for a later landing.
     Nothing,
@@ -307,34 +308,42 @@ pub(crate) enum Landing {
     Full(PathBuf),
 }
 
+/// what a batch's landing came to: each path's, in the order asked, and the landing directory a
+/// whole-filesystem sync ran over, none when every copy was synced on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Landed {
+    pub(crate) each: Vec<Landing>,
+    pub(crate) whole_filesystem: Option<PathBuf>,
+}
+
 /// where a landing stopped, in a test of what a crash there leaves.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stop {
     Copied,
-    Synced,
     Renamed,
 }
 
 /// lands each of `paths` whose row still names a front-tier copy in the disk tier, as one batch,
 /// returning what each came to in `paths`' order. under the paths' locks it reads their rows
-/// again, then checks each copy holds its stats and copies it under a temporary name, hashing it
-/// against the hash it's addressed with, all side by side; then syncs the filesystem once, puts
-/// every copy no live lease names at its stable name, and only then records them landed, in one
-/// write. what a crash leaves, a temporary name or a stable name no row names as landed, the sweep
-/// removes.
+/// again, then checks each copy holds its stats, copies it under a temporary name, hashing it
+/// against the hash it's addressed with, and syncs that copy's files and directories, all side by
+/// side, each in its own copy's thread; then puts every copy no live lease names at its stable
+/// name, syncs the names, and only then records them landed, in one write. what a crash leaves, a
+/// temporary name or a stable name no row names as landed, the sweep removes.
 pub(crate) fn land(
     cache: &CacheDir,
     database: &Database,
     paths: &[StorePath],
-) -> Result<Vec<Landing>, EngineError> {
+) -> Result<Landed, EngineError> {
     land_until(cache, database, paths, None)
 }
 
 /// what checking and copying one path's front-tier copy came to.
 enum Copied {
-    /// the checked copy, under its temporary name.
-    To(PathBuf),
+    /// the checked copy, under its temporary name, and how many of its files and directories
+    /// were synced.
+    To(PathBuf, usize),
     Changed,
     Full,
 }
@@ -345,12 +354,16 @@ fn land_until(
     paths: &[StorePath],
     #[cfg(test)] stop: Option<Stop>,
     #[cfg(not(test))] _stop: Option<()>,
-) -> Result<Vec<Landing>, EngineError> {
+) -> Result<Landed, EngineError> {
     let io = |at: &Path| {
         let at = at.to_owned();
         move |source| EngineError::Io { path: at, source }
     };
     let mut landings = vec![Landing::Nothing; paths.len()];
+    let done = |each: Vec<Landing>| Landed {
+        each,
+        whole_filesystem: None,
+    };
     cache.make().map_err(io(cache.root()))?;
     // taken in one order, so two owners never wait on each other's.
     let mut locking: Vec<&StorePath> = paths.iter().collect();
@@ -380,9 +393,13 @@ fn land_until(
                 return Ok(Copied::Changed);
             }
             let copy = temporary.join(&crate::unique_name(&format!("{}.", row.path.base_name())));
-            match copy_hashing(front, &copy) {
-                Ok(hash) if hash == row.nar_hash => Ok(Copied::To(copy)),
-                Ok(_) => remove(&copy).map(|()| Copied::Changed).map_err(io(&copy)),
+            // a copy that holds its hash is synced here, in its own thread, before anything
+            // names it.
+            let synced = copy_hashing(front, &copy)
+                .and_then(|hash| (hash == row.nar_hash).then(|| sync_copy(&copy)).transpose());
+            match synced {
+                Ok(Some(synced)) => Ok(Copied::To(copy, synced)),
+                Ok(None) => remove(&copy).map(|()| Copied::Changed).map_err(io(&copy)),
                 Err(error) => {
                     let _ = remove(&copy);
                     if error.raw_os_error() == Some(libc::ENOSPC) {
@@ -398,7 +415,7 @@ fn land_until(
     let mut failed = None;
     for ((at, row, front), copied) in landing.into_iter().zip(copied) {
         match copied {
-            Ok(Copied::To(copy)) => checked.push((at, row, front, copy)),
+            Ok(Copied::To(copy, synced)) => checked.push((at, row, front, copy, synced)),
             Ok(Copied::Changed) => {
                 changed.push(row.path.clone());
                 landings[at] = Landing::Changed;
@@ -415,28 +432,22 @@ fn land_until(
         database.write(move |write| write.forget_cached(&changed))?;
     }
     if checked.is_empty() {
-        return Ok(landings);
+        return Ok(done(landings));
     }
     #[cfg(test)]
     if stop == Some(Stop::Copied) {
-        return Ok(landings);
+        return Ok(done(landings));
     }
-    let synced = File::open(cache.landing()).map_err(io(&cache.landing()))?;
-    rustix::fs::syncfs(synced.as_fd()).map_err(|errno| io(&cache.landing())(errno.into()))?;
-    #[cfg(test)]
-    if stop == Some(Stop::Synced) {
-        return Ok(landings);
-    }
-    let landed: Vec<(usize, PathBuf)> = releasing(cache, |leased| {
+    let landed: Vec<(usize, PathBuf, usize)> = releasing(cache, |leased| {
         let mut put = Vec::with_capacity(checked.len());
-        for (at, row, front, copy) in &checked {
+        for (at, row, front, copy, synced) in &checked {
             if leased.contains(row.path.base_name()) {
                 remove(copy).map_err(io(copy))?;
                 continue;
             }
             let named = cache.named(&row.path);
             put_named(copy, &named).map_err(io(&named))?;
-            put.push((*at, row.path.clone(), (*front).clone(), named));
+            put.push((*at, row.path.clone(), (*front).clone(), named, *synced));
         }
         #[cfg(test)]
         if stop == Some(Stop::Renamed) {
@@ -447,12 +458,12 @@ fn land_until(
         }
         let stats = put
             .par_iter()
-            .map(|(_, _, _, named)| CopyStats::of(named).map_err(io(named)))
+            .map(|(_, _, _, named, _)| CopyStats::of(named).map_err(io(named)))
             .collect::<Result<Vec<_>, _>>()?;
         let recording: Vec<(StorePath, PathBuf, CopyStats)> = put
             .iter()
             .zip(stats)
-            .map(|((_, path, front, _), stats)| (path.clone(), front.clone(), stats))
+            .map(|((_, path, front, _, _), stats)| (path.clone(), front.clone(), stats))
             .collect();
         #[cfg(test)]
         durable::note("recorded");
@@ -466,18 +477,38 @@ fn land_until(
             .into_iter()
             .zip(recorded)
             .filter(|(_, recorded)| *recorded)
-            .map(|((at, _, front, _), _)| (at, front))
+            .map(|((at, _, front, _, synced), _)| (at, front, synced))
             .collect::<Vec<_>>())
     })?;
-    for (at, front) in landed {
-        landings[at] = Landing::Landed { front };
+    for (at, front, synced) in landed {
+        landings[at] = Landing::Landed { front, synced };
     }
-    Ok(landings)
+    Ok(done(landings))
+}
+
+/// syncs every file and directory of the copy at `copy`, deepest first, so its bytes are on disk
+/// before anything names it, and returns how many it synced. a symlink has nothing of its own to
+/// sync: the directory holding it is synced. each copy is synced in the thread that made it, side
+/// by side with the others, rather than the whole filesystem at once, which would wait on every
+/// other program's writes too.
+fn sync_copy(copy: &Path) -> io::Result<usize> {
+    let kind = std::fs::symlink_metadata(copy)?.file_type();
+    if kind.is_symlink() {
+        return Ok(0);
+    }
+    let mut synced = 0;
+    if kind.is_dir() {
+        for entry in std::fs::read_dir(copy)? {
+            synced += sync_copy(&entry?.path())?;
+        }
+    }
+    File::open(copy)?.sync_all()?;
+    Ok(synced + 1)
 }
 
 /// syncs the stable names' directory, so a rename into it is on disk before a record naming what
-/// it put there: syncing the copy's filesystem first makes the copy's bytes durable, not the
-/// directory entry the rename makes after.
+/// it put there: syncing each copy first makes the copy's bytes durable, not the directory entry
+/// the rename makes after.
 pub(crate) fn sync_names(cache: &CacheDir) -> io::Result<()> {
     File::open(cache.names())?.sync_all()?;
     #[cfg(test)]
@@ -1090,7 +1121,8 @@ mod tests {
         assert_eq!(
             land_one(&fixture, &cached.path).unwrap(),
             Landing::Landed {
-                front: fixture.front.clone()
+                front: fixture.front.clone(),
+                synced: 2,
             }
         );
         consistent(&fixture);
@@ -1172,7 +1204,7 @@ mod tests {
             &fixture.database,
             std::slice::from_ref(path),
         )
-        .map(|mut landings| landings.remove(0))
+        .map(|mut landed| landed.each.remove(0))
     }
 
     // a batch lands each path as one landing would, in the order it was asked: a leased copy
@@ -1205,12 +1237,15 @@ mod tests {
             landing.path.clone(),
         ];
         assert_eq!(
-            land(&fixture.cache, &fixture.database, &asked).unwrap(),
+            land(&fixture.cache, &fixture.database, &asked)
+                .unwrap()
+                .each,
             [
                 Landing::Changed,
                 Landing::Nothing,
                 Landing::Nothing,
                 Landing::Landed {
+                    synced: 2,
                     front: landing_front
                 }
             ]
@@ -1309,6 +1344,36 @@ mod tests {
         }
     }
 
+    // a landed tree is synced copy by copy, never by a sync of its whole filesystem: its root, its
+    // nested directory and its two files are each synced before its name, its symlink by the
+    // directory holding it, and the batch says no whole-filesystem sync ran. the count says the
+    // landing reached each sync, not that the kernel wrote it.
+    #[test]
+    fn a_landed_tree_syncs_each_of_its_entries_and_not_its_filesystem() {
+        let (fixture, _) = fixture();
+        let front = fixture.front.parent().unwrap().join("tree");
+        std::fs::create_dir_all(front.join("nested")).unwrap();
+        std::fs::write(front.join("lib.rlib"), "!<arch>\n").unwrap();
+        std::fs::write(front.join("nested").join("lib.rmeta"), "rust").unwrap();
+        std::os::unix::fs::symlink("lib.rlib", front.join("link")).unwrap();
+        let tree = record(&fixture.database, &front, "tree");
+        let landed = land(
+            &fixture.cache,
+            &fixture.database,
+            std::slice::from_ref(&tree.path),
+        )
+        .unwrap();
+        assert_eq!(landed.whole_filesystem, None);
+        assert_eq!(
+            landed.each,
+            [Landing::Landed {
+                front: front.clone(),
+                synced: 4,
+            }]
+        );
+        consistent(&fixture);
+    }
+
     // a landing makes the stable name the checked copy and records it there, and a copy the owner
     // releases afterwards is no longer what anything reads.
     #[test]
@@ -1318,7 +1383,8 @@ mod tests {
         assert_eq!(
             landed,
             Landing::Landed {
-                front: fixture.front.clone()
+                front: fixture.front.clone(),
+                synced: 2,
             }
         );
         let row = row(&fixture, &cached.path).unwrap();
@@ -1442,7 +1508,7 @@ mod tests {
     // rename, and what's renamed before it is only ever the checked copy.
     #[test]
     fn a_crash_at_each_step_of_a_landing_leaves_no_record_without_its_bytes() {
-        for stop in [Stop::Copied, Stop::Synced, Stop::Renamed] {
+        for stop in [Stop::Copied, Stop::Renamed] {
             let (fixture, cached) = fixture();
             land_until(
                 &fixture.cache,
@@ -1492,7 +1558,8 @@ mod tests {
         assert_eq!(
             landed,
             Landing::Landed {
-                front: second_front.clone()
+                front: second_front.clone(),
+                synced: 2,
             }
         );
         assert_eq!(land_one(&fixture, &first.path).unwrap(), Landing::Nothing);
