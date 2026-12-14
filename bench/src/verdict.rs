@@ -1299,12 +1299,12 @@ mod tests {
             Record::from_json_line(&value.to_string()).unwrap()
         };
         let placement = crate::placement::Placement::new(vec![(
-            crate::placement::Placeable::Sessions,
+            crate::placement::Placeable::State,
             std::path::PathBuf::from("/dev/shm/x"),
         )])
         .unwrap();
         let placed = Measured::of("host", 0, &record(Some(placement))).unwrap();
-        assert_eq!(placed.key.placed.as_deref(), Some("sessions"));
+        assert_eq!(placed.key.placed.as_deref(), Some("state"));
         let plain = Measured::of("host", 0, &record(None)).unwrap();
         assert_eq!(plain.key.placed, None);
     }

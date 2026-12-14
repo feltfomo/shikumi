@@ -880,8 +880,8 @@ pub struct UnitLine {
     /// that failed run's.
     #[serde(default)]
     pub ran_out: Option<RanOut>,
-    /// why the unit ran with a session of its own on disk, unseeded, though its worktree's was in
-    /// the memory root: a run whose session there failed for want of room, or one placed or
+    /// why the unit ran on a copy of its session in a directory of its own on disk, though its
+    /// worktree's was in the memory root: a run whose session there failed for want of room, or one placed or
     /// stopped as the machine's memory neared its reserve. null for a unit that didn't. absent from
     /// every trace before a run could take its session out of memory, which is why it's additive.
     #[serde(default)]

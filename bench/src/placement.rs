@@ -15,12 +15,12 @@ use serde::{Deserialize, Serialize};
 use shikumi_contract::Text;
 
 shikumi_contract::closed_set! {
-    /// a directory of Shikumi's a run can place.
+    /// a directory of Shikumi's a run can place. a worktree's sessions aren't one: the memory
+    /// root owns where they live, and replaces a link to them it didn't make.
     Placeable {
         RunDirectories = "run-directories":
             "the engine's directory, its runs' outputs and slot views' roots among them, with the \
              cache's front tier, which shares its filesystem so an output moves there by a rename",
-        Sessions = "sessions": "the worktree's incremental sessions",
         State = "state": "the per-user state database, with its write-ahead log beside it",
     }
 }
@@ -60,16 +60,15 @@ impl Placement {
             .join(", ")
     }
 
-    /// the paths Shikumi uses for `what` in a round whose workspace is `root` and whose state
-    /// root, `XDG_STATE_HOME`, is `state`, each with the name its placed directory takes.
-    fn paths(what: Placeable, root: &Path, state: &Path) -> Vec<(PathBuf, String)> {
+    /// the paths Shikumi uses for `what` in a round whose state root, `XDG_STATE_HOME`, is
+    /// `state`, each with the name its placed directory takes.
+    fn paths(what: Placeable, state: &Path) -> Vec<(PathBuf, String)> {
         let dir = shikumi_state::StateDir::in_state_home(state);
         match what {
             Placeable::RunDirectories => vec![
                 (dir.engine(), "engine".to_owned()),
                 (dir.handed(), "handed".to_owned()),
             ],
-            Placeable::Sessions => vec![(shikumi_rust::sessions_dir(root), "sessions".to_owned())],
             // SQLite follows the database's link and keeps its log and shared memory beside the
             // target, but the state database's committer syncs the log by its own name beside the
             // database's path, so each of the three names is a link into the place.
@@ -103,13 +102,13 @@ impl Placement {
     /// links each placed path in round `round` to a fresh directory under its place, before the
     /// round's first build. the state database's names are links to files its place holds once
     /// SQLite makes them.
-    pub fn place(&self, round: u32, root: &Path, state: &Path) -> std::io::Result<()> {
+    pub fn place(&self, round: u32, state: &Path) -> std::io::Result<()> {
         for &what in self.0.keys() {
             let placed = self
                 .round_dir(what, round)
                 .expect("a placed directory has a place");
             std::fs::create_dir_all(&placed)?;
-            for (path, name) in Self::paths(what, root, state) {
+            for (path, name) in Self::paths(what, state) {
                 let target = placed.join(name);
                 if what != Placeable::State {
                     std::fs::create_dir(&target)?;
@@ -124,12 +123,12 @@ impl Placement {
     /// whether round `round`'s placed paths still lead where they were placed once its builds are
     /// done: each is still the link to its place, never a file or directory Shikumi or SQLite
     /// made in its stead, and the state database was made in its place.
-    pub fn check(&self, round: u32, root: &Path, state: &Path) -> Result<(), String> {
+    pub fn check(&self, round: u32, state: &Path) -> Result<(), String> {
         for &what in self.0.keys() {
             let placed = self
                 .round_dir(what, round)
                 .expect("a placed directory has a place");
-            for (path, name) in Self::paths(what, root, state) {
+            for (path, name) in Self::paths(what, state) {
                 let target = placed.join(name);
                 if std::fs::read_link(&path).ok().as_deref() != Some(target.as_path()) {
                     return Err(format!(
@@ -176,7 +175,7 @@ mod tests {
     #[test]
     fn every_placeable_directory_lands_in_its_place_with_the_database_s_log() {
         let directory = tempfile::tempdir().unwrap();
-        let (root, state) = (directory.path().join("ws"), directory.path().join("state"));
+        let state = directory.path().join("state");
         let placement = Placement::new(
             Placeable::ALL
                 .iter()
@@ -184,9 +183,9 @@ mod tests {
                 .collect(),
         )
         .unwrap();
-        placement.place(0, &root, &state).unwrap();
+        placement.place(0, &state).unwrap();
         for &what in Placeable::ALL {
-            for (path, name) in Placement::paths(what, &root, &state) {
+            for (path, name) in Placement::paths(what, &state) {
                 let link = std::fs::read_link(&path).unwrap();
                 assert_eq!(
                     link,
@@ -228,7 +227,7 @@ mod tests {
                 "SQLite's {suffix} isn't in the place while the database is open"
             );
         }
-        placement.check(0, &root, &state).unwrap();
+        placement.check(0, &state).unwrap();
         drop(database);
         placement.clean(0).unwrap();
         for &what in Placeable::ALL {

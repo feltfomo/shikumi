@@ -231,8 +231,9 @@ builds. Counting needs Linux 5.8 or later.
 
 `bar --place <directory>=<place>` moves one of Shikumi's own directories for every round to a
 directory under the place given, such as a tmpfs. The directories are `run-directories` (with the
-cache's front tier), `sessions` and `state`. The move is a link made before the round's first build
-and removed at its end.
+cache's front tier) and `state`. The move is a link made before the round's first build and removed
+at its end. A worktree's sessions can't be placed: the memory root owns where they live, and replaces
+a link to them it didn't make.
 
 The bench checks the state database's write-ahead log and shared memory land in the place. Every
 record and count names the placement, and `verdict` shows a placed run's rows only as diagnostics,

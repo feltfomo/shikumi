@@ -60,10 +60,13 @@ A worktree in memory whose build starts under the reserve keeps its sessions the
 below, and the build works on disk from its first run. Its run directories, and so the outputs it
 hands the cache, go to the state directory's directories on disk. While each placement still reads
 a run's room above the reserve and its margin, a run reaches its session in memory through its bind.
-Once one reads under it, the build drains, as [the machine's reserve](#the-machines-reserve) says,
-and each later run takes a session of its own on disk, unseeded, leaving the worktree's sessions in
-memory as they were. Those units give up the work their sessions would have saved, since a session in
-memory grows as its run writes and would carry the machine under its reserve.
+
+Once a placement reads under the reserve and its margin, the build drains, as
+[the machine's reserve](#the-machines-reserve) says, and each later run works on a copy of its
+worktree's session, in a directory of its own on disk. A session in memory grows as its run writes
+and would carry the machine under its reserve; a copy on disk grows there instead, and its unit still
+reuses what the session saved, at the cost of the copy. The worktree's sessions in memory stay as they
+were, the latest for the next build.
 
 Each build writes when it started into its worktree's record in the root. The build's trace says where
 its work was in its build line's `memory`: `used`, `filled`, `drained`, `unread`, `short`, `bound`
@@ -108,8 +111,8 @@ process failed that way releases nothing, and its metadata unit runs alone, on d
 A session write fills the memory filesystem too, whether the build's runs are on disk from its start,
 as a build under the reserve's are, or went there once it filled. A run whose session in its key's slot
 fails by the same two readings, taken on the session's filesystem, runs again once with a session of
-its own on disk, unseeded. That session goes once the run is done and leaves no session to keep. Its
-unit's trace line says so in `session_ran_out`.
+its own on disk, a copy of the one it took. That session goes once the run is done and leaves no
+session to keep. Its unit's trace line says so in `session_ran_out`.
 
 The failed run's session goes back to the worktree as any failed compile's does, minus the sessions
 rustc left unfinished. rustc removes those only as a later compile finishes, so one left in a full
@@ -136,8 +139,9 @@ the readings.
   reading is back over.
 - A stopped run takes the ran-out path above: it runs again on disk, once, its unit's `ran_out` saying
   `memory`, and its directory in memory goes at once, which is what gives the memory back.
-- Once drained, a run whose session is in memory takes a session of its own on disk from its start,
-  unseeded, its unit's `session_ran_out` saying `memory`.
+- Once drained, a run whose session is in memory works from its start on a copy of it in a directory
+  of its own on disk, its unit's `session_ran_out` saying `memory`. A key with no session in the
+  worktree seeds from the store's snapshot there, as a run in memory would.
 
 The build line's `memory` says `drained`, or `unread` when a reading failed. The margin, a GiB, is set in the `reserve` module from a
 guess at what the runs in memory write between two readings, not from a measurement. What the

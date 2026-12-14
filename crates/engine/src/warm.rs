@@ -130,8 +130,11 @@ pub(crate) enum Session {
     /// key's slot when the run can leave a session to keep in place of what it took, as `keeps`
     /// says, and in a copy otherwise.
     Worktree { keeps: bool },
-    /// in a directory of the run's own on disk, unseeded, for a run again after one whose session
-    /// ran out of room in the memory filesystem.
+    /// in a directory of the run's own on disk, seeded from a copy of its worktree's session or
+    /// from the store's snapshot, whichever checks out first, as a run in memory is: for a run
+    /// whose session mustn't grow in memory, one placed once the build drained or one again after
+    /// its session ran out of room there. it writes nothing new to the memory filesystem, and the
+    /// worktree's session stays as it was.
     OnDisk,
 }
 
@@ -965,20 +968,17 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         chain: &mut Chain,
         start: Moment,
     ) -> Option<WarmDir> {
-        let keeps = session == (Session::Worktree { keeps: true });
-        let placed = match session {
-            Session::Worktree { keeps } => {
-                let (sessions, own) = (
-                    context.store.sessions.clone(),
-                    context.store.own_dir(placement),
-                );
-                let (key, reads) = (warm.key.to_hex(), warm.reads.clone());
-                blocking(move || place((&sessions, own), &key, &reads, keeps)).await
-            }
-            Session::OnDisk => {
-                let dir = context.store.own_dir(crate::owned::Placement::Disk);
-                Ok((Place::Own { dir }, None))
-            }
+        let (keeps, placement) = match session {
+            Session::Worktree { keeps } => (keeps, placement),
+            Session::OnDisk => (false, crate::owned::Placement::Disk),
+        };
+        let placed = {
+            let (sessions, own) = (
+                context.store.sessions.clone(),
+                context.store.own_dir(placement),
+            );
+            let (key, reads) = (warm.key.to_hex(), warm.reads.clone());
+            blocking(move || place((&sessions, own), &key, &reads, keeps)).await
         };
         let (place, found) = match placed {
             Ok(placed) => placed,
@@ -1032,10 +1032,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
                 self.clear(&dir, context).await;
             }
         }
-        if dir.seed == Seed::Empty
-            && session != Session::OnDisk
-            && self.restore(&dir, context).await
-        {
+        if dir.seed == Seed::Empty && self.restore(&dir, context).await {
             dir.seed = Seed::Snapshot;
         }
         if dir.seed == Seed::Empty {

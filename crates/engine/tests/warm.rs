@@ -826,7 +826,8 @@ fn plant_meminfo(meminfo: &Path, available: u64) {
 
 // a session in memory grows there with every run that uses it. a run placed once the machine's
 // available memory has come near its reserve, still over it, takes a session of its own on disk
-// from its start, unseeded, and the worktree's session stays the latest for the next build.
+// from its start, seeded from a copy of its worktree's, and publishes nothing; the worktree's
+// session stays the latest for the next build.
 #[test]
 fn a_run_placed_near_the_reserve_takes_its_session_on_disk() {
     shikumi_testing::passes_with_memory(
@@ -865,8 +866,13 @@ fn a_run_placed_near_the_reserve_takes_its_session_on_disk_inside() {
         let text = String::from_utf8_lossy(&world.nar(&built.units[0].output).await).into_owned();
         assert_eq!(
             seeded_with(&text),
-            "none",
-            "the run placed near the reserve worked on its session in memory"
+            "first",
+            "the run placed near the reserve wasn't seeded from a copy of its worktree's session"
+        );
+        assert!(
+            built.snapshots.is_empty(),
+            "the run seeded from a copy published its session: {:?}",
+            built.snapshots
         );
         drop(built);
         let lines = trace_lines(trace);
@@ -895,10 +901,63 @@ fn a_run_placed_near_the_reserve_takes_its_session_on_disk_inside() {
     });
 }
 
+// a run placed near the reserve whose worktree has no session for its key seeds from the store's
+// snapshot, as a run in memory would: the restore writes only into the run's own directory on
+// disk, so nothing more goes to the memory filesystem.
+#[test]
+fn a_run_placed_near_the_reserve_without_a_worktree_session_seeds_from_the_snapshot() {
+    shikumi_testing::passes_with_memory(
+        "a_run_placed_near_the_reserve_without_a_worktree_session_seeds_from_the_snapshot_inside",
+        8 << 20,
+    );
+}
+
+#[test]
+#[ignore = "run in a namespace of its own by a_run_placed_near_the_reserve_without_a_worktree_session_seeds_from_the_snapshot"]
+fn a_run_placed_near_the_reserve_without_a_worktree_session_seeds_from_the_snapshot_inside() {
+    shikumi_testing::in_memory_of_its_own();
+    let world = World::new();
+    let meminfo = world.directory.path().join("meminfo");
+    runtime().block_on(async {
+        let other = world.engine(Some(world.sessions("a"))).await;
+        let (_, published) = world
+            .build(&other, Warmed::new(&world.store, "first", 1, true))
+            .await;
+        assert_eq!(
+            published.len(),
+            1,
+            "the other worktree published no snapshot"
+        );
+        plant_meminfo(&meminfo, shikumi_state::memory::RESERVE + (256 << 20));
+        let sessions = Path::new(shikumi_testing::MEMORY).join("sessions");
+        let engine = world.engine_reading(Some(sessions), Some(&meminfo)).await;
+        let trace = Arc::new(Trace::start());
+        let built = engine
+            .build(
+                Arc::new(Warmed::new(&world.store, "near", 1, true)),
+                &trace,
+                shikumi_trace::Chain::start(),
+            )
+            .await
+            .expect("a build placed near the machine's reserve failed");
+        assert_eq!(
+            built.drained,
+            Some(shikumi_engine::Drained::Reserve),
+            "the build doesn't say the reserve drained it"
+        );
+        let text = String::from_utf8_lossy(&world.nar(&built.units[0].output).await).into_owned();
+        assert_eq!(
+            seeded_with(&text),
+            "first",
+            "the run on disk wasn't seeded from the store's snapshot"
+        );
+    });
+}
+
 // a build on disk whose sessions are in a memory filesystem they outgrow, as one that started
 // under its reserve keeps them, runs the unit whose session write ran out of room again once, with
-// a session of its own on disk and unseeded, and builds; the worktree's session it took stays the
-// worktree's, and the next build seeds from it.
+// a session of its own on disk seeded from a copy of the one it took, and builds; the worktree's
+// session it took stays the worktree's, and the next build seeds from it.
 #[test]
 fn a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk() {
     shikumi_testing::passes_with_memory(
@@ -930,8 +989,8 @@ fn a_session_write_that_runs_out_of_memory_runs_again_with_its_session_on_disk_i
         let text = String::from_utf8_lossy(&world.nar(&built.units[0].output).await).into_owned();
         assert_eq!(
             seeded_with(&text),
-            "none",
-            "the run again was seeded from the session that ran out of room"
+            "first",
+            "the run again wasn't seeded from a copy of the session it took"
         );
         assert!(
             built.warnings.is_empty(),

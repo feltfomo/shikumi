@@ -208,9 +208,9 @@ fn verdicts(
         },
         // the build line's `short` says the build worked on disk, of its run directories and the
         // copies it handed the cache alike. a handed copy's store path doesn't say where its
-        // bytes were. a drained build runs its units unseeded, each with a session of its own on
-        // disk (docs/architecture/memory-root.md, "The machine's reserve"), so how its units
-        // seeded isn't held to anything.
+        // bytes were. this holds where the build worked and where its sessions stayed, not how its
+        // units seeded: a unit whose key has no session, or whose seed doesn't check out, runs
+        // unseeded wherever its session is, and the units reader shows how each one ran.
         Check::SessionsKeptUnderReserve => match (short, read.memory) {
             (None, _) => Verdict::NotObserved("not a short-memory row"),
             (Some(_), None) => {

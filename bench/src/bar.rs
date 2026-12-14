@@ -834,11 +834,7 @@ pub async fn measure(
                 // a round counts only if no Shikumi build found another's outputs in the store.
                 backend::distinct_outputs(&trees.state).await?;
                 // a placed run's rounds count only if what was placed landed where it was placed.
-                bar.placement.check(
-                    round,
-                    &trees.shikumi[0].join(&written.workspace),
-                    &trees.state[0],
-                )?;
+                bar.placement.check(round, &trees.state[0])?;
                 drop(checking);
                 let referencing = part(RoundPart::References);
                 let records = finish_rows(&shikumi, rows, &mut ran, &trees).await?;
@@ -1295,12 +1291,8 @@ async fn measure_round(
     }
     let cargo_root = trees.cargo.join(&round.workspace);
     {
-        let (placement, root, at) = (
-            bar.placement.clone(),
-            shikumi_roots[0].clone(),
-            trees.state[0].clone(),
-        );
-        shikumi_parallel::blocking(move || placement.place(number, &root, &at))
+        let (placement, at) = (bar.placement.clone(), trees.state[0].clone());
+        shikumi_parallel::blocking(move || placement.place(number, &at))
             .await
             .map_err(|e| format!("placing round {number}'s directories: {e}"))?;
     }

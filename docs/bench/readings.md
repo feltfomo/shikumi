@@ -149,9 +149,9 @@ printed a different number of than the file holds, is refused.
 A short-memory row's build also worked on disk as it started short of the reserve. Its build line's
 `short` says so of its run directories and the copies it handed alike. Its record says the worktree's
 sessions were in memory, by their link and by the memory root's record, as it returned and once its
-owner was done. How its units seeded isn't held to anything, since a build that drains under the
-reserve runs them unseeded by design, as [the machine's reserve](../architecture/memory-root.md#the-machines-reserve)
-says. An edit-beside-owner-copy row's build started while an owner of its worktree was at work, as
+owner was done. How its units seeded isn't held to anything here: a unit whose key has no session, or
+whose seed doesn't check out, runs unseeded wherever its session is, and `bar units` shows how each
+one ran. An edit-beside-owner-copy row's build started while an owner of its worktree was at work, as
 its record says.
 
 It prints each check's builds held, broken and not observed, names every broken one, and fails when
