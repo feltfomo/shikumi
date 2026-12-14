@@ -1080,8 +1080,11 @@ where
     // key's lock, so the build returns without them; the owner does them once it holds what the
     // build handed it, in its lane off the worktree's compilers.
     let mut keeps = Vec::new();
-    let hands_keeps =
-        built.is_ok() && hands_at_end(&shared) && left.iter().any(|left| left.warm.in_slot());
+    let hands_keeps = built.is_ok()
+        && hands_at_end(&shared)
+        && left
+            .iter()
+            .any(|left| left.warm.in_slot() || left.warm.hands_own());
     // a wait for the worktree's ingest lock, which another build's owner may hold, holds up
     // everything after it here: the warm work, the hand-over and the build's end, which each
     // name it.
@@ -1110,7 +1113,14 @@ where
         asked,
     } in left
     {
-        if handed_begun && let Some(keep) = warm.hand(&name) {
+        // a session a drained build's run worked on was made where the owner takes it, so it's
+        // handed as a slot's is, without file work at the build's end.
+        let handed = if handed_begun {
+            warm.hand(&name).or_else(|| warm.hand_own(&name))
+        } else {
+            None
+        };
+        if let Some(keep) = handed {
             keeps.push(keep);
             handed_warm.push(warm);
             continue;

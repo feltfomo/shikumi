@@ -82,6 +82,14 @@ A worktree's generations keep, beside its outputs, the snapshot each unit publis
 unit publishes another or leaves the plan. So a build seeded from its own sessions, which publishes
 none, keeps the ones it has. A snapshot no generation keeps goes with the cache's eviction.
 
+A drained build's runs work on copies of their sessions on disk, as [the memory root](memory-root.md)
+says, and leave the worktree's sessions as they were. Each session such a run leaves is published
+after the build by the worktree's owner, in its upkeep lane: shareable where it started empty, local
+where it started from a seed. So a drained build refreshes its units' snapshots, not their slots. A
+build of the user's that starts before the lane gets to one pre-empts it: the session is removed
+unpublished, the snapshot stays the one before, and the owner's trace line counts it in
+`dropped_sessions`.
+
 ## Where a run works
 
 Under the owned sandbox, a run's slot is bound writable at `/build/incremental` in its sandbox, and the

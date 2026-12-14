@@ -2319,7 +2319,8 @@ mod tests {
         let lock = shikumi_state::lock::take(&lock_path, |_| {}).unwrap();
         let values = shikumi_engine::KeepArgs {
             lock: lock.into_raw_fd(),
-            slot: directory.path().join(format!("{:064x}", 1)),
+            at: directory.path().join(format!("{:064x}", 1)),
+            kind: shikumi_engine::KeepKind::Slot,
             key: shikumi_derivation::Sha256::from_bytes([1; 32]),
             name: shikumi_derivation::StoreName::new("out".to_owned()).unwrap(),
             reads: PathBuf::from("reads"),
@@ -2431,9 +2432,10 @@ mod tests {
         let values: Vec<shikumi_engine::KeepArgs> = (0..count)
             .map(|at| shikumi_engine::KeepArgs {
                 lock: lock.try_clone().unwrap().into_raw_fd(),
-                slot: directory
+                at: directory
                     .path()
                     .join(format!("{at:064x}{}", "s".repeat(LONG))),
+                kind: shikumi_engine::KeepKind::Slot,
                 key: shikumi_derivation::Sha256::from_bytes([1; 32]),
                 name: shikumi_derivation::StoreName::new("out".to_owned()).unwrap(),
                 reads: PathBuf::from("r".repeat(LONG)),

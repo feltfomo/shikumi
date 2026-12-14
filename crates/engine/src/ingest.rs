@@ -238,6 +238,9 @@ pub struct KeptRuns {
     pub reused: u64,
     /// the kept sessions the upkeep lane didn't publish, each still kept in its slot.
     pub unpublished: usize,
+    /// the sessions runs worked on in directories of their own the upkeep lane didn't publish,
+    /// each removed with nothing kept of it.
+    pub dropped: usize,
     pub warnings: Vec<String>,
 }
 
@@ -337,7 +340,8 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
     /// compilers are doing, then publishes those that publish, each landing its snapshot in the
     /// cache's disk tier, as steps of the user's upkeep lane, `root`'s where there is one: side by
     /// side, each only while none of the user's builds runs. a publish the lane doesn't start
-    /// leaves its session kept in its slot and its snapshot out of the generation. why the keeps
+    /// leaves its session kept in its slot and its snapshot out of the generation, or, for a
+    /// session handed in a run's own directory, removes it unpublished and counts it. why the keeps
     /// don't wait is in docs/architecture/execution.md, under One rule, against file
     /// work beside a compiler. a key's lock goes as its slot is kept, and a publish takes it
     /// again. each keep and each publish is a span of the run's in `trace`, ending as the key's
@@ -349,15 +353,21 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
         trace: &Trace,
     ) -> KeptRuns {
         let mut kept = KeptRuns::default();
-        let Some(sessions) = keeps.first().map(|keep| keep.sessions().to_owned()) else {
+        if keeps.is_empty() {
             return kept;
-        };
+        }
+        let sessions = keeps
+            .iter()
+            .find_map(|keep| keep.sessions().map(Path::to_owned));
         let Kept {
             reused,
             publishes,
             warnings,
             timed,
-        } = blocking(move || keep_all(&sessions, keeps)).await;
+        } = blocking(move || keep_all(sessions.as_deref(), keeps)).await;
+        // which of the publishes are of sessions in runs' own directories, which a publish the
+        // lane doesn't start removes, unpublished.
+        let own: Vec<bool> = publishes.iter().map(crate::warm::Publish::is_own).collect();
         kept.reused = reused;
         kept.warnings = warnings;
         let (database, cache, dir) = (self.database.clone(), self.cache.clone(), self.dir.clone());
@@ -376,9 +386,13 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
             run_span(trace, &mut chain, name, *start_ns, *end_ns);
         }
         let kept_chain = chain.clone();
-        for ran in in_lane.ran {
+        for (ran, own) in in_lane.ran.into_iter().zip(own) {
             let Some((name, start_ns, end_ns, published)) = ran else {
-                kept.unpublished += 1;
+                if own {
+                    kept.dropped += 1;
+                } else {
+                    kept.unpublished += 1;
+                }
                 continue;
             };
             run_span(trace, &mut kept_chain.clone(), &name, start_ns, end_ns);
@@ -395,8 +409,9 @@ impl<T: StoreTransport + Send + Sync + 'static> Owner<T> {
         }
         if let Some(why) = in_lane.skipped {
             kept.warnings.push(format!(
-                "publishing kept sessions: {why}; {} stay kept in their slots, unpublished",
-                kept.unpublished
+                "publishing kept sessions: {why}; {} stay kept in their slots, unpublished, and \
+                 {} handed in runs' own directories are removed unpublished",
+                kept.unpublished, kept.dropped
             ));
         }
         kept
@@ -500,22 +515,24 @@ struct Kept {
     timed: Vec<(StoreName, u64, u64)>,
 }
 
-/// keeps each of `keeps`, runs whose sessions are in `sessions`, one after another. a keep it
-/// can't make lets its key go as it is, for the next holder to give back.
-fn keep_all(sessions: &Path, keeps: Vec<crate::HandedKeep>) -> Kept {
+/// keeps each of `keeps` one after another: those in their keys' slots in `sessions`, and those
+/// handed in runs' own directories taken over for their publishes. a keep it can't make lets its
+/// lock go as it is: a key's for the next holder to give back, a handed directory's for the next
+/// engine's sweep.
+fn keep_all(sessions: Option<&Path>, keeps: Vec<crate::HandedKeep>) -> Kept {
     let mut kept = Kept::default();
-    let clock = match crate::warm::clock_in(sessions) {
+    let clock = match sessions.map(crate::warm::clock_in).transpose() {
         Ok(clock) => clock,
         Err(error) => {
             kept.warnings
                 .push(format!("keeping the runs' sessions: {error}"));
-            return kept;
+            None
         }
     };
     for keep in keeps {
         let name = keep.name().clone();
         let start_ns = monotonic_ns();
-        let made = keep.keep(&clock);
+        let made = keep.keep(clock.as_ref());
         // the keep has let its key go however it ended.
         kept.timed.push((name, start_ns, monotonic_ns()));
         match made {

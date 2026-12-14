@@ -16,6 +16,9 @@ use std::sync::Arc;
 pub mod layout {
     /// where every engine's directory and lock are, in the work directory.
     pub const ENGINES: &str = "engines";
+    /// where a build hands its worktree's owner each session a run of it worked on in a directory
+    /// of its own, in the work directory, each with a lock beside it named as an engine's is.
+    pub const HANDED_SESSIONS: &str = "handed-sessions";
     /// a lock's name is its engine's, then this.
     pub const LOCK: &str = ".lock";
     /// where an engine's builds' directories are, in its directory, each holding the build's run
@@ -28,7 +31,7 @@ pub mod layout {
     pub use crate::aside::{SET_ASIDE, SET_ASIDE_LOCK};
 }
 
-use layout::{ENGINES, JOBSERVER, LOCK, STAGING};
+use layout::{ENGINES, HANDED_SESSIONS, JOBSERVER, LOCK, STAGING};
 
 /// one engine's place in the work directory, held by everything that writes there.
 #[derive(Debug, Clone)]
@@ -102,19 +105,7 @@ impl WorkDir {
     pub(crate) fn claim_in(root: &Path) -> io::Result<Self> {
         let engines = root.join(ENGINES);
         std::fs::create_dir_all(&engines)?;
-        let (name, lock_path, lock) = loop {
-            let name = format!("{}-{}", std::process::id(), random_part()?);
-            let lock_path = lock_of(&engines, &name);
-            let lock = File::options()
-                .create_new(true)
-                .append(true)
-                .open(&lock_path)?;
-            // a sweep can find the lock in the moment before it's taken, take it, and remove it;
-            // the name then goes, and another is made.
-            if locked(&lock, &lock_path)? {
-                break (name, lock_path, lock);
-            }
-        };
+        let (name, lock_path, lock) = new_lock(&engines)?;
         let dir = engines.join(&name);
         std::fs::create_dir_all(dir.join(STAGING))?;
         let work = Self {
@@ -126,7 +117,77 @@ impl WorkDir {
             }),
         };
         sweep(&engines, &name, |_| {});
+        for ended in ended(&root.join(HANDED_SESSIONS), None) {
+            remove_engine(&ended.dir, &ended.lock_path);
+        }
         Ok(work)
+    }
+
+    /// makes a directory in [`HANDED_SESSIONS`] for a run to work in, with a lock beside it held
+    /// shared, and gives it and its lock: the build hands both to the worktree's owner as they
+    /// are, and the entry is the owner's to remove once it adopts it as a [`Handed`], or the next
+    /// engine's once the lock's last holder has gone.
+    pub(crate) fn handed_dir(&self) -> io::Result<(PathBuf, File)> {
+        let handed = self.claim.root.join(HANDED_SESSIONS);
+        std::fs::create_dir_all(&handed)?;
+        let (name, lock_path, lock) = new_lock(&handed)?;
+        let entry = handed.join(&name);
+        if let Err(error) = std::fs::create_dir(&entry) {
+            let _ = std::fs::remove_file(&lock_path);
+            return Err(error);
+        }
+        Ok((entry, lock))
+    }
+}
+
+/// a session handed to the worktree's owner in [`HANDED_SESSIONS`], as the owner holds it: it
+/// removes the directory, then the lock, as it's dropped.
+#[derive(Debug)]
+pub(crate) struct Handed {
+    pub(crate) dir: PathBuf,
+    lock_path: PathBuf,
+    _lock: File,
+}
+
+impl Handed {
+    /// the entry at `dir`, whose lock is `lock`.
+    pub(crate) fn adopt(dir: PathBuf, lock: File) -> io::Result<Self> {
+        let name = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other(format!("{} isn't a handed session", dir.display())))?
+            .to_owned();
+        let handed = dir
+            .parent()
+            .ok_or_else(|| io::Error::other(format!("{} isn't a handed session", dir.display())))?;
+        Ok(Self {
+            lock_path: lock_of(handed, &name),
+            dir,
+            _lock: lock,
+        })
+    }
+}
+
+impl Drop for Handed {
+    fn drop(&mut self) {
+        remove_engine(&self.dir, &self.lock_path);
+    }
+}
+
+/// a new name in `dir` with its lock made and held shared, as an engine's and a handed session's
+/// are: a sweep can find the lock in the moment before it's taken, take it, and remove it; the
+/// name then goes, and another is made.
+fn new_lock(dir: &Path) -> io::Result<(String, PathBuf, File)> {
+    loop {
+        let name = format!("{}-{}", std::process::id(), random_part()?);
+        let lock_path = lock_of(dir, &name);
+        let lock = File::options()
+            .create_new(true)
+            .append(true)
+            .open(&lock_path)?;
+        if locked(&lock, &lock_path)? {
+            return Ok((name, lock_path, lock));
+        }
     }
 }
 
@@ -254,6 +315,31 @@ mod tests {
             !held_where_found,
             "the engine took a lock the sweep had removed, and would go on without one"
         );
+    }
+
+    // a session a build handed an owner that died is the next engine's to remove, as an ended
+    // engine's directory is: its lock is free, so the sweep removes it and the lock. one whose owner
+    // still holds its lock stays.
+    #[test]
+    fn a_handed_session_whose_owner_died_is_swept_and_a_held_one_stays() {
+        let directory = tempfile::tempdir().unwrap();
+        let handed = directory.path().join(layout::HANDED_SESSIONS);
+        std::fs::create_dir_all(handed.join("dead/session")).unwrap();
+        std::fs::write(handed.join("dead/session/state"), "x").unwrap();
+        File::create(lock_of(&handed, "dead")).unwrap();
+        std::fs::create_dir_all(handed.join("alive/session")).unwrap();
+        let alive = File::create(lock_of(&handed, "alive")).unwrap();
+        alive.lock_shared().unwrap();
+        let work = WorkDir::claim_in(directory.path()).unwrap();
+        assert!(
+            !handed.join("dead").exists() && !lock_of(&handed, "dead").exists(),
+            "a dead owner's handed session wasn't swept"
+        );
+        assert!(
+            handed.join("alive").exists() && lock_of(&handed, "alive").exists(),
+            "a handed session whose owner holds its lock was swept"
+        );
+        drop((work, alive));
     }
 
     // an engine's directory goes when everything holding its claim has let go, and its lock with

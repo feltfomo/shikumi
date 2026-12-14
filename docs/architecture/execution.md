@@ -308,3 +308,10 @@ work directory, named for that engine alone, since a pid is reused and repeats a
 A lock beside it is held while anything of the engine's may write there. The directory and its lock
 go when the engine ends, and the next engine to start removes those of every engine whose lock it can
 take, one that was killed among them.
+
+A session a run worked on in a directory of its own on disk, as a drained build's runs do, outlives
+its engine. At the build's end it's renamed into `handed-sessions/`, beside the engines in the work
+directory, with a lock beside it held the same way, which the build hands the worktree's owner as it
+hands a key's lock. The owner publishes the session after the build and removes it and its lock. An
+owner that dies drops the lock, and the next engine's sweep removes the entry as it removes an
+ended engine's directory.

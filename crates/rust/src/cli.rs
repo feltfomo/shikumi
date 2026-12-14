@@ -337,6 +337,7 @@ pub fn ingest(
             copied: Some(shikumi_trace::Copied {
                 output_bytes: landed_bytes,
                 snapshot_bytes,
+                dropped_sessions: u64::try_from(kept.dropped).unwrap_or(u64::MAX),
             }),
         });
         runtime.block_on(crate::build::write_trace(&trace, path))?;

@@ -493,6 +493,13 @@
       "description": "what an owner landed in the cache's disk tier.",
       "type": "object",
       "properties": {
+        "dropped_sessions": {
+          "description": "the sessions a build handed the owner in its runs' own directories, as a drained build's\nruns leave them, that the upkeep lane didn't publish because a build of the user's started\nfirst, each removed unpublished. absent from an owner's line that came before the owner\ncould be handed one, which reads as none.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
         "output_bytes": {
           "type": "integer",
           "format": "uint64",

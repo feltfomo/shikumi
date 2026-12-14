@@ -216,7 +216,10 @@ impl Owned {
         // of ended engines' leftovers there is file work at the build's start, never beside a
         // compiler.
         let work = work.try_map(|dir| WorkDir::claim_in(dir))?;
-        warm.work_in(work.map(|dir| dir.own("warm")));
+        warm.work_in(
+            work.map(|dir| dir.own("warm")),
+            work.at(Placement::Disk).clone(),
+        );
         warm.make_dirs()?;
         Ok(Self {
             sandbox,

@@ -66,7 +66,9 @@ Once a placement reads under the reserve and its margin, the build drains, as
 worktree's session, in a directory of its own on disk. A session in memory grows as its run writes
 and would carry the machine under its reserve; a copy on disk grows there instead, and its unit still
 reuses what the session saved, at the cost of the copy. The worktree's sessions in memory stay as they
-were, the latest for the next build.
+were, the latest for the next build. The session a run leaves on disk goes to the worktree's owner,
+which publishes it as a snapshot after the build, off its path, as
+[an engine's directory](execution.md#an-engines-directory) says.
 
 Each build writes when it started into its worktree's record in the root. The build's trace says where
 its work was in its build line's `memory`: `used`, `filled`, `drained`, `unread`, `short`, `bound`

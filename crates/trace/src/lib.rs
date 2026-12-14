@@ -1173,6 +1173,12 @@ pub struct Installed {
 pub struct Copied {
     pub output_bytes: u64,
     pub snapshot_bytes: u64,
+    /// the sessions a build handed the owner in its runs' own directories, as a drained build's
+    /// runs leave them, that the upkeep lane didn't publish because a build of the user's started
+    /// first, each removed unpublished. absent from an owner's line that came before the owner
+    /// could be handed one, which reads as none.
+    #[serde(default)]
+    pub dropped_sessions: u64,
 }
 
 /// the outputs a build handed to the cache: at least one, as absolute paths in sorted order. a

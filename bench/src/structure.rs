@@ -58,6 +58,9 @@ pub struct Snapshots {
     pub bytes: u64,
     pub output_bytes: u64,
     pub published: u32,
+    /// the sessions the build handed in its runs' own directories that the owners' lanes removed
+    /// unpublished, as their lines say.
+    pub dropped: u64,
     /// each owner trace's window, from its first publish's start to its last one's end, summed
     /// over the build's owner traces, and the publishes summed, which run side by side, in
     /// nanoseconds.
@@ -93,6 +96,7 @@ impl Snapshots {
             bytes: copied.snapshot_bytes,
             output_bytes: copied.output_bytes,
             published,
+            dropped: copied.dropped_sessions,
             windows_ns: last.saturating_sub(first.min(last)),
             summed_ns: summed,
         })
@@ -102,6 +106,7 @@ impl Snapshots {
         self.bytes += other.bytes;
         self.output_bytes += other.output_bytes;
         self.published += other.published;
+        self.dropped += other.dropped;
         self.windows_ns += other.windows_ns;
         self.summed_ns += other.summed_ns;
     }
@@ -380,7 +385,7 @@ pub fn render(builds: &[Build]) -> String {
         match &build.snapshots {
             Some(landed) => out.push_str(&format!(
                 "  {} {} round {}: {} snapshot bytes in {} publishes over {:.3} s of windows, {:.3} \
-                 s summed; {} output bytes\n",
+                 s summed; {} output bytes; {} handed sessions dropped unpublished\n",
                 build.row,
                 build.candidate,
                 build.round,
@@ -388,7 +393,8 @@ pub fn render(builds: &[Build]) -> String {
                 landed.published,
                 landed.windows_ns as f64 / 1e9,
                 landed.summed_ns as f64 / 1e9,
-                landed.output_bytes
+                landed.output_bytes,
+                landed.dropped
             )),
             None => out.push_str(&format!(
                 "  {} {} round {}: no owner's line in its traces\n",
@@ -618,6 +624,7 @@ mod tests {
             copied: Some(shikumi_trace::Copied {
                 output_bytes: 40,
                 snapshot_bytes: 90,
+                dropped_sessions: 3,
             }),
             installed: None,
             memory: None,
@@ -635,6 +642,7 @@ mod tests {
                 bytes: 90,
                 output_bytes: 40,
                 published: 2,
+                dropped: 3,
                 windows_ns: 40,
                 summed_ns: 55,
             })

@@ -68,6 +68,10 @@ pub(crate) struct WarmStore {
     /// where a run that keeps no session makes a directory of its own: in its engine's directory,
     /// which goes with the engine, and on disk for a run that goes there.
     own: crate::WorkPlace,
+    /// the engine's work directory on disk, where a run whose session mustn't grow in memory works
+    /// on it, in a directory the build hands to the worktree's owner; none for a store no engine's
+    /// directory holds.
+    handing: Option<crate::workdir::WorkDir>,
     /// publishes in flight at once: each streams a session through a file, so this bounds the
     /// disk and the threads publishing takes, not memory.
     publishing: Semaphore,
@@ -146,18 +150,22 @@ pub(crate) enum Place {
     Slot { slot: PathBuf, lock: File },
     /// a directory of the run's own, which goes once the run is done with it.
     Own { dir: PathBuf },
+    /// a directory of the run's own made in [`crate::layout::HANDED_SESSIONS`] with its lock, for
+    /// a run whose session mustn't grow in memory, so the build can hand it to the owner as it
+    /// is; it goes, and its lock, once the run is done with it, where the build hands nothing.
+    Handed { dir: PathBuf, lock: File },
 }
 
 impl Place {
     fn dir(&self) -> &Path {
         match self {
             Self::Slot { slot, .. } => slot,
-            Self::Own { dir } => dir,
+            Self::Own { dir } | Self::Handed { dir, .. } => dir,
         }
     }
 
     /// done with: a slot given back to the worktree as [`give_back_slot`] says and let go, and a
-    /// run's own directory removed.
+    /// run's own directory removed, a handed one's lock after it.
     fn finish(self) -> io::Result<()> {
         match self {
             Self::Slot { slot, lock } => {
@@ -167,6 +175,7 @@ impl Place {
                 given
             }
             Self::Own { dir } => shikumi_tree::remove_tree(&dir),
+            Self::Handed { dir, lock } => crate::workdir::Handed::adopt(dir, lock).map(drop),
         }
     }
 }
@@ -268,7 +277,7 @@ impl WarmDir {
     pub(crate) fn slot_session(&self) -> Option<PathBuf> {
         match self.place() {
             Place::Slot { .. } => Some(self.session()),
-            Place::Own { .. } => None,
+            Place::Own { .. } | Place::Handed { .. } => None,
         }
     }
 
@@ -485,14 +494,18 @@ impl WarmStore {
         Self {
             sessions,
             own: crate::WorkPlace::on_disk(own),
+            handing: None,
             publishing: Semaphore::new(cores.get()),
             clock: std::sync::OnceLock::new(),
         }
     }
 
-    /// has runs that keep no session work in `own`, directories of the engine's own.
-    pub(crate) fn work_in(&mut self, own: crate::WorkPlace) {
+    /// has runs that keep no session work in `own`, directories of the engine's own, and a run
+    /// whose session mustn't grow in memory work in a directory `on_disk`, the engine's work
+    /// directory there, makes for the owner.
+    pub(crate) fn work_in(&mut self, own: crate::WorkPlace, on_disk: crate::workdir::WorkDir) {
         self.own = own;
+        self.handing = Some(on_disk);
     }
 
     /// the build's clock in the sessions directory `sessions`, opened once; none where it can't
@@ -972,13 +985,29 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
             Session::Worktree { keeps } => (keeps, placement),
             Session::OnDisk => (false, crate::owned::Placement::Disk),
         };
+        // a session that mustn't grow in memory is made where the build hands it to the owner, so
+        // the build's end only passes it on, with no file work for each of a drained build's runs.
+        let handing = (session == Session::OnDisk)
+            .then(|| context.store.handing.clone())
+            .flatten();
         let placed = {
             let (sessions, own) = (
                 context.store.sessions.clone(),
                 context.store.own_dir(placement),
             );
             let (key, reads) = (warm.key.to_hex(), warm.reads.clone());
-            blocking(move || place((&sessions, own), &key, &reads, keeps)).await
+            blocking(move || match handing {
+                Some(handing) => {
+                    let (dir, lock) = handing.handed_dir()?;
+                    let (place, found) = place((&sessions, dir), &key, &reads, keeps)?;
+                    let Place::Own { dir } = place else {
+                        unreachable!("a run that keeps no session works in a directory of its own")
+                    };
+                    Ok((Place::Handed { dir, lock }, found))
+                }
+                None => place((&sessions, own), &key, &reads, keeps),
+            })
+            .await
         };
         let (place, found) = match placed {
             Ok(placed) => placed,
@@ -1061,7 +1090,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
     async fn clear<P, H>(&self, dir: &WarmDir, context: &Context<'_, P, H>) {
         let slot = match dir.place() {
             Place::Slot { slot, .. } => Some(slot.clone()),
-            Place::Own { .. } => None,
+            Place::Own { .. } | Place::Handed { .. } => None,
         };
         let session = dir.session();
         let cleared = blocking(move || -> io::Result<()> {
@@ -1315,7 +1344,7 @@ impl<T: StoreTransport + Send + Sync + 'static> Core<T> {
         };
         let (slot, lock) = match dir.take() {
             Place::Slot { slot, lock, .. } => (slot, lock),
-            own @ Place::Own { .. } => {
+            own @ (Place::Own { .. } | Place::Handed { .. }) => {
                 if let Err(error) = blocking(move || own.finish()).await {
                     context.warn(format!("removing its directory: {error}"));
                 }
@@ -1506,13 +1535,18 @@ fn keep_slot(
 }
 
 /// a finished run's keep, and its publish where its seed says so, handed to the worktree's ingest
-/// owner with its key's lock, so the build returns without them. the lock's open file goes to the
-/// owner across its exec, so no other run takes the slot in between; an owner killed before it
-/// keeps the slot leaves it as a killed run's keep does, with the seed record a run takes in it,
-/// which the next holder of the key gives back first.
+/// owner with its lock, so the build returns without them. the lock's open file goes to the owner
+/// across its exec. for a run in its key's slot it's the key's lock, so no other run takes the slot
+/// in between; an owner killed before it keeps the slot leaves it as a killed run's keep does, with
+/// the seed record a run takes in it, which the next holder of the key gives back first. for a run
+/// that worked in a directory of its own on disk it's the lock of the directory's entry in
+/// [`crate::layout::HANDED_SESSIONS`], and an owner killed before it publishes leaves the entry
+/// to the next engine's sweep.
 #[derive(Debug)]
 pub struct HandedKeep {
-    slot: PathBuf,
+    /// the key's slot, or the run's directory where it was handed.
+    at: PathBuf,
+    kind: KeepKind,
     lock: File,
     key: Sha256,
     /// the name of the run's output, which its snapshot's name is made from.
@@ -1530,9 +1564,11 @@ pub struct HandedKeep {
 /// owner reads back, one argument per field in the order [`KEEP_FIELDS`] gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeepArgs {
-    /// the descriptor the key's lock is at in the process given the arguments.
+    /// the descriptor the keep's lock is at in the process given the arguments.
     pub lock: std::os::fd::RawFd,
-    pub slot: PathBuf,
+    /// the key's slot, or the run's directory where it was handed, as `kind` says.
+    pub at: PathBuf,
+    pub kind: KeepKind,
     pub key: Sha256,
     pub name: StoreName,
     pub reads: PathBuf,
@@ -1541,11 +1577,22 @@ pub struct KeepArgs {
     pub own: bool,
 }
 
+/// where a handed keep's session is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepKind {
+    /// in its key's slot, which the owner keeps it in.
+    Slot,
+    /// in a directory of the run's own, handed in [`crate::layout::HANDED_SESSIONS`], which the
+    /// owner publishes from and removes.
+    Own,
+}
+
 /// a field of [`KeepArgs`], by its place on the command line.
 #[derive(Debug, Clone, Copy)]
 enum KeepField {
     Lock,
-    Slot,
+    At,
+    Kind,
     Key,
     Name,
     Reads,
@@ -1553,15 +1600,19 @@ enum KeepField {
     Own,
 }
 
-const KEEP_FIELDS: [KeepField; 7] = [
+const KEEP_FIELDS: [KeepField; 8] = [
     KeepField::Lock,
-    KeepField::Slot,
+    KeepField::At,
+    KeepField::Kind,
     KeepField::Key,
     KeepField::Name,
     KeepField::Reads,
     KeepField::Publish,
     KeepField::Own,
 ];
+
+/// [`KeepArgs::kind`] as a word.
+const KIND_WORDS: [(KeepKind, &str); 2] = [(KeepKind::Slot, "slot"), (KeepKind::Own, "handed")];
 
 /// [`KeepArgs::publish`] as a word.
 const PUBLISH_WORDS: [(Option<Shareable>, &str); 3] = [
@@ -1592,7 +1643,8 @@ impl KeepArgs {
     pub fn to_args(&self) -> [std::ffi::OsString; HandedKeep::ARGS] {
         KEEP_FIELDS.map(|field| match field {
             KeepField::Lock => self.lock.to_string().into(),
-            KeepField::Slot => self.slot.clone().into_os_string(),
+            KeepField::At => self.at.clone().into_os_string(),
+            KeepField::Kind => word_of(&KIND_WORDS, &self.kind).into(),
             KeepField::Key => self.key.to_hex().into(),
             KeepField::Name => self.name.as_str().into(),
             KeepField::Reads => self.reads.clone().into_os_string(),
@@ -1616,7 +1668,7 @@ impl KeepArgs {
                 .map(str::to_owned)
                 .ok_or_else(|| refused(format!("{}, which isn't UTF-8", value.to_string_lossy())))
         };
-        let (mut lock, mut slot, mut key, mut name) = (None, None, None, None);
+        let (mut lock, mut at, mut kind, mut key, mut name) = (None, None, None, None, None);
         let (mut reads, mut publish, mut own) = (None, None, None);
         for (field, value) in KEEP_FIELDS.iter().zip(values) {
             match field {
@@ -1624,7 +1676,12 @@ impl KeepArgs {
                     let parsed = text(value)?.parse();
                     lock = Some(parsed.map_err(|error| refused(format!("lock: {error}")))?);
                 }
-                KeepField::Slot => slot = Some(PathBuf::from(value)),
+                KeepField::At => at = Some(PathBuf::from(value)),
+                KeepField::Kind => {
+                    let word = text(value)?;
+                    let parsed = value_of(&KIND_WORDS, &word);
+                    kind = Some(parsed.ok_or_else(|| refused(format!("kind, {word}")))?);
+                }
                 KeepField::Key => {
                     let parsed = Sha256::parse_hex(&text(value)?);
                     key = Some(parsed.map_err(|error| refused(format!("key: {error}")))?);
@@ -1649,7 +1706,8 @@ impl KeepArgs {
         let every = "KEEP_FIELDS names every field once";
         Ok(Self {
             lock: lock.expect(every),
-            slot: slot.expect(every),
+            at: at.expect(every),
+            kind: kind.expect(every),
             key: key.expect(every),
             name: name.expect(every),
             reads: reads.expect(every),
@@ -1676,13 +1734,48 @@ impl WarmDir {
             unreachable!("matched as a slot above")
         };
         Some(HandedKeep {
-            slot,
+            at: slot,
+            kind: KeepKind::Slot,
             lock,
             key: self.warm.key,
             name: name.clone(),
             reads: self.warm.reads.clone(),
             publish: self.seed.publishes(),
             own: self.seed == Seed::Own,
+        })
+    }
+
+    /// whether the run worked on its session where the build hands it to the owner, as a run
+    /// that took [`Session::OnDisk`] does: a build hands that session to its owner to publish
+    /// rather than dropping it.
+    pub(crate) fn hands_own(&self) -> bool {
+        matches!(self.place, Some(Place::Handed { .. }))
+    }
+
+    /// this run's session and its lock, as they are in [`crate::layout::HANDED_SESSIONS`], for
+    /// the worktree's owner to publish after the build: shared where it started empty, local where
+    /// it started from a seed. none, and the directory as it was, where the run isn't one
+    /// [`Self::hands_own`] names. it moves values and touches no file.
+    pub(crate) fn hand_own(&mut self, name: &StoreName) -> Option<HandedKeep> {
+        if !self.hands_own() {
+            return None;
+        }
+        let Place::Handed { dir, lock } = self.take() else {
+            unreachable!("matched as a handed directory above")
+        };
+        let shareable = match self.seed {
+            Seed::Empty => Shareable::Yes,
+            Seed::Own | Seed::OwnCopy | Seed::Snapshot => Shareable::Local,
+        };
+        Some(HandedKeep {
+            at: dir,
+            kind: KeepKind::Own,
+            lock,
+            key: self.warm.key,
+            name: name.clone(),
+            reads: self.warm.reads.clone(),
+            publish: Some(shareable),
+            own: false,
         })
     }
 }
@@ -1696,20 +1789,28 @@ impl HandedKeep {
     /// how many command-line arguments [`HandedKeep::args`] gives.
     pub const ARGS: usize = KEEP_FIELDS.len();
 
-    /// the lock file of the run's key, which the run's keep lets go.
-    pub fn key_lock(&self) -> PathBuf {
-        key_lock(self.sessions(), &self.key.to_hex())
+    /// the lock file of the run's key, which the run's keep lets go; none for a session handed in
+    /// a directory of the run's own.
+    pub fn key_lock(&self) -> Option<PathBuf> {
+        self.sessions()
+            .map(|sessions| key_lock(sessions, &self.key.to_hex()))
     }
 
-    /// the worktree's sessions directory the run's slot is in.
-    pub fn sessions(&self) -> &Path {
-        self.slot
-            .parent()
-            .expect("a slot is in its sessions directory")
+    /// the worktree's sessions directory the run's slot is in; none for a session handed in a
+    /// directory of the run's own.
+    pub fn sessions(&self) -> Option<&Path> {
+        match self.kind {
+            KeepKind::Slot => Some(
+                self.at
+                    .parent()
+                    .expect("a slot is in its sessions directory"),
+            ),
+            KeepKind::Own => None,
+        }
     }
 
-    /// the key's lock, which a process the caller starts has to inherit at the descriptor it's at
-    /// here, which [`HandedKeep::args`] names.
+    /// the keep's lock, which a process the caller starts has to inherit at the descriptor it's
+    /// at here, which [`HandedKeep::args`] names.
     pub fn lock(&self) -> std::os::fd::BorrowedFd<'_> {
         std::os::fd::AsFd::as_fd(&self.lock)
     }
@@ -1718,7 +1819,8 @@ impl HandedKeep {
     pub fn args(&self) -> [std::ffi::OsString; Self::ARGS] {
         KeepArgs {
             lock: std::os::fd::AsRawFd::as_raw_fd(&self.lock),
-            slot: self.slot.clone(),
+            at: self.at.clone(),
+            kind: self.kind,
             key: self.key,
             name: self.name.clone(),
             reads: self.reads.clone(),
@@ -1738,7 +1840,8 @@ impl HandedKeep {
     pub unsafe fn from_args(values: &[std::ffi::OsString]) -> Result<Self, EngineError> {
         let KeepArgs {
             lock,
-            slot,
+            at,
+            kind,
             key,
             name,
             reads,
@@ -1753,7 +1856,8 @@ impl HandedKeep {
             ))
         })?;
         Ok(Self {
-            slot,
+            at,
+            kind,
             lock: File::from(lock),
             key,
             name,
@@ -1764,12 +1868,18 @@ impl HandedKeep {
     }
 
     /// keeps the run's session in its key's slot, as a build's keep does, or gives the slot back
-    /// for a run that left nothing saying what it read, and lets the key go. returns the work
-    /// products the session kept from its seed, and its publish, if it publishes. it reads and
-    /// writes the slot, so its caller runs it only where file work may run.
-    pub(crate) fn keep(self, clock: &shikumi_stat::Clock) -> io::Result<(u64, Option<Publish>)> {
+    /// for a run that left nothing saying what it read, and lets the key go; or, for a session
+    /// handed in a directory of the run's own, takes the directory over for its publish. returns
+    /// the work products the session kept from its seed, and its publish, if it publishes. it
+    /// reads and writes the slot, so its caller runs it only where file work may run. `clock` is
+    /// the sessions directory's, which a handed directory's keep doesn't read.
+    pub(crate) fn keep(
+        self,
+        clock: Option<&shikumi_stat::Clock>,
+    ) -> io::Result<(u64, Option<Publish>)> {
         let Self {
-            slot,
+            at: slot,
+            kind,
             lock,
             key,
             name,
@@ -1777,6 +1887,24 @@ impl HandedKeep {
             publish,
             own,
         } = self;
+        if kind == KeepKind::Own {
+            // the directory goes as `handed` does, whether it's published or not.
+            let handed = crate::workdir::Handed::adopt(slot, lock)?;
+            let Some(reads) = read_if_there(&handed.dir.join(SESSION).join(&reads))? else {
+                return Ok((0, None));
+            };
+            let publish = publish.map(|shareable| Publish {
+                from: PublishFrom::Own(handed),
+                key,
+                name,
+                reads,
+                shareable,
+            });
+            return Ok((0, publish));
+        }
+        let clock = clock.ok_or_else(|| {
+            io::Error::other("a slot's keep has no clock of its sessions directory")
+        })?;
         let sessions = slot.parent().expect("a slot is in its sessions directory");
         let Some(reads) = read_if_there(&slot.join(SESSION).join(&reads))? else {
             give_back_slot(sessions, &slot)?;
@@ -1791,7 +1919,7 @@ impl HandedKeep {
         };
         let reused = keep_slot(&slot, lock, &seeded, clock)?;
         let publish = publish.map(|shareable| Publish {
-            slot,
+            from: PublishFrom::Slot(slot),
             key,
             name,
             reads,
@@ -1801,15 +1929,25 @@ impl HandedKeep {
     }
 }
 
-/// a kept session's publish, which the worktree's ingest owner makes after the build that ran it
+/// a session's publish, which the worktree's ingest owner makes after the build that ran it
 /// returned.
 #[derive(Debug)]
 pub(crate) struct Publish {
-    slot: PathBuf,
+    from: PublishFrom,
     key: Sha256,
     name: StoreName,
     reads: String,
     shareable: Shareable,
+}
+
+/// where a publish's session is.
+#[derive(Debug)]
+enum PublishFrom {
+    /// kept in its key's slot, which a later run of the key may take meanwhile.
+    Slot(PathBuf),
+    /// in a directory of a run's own the build handed the owner, which nothing else changes and
+    /// which goes as this does, published or not.
+    Own(crate::workdir::Handed),
 }
 
 impl Publish {
@@ -1818,49 +1956,61 @@ impl Publish {
         &self.name
     }
 
-    /// publishes the session kept in the slot as [`cache_snapshot`] does, under the key's lock,
-    /// taken again and held throughout, and only while the session holds to the stats its keep
-    /// recorded. none where a run holds the key now: its run keeps the slot after it. returns the
-    /// snapshot's path and the NAR bytes it wrote into the cache. it blocks, as a step of the
-    /// owner's upkeep lane.
+    /// whether its session is in a directory of a run's own, which goes unpublished if the lane
+    /// doesn't start it.
+    pub(crate) fn is_own(&self) -> bool {
+        matches!(self.from, PublishFrom::Own(_))
+    }
+
+    /// publishes the session as [`cache_snapshot`] does: one kept in its slot under the key's
+    /// lock, taken again and held throughout, and only while the session holds to the stats its
+    /// keep recorded, none where a run holds the key now, since its run keeps the slot after it;
+    /// one in a run's own directory as it is, and the directory then goes. returns the snapshot's
+    /// path and the NAR bytes it wrote into the cache. it blocks, as a step of the owner's upkeep
+    /// lane.
     pub(crate) fn publish(
         self,
         database: &Database,
         (cache, dir): (&shikumi_state::CacheDir, &shikumi_derivation::StoreDir),
     ) -> Result<Option<(StorePath, u64)>, EngineError> {
-        let sessions = self
-            .slot
-            .parent()
-            .expect("a slot is in its sessions directory")
-            .to_owned();
-        let session = self.slot.join(SESSION);
-        {
-            let io_error = |path: &Path| {
-                let path = path.to_owned();
-                move |source| EngineError::Io { path, source }
-            };
-            let Some(lock) =
-                try_lock(&sessions, &self.key.to_hex()).map_err(io_error(&sessions))?
-            else {
-                return Ok(None);
-            };
-            let holds = files(&session)
-                .and_then(|listed| stats(&self.slot).holds(&session, &listed))
-                .map_err(io_error(&session))?;
-            if !holds {
-                return Err(io_error(&session)(io::Error::other(
-                    "its session changed since it was kept",
-                )));
+        let io_error = |path: &Path| {
+            let path = path.to_owned();
+            move |source| EngineError::Io { path, source }
+        };
+        let snapshotting = Snapshotting {
+            key: self.key,
+            name: self.name,
+            reads: self.reads,
+            shareable: self.shareable,
+        };
+        match self.from {
+            PublishFrom::Slot(slot) => {
+                let sessions = slot
+                    .parent()
+                    .expect("a slot is in its sessions directory")
+                    .to_owned();
+                let session = slot.join(SESSION);
+                let Some(lock) =
+                    try_lock(&sessions, &self.key.to_hex()).map_err(io_error(&sessions))?
+                else {
+                    return Ok(None);
+                };
+                let holds = files(&session)
+                    .and_then(|listed| stats(&slot).holds(&session, &listed))
+                    .map_err(io_error(&session))?;
+                if !holds {
+                    return Err(io_error(&session)(io::Error::other(
+                        "its session changed since it was kept",
+                    )));
+                }
+                let published = cache_snapshot(database, (cache, dir), snapshotting, &session);
+                drop(lock);
+                published.map(Some)
             }
-            let snapshotting = Snapshotting {
-                key: self.key,
-                name: self.name,
-                reads: self.reads,
-                shareable: self.shareable,
-            };
-            let published = cache_snapshot(database, (cache, dir), snapshotting, &session);
-            drop(lock);
-            published.map(Some)
+            PublishFrom::Own(handed) => {
+                let session = handed.dir.join(SESSION);
+                cache_snapshot(database, (cache, dir), snapshotting, &session).map(Some)
+            }
         }
     }
 }
@@ -1981,6 +2131,91 @@ mod tests {
     /// [`super::record`], timed by a clock beside `kept`, as a build's keep is by its own.
     fn record(kept: &Path) -> io::Result<()> {
         super::record(kept, &clock_in(kept.parent().unwrap())?).map(drop)
+    }
+
+    // a drained run's session is in the handed sessions from its seed, with its lock beside it, so
+    // handing it to the owner at the build's end moves values and does no file work: a handed
+    // sessions directory nothing may write into still takes the hand-over, and the session is
+    // where the run worked on it.
+    #[test]
+    fn a_drained_run_s_hand_over_at_the_build_s_end_does_no_file_work() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(shikumi_transport::MemoryStore::default());
+        let config = crate::Config {
+            dir: store.dir().clone(),
+            work_dir: crate::WorkPlace::on_disk(directory.path().join("work")),
+            slots: std::num::NonZeroUsize::MIN,
+            cores: FOUR,
+            choice: crate::Choice::Derivations,
+            cache: crate::Cache {
+                dir: shikumi_state::CacheDir::new(directory.path().join("cache")),
+                handed: crate::WorkPlace::on_disk(directory.path().join("handed")),
+            },
+            sessions: None,
+            machine: None,
+        };
+        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        let plan = Seeding {
+            units: vec![crate::Unit {
+                name: "drained".to_owned(),
+                inputs: Vec::new(),
+            }],
+        };
+        let root = directory.path().join("work-root");
+        fs::create_dir_all(&root).unwrap();
+        let work = crate::workdir::WorkDir::claim_in(&root).unwrap();
+        let mut warm_store = WarmStore::new(None, directory.path().join("own"), FOUR);
+        warm_store.work_in(crate::WorkPlace::on_disk(work.own("warm")), work.clone());
+        warm_store.make_dirs().unwrap();
+        let unit = UnitName::new("drained").unwrap();
+        let trace = Trace::start();
+        let (warnings, leftovers, counts) =
+            (Mutex::new(Vec::new()), Leftovers::new(), Counts::default());
+        let hold = shikumi_transport::MemoryHold::default();
+        let handed = root.join(crate::layout::HANDED_SESSIONS);
+        runtime().block_on(async {
+            let (engine, _) = crate::Engine::new(store, database, config).await.unwrap();
+            let context = Context {
+                store: &warm_store,
+                plan: &plan,
+                hold: &hold,
+                unit: &unit,
+                trace: &trace,
+                warnings: &warnings,
+                leftovers: &leftovers,
+                counts: &counts,
+                cache: &engine.core.cache.dir,
+            };
+            let warm = Warm {
+                key: Sha256::from_bytes([0x5e; 32]),
+                bound_at: PathBuf::from("/build/incremental"),
+                reads: PathBuf::from("reads"),
+                env: std::collections::BTreeMap::new(),
+            };
+            let mut dir = engine
+                .core
+                .seed(
+                    &context,
+                    warm,
+                    (Session::OnDisk, crate::owned::Placement::Disk),
+                    &mut Chain::start(),
+                    trace.now(),
+                )
+                .await
+                .unwrap_or_else(|| panic!("seeding failed: {warnings:?}"));
+            let session = dir.session();
+            fs::create_dir_all(&handed).unwrap();
+            fs::set_permissions(&handed, fs::Permissions::from_mode(0o555)).unwrap();
+            let keep = dir.hand_own(&StoreName::new("out".to_owned()).unwrap());
+            fs::set_permissions(&handed, fs::Permissions::from_mode(0o755)).unwrap();
+            let keep = keep.expect("the drained run had no session to hand over");
+            assert_eq!(
+                keep.at.join(SESSION),
+                session,
+                "the session moved as it was handed over"
+            );
+        });
     }
 
     // a kept session checks out until something writes it: a file changed, even to the same
@@ -2328,9 +2563,14 @@ mod tests {
         assert_eq!(Seed::OwnCopy.publishes(), None);
     }
 
-    /// a keep of a slot in `directory` whose lock is a file there, opened inheritable, as one a
+    /// a keep of `kind` in `directory` whose lock is a file there, opened inheritable, as one a
     /// build left open across its exec is in the owner it started.
-    fn inherited_keep(directory: &Path, publish: Option<Shareable>, own: bool) -> HandedKeep {
+    fn inherited_keep(
+        directory: &Path,
+        kind: KeepKind,
+        publish: Option<Shareable>,
+        own: bool,
+    ) -> HandedKeep {
         let opened = File::create(directory.join("key.lock")).unwrap();
         // SAFETY: F_DUPFD copies the open descriptor to a new one without close-on-exec.
         let copy =
@@ -2339,7 +2579,8 @@ mod tests {
         // SAFETY: fcntl just opened `copy` for the test, and nothing else owns it.
         let lock = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(copy) };
         HandedKeep {
-            slot: directory.join(format!("{:064x}", 1)),
+            at: directory.join(format!("{:064x}", 1)),
+            kind,
             lock,
             key: Sha256::from_bytes([1; 32]),
             name: StoreName::new("out".to_owned()).unwrap(),
@@ -2362,35 +2603,38 @@ mod tests {
     #[test]
     fn a_handed_keep_reads_back_as_the_keep_it_was_written_from() {
         let directory = tempfile::tempdir().unwrap();
-        for publish in [None, Some(Shareable::Yes), Some(Shareable::Local)] {
-            for own in [true, false] {
-                let keep = inherited_keep(directory.path(), publish, own);
-                let (slot, key, name, reads) = (
-                    keep.slot.clone(),
-                    keep.key,
-                    keep.name.clone(),
-                    keep.reads.clone(),
-                );
-                let args = handed_args(keep);
-                let written = KeepArgs::parse(&args).unwrap();
-                assert_eq!(written.to_args(), args);
-                // SAFETY: `handed_args` let go of the lock's descriptor for this read.
-                let read = unsafe { HandedKeep::from_args(&args) }.unwrap();
-                assert_eq!(
-                    (
-                        read.slot,
-                        read.key,
-                        read.name,
-                        read.reads,
-                        read.publish,
-                        read.own
-                    ),
-                    (slot, key, name, reads, publish, own)
-                );
-                assert!(matches!(
-                    KeepArgs::parse(&args[1..]),
-                    Err(EngineError::Handed(_))
-                ));
+        for kind in [KeepKind::Slot, KeepKind::Own] {
+            for publish in [None, Some(Shareable::Yes), Some(Shareable::Local)] {
+                for own in [true, false] {
+                    let keep = inherited_keep(directory.path(), kind, publish, own);
+                    let (at, key, name, reads) = (
+                        keep.at.clone(),
+                        keep.key,
+                        keep.name.clone(),
+                        keep.reads.clone(),
+                    );
+                    let args = handed_args(keep);
+                    let written = KeepArgs::parse(&args).unwrap();
+                    assert_eq!(written.to_args(), args);
+                    // SAFETY: `handed_args` let go of the lock's descriptor for this read.
+                    let read = unsafe { HandedKeep::from_args(&args) }.unwrap();
+                    assert_eq!(
+                        (
+                            read.at,
+                            read.kind,
+                            read.key,
+                            read.name,
+                            read.reads,
+                            read.publish,
+                            read.own
+                        ),
+                        (at, kind, key, name, reads, publish, own)
+                    );
+                    assert!(matches!(
+                        KeepArgs::parse(&args[1..]),
+                        Err(EngineError::Handed(_))
+                    ));
+                }
             }
         }
     }
@@ -2400,7 +2644,7 @@ mod tests {
     #[test]
     fn an_adopted_lock_closes_across_the_owner_s_own_execs() {
         let directory = tempfile::tempdir().unwrap();
-        let args = handed_args(inherited_keep(directory.path(), None, true));
+        let args = handed_args(inherited_keep(directory.path(), KeepKind::Slot, None, true));
         // SAFETY: `handed_args` let go of the lock's descriptor for this read.
         let keep = unsafe { HandedKeep::from_args(&args) }.unwrap();
         // SAFETY: F_GETFD only reads the flags of the keep's open lock.

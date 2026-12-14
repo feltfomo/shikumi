@@ -56,7 +56,7 @@ pub use plan::{Input, Node, Pair, Plan, ToolRun, Tree, Unit, Warm};
 pub use reserve::{Drained, MARGIN, RUN_CHARGE, near_reserve};
 pub use shikumi_state::Confirmation;
 pub use upkeep::{Caching, Upkept, sweep_memory, upkeep, upkeep_memory};
-pub use warm::{HandedKeep, KeepArgs};
+pub use warm::{HandedKeep, KeepArgs, KeepKind};
 pub use workdir::layout;
 
 use crate::closure::Closures;
