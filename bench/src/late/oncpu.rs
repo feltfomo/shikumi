@@ -215,6 +215,7 @@ mod tests {
             cpu: 0,
             at_ns: at_ms * MS,
             kernel: kernel.to_vec(),
+            addr: None,
         }
     }
 

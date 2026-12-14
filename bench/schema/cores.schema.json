@@ -184,6 +184,17 @@
             "$ref": "#/$defs/CpuBusy"
           }
         },
+        "devices": {
+          "description": "each block device's sectors written since boot, 512 bytes each, the seventh field of its\n`/sys/block/<device>/stat`, so what processes passed down can be set beside what reached\neach device. null where /sys/block can't be read, and in a record before 2.9, which is why\nit's additive.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/DeviceWrites"
+          }
+        },
         "gone": {
           "description": "the processes listed before that have exited since the sample before this one.",
           "type": "array",
@@ -486,7 +497,7 @@
         },
         "minor": {
           "type": "integer",
-          "maximum": 8,
+          "maximum": 9,
           "minimum": 0
         }
       },
@@ -587,6 +598,26 @@
             "why"
           ]
         }
+      ]
+    },
+    "DeviceWrites": {
+      "description": "a block device's sectors written since boot, 512 bytes each.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "its name under /sys/block, such as `nvme0n1` or `dm-0`.",
+          "$ref": "#/$defs/Text"
+        },
+        "sectors": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "sectors"
       ]
     },
     "Edge": {

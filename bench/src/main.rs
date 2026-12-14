@@ -266,6 +266,11 @@ enum CoresCommand {
             long
         )]
         timings_from: Option<String>,
+        #[arg(
+            help = "The bar's records of the recorded job, each of whose timed builds' timers is read for what the machine wrote through it",
+            long
+        )]
+        records: Option<PathBuf>,
     },
     #[command(
         about = concat!(
@@ -634,6 +639,43 @@ enum BarCommand {
             long
         )]
         cpu: Option<PathBuf>,
+    },
+    #[command(
+        about = concat!(
+            "Each timed build's major faults by the file each read and where it lived, its ",
+            "threads' time switched out before each, and its fault and switch counts beside its ",
+            "wall, over its timer, its first 50 ms and each late step, Shikumi's and Cargo's in ",
+            "the same rounds"
+        )
+    )]
+    Faults {
+        #[arg(help = "The job's records file, as the bar wrote it", long)]
+        records: PathBuf,
+        #[arg(
+            help = "The job's `cores record`, whose samples give each process's parent",
+            long
+        )]
+        cores: PathBuf,
+        #[arg(
+            help = "The directory the job kept its builds' traces in, its --traces",
+            long
+        )]
+        traces: PathBuf,
+        #[arg(
+            help = "A copy of /proc/self/mountinfo taken while the captures ran, which says what filesystem each mapped file's device is",
+            long
+        )]
+        mounts: PathBuf,
+        #[arg(
+            help = "A system-wide perf capture of major faults with their addresses (-c 1 -d), on the monotonic clock",
+            long
+        )]
+        faults: PathBuf,
+        #[arg(
+            help = "A system-wide perf capture of context switches (-c 1), on the monotonic clock",
+            long
+        )]
+        switches: PathBuf,
     },
     #[command(
         about = concat!(
@@ -1299,6 +1341,7 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
             trace,
             timings,
             timings_from,
+            records,
         } => {
             let parsed = read_record(&record)?;
             let bucket_ns = bucket_ms
@@ -1320,6 +1363,35 @@ fn cores(command: CoresCommand) -> Result<ExitCode, String> {
                 "{}",
                 cores::render_stall(&parsed, &cores::stall(&parsed, &broken.job_steps))
             );
+            if let Some(records) = records {
+                let records = read_records(&records)?;
+                // a timer runs from the first sample that listed its build's process, within a
+                // sample's interval of its start, for the record's wall.
+                let windows: Vec<cores::Window> = records
+                    .iter()
+                    .zip(shikumi_bench::faults::timers(&records, &parsed).each)
+                    .filter_map(|(record, timer)| {
+                        let timer = timer.ok()?;
+                        let side = match record.candidate().mechanism {
+                            shikumi_bench::record::Mechanism::Cargo => "Cargo",
+                            _ => "Shikumi",
+                        };
+                        Some(cores::Window {
+                            label: format!(
+                                "round {} {} {side}",
+                                record.iteration(),
+                                record.scenario().name()
+                            ),
+                            from_ns: timer.seen_ns,
+                            to_ns: timer.seen_ns + record.wall_time_ns(),
+                        })
+                    })
+                    .collect();
+                print!(
+                    "{}",
+                    cores::render_timer_writes(&cores::timer_writes(&parsed.samples, &windows))
+                );
+            }
             if let Some(trace) = trace {
                 let text = fs::read_to_string(&trace)
                     .map_err(|e| format!("reading {}: {e}", trace.display()))?;
@@ -1754,6 +1826,30 @@ fn bar(command: BarCommand) -> Result<(), String> {
         print!("{}", shikumi_bench::tail::render(&builds));
         return Ok(());
     }
+    if let BarCommand::Faults {
+        records,
+        cores,
+        traces,
+        mounts,
+        faults,
+        switches,
+    } = command
+    {
+        let records = read_records(&records)?;
+        let cores = read_record(&cores)?;
+        let mounts = std::fs::read_to_string(&mounts)
+            .map_err(|error| format!("{}: {error}", mounts.display()))?;
+        let builds = shikumi_bench::faults::read(&shikumi_bench::faults::Inputs {
+            records: &records,
+            cores: &cores,
+            traces: &traces,
+            faults: &faults,
+            switches: &switches,
+            places: &shikumi_bench::faults::Places::of(&mounts),
+        })?;
+        print!("{}", shikumi_bench::faults::render(&builds));
+        return Ok(());
+    }
     if let BarCommand::Late {
         records,
         traces,
@@ -1821,6 +1917,7 @@ fn bar(command: BarCommand) -> Result<(), String> {
             (bar, fixture)
         }
         BarCommand::Late { .. }
+        | BarCommand::Faults { .. }
         | BarCommand::Thread { .. }
         | BarCommand::Sessions { .. }
         | BarCommand::Owner { .. }

@@ -14,6 +14,7 @@ mod sampler;
 mod split;
 mod stall;
 mod step;
+mod timers;
 mod timings;
 
 pub use self::breakdown::*;
@@ -26,4 +27,5 @@ pub use self::sampler::*;
 pub use self::split::*;
 pub use self::stall::*;
 pub use self::step::*;
+pub use self::timers::*;
 pub use self::timings::*;

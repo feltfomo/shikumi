@@ -10,6 +10,7 @@ pub mod compare;
 pub mod cores;
 pub mod counts;
 pub mod downloads;
+pub mod faults;
 pub mod fixture;
 pub mod frames;
 pub mod identity;

@@ -111,8 +111,13 @@ directory, `/sys/kernel/tracing`.
 With `--cpu`, a system-wide capture of `cpu-clock` at a fixed period with kernel chains, on the
 monotonic clock, `bar late` names what each late step's runtime thread ran, which a switch capture
 can't. Record it with `perf record -a -e cpu-clock -c <ns> -g --kernel-callchains -k
-CLOCK_MONOTONIC`. A capture sampled at a frequency is refused by name, since its samples stand for
-different times.
+CLOCK_MONOTONIC --no-buildid`. A capture sampled at a frequency is refused by name, since its samples
+stand for different times.
+
+Every capture the bench reads is recorded with `--no-buildid`. Without it, perf ends a recording with
+a pass over every event it wrote to collect build IDs, on one core, which on a large capture holds
+the run long after its last build. The bench names kernel frames from `/proc/kallsyms` and files from the capture's MMAP
+records, so it reads no build ID.
 
 Each sample inside the step is in the kernel, named by its innermost kernel frames,
 or in the program, and each stands for one period. The rest of the step, off its CPU or between two
@@ -126,6 +131,47 @@ before the build's trace began, so an owner started after it isn't read as the b
    into on its CPU, waiting for a CPU and parked, with a remainder line, or why it isn't split.
 3. Per build, each wait for admission on its critical path, with the time a build slot sat free over
    it and the longest such stretch.
+
+## What a build met of the machine's memory
+
+`bar faults` reads each timed build of a job, Shikumi's and Cargo's in the same rounds, from two
+system-wide captures on the monotonic clock, the job's `cores record`, its kept traces, and a copy of
+`/proc/self/mountinfo` taken while the captures ran, `--mounts`. One capture is every major fault
+with its address, `perf record -a -e major-faults -c 1 -d --no-buildid --no-buildid-mmap`, and one
+every context switch, `perf record -a -e context-switches -c 1 --no-buildid`. A build is the process
+the bench started inside its timed step and every process whose parents lead to it, from its exec's
+COMM record for its record's wall. The builds are read side by side, on every core.
+
+For each build it prints the wall, its major faults and its switches. Then the time its threads spent
+switched out before their faults, and by file each fault's region and that time. A fault's file is
+the region its process, or the parent it forked from, had mapped at the fault's address, from the
+capture's MMAP records. Each file has a place, from its mapping's device in the mount table:
+
+| Place | The device's filesystem | A fault there is |
+| --- | --- | --- |
+| memory | a tmpfs, such as `/dev/shm`, where the memory root is | a page brought back from swap |
+| disk | any other | a read of the file |
+| unknown device | not in the table, such as a mount only a build's sandbox had | not named |
+| no device recorded | none: the mapping's record carried the file's build ID in its place | not named |
+
+perf puts a file's build ID where the device goes whenever it can read one, unless it's told
+`--no-buildid-mmap`, which the fault capture is recorded with for that reason. A bind mount keeps its
+source's device, so a session bound at `/build/incremental` has the place of the directory it's bound
+from.
+
+The same figures follow for the build's first 50 ms, and for each step of a Shikumi build that
+started late, over its stretch from when it could start to when it did, on the build's runtime thread
+alone.
+
+A fault's stretch runs from its thread's switch-out to its return on the fault's CPU, which the last
+switch-out there marks. It counts only when the thread came back within 1 ms of the fault's end. Each
+limit is printed beside the figures:
+
+- a fault that blocked twice keeps only its last stretch, so it reads short;
+- a fault with no such stretch, one that didn't block or whose stretch wasn't recorded, is counted
+  apart, not as nothing;
+- a context switch's sample doesn't say whether the thread was preempted, so a preemption inside a
+  fault's handling is counted in its stretch.
 
 ## A thread's whole window broken down
 

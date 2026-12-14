@@ -45,6 +45,8 @@ pub(super) const DAEMON_SLICE: &str = "/system.slice/system-nix\\x2ddaemon.slice
 #[derive(Debug, Clone)]
 pub struct Host {
     proc: std::path::PathBuf,
+    /// where each block device's directory is: `/sys/block`.
+    block: std::path::PathBuf,
     memory_filesystem: std::path::PathBuf,
     cgroup: String,
     job: JobAt,
@@ -68,6 +70,7 @@ impl Host {
     pub fn machine() -> Self {
         Self {
             proc: "/proc".into(),
+            block: "/sys/block".into(),
             memory_filesystem: shikumi_state::memory::MOUNT.into(),
             cgroup: CGROUP_ROOT.to_owned(),
             job: JobAt::Own,
@@ -80,6 +83,7 @@ impl Host {
     fn planted(proc: &Path, cgroup: &Path, job: Option<&str>) -> Self {
         Self {
             proc: proc.to_owned(),
+            block: proc.with_file_name("block"),
             memory_filesystem: proc.to_owned(),
             cgroup: cgroup.to_string_lossy().into_owned(),
             job: job.map_or(JobAt::Absent, |job| JobAt::Path(job.to_owned())),
@@ -302,6 +306,8 @@ struct Sampler {
     memory_pressure: std::path::PathBuf,
     memory_filesystem: std::path::PathBuf,
     schedstat_file: std::path::PathBuf,
+    /// the host's /sys/block, each of whose devices a sample reads the writes of.
+    block: std::path::PathBuf,
     path: String,
     buffer: Vec<u8>,
     known: HashMap<u32, Known>,
@@ -362,6 +368,7 @@ impl Sampler {
             memory_pressure: host.file("pressure/memory"),
             memory_filesystem: host.memory_filesystem.clone(),
             schedstat_file: host.file("schedstat"),
+            block: host.block.clone(),
             path: String::with_capacity(128),
             buffer: Vec::with_capacity(4096),
             known: HashMap::new(),
@@ -390,6 +397,7 @@ impl Sampler {
             memory_pressure,
             memory_filesystem,
             schedstat_file,
+            block,
             path,
             buffer,
             known,
@@ -466,6 +474,7 @@ impl Sampler {
                 pages_in,
                 pages_out,
             });
+        devices_written(block, buffer, &mut sample.devices);
         // a kernel built without pressure stall information has no file, and a sample says none.
         buffer.clear();
         sample.io_pressure = File::open(&*io_pressure)
@@ -572,6 +581,44 @@ impl Sampler {
             sample.cgroup_usec = read_usage(job_stat.as_deref(), buffer)?;
         }
         Ok(())
+    }
+}
+
+/// each device under `block`'s sectors written, the seventh field of its `stat`
+/// (Documentation/block/stat.rst at linux-7.3), written over `into`'s entries in place, a device
+/// added once it's first seen; none where `block` can't be listed, and a device whose stat can't
+/// be read is left as it was.
+fn devices_written(block: &Path, buffer: &mut Vec<u8>, into: &mut Option<Vec<DeviceWrites>>) {
+    let Ok(entries) = std::fs::read_dir(block) else {
+        *into = None;
+        return;
+    };
+    let into = into.get_or_insert_default();
+    for entry in entries.flatten() {
+        buffer.clear();
+        let read = File::open(entry.path().join("stat")).and_then(|mut f| f.read_to_end(buffer));
+        let written = read.ok().and_then(|_| {
+            std::str::from_utf8(buffer)
+                .ok()?
+                .split_ascii_whitespace()
+                .nth(6)?
+                .parse::<u64>()
+                .ok()
+        });
+        let Some(written) = written else { continue };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        match into.iter_mut().find(|device| device.name.as_str() == name) {
+            Some(device) => device.sectors = written,
+            None => {
+                if let Ok(name) = Text::new(name) {
+                    into.push(DeviceWrites {
+                        name,
+                        sectors: written,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -1602,6 +1649,40 @@ mod tests {
                 .iter()
                 .map(|s| s.cgroup_usec)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    // each sample reads every block device's sectors written from the host's /sys/block, the
+    // seventh field of its stat.
+    #[test]
+    fn a_sample_reads_each_block_device_s_sectors_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("record.jsonl");
+        let host = planted_host(dir.path(), None);
+        let device = dir.path().join("block/dm-0");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(
+            device.join("stat"),
+            "     100        0     2000       30      400        0    81920       50        0       60       80\n",
+        )
+        .unwrap();
+        let command = ["sh".to_owned(), "-c".to_owned(), SPINS.to_owned()];
+        assert_eq!(record_on(&out, &command, &host).unwrap().exit.code(), 0);
+        let record = read(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let written: Vec<u64> = record
+            .samples
+            .iter()
+            .filter_map(|sample| sample.devices.as_ref())
+            .filter_map(|devices| {
+                devices
+                    .iter()
+                    .find(|device| device.name.as_str() == "dm-0")
+                    .map(|device| device.sectors)
+            })
+            .collect();
+        assert!(
+            !written.is_empty() && written.iter().all(|written| *written == 81920),
+            "{written:?}"
         );
     }
 

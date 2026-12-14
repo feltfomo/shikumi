@@ -1,6 +1,8 @@
-//! reads perf.data files for the late-step breakdown: a capture's context-switch samples and
-//! scheduler wakeups inside given windows, its tasks' COMM records, its kernel map and where its
-//! ring buffers lost records, the data section's pieces walked side by side on the pool; a capture's records counted
+//! reads perf.data files for the late-step and fault breakdowns: a capture's samples inside
+//! given windows, context switches with their kernel chains, faults with their addresses and
+//! scheduler wakeups, its tasks' COMM records, every region its processes mapped, its kernel map
+//! and where its ring buffers lost records, the data section's pieces walked side by side on the
+//! pool; a capture's records counted
 //! by type; and the kernel symbols that name a sample's addresses. why the bench decodes captures
 //! itself rather than through `perf script` is in docs/architecture/bench.md, under
 //! "Reading perf.data". the maintained reader, linux-perf-data 0.13, walks one cursor in time order
@@ -123,6 +125,9 @@ const IDENTIFIER: u64 = 1 << 16;
 
 /// `PERF_TYPE_TRACEPOINT`, whose attribute's config is the tracepoint's id in its format text.
 const TRACEPOINT: u32 = 2;
+const SOFTWARE: u32 = 1;
+const MMAP_BUILD_ID: u16 = 1 << 14;
+const SW_DUMMY: u64 = 9;
 /// `HEADER_TRACING_DATA`'s bit among the file header's feature bits (tools/perf/util/header.h at
 /// linux-7.3).
 const TRACING_DATA: u32 = 1;
@@ -135,8 +140,8 @@ const WAKING: &[&str] = &["sched_waking", "sched_wakeup", "sched_wakeup_new"];
 const CONTEXT_KERNEL: u64 = -128i64 as u64;
 const CONTEXT_MAX: u64 = -4095i64 as u64;
 
-/// one context-switch sample: the task that switched out, where and when, with its kernel frames'
-/// addresses, innermost first.
+/// one sample of a capture's event, a context switch's or a fault's: the task, where and when,
+/// with its kernel frames' addresses, innermost first, where the event records a chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sample {
     pub pid: i64,
@@ -144,6 +149,23 @@ pub struct Sample {
     pub cpu: u32,
     pub at_ns: u64,
     pub kernel: Vec<u64>,
+    /// the address the event names, for an event recorded with `-d`, such as a fault's.
+    pub addr: Option<u64>,
+}
+
+/// a region a process mapped from `at_ns` on, as an MMAP or MMAP2 record says: `len` bytes from
+/// `start`, the file's bytes from `pgoff`, or a name in brackets or `//anon` for none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mapping {
+    pub pid: i64,
+    pub at_ns: u64,
+    pub start: u64,
+    pub len: u64,
+    pub pgoff: u64,
+    pub file: String,
+    /// the mapped file's device, its major and minor, from an MMAP2 record that carries them;
+    /// none from an MMAP record, or one carrying a build id in their place.
+    pub dev: Option<(u32, u32)>,
 }
 
 /// one scheduler wakeup: the task that woke `wakee`, where and when, with its kernel frames'
@@ -177,6 +199,9 @@ pub struct Read {
     pub comms: Vec<Comm>,
     /// the kernel's `_text` as the capture's kernel map record has it, when it has one.
     pub kernel_text: Option<u64>,
+    /// every MMAP and MMAP2 record of the capture, by time: a region mapped before a window is
+    /// still where an address in it lands.
+    pub mappings: Vec<Mapping>,
     pub losses: Losses,
 }
 
@@ -311,6 +336,8 @@ struct Attr {
     /// the events between two samples, `sample_period`, for an event sampled at a fixed period;
     /// none for one sampled at a frequency, whose period moves sample to sample.
     period: Option<u64>,
+    /// whether the event is perf's dummy, a software event that counts nothing.
+    dummy: bool,
 }
 
 /// what a perf.data file's header says: its events, and where its data section lies.
@@ -377,6 +404,8 @@ pub fn read_split(
     let mut counted = 0;
     let mut read = Read::default();
     let mut rounds = Vec::new();
+    let (mut samples, mut wakes, mut comms, mut mappings) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for piece in walked {
         places.extend(piece.places.into_iter().map(|loss| Loss {
             after_ns: loss.after_ns.or_else(|| last.get(&loss.cpu).copied()),
@@ -384,15 +413,28 @@ pub fn read_split(
         }));
         last.extend(piece.last);
         counted += piece.counted;
-        read.samples.extend(piece.samples);
-        read.wakes.extend(piece.wakes);
-        read.comms.extend(piece.comms);
+        samples.push(piece.samples);
+        wakes.push(piece.wakes);
+        comms.push(piece.comms);
         read.kernel_text = read.kernel_text.or(piece.kernel_text);
+        mappings.push(piece.mappings);
         rounds.extend(piece.rounds);
     }
-    read.samples.sort_by_key(|sample| sample.at_ns);
-    read.wakes.sort_by_key(|wake| wake.at_ns);
-    read.comms.sort_by_key(|comm| comm.at_ns);
+    let ((samples, mappings), (wakes, comms)) = shikumi_parallel::rayon::join(
+        || {
+            shikumi_parallel::rayon::join(
+                || by_time(samples, |sample| sample.at_ns),
+                || by_time(mappings, |mapping| mapping.at_ns),
+            )
+        },
+        || {
+            shikumi_parallel::rayon::join(
+                || by_time(wakes, |wake| wake.at_ns),
+                || by_time(comms, |comm| comm.at_ns),
+            )
+        },
+    );
+    (read.samples, read.mappings, read.wakes, read.comms) = (samples, mappings, wakes, comms);
     read.losses = Losses::new(places, counted);
     Ok((
         read,
@@ -401,6 +443,33 @@ pub fn read_split(
             rounds,
         },
     ))
+}
+
+/// `pieces`' items in one list by `at_ns`, those at the same time in their pieces' order. a
+/// system-wide capture's pieces hold millions of records of 70 bytes and more, and a sort of the
+/// records themselves moves each one many times, so only their times are sorted, on the pool,
+/// and each record is moved once, to its place.
+fn by_time<T: Send + Sync>(pieces: Vec<Vec<T>>, at_ns: impl Fn(&T) -> u64 + Send + Sync) -> Vec<T> {
+    let at_ns = &at_ns;
+    let mut order: Vec<(u64, usize, usize)> = pieces
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(piece, items)| {
+            items
+                .iter()
+                .enumerate()
+                .map(move |(index, item)| (at_ns(item), piece, index))
+        })
+        .collect();
+    order.par_sort_unstable();
+    let mut pieces: Vec<Vec<Option<T>>> = pieces
+        .into_iter()
+        .map(|items| items.into_iter().map(Some).collect())
+        .collect();
+    order
+        .into_iter()
+        .filter_map(|(_, piece, index)| pieces[piece][index].take())
+        .collect()
 }
 
 /// refuses a capture whose events aren't all timed on the monotonic clock: its times are put
@@ -663,6 +732,7 @@ struct Walked {
     wakes: Vec<Wake>,
     comms: Vec<Comm>,
     kernel_text: Option<u64>,
+    mappings: Vec<Mapping>,
     places: Vec<Loss>,
     counted: u64,
     last: BTreeMap<u32, u64>,
@@ -741,6 +811,9 @@ fn header(file: &File, path: &Path) -> Result<Header, String> {
             },
             // `sample_period` and `sample_freq` share the word at offset 16; the flag says which.
             period: (flags & FREQ == 0).then(|| u64_at(entry, 16)),
+            // the attribute's type, then its config at 8: PERF_TYPE_SOFTWARE and
+            // PERF_COUNT_SW_DUMMY (include/uapi/linux/perf_event.h at linux-7.3).
+            dummy: u32_at(entry, 0) == SOFTWARE && u64_at(entry, 8) == SW_DUMMY,
         });
     }
     if attrs.is_empty() {
@@ -984,9 +1057,12 @@ fn walk(
                 }
             }),
             Some(Kind::Comm) => comm(record, attrs, &mut walked.comms),
-            Some(Kind::Mmap2) => {
-                kernel_text(record, &mut walked.kernel_text);
-                Ok(())
+            Some(kind @ (Kind::Mmap | Kind::Mmap2)) => {
+                if kind == Kind::Mmap2 {
+                    kernel_text(record, &mut walked.kernel_text);
+                }
+                let misc = u16::from_le_bytes([buffer[start + 4], buffer[start + 5]]);
+                mapping(record, (kind, misc), attrs, &mut walked.mappings)
             }
             Some(kind @ (Kind::Lost | Kind::LostSamples)) => lost(record, kind, attrs, &mut walked),
             Some(Kind::Compressed | Kind::Compressed2) => {
@@ -1064,16 +1140,44 @@ struct SampleId {
 fn names_its_event(kind: u32, record: &[u8], attrs: &[Attr]) -> Result<(), String> {
     const PERF_OWN: u32 = 64;
     if kind == Kind::Sample.number() {
-        let id = match attrs[0].sample_type & IDENTIFIER != 0 {
-            true => Some(field(record, 0)?),
-            false => None,
-        };
-        attr_of(attrs, id).map(|_| ())
+        attr_of(attrs, event_id(true, record, attrs)?).map(|_| ())
     } else if kind < PERF_OWN {
         sample_id(record, attrs).map(|_| ())
     } else {
         Ok(())
     }
+}
+
+/// the event id `record` carries, a sample's or another record's sample id fields': at a fixed
+/// place when the events carry `IDENTIFIER`, its first field for a sample and its last for
+/// another record; otherwise where `ID` falls in the layout every event shares, as perf records
+/// a `-d` capture and its dummy, with `ID` and no `IDENTIFIER`. none when the events carry
+/// neither, or differ in layout.
+fn event_id(sample: bool, record: &[u8], attrs: &[Attr]) -> Result<Option<u64>, String> {
+    let kind = attrs[0].sample_type;
+    if kind & IDENTIFIER != 0 {
+        let at = match sample {
+            true => 0,
+            false => record.len().saturating_sub(8),
+        };
+        return field(record, at).map(Some);
+    }
+    if kind & ID == 0 || attrs.iter().any(|attr| attr.sample_type != kind) {
+        return Ok(None);
+    }
+    let before = |bits: &[u64]| 8 * bits.iter().filter(|bit| kind & **bit != 0).count();
+    let at = match sample {
+        true => before(&[IP, TID, TIME, ADDR]),
+        false => {
+            let len = before(&[TID, TIME, ID, STREAM_ID, CPU]);
+            record
+                .len()
+                .checked_sub(len)
+                .ok_or("a record shorter than its sample id fields")?
+                + before(&[TID, TIME])
+        }
+    };
+    field(record, at).map(Some)
 }
 
 /// `record`'s sample id fields, or none when its event doesn't add them. the identifier, whose
@@ -1082,11 +1186,7 @@ fn sample_id(record: &[u8], attrs: &[Attr]) -> Result<Option<SampleId>, String> 
     if !attrs[0].sample_id_all {
         return Ok(None);
     }
-    let id = match attrs[0].sample_type & IDENTIFIER != 0 {
-        true => Some(field(record, record.len().saturating_sub(8))?),
-        false => None,
-    };
-    let attr = attr_of(attrs, id)?;
+    let attr = attr_of(attrs, event_id(false, record, attrs)?)?;
     if !attr.sample_id_all {
         return Ok(None);
     }
@@ -1130,14 +1230,10 @@ fn sample(
     windows: &[(u64, u64)],
     walked: &mut Walked,
 ) -> Result<Option<(u64, u32)>, String> {
-    let any = attrs[0].sample_type;
-    let id = match any & IDENTIFIER != 0 {
-        true => Some(field(record, 0)?),
-        false => None,
-    };
-    let attr = attr_of(attrs, id)?;
+    let attr = attr_of(attrs, event_id(true, record, attrs)?)?;
     let kind = attr.sample_type;
-    if kind & CALLCHAIN == 0 && attr.waking.is_none() {
+    // perf's dummy event only carries the side records; a sample of it says nothing.
+    if attr.dummy {
         return Ok(None);
     }
     if kind & READ != 0 {
@@ -1163,7 +1259,13 @@ fn sample(
     }
     let at_ns = field(record, at)?;
     at += 8;
-    skip(ADDR, &mut at);
+    let addr = match kind & ADDR != 0 {
+        true => {
+            at += 8;
+            Some(field(record, at - 8)?)
+        }
+        false => None,
+    };
     skip(ID, &mut at);
     skip(STREAM_ID, &mut at);
     if kind & CPU == 0 {
@@ -1213,6 +1315,7 @@ fn sample(
             cpu,
             at_ns,
             kernel,
+            addr,
         });
         return Ok(Some((at_ns, cpu)));
     };
@@ -1315,6 +1418,44 @@ fn kernel_text(record: &[u8], out: &mut Option<u64>) {
     }
 }
 
+/// an MMAP or MMAP2 record as a [`Mapping`], timed from the sample id fields at its end, or 0
+/// for one perf wrote for what was mapped before it began, which carries no time.
+fn mapping(
+    record: &[u8],
+    (kind, misc): (Kind, u16),
+    attrs: &[Attr],
+    out: &mut Vec<Mapping>,
+) -> Result<(), String> {
+    // pid, tid, addr, len, pgoff; MMAP2 then has 24 bytes of device or build id, prot and flags.
+    let name_at = match kind {
+        Kind::Mmap2 => 32 + 24 + 4 + 4,
+        _ => 32,
+    };
+    // the device is its major and minor at 32 and 36, unless the record carries a build id there
+    // (include/uapi/linux/perf_event.h at linux-7.3.1, PERF_RECORD_MISC_MMAP_BUILD_ID).
+    let dev = (kind == Kind::Mmap2 && misc & MMAP_BUILD_ID == 0)
+        .then(|| (u32_at(record, 32), u32_at(record, 36)));
+    let (pid, _) = ids(record, 0)?;
+    let (at_ns, len) = match sample_id(record, attrs)? {
+        Some(SampleId { time, len, .. }) => (time.unwrap_or(0), len),
+        None => (0, 0),
+    };
+    let name = record
+        .get(name_at..record.len() - len)
+        .ok_or("a mapping record with its sample id fields over its name")?;
+    let name = &name[..name.iter().position(|b| *b == 0).unwrap_or(name.len())];
+    out.push(Mapping {
+        pid,
+        at_ns,
+        start: field(record, 8)?,
+        len: field(record, 16)?,
+        pgoff: field(record, 24)?,
+        file: String::from_utf8_lossy(name).into_owned(),
+        dev,
+    });
+    Ok(())
+}
+
 /// the kernel's text symbols, from `/proc/kallsyms`, to name a sample's kernel addresses with.
 #[derive(Debug, Clone, Default)]
 pub struct Symbols {
@@ -1399,8 +1540,126 @@ pub(crate) mod tests {
         file_as(records, AS_KEPT)
     }
 
+    /// the sample types perf 7.3.1 gives `perf record -a -e context-switches -c 1 -g
+    /// --kernel-callchains`, as `perf evlist -v` prints them: the switches
+    /// IP|TID|TIME|CALLCHAIN|CPU|IDENTIFIER, the dummy IP|TID|TIME|CPU|IDENTIFIER. a cpu-clock
+    /// capture with chains gets the same.
+    const SWITCHES: u64 = IP | TID | TIME | CALLCHAIN | CPU | IDENTIFIER;
+    const TRACKING: u64 = IP | TID | TIME | CPU | IDENTIFIER;
+
     pub(crate) fn file_as(records: &[(u32, Vec<u8>)], recorded: Recorded) -> Vec<u8> {
-        file_of(records, recorded, &[(1, 0, 0x100a7), (1, 0, 0x10087)], None)
+        file_of(
+            records,
+            recorded,
+            &[(SOFTWARE, 3, SWITCHES), (SOFTWARE, SW_DUMMY, TRACKING)],
+            None,
+        )
+    }
+
+    /// the sample type perf 7.3.1 gives both events of `perf record -a -e major-faults -c 1 -d`,
+    /// as `perf evlist -v` prints it: IP|TID|TIME|ADDR|ID|CPU|DATA_SRC, with `ID` and no
+    /// `IDENTIFIER`.
+    const FAULTS: u64 = IP | TID | TIME | ADDR | ID | CPU | (1 << 15);
+
+    /// a capture of major faults with their addresses and its dummy tracking event, as perf
+    /// records them.
+    pub(crate) fn faults_file(records: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        file_of(
+            records,
+            AS_KEPT,
+            &[(SOFTWARE, 6, FAULTS), (SOFTWARE, SW_DUMMY, FAULTS)],
+            None,
+        )
+    }
+
+    /// a sample of event `id` in the faults layout: ip, pid and tid, time, address, id, cpu and
+    /// data source.
+    fn faults_sample(id: u64, tid: u32, cpu: u32, at_ns: u64, addr: u64) -> (u32, Vec<u8>) {
+        let mut body = Vec::new();
+        body.extend(0u64.to_le_bytes());
+        body.extend(tid.to_le_bytes());
+        body.extend(tid.to_le_bytes());
+        body.extend(at_ns.to_le_bytes());
+        body.extend(addr.to_le_bytes());
+        body.extend(id.to_le_bytes());
+        body.extend(cpu.to_le_bytes());
+        body.extend(0u32.to_le_bytes());
+        body.extend(0u64.to_le_bytes());
+        (Kind::Sample.number(), body)
+    }
+
+    /// a major fault's sample: `tid`, its own process's main thread, faulted at `addr` and the
+    /// fault ended at `at_ns` on `cpu`.
+    pub(crate) fn fault(tid: u32, cpu: u32, at_ns: u64, addr: u64) -> (u32, Vec<u8>) {
+        faults_sample(1, tid, cpu, at_ns, addr)
+    }
+
+    /// a sample of the tracking event, perf's dummy.
+    pub(crate) fn tracked(tid: u32, cpu: u32, at_ns: u64) -> (u32, Vec<u8>) {
+        faults_sample(2, tid, cpu, at_ns, 0)
+    }
+
+    /// the sample type perf 7.3.1 gives both events of `perf record -a -e context-switches -c 1`,
+    /// the switch capture `bar faults` reads, as `perf evlist -v` printed it for R6's:
+    /// IP|TID|TIME|ID|CPU, with `ID` and no `IDENTIFIER`.
+    const BARE_SWITCHES: u64 = IP | TID | TIME | ID | CPU;
+
+    /// a capture of context switches without chains and its dummy tracking event, as perf
+    /// records them.
+    pub(crate) fn bare_switches_file(records: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        file_of(
+            records,
+            AS_KEPT,
+            &[
+                (SOFTWARE, 3, BARE_SWITCHES),
+                (SOFTWARE, SW_DUMMY, BARE_SWITCHES),
+            ],
+            None,
+        )
+    }
+
+    /// a sample of event `id` in the chainless switch layout: ip, pid and tid, time, id and cpu.
+    pub(crate) fn bare_switch(id: u64, tid: u32, cpu: u32, at_ns: u64) -> (u32, Vec<u8>) {
+        let mut body = Vec::new();
+        body.extend(0u64.to_le_bytes());
+        body.extend(tid.to_le_bytes());
+        body.extend(tid.to_le_bytes());
+        body.extend(at_ns.to_le_bytes());
+        body.extend(id.to_le_bytes());
+        body.extend(cpu.to_le_bytes());
+        body.extend(0u32.to_le_bytes());
+        (Kind::Sample.number(), body)
+    }
+
+    /// the MMAP2 record of `pid` mapping `file` at `start` for `len` bytes from `pgoff`, at
+    /// `at_ns`, with its trailing sample id fields.
+    pub(crate) fn region(
+        pid: u32,
+        at_ns: u64,
+        (start, len, pgoff): (u64, u64, u64),
+        file: &str,
+    ) -> (u32, Vec<u8>) {
+        let mut body = Vec::new();
+        body.extend(pid.to_le_bytes());
+        body.extend(pid.to_le_bytes());
+        body.extend(start.to_le_bytes());
+        body.extend(len.to_le_bytes());
+        body.extend(pgoff.to_le_bytes());
+        // the device R6's MMAP2 records named, major 0 and minor 37, then the inode, its
+        // generation, prot and flags.
+        body.extend(0u32.to_le_bytes());
+        body.extend(37u32.to_le_bytes());
+        body.extend([0u8; 16 + 4 + 4]);
+        let mut name = file.as_bytes().to_vec();
+        name.resize((file.len() + 1).div_ceil(8) * 8, 0);
+        body.extend(name);
+        // the faults layout's sample id fields: tid, time, id (the dummy's) and cpu.
+        body.extend(pid.to_le_bytes());
+        body.extend(pid.to_le_bytes());
+        body.extend(at_ns.to_le_bytes());
+        body.extend(2u64.to_le_bytes());
+        body.extend(0u64.to_le_bytes());
+        (Kind::Mmap2.number(), body)
     }
 
     /// a perf.data file of `events`, each its type, config and sample type, with ids 1, 2 and on in
@@ -1504,12 +1763,18 @@ pub(crate) mod tests {
     }
 
     /// a capture of sched_waking with kernel chains and its tracking event, as the bar's jobs
-    /// record it, holding `records`.
+    /// record it, holding `records`. its sample types aren't taken from a capture here: a
+    /// tracepoint opens only through the tracing directory, which is root's on this machine, so no
+    /// `perf evlist -v` of one could be read. the tracking event's is the dummy's above, which a
+    /// capture with chains gets.
     pub(crate) fn wakes_file(records: &[(u32, Vec<u8>)]) -> Vec<u8> {
         file_of(
             records,
             AS_KEPT,
-            &[(TRACEPOINT, WAKING_ID, 0x105a7), (1, 0, 0x10087)],
+            &[
+                (TRACEPOINT, WAKING_ID, 0x105a7),
+                (SOFTWARE, SW_DUMMY, 0x10087),
+            ],
             Some(&tracing_data(&waking_format())),
         )
     }
@@ -1646,9 +1911,14 @@ pub(crate) mod tests {
         records: &[(u32, Vec<u8>)],
         recorded: Recorded,
     ) -> (tempfile::TempDir, std::path::PathBuf) {
+        bytes_written(&file_as(records, recorded))
+    }
+
+    /// `bytes` as a capture in a directory of its own.
+    pub(crate) fn bytes_written(bytes: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("system.data");
-        std::fs::write(&path, file_as(records, recorded)).unwrap();
+        std::fs::write(&path, bytes).unwrap();
         (directory, path)
     }
 
@@ -1871,7 +2141,73 @@ pub(crate) mod tests {
         assert!(!losses.over(Some(1), 10, 30), "another CPU's stretch");
     }
 
+    // a switch capture without chains, perf's shape for `bar faults`, has its switches read by
+    // where `ID` falls in the layout both events share, with their thread, CPU and time; the
+    // dummy's samples aren't read.
+    #[test]
+    fn a_switch_capture_without_chains_is_read_by_its_id() {
+        let (_directory, path) = bytes_written(&bare_switches_file(&[
+            bare_switch(2, 7, 0, 8),
+            bare_switch(1, 7, 3, 10),
+            round(),
+        ]));
+        let read = read_split(&path, &[(0, 50)], 1).unwrap().0;
+        assert_eq!(
+            read.samples,
+            [Sample {
+                pid: 7,
+                tid: 7,
+                cpu: 3,
+                at_ns: 10,
+                kernel: Vec::new(),
+                addr: None,
+            }]
+        );
+    }
+
     // a planted capture's samples come back with their thread, CPU, time and kernel frames, and
+    // a fault recorded with its address keeps it, with no callchain, and each mapping record
+    // comes back whole with its time, whichever window it's in; the tracking event's samples, the
+    // dummy's, aren't read.
+    #[test]
+    fn a_fault_keeps_its_address_and_a_mapping_its_file() {
+        let (_directory, path) = bytes_written(&faults_file(&[
+            region(
+                7,
+                5,
+                (0x1000, 0x2000, 0x3000),
+                "/nix/store/x-shikumi/bin/shikumi",
+            ),
+            tracked(7, 0, 8),
+            fault(7, 0, 10, 0x1800),
+            round(),
+        ]));
+        let read = read_split(&path, &[(9, 50)], 1).unwrap().0;
+        assert_eq!(
+            read.samples,
+            [Sample {
+                pid: 7,
+                tid: 7,
+                cpu: 0,
+                at_ns: 10,
+                kernel: Vec::new(),
+                addr: Some(0x1800),
+            }]
+        );
+        assert_eq!(
+            read.mappings,
+            [Mapping {
+                pid: 7,
+                at_ns: 5,
+                start: 0x1000,
+                len: 0x2000,
+                pgoff: 0x3000,
+                file: "/nix/store/x-shikumi/bin/shikumi".to_owned(),
+                dev: Some((0, 37)),
+            }]
+        );
+    }
+
     // only those inside the windows; a main thread's COMM comes back with its time.
     #[test]
     fn a_planted_capture_reads_as_its_samples_inside_the_windows() {
@@ -1891,14 +2227,16 @@ pub(crate) mod tests {
                     tid: 7,
                     cpu: 0,
                     at_ns: 10,
-                    kernel: vec![0xffff_0010, 0xffff_0020]
+                    kernel: vec![0xffff_0010, 0xffff_0020],
+                    addr: None,
                 },
                 Sample {
                     pid: 9,
                     tid: 9,
                     cpu: 1,
                     at_ns: 20,
-                    kernel: vec![0xffff_0030]
+                    kernel: vec![0xffff_0030],
+                    addr: None,
                 },
             ]
         );
@@ -2121,7 +2459,10 @@ pub(crate) mod tests {
         let bytes = file_of(
             &[waking((9, 9), 7, 3, 10, &[])],
             AS_KEPT,
-            &[(TRACEPOINT, WAKING_ID, 0x105a7), (1, 0, 0x10087)],
+            &[
+                (TRACEPOINT, WAKING_ID, 0x105a7),
+                (SOFTWARE, SW_DUMMY, 0x10087),
+            ],
             Some(&tracing_data(&format)),
         );
         std::fs::write(&path, bytes).unwrap();

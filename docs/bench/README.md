@@ -22,6 +22,6 @@ Its contracts are JSON with schemas tracked in `bench/schema/`:
 | Operation counts | `counts.schema.json` | 1.2 |
 | Cargo critical path | `cargo-path.schema.json` | 6.0 |
 | Overhead fixture graph | `overhead-units.schema.json` | 4.0 |
-| Cores record | `cores.schema.json` | 2.8 |
+| Cores record | `cores.schema.json` | 2.9 |
 
 [Contributing](../guides/contributing.md#the-benchmark-harness) has the commands.

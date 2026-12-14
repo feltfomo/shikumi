@@ -17,7 +17,7 @@ contract_version!(
     /// a record's version.
     CoresVersion,
     2,
-    8,
+    9,
     reads_minors_from = 0
 );
 
@@ -161,6 +161,21 @@ pub struct Sample {
     /// additive.
     #[serde(default)]
     pub swap: Option<Swapped>,
+    /// each block device's sectors written since boot, 512 bytes each, the seventh field of its
+    /// `/sys/block/<device>/stat`, so what processes passed down can be set beside what reached
+    /// each device. null where /sys/block can't be read, and in a record before 2.9, which is why
+    /// it's additive.
+    #[serde(default)]
+    pub devices: Option<Vec<DeviceWrites>>,
+}
+
+/// a block device's sectors written since boot, 512 bytes each.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceWrites {
+    /// its name under /sys/block, such as `nvme0n1` or `dm-0`.
+    pub name: Text,
+    pub sectors: u64,
 }
 
 /// pages swapped in and out since a count began.
@@ -899,10 +914,11 @@ mod tests {
     // 2.2, whose flush marks carry no writeback, at 2.3, which keeps no stderr, at 2.4, whose
     // processes and samples carry no I/O, at 2.5, whose processes carry no reaped ticks, at 2.6,
     // whose samples carry no machine memory, at 2.7, whose samples carry no swap and whose step
-    // cgroups carry no stall, or at 2.8 reads, and one at 1.x, whose processes carry reaped
-    // ticks and no cgroup, or at a later minor is refused, naming the version.
+    // cgroups carry no stall, at 2.8, whose samples carry no block devices, or at 2.9 reads, and
+    // one at 1.x, whose processes carry reaped ticks and no cgroup, or at a later minor is
+    // refused, naming the version.
     #[test]
-    fn only_records_at_2_0_to_2_8_read() {
+    fn only_records_at_2_0_to_2_9_read() {
         let lines = [
             Line::Header(header()),
             Line::End(End {
@@ -928,6 +944,13 @@ mod tests {
         assert!(at(2, 6).unwrap().samples.is_empty());
         assert!(at(2, 7).unwrap().samples.is_empty());
         assert!(at(2, 8).unwrap().samples.is_empty());
+        assert!(at(2, 9).unwrap().samples.is_empty());
+        // a 2.8 sample has no block devices, and reads as none.
+        let mut header = serde_json::to_value(&lines[0]).unwrap();
+        header["schema_version"] = serde_json::json!({ "major": 2, "minor": 8 });
+        let sample = r#"{"kind":"sample","at_ns":1,"cpus":[],"processes":[],"gone":[],"units":[],"units_gone":[]}"#;
+        let read_back = read(&format!("{header}\n{sample}\n{}", text(&lines[1..]))).unwrap();
+        assert_eq!(read_back.samples[0].devices, None);
         // a 2.7 sample has no swap, and its step cgroups no stall, and each reads as none.
         let mut header = serde_json::to_value(&lines[0]).unwrap();
         header["schema_version"] = serde_json::json!({ "major": 2, "minor": 7 });
@@ -955,7 +978,7 @@ mod tests {
                 "1.{minor} is refused"
             );
         }
-        assert!(at(2, 9).is_err_and(|e| e.contains("2.9")));
+        assert!(at(2, 10).is_err_and(|e| e.contains("2.10")));
         assert!(at(3, 0).is_err());
     }
 

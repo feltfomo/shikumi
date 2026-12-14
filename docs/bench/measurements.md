@@ -69,6 +69,8 @@ Each sample holds:
   `workingset_refault_anon` from its `memory.stat`. A count the cgroup doesn't give is null;
 - `/proc/vmstat`'s compaction counters and pages swapped in and out, and the machine's I/O stall from
   `/proc/pressure/io`;
+- each block device's sectors written, from the seventh field of its `/sys/block/<device>/stat`, so
+  what reached each device is set beside what each process passed down;
 - the machine's memory: `MemAvailable`, `Shmem`, `AnonPages`, `Dirty`, `Writeback` and `Cached` from
   `/proc/meminfo`, what's used on the memory filesystem the memory root is on, and the stall on memory
   from `/proc/pressure/memory`. A memfd's pages count in `Shmem` and not on that filesystem, so a
@@ -149,6 +151,14 @@ CPUs spend running. It's the machine's figure only for a record without run time
 The reading then gives each row's wall, CPU time and cores busy, then cores busy over time per step
 in `--bucket-ms` buckets. Then come the marked steps, nested and outside the sum, each with its wall,
 the command's CPU and the machine's inside it.
+
+`--records <file>` adds each timed build's timer, Shikumi's and Cargo's, as the machine wrote through
+it. A timer is its build's process from the first sample that listed it, for its record's wall, so
+it starts within a sample's interval of the build. Over it come the machine's stall on storage I/O,
+each block device's bytes written and the processes' bytes dirtied, the biggest writers named, each
+parent less the children it reaped inside the timer. The two counts are printed side by side and
+never taken from each other. A process's bytes are counted as it dirties a page, and a device's as
+writeback sends them, after any compression and maybe after the timer.
 
 `--timings <report> --timings-from <step>` reads a cargo build the command ran against its CPU. The
 report is cargo's `--timings` page, and its times count from where the record's step `<step>` starts,
