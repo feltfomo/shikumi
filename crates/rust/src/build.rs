@@ -314,10 +314,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                 slots: request.slots,
                 cores: request.cores,
                 choice: request.choice,
-                cache: shikumi_engine::Cache {
-                    dir: cache.clone(),
-                    handed: work_place(&placed.work, |dirs| &dirs.handed),
-                },
+                cache: engine_cache(&cache, &placed.work),
                 sessions: Some(sessions.clone()),
                 machine: memory.as_ref().map(|root| root.machine().clone()),
             },
@@ -405,6 +402,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         rooted: Vec::new(),
     };
     trace.step(&mut built.chain, Step::Results, None, returned, trace.now());
+    let handed_cache = engine_cache(&cache, &placed.work);
     let back = trace
         .watched(hand_back(
             Made {
@@ -412,7 +410,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
                 dir: &dir,
                 outputs,
                 cached: Arc::clone(&cached),
-                cache: &cache,
+                cache: &handed_cache,
                 rust_project: request.rust_project.as_deref(),
                 toolchain: &request.toolchain,
                 memory: memory.as_ref(),
@@ -597,7 +595,8 @@ struct Made<'a> {
     /// the cache's rows of the outputs it's home to, which are read where the cache holds them
     /// and named by their stable names; shared, so the jobs that read every row take no copy.
     cached: Arc<BTreeMap<StorePath, shikumi_state::Cached>>,
-    cache: &'a shikumi_state::CacheDir,
+    /// the cache the engine filled, which says the tier each row's copy is in.
+    cache: &'a shikumi_engine::Cache,
     rust_project: Option<&'a Path>,
     toolchain: &'a Toolchain,
     /// the user's memory root the build was placed in, where there is one.
@@ -652,14 +651,18 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
                 .collect();
             let copies: BTreeMap<StorePath, PathBuf> = cached
                 .iter()
-                .map(|(path, row)| (path.clone(), row.copy(&cache)))
+                .map(|(path, row)| (path.clone(), row.copy(&cache.dir)))
                 .collect();
-            (rows, copies)
+            let tiers: BTreeMap<StorePath, PathBuf> = cached
+                .iter()
+                .map(|(path, row)| (path.clone(), cache.tier_of(row)))
+                .collect();
+            (rows, copies, tiers)
         }
     });
-    let (rows, copies) = preparing.await;
+    let (rows, copies, tiers) = preparing.await;
     let naming = {
-        let cache = cache.clone();
+        let cache = cache.dir.clone();
         shikumi_parallel::batch::side_by_side(rows, install_width(), move |row| {
             shikumi_engine::name_in_cache(&cache, &row)
                 .map(|named| (row.path.clone(), named))
@@ -686,28 +689,18 @@ async fn hand_back(made: Made<'_>, (trace, chain): (&Trace, &mut Chain)) -> Hand
     let bin = bin_dir(plan.root());
     let mut installed_on = chain.clone();
     let installing = async {
-        // whether a copy's filesystem runs programs is a statfs for each executable, so the list
+        // whether a copy's filesystem runs programs is a statfs for each cache tier, so the list
         // is made on a blocking thread.
         let listing = shikumi_parallel::blocking({
-            let (plan, outputs, names, copies, bin) = (
-                plan.clone(),
-                outputs.clone(),
-                names.clone(),
-                copies.clone(),
-                bin.clone(),
-            );
+            let (plan, outputs, names, bin) =
+                (plan.clone(), outputs.clone(), names.clone(), bin.clone());
             move || {
-                plan.executables()
-                    .filter_map(|executable| {
-                        let output = &outputs[executable.unit];
-                        let named = names.get(output)?;
-                        let runs = copies.get(output).is_none_or(|copy| {
-                            shikumi_state::memory::executes_on(copy).unwrap_or(true)
-                        });
-                        let at = bin.join(executable.package).join(executable.file);
-                        Some((named.join(executable.file), at, runs))
-                    })
-                    .collect::<Vec<(PathBuf, PathBuf, bool)>>()
+                listed(
+                    plan.executables(),
+                    (&outputs, &names, &tiers),
+                    &bin,
+                    |tier| shikumi_state::memory::executes_on(tier).unwrap_or(true),
+                )
             }
         });
         let installed = install_all(listing.await, install_width());
@@ -947,6 +940,35 @@ fn installed_line(
         memory_runs_programs: memory
             .and_then(|root| shikumi_state::memory::executes_on(root.dir())),
     })
+}
+
+/// each of `executables` whose output is named, with where its installed path goes under `bin`
+/// and whether it can run from its copy: an output the cache is home to runs where its tier's
+/// filesystem runs programs, read once a tier through `runs`, and any other runs from the store.
+fn listed<'p>(
+    executables: impl Iterator<Item = crate::plan::Executable<'p>>,
+    (outputs, names, tiers): (
+        &[StorePath],
+        &BTreeMap<StorePath, PathBuf>,
+        &BTreeMap<StorePath, PathBuf>,
+    ),
+    bin: &Path,
+    mut runs: impl FnMut(&Path) -> bool,
+) -> Vec<(PathBuf, PathBuf, bool)> {
+    let mut read: BTreeMap<&Path, bool> = BTreeMap::new();
+    executables
+        .filter_map(|executable| {
+            let output = &outputs[executable.unit];
+            let named = names.get(output)?;
+            let runs = tiers.get(output).is_none_or(|tier| {
+                *read
+                    .entry(tier.as_path())
+                    .or_insert_with(|| runs(tier.as_path()))
+            });
+            let at = bin.join(executable.package).join(executable.file);
+            Some((named.join(executable.file), at, runs))
+        })
+        .collect()
 }
 
 /// how many executables go in at once: the process's limit on its cores, `--cores`. each link or
@@ -1360,6 +1382,18 @@ async fn place(
 }
 
 /// one of a build's work directories, `which`, where it starts and on disk beside it.
+/// the cache the engine fills for a build placed at `work`: the user's cache directory and the
+/// front tier handed beside the engine's work directories.
+fn engine_cache(
+    cache: &shikumi_state::CacheDir,
+    work: &shikumi_state::memory::Work,
+) -> shikumi_engine::Cache {
+    shikumi_engine::Cache {
+        dir: cache.clone(),
+        handed: work_place(work, |dirs| &dirs.handed),
+    }
+}
+
 fn work_place(
     work: &shikumi_state::memory::Work,
     which: impl Fn(&shikumi_state::memory::Dirs) -> &PathBuf,
@@ -1479,6 +1513,49 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    // whether a copy's filesystem runs programs is read once a tier, however many executables'
+    // copies are in it: four in the front tier and one at the stable names make two readings, and
+    // an output the cache isn't home to makes none and runs from the store.
+    #[test]
+    fn a_listing_reads_each_tier_s_filesystem_once() {
+        let output = |n: usize| {
+            StorePath::from_base_name(&format!("{n:0>32}-out{n}")).expect("a store path")
+        };
+        let outputs: Vec<StorePath> = (0..6).map(output).collect();
+        let names: BTreeMap<StorePath, PathBuf> = outputs
+            .iter()
+            .map(|path| (path.clone(), PathBuf::from("/named").join(path.base_name())))
+            .collect();
+        let (front, named) = (PathBuf::from("/handed"), PathBuf::from("/cache/named"));
+        let tiers: BTreeMap<StorePath, PathBuf> = outputs[..5]
+            .iter()
+            .enumerate()
+            .map(|(n, path)| (path.clone(), if n < 4 { &front } else { &named }.clone()))
+            .collect();
+        let executables = (0..6).map(|unit| crate::plan::Executable {
+            unit,
+            test: false,
+            package: "p",
+            directory: Path::new("/p"),
+            target: "t",
+            file: "t",
+        });
+        let mut read = Vec::new();
+        let listed = listed(
+            executables,
+            (&outputs, &names, &tiers),
+            Path::new("/bin"),
+            |tier| {
+                read.push(tier.to_owned());
+                tier != front
+            },
+        );
+        read.sort();
+        assert_eq!(read, [named.clone(), front.clone()], "{read:?}");
+        let runs: Vec<bool> = listed.iter().map(|(_, _, runs)| *runs).collect();
+        assert_eq!(runs, [false, false, false, false, true, true]);
+    }
 
     /// a daemon socket under `directory` that takes every connection and never answers its greet,
     /// and the count of the connections it took that their client has since closed.
@@ -1624,7 +1701,7 @@ mod tests {
         plan: Arc<RustPlan>,
         outputs: Vec<StorePath>,
         cached: BTreeMap<StorePath, shikumi_state::Cached>,
-        cache: shikumi_state::CacheDir,
+        cache: shikumi_engine::Cache,
         /// where the binary is installed.
         installed: PathBuf,
     }
@@ -1693,7 +1770,10 @@ mod tests {
                 plan,
                 outputs,
                 cached,
-                cache: shikumi_state::CacheDir::new(directory.join("cache")),
+                cache: shikumi_engine::Cache {
+                    dir: shikumi_state::CacheDir::new(directory.join("cache")),
+                    handed: shikumi_engine::WorkPlace::on_disk(directory.join("handed")),
+                },
                 installed,
             }
         }
@@ -1808,7 +1888,7 @@ mod tests {
 
     // the hand-back's work that grows with the build runs off the runtime's thread: the rows it
     // names and where every cached output's bytes are, the installing list with a statfs for each
-    // executable, and the executables with the install's line. each is a job from its own call,
+    // cache tier, and the executables with the install's line. each is a job from its own call,
     // and a hand-back's trace has at most one job from each.
     #[test]
     fn the_hand_back_s_work_over_every_output_runs_in_jobs_off_the_runtime_s_thread() {

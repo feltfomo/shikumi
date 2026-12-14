@@ -118,6 +118,23 @@ pub struct Cache {
     pub handed: WorkPlace,
 }
 
+impl Cache {
+    /// the directory of the tier `row`'s copy is in: the side of the front tier the build handed
+    /// it to, or the disk tier's stable names. one filesystem holds a tier, so what's read of its
+    /// filesystem holds for every copy in it. a front copy outside both sides, which no build of
+    /// this engine hands, is its own tier.
+    pub fn tier_of(&self, row: &shikumi_state::Cached) -> PathBuf {
+        let Some(front) = &row.front else {
+            return self.dir.names();
+        };
+        std::iter::once(&self.handed.dir)
+            .chain(self.handed.disk.as_ref())
+            .find(|side| front.starts_with(side))
+            .cloned()
+            .unwrap_or_else(|| front.clone())
+    }
+}
+
 /// why a build that asked for the owned sandbox runs every unit as a derivation instead, with
 /// what would let the sandbox start, for the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -898,5 +915,41 @@ mod tests {
             freed_on, here,
             "the spent work was freed on the thread that dropped it"
         );
+    }
+
+    // a row's tier is the side of the front tier its copy was handed to, or the stable names
+    // once it's landed. a directory whose name only starts with a side's isn't in it, and a
+    // front copy outside both sides is its own tier.
+    #[test]
+    fn a_row_s_tier_is_the_side_it_was_handed_to_or_the_stable_names() {
+        use std::path::Path;
+        let directory = tempfile::tempdir().unwrap();
+        let copy = directory.path().join("copy");
+        std::fs::write(&copy, "x").unwrap();
+        let cache = Cache {
+            dir: shikumi_state::CacheDir::new(directory.path().join("cache")),
+            handed: WorkPlace {
+                dir: PathBuf::from("/shm/handed"),
+                disk: Some(PathBuf::from("/home/handed")),
+            },
+        };
+        let row = |front: Option<&str>| shikumi_state::Cached {
+            path: StorePath::from_base_name("00000000000000000000000000000000-out").unwrap(),
+            kind: shikumi_state::CachedKind::Output,
+            nar_hash: shikumi_derivation::Sha256::from_bytes([1; 32]),
+            bytes: 1,
+            references: Vec::new(),
+            stats: shikumi_state::CopyStats::of(&copy).unwrap(),
+            front: front.map(PathBuf::from),
+        };
+        let tier = |front| cache.tier_of(&row(front));
+        assert_eq!(tier(None), cache.dir.names());
+        assert_eq!(tier(Some("/shm/handed/3/out")), Path::new("/shm/handed"));
+        assert_eq!(tier(Some("/home/handed/4/out")), Path::new("/home/handed"));
+        assert_eq!(
+            tier(Some("/shm/handed2/out")),
+            Path::new("/shm/handed2/out")
+        );
+        assert_eq!(tier(Some("/elsewhere/out")), Path::new("/elsewhere/out"));
     }
 }

@@ -212,6 +212,8 @@ so a program still running from there keeps the file it started from.
 
 Where the memory filesystem forbids execution, the memory root's mount flag says so, and an
 executable whose copy is in the front tier is placed by a copy instead, which the build says by name.
+The flag is read once for each cache tier the executables' copies are in, a tier the engine names
+for each copy, not once an executable.
 A copy keeps a record beside it of the stable name it came from and how the place statted once
 copied. A stable name is its output's content address, so a place that still stats so holds that
 output.
