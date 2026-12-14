@@ -44,7 +44,7 @@ pub use nar::{ProducersNow, produced, producers_now};
 pub use options::{ClientOptions, Told};
 pub use shikumi_contract::Trust;
 pub use worker::{
-    AddsNow, Connections, Endpoint, LOCAL_SOCKET, OpenedConnection, Served, UnreadProcess,
+    AddsNow, Connections, Endpoint, LOCAL_SOCKET, OpenedConnection, Procfs, Served, UnreadProcess,
     Watching, WorkerHold, WorkerStore,
 };
 

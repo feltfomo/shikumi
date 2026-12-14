@@ -18,6 +18,8 @@ enum Named {
     File(PathBuf),
     /// the time the system says it booted, read where no file names the boot.
     BootTime,
+    /// no boot: a reader no binary gave its host's, which reads nothing of any machine.
+    Unknown,
 }
 
 impl Boot {
@@ -41,6 +43,13 @@ impl Boot {
         }
     }
 
+    /// no boot, whose identity is never known, so nothing vouches by its stats under it.
+    pub fn unknown() -> Self {
+        Self {
+            from: Named::Unknown,
+        }
+    }
+
     /// the boot's identity; an error where it can't be read, or reads as nothing, where nothing
     /// could tell its boot was over, so nothing written in it vouches by its stats.
     pub fn id(&self) -> io::Result<String> {
@@ -57,6 +66,7 @@ impl Boot {
                 Ok(id.to_owned())
             }
             Named::BootTime => boot_time(),
+            Named::Unknown => Err(io::Error::new(io::ErrorKind::NotFound, "no boot was given")),
         }
     }
 }

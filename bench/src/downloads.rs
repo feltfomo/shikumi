@@ -177,7 +177,7 @@ pub fn member_sources(
             selection,
             Choice::Edit,
             &caller,
-            &Trace::start(),
+            (&Trace::start(), &shikumi_rust::Machine::here().boot),
         ))
         .map_err(|e| format!("planning {}: {e}", manifest.display()))?;
     Ok(plan

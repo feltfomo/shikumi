@@ -227,9 +227,9 @@ One rule decides whether a slot checks out, the stat cache's:
 
 A slot that held only by its bytes is recorded again from the digests it had, so after a reboot each
 slot is hashed once and checked by its stats after. A torn file fails its digest, and its slot is a
-miss. The boot reaches Shikumi through one input, the stat crate's `Boot`, which the state database,
-the stat cache and the kept source trees all read it through, and which a test names a file of its
-own for.
+miss. The boot reaches Shikumi through one input, the stat crate's `Machine`, which each binary
+makes once at its start and hands to the state database, the stat cache and the kept source trees,
+and for which a test names a boot file of its own. A reader given none trusts no stat from any boot.
 
 It doesn't catch the disk's own corruption between a check and the compile that reads the session,
 and nor does Cargo's target directory. rustc itself doesn't verify the session it's given, so these

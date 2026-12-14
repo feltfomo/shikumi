@@ -98,6 +98,7 @@ fn rust_build(
         rust_project: None,
         owner: Some(owner.to_owned()),
         interrupt: None,
+        machine: shikumi_rust::Machine::here(),
     }
 }
 

@@ -241,6 +241,7 @@ async fn fall_back(
             rust_project: None,
             owner: Some(owner.clone()),
             interrupt: None,
+            machine: shikumi_rust::Machine::here(),
         })
         .await
         .map_err(engine_error)?;
@@ -322,7 +323,7 @@ async fn rustc_fills<T: StoreTransport + Send + Sync + 'static>(
         let (store, database) = (store.clone(), work.join("state.sqlite"));
         let cache = shikumi_state::CacheDir::new(work.join("cache"));
         async move {
-            let database = Database::open(&database)?;
+            let database = Database::open(&database)?.with_boot(shikumi_state::Boot::host());
             // the front tier is beside the work directory on each filesystem, as a placed
             // build's is, so a build's directory moves there by a rename.
             let handed = WorkPlace {
@@ -367,7 +368,8 @@ async fn rustc_fills<T: StoreTransport + Send + Sync + 'static>(
         shikumi_state::CacheDir::new(work.join("cache")),
         &built.units[0].output,
     );
-    let database = Database::open(&work.join("state.sqlite"))?;
+    let database =
+        Database::open(&work.join("state.sqlite"))?.with_boot(shikumi_state::Boot::host());
     let reading = shikumi_engine::Leasing::new(cache.clone());
     let rows = reading
         .read(&database, std::slice::from_ref(output))

@@ -201,7 +201,7 @@ impl<'p> Session<'p> {
                 error,
             })?;
         let cache = Cache::open(producer.homes(), &identity)?;
-        let stat = cache.stat(&root_text);
+        let stat = cache.stat(&root_text, producer.boot());
         let layer = tree::directory(producer.layer()).map_err(|error| ProduceError::Read {
             path: producer.layer().to_owned(),
             error,

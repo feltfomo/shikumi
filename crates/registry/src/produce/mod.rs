@@ -41,6 +41,8 @@ pub struct Producer {
     layer: PathBuf,
     /// where its context cache lives.
     homes: Homes,
+    /// the boot its stat caches are vouched for in.
+    boot: shikumi_stat::Boot,
     /// where a run records its steps when it's asked for a trace, as `shikumi build --trace`,
     /// and the sequence they run in, each step waiting on the one before it.
     trace: Option<(
@@ -57,13 +59,26 @@ pub struct Produced {
 }
 
 impl Producer {
+    /// a producer whose stat caches trust nothing a run before wrote, until
+    /// [`Producer::with_boot`] gives it the boot its binary made.
     pub(crate) fn new(nix_instantiate: PathBuf, layer: PathBuf, homes: Homes) -> Self {
         Self {
             nix_instantiate,
             layer,
             homes,
+            boot: shikumi_stat::Boot::unknown(),
             trace: None,
         }
+    }
+
+    /// this producer, its stat caches vouched for by `boot`.
+    pub fn with_boot(mut self, boot: shikumi_stat::Boot) -> Self {
+        self.boot = boot;
+        self
+    }
+
+    pub(crate) fn boot(&self) -> &shikumi_stat::Boot {
+        &self.boot
     }
 
     /// this producer, recording each step of its runs into `trace`.
@@ -105,8 +120,8 @@ impl Producer {
     /// the producer an installed `shikumi` runs with. its package sets `SHIKUMI_NIX` to the
     /// declaration layer it ships, `nix-instantiate` comes from the caller's `PATH`, since the
     /// host's evaluator is the one that reads a repository's Nix, and the context cache is the
-    /// user's.
-    pub fn from_environment() -> Result<Self, ProduceError> {
+    /// user's. its stat caches are vouched for by `machine`'s boot, as its binary made it.
+    pub fn from_environment(machine: &shikumi_stat::Machine) -> Result<Self, ProduceError> {
         let layer = std::env::var_os("SHIKUMI_NIX")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
@@ -114,7 +129,7 @@ impl Producer {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let nix_instantiate =
             find_program("nix-instantiate", &path).ok_or(ProduceError::NoEvaluator)?;
-        Ok(Self::new(nix_instantiate, layer, Homes::of_user()?))
+        Ok(Self::new(nix_instantiate, layer, Homes::of_user()?).with_boot(machine.boot.clone()))
     }
 
     pub(crate) fn nix_instantiate(&self) -> &Path {

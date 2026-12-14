@@ -152,6 +152,49 @@ pub(crate) const SPAWNS: Confinement = Confinement {
     tests: Tests::PassedOver,
 };
 
+/// the machine's boot and procfs are read once, where a binary starts, and handed to every reader,
+/// so none takes the machine's on its own and a test gives its own: `Machine::here` makes both,
+/// and `Boot::host` and `Procfs::here` are what it's made of.
+pub(crate) const MACHINE: Confinement = Confinement {
+    names: &[
+        Confined {
+            name: Name::Path(b"Machine", b"here"),
+            message: "`Machine::here` reads the machine's boot and procfs; take the `Machine` \
+                      the binary made in its `main` instead, as every reader does",
+        },
+        Confined {
+            name: Name::Path(b"Boot", b"host"),
+            message: "`Boot::host` reads the machine's boot; take the boot of the `Machine` the \
+                      binary made in its `main` instead, as every reader does",
+        },
+        Confined {
+            name: Name::Path(b"Procfs", b"here"),
+            message: "`Procfs::here` reads the machine's processes; take the procfs of the \
+                      `Machine` the binary made in its `main` instead, as every reader does",
+        },
+    ],
+    owners: &[
+        (
+            "crates/stat/src/host.rs",
+            "where the machine's facts are made, which every binary calls once",
+        ),
+        (
+            "crates/cli/src/main.rs",
+            "the `shikumi` binary's start, which makes the machine once",
+        ),
+        (
+            "crates/conformance/",
+            "a harness that starts the product's parts itself, each as a binary would",
+        ),
+        (
+            "bench/",
+            "a harness that measures builds from outside them, as a binary would start them",
+        ),
+        ("tools/", "the repository's own checks"),
+    ],
+    tests: Tests::PassedOver,
+};
+
 /// every wait Shikumi makes on purpose is made by `shikumi_parallel::sleep` or `pause`, which tell
 /// the build's trace where and how long, so a build's timeline names it rather than leaving its
 /// time unaccounted. std's and Tokio's sleeps are both a module's `sleep`.
@@ -733,6 +776,32 @@ mod tests {
                       #[cfg(not(test))]\n\
                       mod g { fn f() { Command::new(\"x\"); } }\n";
         assert_eq!(found(&SPAWNS, source), [(13, 18), (15, 18)]);
+    }
+
+    // a reader that takes the machine's boot or procfs itself is found, whichever constructor it
+    // calls and however it's reached; a test module's isn't, nor a reader given the machine, a
+    // word in text, or another type's `here`. the place a binary makes it, the harnesses and the
+    // checks may.
+    #[test]
+    fn a_reader_of_the_machine_is_found() {
+        let source = "fn a() { let boot = shikumi_stat::Boot::host(); }\n\
+                      fn b() { let procfs = Procfs::here(); }\n\
+                      fn c() { let m = shikumi_rust::Machine::here(); }\n\
+                      fn d(machine: &Machine) { let boot = machine.boot.clone(); Boot::at(p); }\n\
+                      // Boot::host()\n\
+                      const A: &str = \"Machine::here\";\n\
+                      fn e() { Place::here(); Procfs::nowhere(); }\n\
+                      #[cfg(test)]\n\
+                      mod tests { fn f() { Boot::host(); } }\n";
+        assert_eq!(found(&MACHINE, source), [(1, 35), (2, 23), (3, 32)]);
+        assert!(!MACHINE.applies("crates/stat/src/host.rs"));
+        assert!(!MACHINE.applies("crates/cli/src/main.rs"));
+        assert!(!MACHINE.applies("crates/conformance/src/main.rs"));
+        assert!(!MACHINE.applies("bench/src/main.rs"));
+        assert!(!MACHINE.applies("crates/rust/tests/build.rs"));
+        assert!(MACHINE.applies("crates/rust/src/build.rs"));
+        assert!(MACHINE.applies("crates/state/src/database.rs"));
+        assert!(MACHINE.applies("crates/registry/src/produce/mod.rs"));
     }
 
     // a bare sleep is found however it's reached: std's or Tokio's by its full path, through its

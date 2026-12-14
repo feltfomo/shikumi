@@ -43,24 +43,32 @@ enum Command {
     Ingest(shikumi_rust::cli::IngestArgs),
 }
 
-fn run(command: Command) -> Result<(), String> {
+/// runs `command`, every reader of the machine's boot and processes given `machine`.
+fn run(command: Command, machine: &shikumi_rust::Machine) -> Result<(), String> {
     match command {
-        Command::Registry(args) => {
-            shikumi_registry::view::run(&args, &mut std::io::stdout(), &mut std::io::stderr())
-                .map_err(|error| error.to_string())
-        }
+        Command::Registry(args) => shikumi_registry::view::run(
+            &args,
+            machine,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        )
+        .map_err(|error| error.to_string()),
         Command::Lock(args) => {
             shikumi_lock::cli::run(&args, &mut std::io::stdout()).map_err(|error| error.to_string())
         }
-        Command::Build(args) => {
-            shikumi_rust::cli::run(args, &mut std::io::stdout(), &mut std::io::stderr())
-                .map_err(|error| error.to_string())
-        }
+        Command::Build(args) => shikumi_rust::cli::run(
+            args,
+            machine,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        )
+        .map_err(|error| error.to_string()),
         Command::Ingest(args) => {
             // the build's owner runs the context cache's upkeep in its lane after its own, so a
             // registry miss leaves its collection to it.
             shikumi_rust::cli::ingest(
                 args,
+                machine,
                 &mut std::io::stdout(),
                 &mut std::io::stderr(),
                 &shikumi_registry::upkeep,
@@ -71,7 +79,10 @@ fn run(command: Command) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse().command) {
+    // the one place the command reads the machine's boot and processes from; every reader takes
+    // them from here.
+    let machine = shikumi_rust::Machine::here();
+    match run(Cli::parse().command, &machine) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("shikumi: {message}");
@@ -208,7 +219,7 @@ mod tests {
         ])
         .unwrap()
         .command;
-        let build = std::thread::spawn(move || run(command));
+        let build = std::thread::spawn(move || run(command, &shikumi_rust::Machine::none()));
         accepting
             .recv_timeout(Duration::from_secs(30))
             .expect("the build never connected to its daemon");

@@ -192,7 +192,8 @@ impl<'a> Read<'a> {
 
 impl Database {
     /// opens the database at `path`, creating it and its directory if they're missing, and brings
-    /// its schema up to this version's.
+    /// its schema up to this version's. no kept session's record is trusted by its stats until
+    /// [`Database::with_boot`] gives it the boot its binary made.
     pub fn open(path: &Path) -> Result<Self, StateError> {
         Self::open_with(path, None)
     }
@@ -226,11 +227,11 @@ impl Database {
         };
         Ok(Self {
             inner: Arc::new(inner),
-            boot: crate::Boot::host(),
+            boot: crate::Boot::unknown(),
         })
     }
 
-    /// this database in the boot `boot` names, for a test that names a boot of its own.
+    /// this database in the boot `boot` names: its binary's, or a test's own.
     pub fn with_boot(mut self, boot: crate::Boot) -> Self {
         self.boot = boot;
         self
@@ -553,6 +554,27 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+
+    // a database takes its kept sessions' boot from its binary, never from this machine: one given
+    // none has no boot whose stats vouch for a session, and one given a planted boot has that one.
+    #[test]
+    fn a_database_vouches_only_in_the_boot_its_binary_gave_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.sqlite");
+        let given_none = Database::open(&path).unwrap();
+        assert!(
+            given_none.boot().id().is_err(),
+            "a database given no boot read one: {:?}",
+            given_none.boot().id()
+        );
+        drop(given_none);
+        let planted = directory.path().join("boot_id");
+        std::fs::write(&planted, "planted\n").unwrap();
+        let given = Database::open(&path)
+            .unwrap()
+            .with_boot(crate::Boot::at(&planted));
+        assert_eq!(given.boot().id().unwrap(), "planted");
     }
 
     // a database whose committer can't turn SQLite's own checkpoint off doesn't open: its commits

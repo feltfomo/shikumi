@@ -32,7 +32,7 @@ use crate::{
 
 pub use self::connection::{Endpoint, LOCAL_SOCKET};
 pub use self::hold::WorkerHold;
-pub use self::served::{Connections, OpenedConnection, Served, UnreadProcess};
+pub use self::served::{Connections, OpenedConnection, Procfs, Served, UnreadProcess};
 
 /// the fewest paths worth a connection the pool already has open to itself. below this a split
 /// costs a daemon worker's turn more than the parallel replies save.
@@ -161,13 +161,21 @@ impl WorkerStore {
     /// command that finds it needs no daemon never starts one. at most `connections` operations
     /// and `connections` NAR reads run at once; more wait for a slot. `store_dir` must be the
     /// daemon's store, since every path is computed against it.
+    /// it reads no process of this machine's until [`WorkerStore::with_procfs`] gives it the
+    /// procfs its binary made.
     pub fn new(endpoint: Endpoint, store_dir: StoreDir, connections: NonZeroUsize) -> Self {
         Self::among(
             endpoint,
             store_dir,
             connections,
-            (served::Local::process(), served::Procfs::here()),
+            (served::Local::process(), served::Procfs::nowhere()),
         )
+    }
+
+    /// this store with the daemon's processes read from `procfs`, as its binary made it.
+    pub fn with_procfs(mut self, procfs: served::Procfs) -> Self {
+        self.procfs = Arc::new(procfs);
+        self
     }
 
     /// [`WorkerStore::new`], its connections to a daemon here counted in `local` rather than the
@@ -1416,9 +1424,6 @@ mod tests {
     /// what a fake daemon saw: each connection it accepted, with the operations sent on it.
     type Seen = Arc<std::sync::Mutex<Vec<Vec<u64>>>>;
 
-    /// a daemon that greets every connection and answers validity queries with nothing valid,
-    /// temporary roots with success, and a NAR read with `nar`, logging each operation against
-    /// the connection it came on. it runs until the listener's task is dropped.
     /// a procfs with no process in it, so a store's reading finds none and reads nothing of this
     /// machine's.
     fn no_processes() -> (tempfile::TempDir, served::Procfs) {
@@ -1433,6 +1438,9 @@ mod tests {
         (root, procfs)
     }
 
+    /// a daemon that greets every connection and answers validity queries with nothing valid,
+    /// temporary roots with success, and a NAR read with `nar`, logging each operation against
+    /// the connection it came on. it runs until the listener's task is dropped.
     fn fake_daemon(listener: UnixListener, nar: Vec<u8>) -> (Seen, tokio::task::JoinHandle<()>) {
         let seen: Seen = Arc::default();
         let log = seen.clone();
@@ -1730,6 +1738,39 @@ mod tests {
             assert!(again.opened.is_empty());
             // read or not, a connection still open still counts against the daemon's processes.
             assert_eq!(again.open, 3);
+        });
+    }
+
+    // a store reads the daemon's processes from the procfs its binary gave it, never this
+    // machine's: one given a procfs with a `nix-daemon --for` this pid finds it, and one given none
+    // finds nothing and reads nothing.
+    #[test]
+    fn a_store_reads_the_daemon_s_processes_only_from_the_procfs_it_is_given() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        let pid = std::process::id().to_string();
+        let (_proc, planted) =
+            served::tests::procfs(&[(4300, &["nix-daemon", "--for", &pid], 260, &[(1, 2)])]);
+        runtime().block_on(async {
+            let (_seen, _daemon) = fake_daemon(UnixListener::bind(&socket).unwrap(), Vec::new());
+            let store = |procfs: Option<&served::Procfs>| {
+                let store = WorkerStore::new(
+                    Endpoint::Socket(socket.clone()),
+                    StoreDir::default(),
+                    NonZeroUsize::MIN,
+                );
+                match procfs {
+                    Some(procfs) => store.with_procfs(procfs.clone()),
+                    None => store,
+                }
+            };
+            let given = store(Some(&planted));
+            given.open().await.unwrap();
+            assert_eq!(given.connections().await.found, 1);
+            let none = store(None);
+            none.open().await.unwrap();
+            let read = none.connections().await;
+            assert_eq!((read.found, read.unread.len()), (0, 0), "{read:?}");
         });
     }
 

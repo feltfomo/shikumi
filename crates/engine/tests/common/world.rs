@@ -37,7 +37,13 @@ pub(crate) struct World {
 impl World {
     pub(crate) fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::open(&directory.path().join("state.sqlite")).unwrap();
+        // the world's builds run in a boot of its own, as a binary gives its database the
+        // machine's, so their kept sessions vouch by their stats from one build to the next.
+        let boot = directory.path().join("boot");
+        std::fs::write(&boot, "world\n").unwrap();
+        let database = Database::open(&directory.path().join("state.sqlite"))
+            .unwrap()
+            .with_boot(shikumi_state::Boot::at(&boot));
         let store = common::Store::new();
         Self {
             directory,

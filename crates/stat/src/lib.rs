@@ -16,9 +16,11 @@
 //! buffer, so a large one is never whole in memory.
 
 mod boot;
+mod host;
 mod kept;
 
 pub use boot::Boot;
+pub use host::Machine;
 pub use kept::{Holds, Kept, Known};
 pub use shikumi_contract::Spread;
 
@@ -203,12 +205,6 @@ where
     R: Reader,
     R::Out: Clone + Serialize + DeserializeOwned + Send + Sync,
 {
-    /// the cache at `path` for the checkout at `root`, in the boot of the machine this process
-    /// runs on, as [`StatCache::load_in`] loads it.
-    pub fn load(path: PathBuf, root: &str) -> Self {
-        Self::load_in(path, root, &Boot::host())
-    }
-
     /// the cache at `path` for the checkout at `root`, in `boot`. a cache that's missing,
     /// unreadable, for another root, for another reader or from another boot starts empty: it only
     /// ever saves work. a boot that names nothing leaves nothing an earlier run wrote trusted.

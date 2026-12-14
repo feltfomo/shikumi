@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Args, Subcommand, ValueEnum};
+use shikumi_stat::Machine;
 use shikumi_trace::Trace;
 
 use crate::contract::render_json;
@@ -115,8 +116,8 @@ impl Composition {
     }
 
     /// the producer, recording into a trace of its own when `--trace` asks for one, and the trace.
-    fn producer(&self) -> Result<(Producer, Option<Arc<Trace>>), ViewError> {
-        let producer = Producer::from_environment()?;
+    fn producer(&self, host: &Machine) -> Result<(Producer, Option<Arc<Trace>>), ViewError> {
+        let producer = Producer::from_environment(host)?;
         Ok(match &self.trace {
             Some(_) => {
                 let trace = Arc::new(Trace::start());
@@ -141,16 +142,16 @@ impl Composition {
         std::fs::write(path, lines).map_err(ViewError::Write)
     }
 
-    fn document(&self) -> Result<document::Document, ViewError> {
-        let (producer, trace) = self.producer()?;
+    fn document(&self, host: &Machine) -> Result<document::Document, ViewError> {
+        let (producer, trace) = self.producer(host)?;
         let document = producer.document(&self.root, self.focus()?.as_ref());
         self.write_trace(trace)?;
         Ok(document?)
     }
 
     /// the accepted registry, or every finding rendered to `err` and the refusal.
-    fn produce(&self, err: &mut impl Write) -> Result<Registry, ViewError> {
-        let (producer, trace) = self.producer()?;
+    fn produce(&self, host: &Machine, err: &mut impl Write) -> Result<Registry, ViewError> {
+        let (producer, trace) = self.producer(host)?;
         let produced = producer.produce(&self.root, self.focus()?.as_ref());
         self.write_trace(trace)?;
         match produced {
@@ -178,24 +179,25 @@ fn identifier(name: &str) -> Result<Identifier, ViewError> {
 /// prints its findings to `out`, since they're what it was asked for.
 pub fn run(
     args: &RegistryArgs,
+    host: &Machine,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<(), ViewError> {
     let text = match &args.view {
-        View::List(composition) => list(&composition.produce(err)?),
+        View::List(composition) => list(&composition.produce(host, err)?),
         View::Show {
             project,
             composition,
         } => {
             let name = identifier(project)?;
-            show(&composition.produce(err)?, &name)?
+            show(&composition.produce(host, err)?, &name)?
         }
-        View::Document(composition) => composition.produce(err)?.to_json(),
+        View::Document(composition) => composition.produce(host, err)?.to_json(),
         View::Check {
             format,
             composition,
         } => {
-            let document = composition.document()?;
+            let document = composition.document(host)?;
             let findings = document.diagnostics();
             match format {
                 Format::Json => out
@@ -210,12 +212,12 @@ pub fn run(
             return Err(ViewError::Refused(findings.len()));
         }
         View::Declarations(composition) => {
-            let producer = Producer::from_environment()?;
+            let producer = Producer::from_environment(host)?;
             let produced =
                 producer.declarations(&composition.root, composition.focus()?.as_ref())?;
             render_json(&produced.declarations)
         }
-        View::Context { root } => render_json(&Producer::from_environment()?.context(root)?),
+        View::Context { root } => render_json(&Producer::from_environment(host)?.context(root)?),
         View::Schema { of } => match of {
             Schema::Registry => render_json(&document::schema()),
             Schema::Declarations => render_json(&declarations::schema()),
@@ -469,7 +471,7 @@ mod tests {
             },
         };
         assert!(matches!(
-            run(&args, &mut Vec::new(), &mut Vec::new()),
+            run(&args, &Machine::none(), &mut Vec::new(), &mut Vec::new()),
             Err(ViewError::Argument(_))
         ));
     }

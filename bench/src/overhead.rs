@@ -396,7 +396,9 @@ async fn command(
     ran: &mut crate::store::Ran,
 ) -> Result<Command, String> {
     let dir = &setup.dir;
-    let database = Database::open(&work.join("state.sqlite")).map_err(|e| e.to_string())?;
+    let database = Database::open(&work.join("state.sqlite"))
+        .map_err(|e| e.to_string())?
+        .with_boot(shikumi_state::Boot::host());
     let generations = Generations::new(work.join("roots"), NonZeroUsize::MIN);
     let started_at_unix_ms = unix_ms();
     let cpu = CpuReading::now().map_err(|e| e.to_string())?;

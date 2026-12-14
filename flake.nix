@@ -398,6 +398,10 @@
                 name = "lint-threads";
                 subcommand = "threads";
               };
+              lint-machine = repoCheckRun {
+                name = "lint-machine";
+                subcommand = "machine";
+              };
               lint-manifests = repoCheckRun {
                 name = "lint-manifests";
                 subcommand = "manifests";

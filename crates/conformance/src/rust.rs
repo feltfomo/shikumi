@@ -198,7 +198,7 @@ pub(crate) async fn plan(
         Selection::Tests,
         Choice::Edit,
         &shikumi_rust::Caller::current().map_err(engine_error)?,
-        &Trace::start(),
+        (&Trace::start(), &shikumi_rust::Machine::here().boot),
     )
     .await
     .map_err(engine_error)?;
@@ -220,7 +220,8 @@ pub(crate) async fn rust_engine<T: StoreTransport + Send + Sync + 'static>(
     choice: Choice,
     sessions: Option<shikumi_engine::Sessions>,
 ) -> Result<Engine<T>, HarnessError> {
-    let database = Database::open(&work.join("state.sqlite"))?;
+    let database =
+        Database::open(&work.join("state.sqlite"))?.with_boot(shikumi_state::Boot::host());
     let (engine, _) = Engine::new(
         store.clone(),
         database,

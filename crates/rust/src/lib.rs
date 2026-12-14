@@ -37,6 +37,7 @@ pub use build::{
 };
 pub use plan::{Executable, HostVariable, RustFamily, RustPlan};
 pub use project::{place_proc_macros, rust_project};
+pub use shikumi_stat::Machine;
 pub use source::source_bytes;
 
 /// the store paths a Rust build runs, and the host program that resolves its graph.
@@ -418,8 +419,8 @@ impl Host {
 /// and its packages' sources scanned, at the store paths they'll have once the engine adds them.
 /// asking is timed in `trace` as planning, and scanning as the source scan. `choice` is the
 /// executor the plan's build asks for, which decides whether its sources are kept as trees. Cargo
-/// runs where `caller` says, with its environment. its source caches vouch for the boot of the
-/// machine this process runs on.
+/// runs where `caller` says, with its environment. its source caches vouch for `boot`, as its
+/// binary made it.
 pub async fn plan(
     dir: &StoreDir,
     toolchain: &Toolchain,
@@ -427,21 +428,14 @@ pub async fn plan(
     selection: Selection,
     choice: Choice,
     caller: &Caller,
-    trace: &Trace,
+    (trace, boot): (&Trace, &shikumi_stat::Boot),
 ) -> Result<RustPlan, RustError> {
     let asking = Asking {
         manifest,
         selection,
         choice,
     };
-    let made = make(
-        dir,
-        toolchain,
-        &asking,
-        caller,
-        (trace, &shikumi_stat::Boot::host()),
-    )
-    .await?;
+    let made = make(dir, toolchain, &asking, caller, (trace, boot)).await?;
     Ok(made.plan)
 }
 

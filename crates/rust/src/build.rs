@@ -51,6 +51,9 @@ pub struct Request {
     pub owner: Option<PathBuf>,
     /// set once the build is asked to stop and save what it finished, as a first Ctrl-C does.
     pub interrupt: Option<tokio::sync::watch::Receiver<bool>>,
+    /// the boot its caches and kept sessions vouch for and the procfs it reads the daemon's
+    /// processes from, as its binary made them.
+    pub machine: shikumi_stat::Machine,
 }
 
 /// a finished build, for the user.
@@ -279,11 +282,14 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
     let dir = StoreDir::default();
     // a running unit's queries take one connection each, so there's one per slot. the store
     // opens nothing until it's asked to.
-    let store = Arc::new(WorkerStore::new(
-        Endpoint::Socket(request.socket.clone()),
-        dir.clone(),
-        request.slots,
-    ));
+    let store = Arc::new(
+        WorkerStore::new(
+            Endpoint::Socket(request.socket.clone()),
+            dir.clone(),
+            request.slots,
+        )
+        .with_procfs(request.machine.procfs.clone()),
+    );
     let caller = crate::ask::Caller::current()?;
     // the store's connections open from the build's start, beside its planning, and whichever
     // step asks the store first waits only for what's left of them. a build that never asks
@@ -295,7 +301,7 @@ async fn build_traced(request: Request, trace: &Arc<Trace>) -> Result<Report, Ru
         choice: request.choice,
     };
     // the boot the plan's source caches and the database's kept sessions both vouch for.
-    let boot = shikumi_state::Boot::host();
+    let boot = request.machine.boot.clone();
     let planning = crate::make(&dir, &request.toolchain, &asking, &caller, (trace, &boot));
     // the state database needs nothing the plan says, so it opens beside planning.
     let opening = async {
@@ -2039,6 +2045,7 @@ mod tests {
                 .unwrap();
             let (cargo_toml, planned) = (ws.join("Cargo.toml"), Trace::start());
             let caller = crate::Caller::current().unwrap();
+            let boot = shikumi_stat::Boot::unknown();
             let planning = crate::plan(
                 &dir,
                 &toolchain,
@@ -2046,7 +2053,7 @@ mod tests {
                 Selection::Tests,
                 Choice::Edit,
                 &caller,
-                &planned,
+                (&planned, &boot),
             );
             let plan = Arc::new(runtime.block_on(planning).unwrap());
             let outputs: Vec<StorePath> = plan

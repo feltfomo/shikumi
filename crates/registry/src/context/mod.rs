@@ -536,10 +536,14 @@ impl Cache {
         std::fs::write(&used, []).map_err(io_at("marking", &used))
     }
 
-    /// the stat cache of the checkout at `root`.
-    pub(crate) fn stat(&self, root: &str) -> StatCache {
+    /// the stat cache of the checkout at `root`, in `boot`.
+    pub(crate) fn stat(&self, root: &str, boot: &shikumi_stat::Boot) -> StatCache {
         let name = digest_of(&root).to_hex();
-        StatCache::load(self.dir.join(STATS).join(format!("{name}.json")), root)
+        StatCache::load(
+            self.dir.join(STATS).join(format!("{name}.json")),
+            root,
+            boot,
+        )
     }
 
     /// the entry under `key`, if there's one this Shikumi can read. a hit marks it used.

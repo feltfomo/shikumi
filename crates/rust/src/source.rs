@@ -1179,8 +1179,11 @@ pub fn source_bytes(package: &Path, workspace_root: &Path) -> Result<u64, RustEr
     let listings = runtime.block_on(listings(workspace_root, &on_disk))?;
     let wanted = wanted_of(workspace_root, on_disk, &listings)?;
     // a cache that was never written: everything is hashed, and nothing is kept.
-    let cache =
-        StatCache::<Scanner>::load(nowhere(workspace_root), &workspace_root.to_string_lossy());
+    let cache = StatCache::<Scanner>::load_in(
+        nowhere(workspace_root),
+        &workspace_root.to_string_lossy(),
+        &Boot::unknown(),
+    );
     let tracked = &listings[workspace_root].0;
     let (laid, _) = lay_out(workspace_root, tracked, &cache, wanted)?;
     Ok(laid[0].nar()?.size)

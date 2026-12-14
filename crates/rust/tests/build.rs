@@ -127,7 +127,7 @@ impl World {
             selection,
             Choice::Edit,
             &Caller::current().unwrap(),
-            &Trace::start(),
+            (&Trace::start(), &shikumi_stat::Boot::unknown()),
         )
         .await
         .unwrap()
@@ -149,7 +149,7 @@ fn planning_s_starts_and_readings_are_jobs_off_the_runtime_s_thread() {
         Selection::Tests,
         Choice::Edit,
         &Caller::current().unwrap(),
-        &trace,
+        (&trace, &shikumi_stat::Boot::unknown()),
     )));
     planned.unwrap();
     let waits = trace.finish().unwrap().waits;
@@ -672,7 +672,7 @@ fn a_profile_setting_shikumi_doesn_t_apply_is_refused_by_name() {
         Selection::Default,
         Choice::Edit,
         &Caller::current().unwrap(),
-        &Trace::start(),
+        (&Trace::start(), &shikumi_stat::Boot::unknown()),
     ));
     let Err(refused) = planned else {
         panic!("a profile with `panic = \"abort\"` planned");
@@ -1478,7 +1478,7 @@ fn a_change_two_levels_down_remakes_everything_above_it_and_nothing_beside() {
             Selection::Tests,
             Choice::Edit,
             &Caller::current().unwrap(),
-            &Trace::start(),
+            (&Trace::start(), &shikumi_stat::Boot::unknown()),
         ))
     };
     let before = outputs(&plan().unwrap());
@@ -1602,7 +1602,7 @@ fn the_same_workspace_in_two_worktrees_plans_the_same_derivations() {
                     Selection::Tests,
                     Choice::Edit,
                     &caller(root),
-                    &Trace::start(),
+                    (&Trace::start(), &shikumi_stat::Boot::unknown()),
                 ))
                 .unwrap(),
         )

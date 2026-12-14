@@ -107,6 +107,10 @@ for the current system:
   `thread::scope` or `thread::Builder`, or Rayon's `ThreadPoolBuilder`, so every thread a Shikumi
   process starts outside its pools goes through `shikumi_parallel::thread`, which names it, counts
   it and leaves it to its owner to join. Tests are passed over.
+- `lint-machine`: no product Rust file outside `crates/stat/src/host.rs` and the `shikumi` binary's
+  `main` names `Machine::here`, `Boot::host` or `Procfs::here`, so the machine's boot and procfs are
+  read once, where a binary starts, and every reader takes them from there, as a test gives its
+  own. The harnesses and tests are passed over, each for the reason `tools/repo-check` gives.
 - `lint-manifests`: every crate manifest carries `[lints] workspace = true`, since one without it
   drops the workspace's Clippy denials silently.
 - `conformance-cppnix-2-35`, `conformance-determinate-3-24`, `conformance-lix-2-95` and
@@ -211,7 +215,7 @@ The checks, and the gate's entry, see only what Git tracks, so a new file needs
 `git add --intent-to-add` before the gate sees it. For quick passes while working, run the same tools
 inside `nix develop`: `cargo nextest run`, `cargo clippy --all-targets`, and
 `git ls-files -z | cargo run -q -p repo-check -- links` (or `names`, `history`, `length`, `attributes`, `pipes`,
-`errexit`, `removal`, `spawns`, `blocking`, `sleeps`, `threads`, `manifests` or `test-modules`), and `cargo run -q -p repo-check --
+`errexit`, `removal`, `spawns`, `blocking`, `sleeps`, `threads`, `machine`, `manifests` or `test-modules`), and `cargo run -q -p repo-check --
 writes --scratch .runtime/scratch-home --watch . --watch /dev/shm --skip ./target --skip ./.runtime --
 cargo nextest run`
 for the test run's writes. Outside the gate's sandbox, `/dev/shm` is the machine's, so that form

@@ -3,7 +3,7 @@
 //! that keeps a trace ends, never on the path of the operations they served.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -195,22 +195,7 @@ pub struct UnreadProcess {
     pub error: String,
 }
 
-/// where processes are read, and how their starts read on the monotonic clock.
-#[derive(Debug, Clone)]
-pub(crate) struct Procfs {
-    pub(crate) root: PathBuf,
-    pub(crate) clock: Result<StartClock, StartClockError>,
-}
-
-impl Procfs {
-    /// this machine's.
-    pub(crate) fn here() -> Self {
-        Self {
-            root: PathBuf::from("/proc"),
-            clock: shikumi_parallel::sched::start_clock(),
-        }
-    }
-}
+pub use shikumi_parallel::sched::Procfs;
 
 /// `openings`, read once, each still open given the process here that served it when the
 /// connections are to a daemon here, kept in `local`. the processes serving `client` are told
@@ -450,7 +435,7 @@ fn counters(dir: &Path) -> Result<(u64, u64), Failed> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const CLIENT: u32 = 4242;
@@ -487,10 +472,10 @@ mod tests {
     }
 
     /// a planted process: pid, command line, start tick, and each thread's counters.
-    type Planted<'a> = (u32, &'a [&'a str], u64, &'a [(u64, u64)]);
+    pub(in super::super) type Planted<'a> = (u32, &'a [&'a str], u64, &'a [(u64, u64)]);
 
     /// a procfs with `processes` in it.
-    fn procfs(processes: &[Planted<'_>]) -> (tempfile::TempDir, Procfs) {
+    pub(in super::super) fn procfs(processes: &[Planted<'_>]) -> (tempfile::TempDir, Procfs) {
         let root = tempfile::tempdir().unwrap();
         for process in processes {
             plant(root.path(), process);

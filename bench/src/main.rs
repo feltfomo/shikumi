@@ -1562,10 +1562,11 @@ fn journal(path: &Path) -> Result<(), String> {
 /// `shikumi` command writes one.
 fn registry_stage(root: &Path, trace: &Path) -> Result<(), String> {
     let tracing = std::sync::Arc::new(shikumi_trace::Trace::start());
-    let produced = shikumi_registry::produce::Producer::from_environment()
-        .map_err(|e| e.to_string())?
-        .with_trace(tracing.clone())
-        .document(root, None);
+    let produced =
+        shikumi_registry::produce::Producer::from_environment(&shikumi_rust::Machine::here())
+            .map_err(|e| e.to_string())?
+            .with_trace(tracing.clone())
+            .document(root, None);
     let finished = tracing.finish().map_err(|e| e.to_string())?;
     let mut lines = Vec::new();
     finished.write(&mut lines).map_err(|e| e.to_string())?;

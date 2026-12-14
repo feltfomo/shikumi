@@ -205,6 +205,33 @@ pub fn start_clock() -> Result<StartClock, StartClockError> {
     Err(StartClockError::Unsupported)
 }
 
+/// where processes are read, and how their starts read on the monotonic clock: this machine's,
+/// which a binary makes once for every reader, or one a test plants.
+#[derive(Debug, Clone)]
+pub struct Procfs {
+    pub root: std::path::PathBuf,
+    pub clock: Result<StartClock, StartClockError>,
+}
+
+impl Procfs {
+    /// this machine's `/proc` and start clock.
+    pub fn here() -> Self {
+        Self {
+            root: std::path::PathBuf::from("/proc"),
+            clock: start_clock(),
+        }
+    }
+
+    /// one with no process in it and no clock, which reads nothing of any machine, for a reader
+    /// no binary gave its host's.
+    pub fn nowhere() -> Self {
+        Self {
+            root: std::path::PathBuf::new(),
+            clock: Err(StartClockError::Unsupported),
+        }
+    }
+}
+
 /// a [`StartClock`] from the clock ticks in a second and `read`, which reads one clock.
 fn start_clock_from(
     ticks: NonZeroU64,

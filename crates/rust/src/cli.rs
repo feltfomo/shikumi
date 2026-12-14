@@ -204,6 +204,7 @@ impl IngestArgs {
 /// same lane after the owner's own, its lines said on `err`: the backend names none of them.
 pub fn ingest(
     args: IngestArgs,
+    host: &shikumi_stat::Machine,
     out: &mut impl Write,
     err: &mut impl Write,
     more: &dyn Fn() -> Vec<String>,
@@ -247,11 +248,14 @@ pub fn ingest(
     let dir = StoreDir::default();
     // one connection holds while another adds.
     let connections = NonZeroUsize::new(2).expect("two isn't zero");
-    let store = std::sync::Arc::new(shikumi_transport::WorkerStore::new(
-        shikumi_transport::Endpoint::Socket(args.socket),
-        dir.clone(),
-        connections,
-    ));
+    let store = std::sync::Arc::new(
+        shikumi_transport::WorkerStore::new(
+            shikumi_transport::Endpoint::Socket(args.socket),
+            dir.clone(),
+            connections,
+        )
+        .with_procfs(host.procfs.clone()),
+    );
     let trace = std::sync::Arc::new(Trace::start());
     if args.trace.is_some() {
         trace.keep();
@@ -259,8 +263,9 @@ pub fn ingest(
     let state = shikumi_state::StateDir::for_user().map_err(RustError::State)?;
     // its keeps' records wait on the same write lock a build's writes take, so its trace names
     // those waits as a build's does.
-    let database =
-        crate::build::traced_database(&state.database(), &trace).map_err(RustError::State)?;
+    let database = crate::build::traced_database(&state.database(), &trace)
+        .map_err(RustError::State)?
+        .with_boot(host.boot.clone());
     let cache = shikumi_state::CacheDir::for_user().map_err(RustError::State)?;
     let handed_keeps = !keeps.is_empty();
     let (ingested, kept, mut chain) = runtime.block_on(async {
@@ -639,7 +644,13 @@ fn begin(cores: NonZeroUsize) -> Result<Room, RustError> {
 /// builds the workspace, printing each binary and test executable to `out` as
 /// `bin|test <package> <target> <path> <package directory>`, tab-separated, and what happened to
 /// `err`.
-pub fn run(args: BuildArgs, out: &mut impl Write, err: &mut impl Write) -> Result<(), RustError> {
+/// `shikumi build`, its readers given `host`, the machine its binary made.
+pub fn run(
+    args: BuildArgs,
+    host: &shikumi_stat::Machine,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<(), RustError> {
     // the one read of the machine's cores a build makes: everything after is given it.
     let machine = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
     let cores = args.cores.unwrap_or(machine);
@@ -667,6 +678,7 @@ pub fn run(args: BuildArgs, out: &mut impl Write, err: &mut impl Write) -> Resul
         // for its adds.
         owner: std::env::current_exe().ok(),
         interrupt: None,
+        machine: host.clone(),
     };
     let report = on_workers(
         &runtime(cores)?,

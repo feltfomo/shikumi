@@ -31,10 +31,10 @@ pub(crate) enum Seen {
 pub(crate) struct StatCache(shikumi_stat::StatCache<Nothing>);
 
 impl StatCache {
-    /// the cache at `path` for the checkout at `root`; one that's missing, unreadable or for
-    /// another root starts empty.
-    pub(crate) fn load(path: PathBuf, root: &str) -> Self {
-        Self(shikumi_stat::StatCache::load(path, root))
+    /// the cache at `path` for the checkout at `root`, in `boot`; one that's missing, unreadable,
+    /// for another root or from another boot starts empty.
+    pub(crate) fn load(path: PathBuf, root: &str, boot: &shikumi_stat::Boot) -> Self {
+        Self(shikumi_stat::StatCache::load_in(path, root, boot))
     }
 
     /// how each of `files`, relative to `root`, is seen, in the order given, and the entries that
@@ -87,7 +87,10 @@ mod tests {
         let all: Vec<String> = ["plan.nix", "project.nix"].map(str::to_owned).into();
         std::fs::write(root.path().join("plan.nix"), "{ }").unwrap();
         std::fs::write(root.path().join("project.nix"), "aaaa").unwrap();
-        let document = StatCache::load(path.clone(), "/root");
+        let named = cache.path().join("boot_id");
+        std::fs::write(&named, "a-boot\n").unwrap();
+        let boot = shikumi_stat::Boot::at(&named);
+        let document = StatCache::load(path.clone(), "/root", &boot);
         let (_, fresh) = document.see(root.path(), &all).unwrap();
         document.save(|_| true, fresh);
 
@@ -112,13 +115,13 @@ mod tests {
         // partial view's run begins strictly after the rewrite, as a later command does.
         std::fs::write(root.path().join("plan.nix"), "{ a = 1; }").unwrap();
         shikumi_testing::after(&root.path().join("project.nix"), cache.path());
-        let context = StatCache::load(path.clone(), "/root");
+        let context = StatCache::load(path.clone(), "/root", &boot);
         let (_, fresh) = context.see(root.path(), &all[..1]).unwrap();
         assert_eq!(fresh.len(), 1);
         let tracked = |file: &str| all.iter().any(|kept| kept == file);
         context.save(tracked, fresh);
 
-        let (seen, _) = StatCache::load(path, "/root")
+        let (seen, _) = StatCache::load(path, "/root", &boot)
             .see(root.path(), &all)
             .unwrap();
         assert_eq!(

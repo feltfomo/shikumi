@@ -344,7 +344,8 @@ pub(crate) async fn engine<T: StoreTransport + Send + Sync + 'static>(
     work: &Path,
     choice: Choice,
 ) -> Result<(Engine<T>, Option<shikumi_engine::Fallback>), HarnessError> {
-    let database = Database::open(&work.join("state.sqlite"))?;
+    let database =
+        Database::open(&work.join("state.sqlite"))?.with_boot(shikumi_state::Boot::host());
     Engine::new(
         store.clone(),
         database,
