@@ -12,6 +12,7 @@ mod names;
 mod pipes;
 mod rust;
 mod shell;
+mod test_modules;
 mod writes;
 
 use std::collections::HashMap;
@@ -52,6 +53,8 @@ enum Command {
     Threads,
     /// crate manifests that don't take the workspace's lints.
     Manifests,
+    /// test-only modules holding tests under a name other than `tests`.
+    TestModules,
     /// prints the digest line for a name to add to the private-name list.
     Digest,
     /// what a command, the workspace's tests, wrote outside the scratch home it's given.
@@ -86,7 +89,7 @@ impl Command {
     /// every command, in the order the help lists them. the help and the parsing both read this, so
     /// a command can't be parsed without being listed, and a variant left out of it is never
     /// constructed, which the gate's Clippy refuses.
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Links,
         Self::Names,
         Self::History,
@@ -100,6 +103,7 @@ impl Command {
         Self::Sleeps,
         Self::Threads,
         Self::Manifests,
+        Self::TestModules,
         Self::Digest,
         Self::Writes,
     ];
@@ -119,6 +123,7 @@ impl Command {
             Self::Sleeps => "sleeps",
             Self::Threads => "threads",
             Self::Manifests => "manifests",
+            Self::TestModules => "test-modules",
             Self::Digest => "digest",
             Self::Writes => "writes",
         }
@@ -138,7 +143,8 @@ impl Command {
             | Self::Blocking
             | Self::Sleeps
             | Self::Threads
-            | Self::Manifests => Input::TrackedPaths,
+            | Self::Manifests
+            | Self::TestModules => Input::TrackedPaths,
             Self::Digest => Input::Name,
             Self::Writes => Input::Command,
         }
@@ -292,6 +298,7 @@ fn main() -> ExitCode {
             tracked_paths().and_then(|paths| check_each(&paths, shell::applies, pipes::check))
         }
         Command::Errexit => tracked_paths().and_then(|paths| check_errexit(&paths)),
+        Command::TestModules => tracked_paths().and_then(|paths| check_test_modules(&paths)),
     };
     match findings {
         Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,
@@ -376,6 +383,20 @@ fn check_errexit(paths: &[String]) -> io::Result<Vec<Finding>> {
         findings.extend(errexit::inherited(path, contents));
         findings.sort_by_key(Finding::position);
         findings
+    })
+}
+
+fn check_test_modules(paths: &[String]) -> io::Result<Vec<Finding>> {
+    // a file module is followed only to a tracked file, as everything the checks read is.
+    let tracked: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+    let read = |path: &str| {
+        tracked
+            .contains(path)
+            .then(|| std::fs::read(path).ok())
+            .flatten()
+    };
+    check_each(paths, test_modules::applies, |path, contents| {
+        test_modules::check(path, contents, &read)
     })
 }
 
@@ -500,6 +521,7 @@ mod tests {
         assert_eq!(parse(&["sleeps"]), Some((Command::Sleeps, 0)));
         assert_eq!(parse(&["threads"]), Some((Command::Threads, 0)));
         assert_eq!(parse(&["manifests"]), Some((Command::Manifests, 0)));
+        assert_eq!(parse(&["test-modules"]), Some((Command::TestModules, 0)));
         assert_eq!(parse(&["link"]), None);
         assert_eq!(parse(&[]), None);
         assert_eq!(parse(&["links", "names"]), None);
@@ -517,7 +539,7 @@ mod tests {
         let help = usage();
         assert_eq!(
             help,
-            "usage: repo-check <links|names|history|length|attributes|pipes|errexit|removal|spawns|blocking|sleeps|threads|manifests> \
+            "usage: repo-check <links|names|history|length|attributes|pipes|errexit|removal|spawns|blocking|sleeps|threads|manifests|test-modules> \
              < NUL-separated tracked paths\n       \
              repo-check digest < name\n       \
              repo-check writes --scratch <dir> --watch <dir>... [--skip <dir>...] -- <command>..."

@@ -76,6 +76,9 @@ for the current system:
   digests in `tools/repo-check`; add one with `repo-check digest`, which reads it from stdin.
 - `lint-attributes`: no tracked Rust file carries an `allow` or `expect` attribute, on its own or inside
   `cfg_attr`, since a finding is fixed rather than silenced.
+- `lint-test-modules`: a `#[cfg(test)]` module in a crate's `src/` that holds tests is named `tests`,
+  as the Rust style guide has unit tests live; a file module is followed to its tracked file. A
+  test-only module holding none, such as a shared fixture or a probe, passes.
 - `lint-pipes`: no pipe in a tracked Nix file, or in a shell script that turns on pipefail, ends in a
   reader that stops before its input does, such as `grep -q` or `head`: under pipefail the command
   writing into it can die of SIGPIPE and fail the pipeline by timing.
@@ -208,7 +211,7 @@ The checks, and the gate's entry, see only what Git tracks, so a new file needs
 `git add --intent-to-add` before the gate sees it. For quick passes while working, run the same tools
 inside `nix develop`: `cargo nextest run`, `cargo clippy --all-targets`, and
 `git ls-files -z | cargo run -q -p repo-check -- links` (or `names`, `history`, `length`, `attributes`, `pipes`,
-`errexit`, `removal`, `spawns`, `blocking`, `sleeps`, `threads` or `manifests`), and `cargo run -q -p repo-check --
+`errexit`, `removal`, `spawns`, `blocking`, `sleeps`, `threads`, `manifests` or `test-modules`), and `cargo run -q -p repo-check --
 writes --scratch .runtime/scratch-home --watch . --watch /dev/shm --skip ./target --skip ./.runtime --
 cargo nextest run`
 for the test run's writes. Outside the gate's sandbox, `/dev/shm` is the machine's, so that form

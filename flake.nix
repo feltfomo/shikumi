@@ -366,6 +366,10 @@
                 name = "lint-attributes";
                 subcommand = "attributes";
               };
+              lint-test-modules = repoCheckRun {
+                name = "lint-test-modules";
+                subcommand = "test-modules";
+              };
               lint-pipes = repoCheckRun {
                 name = "lint-pipes";
                 subcommand = "pipes";
